@@ -344,3 +344,56 @@ def test_readonly_old_cursor_then_original_completion_api_selects_current_cursor
     assert repeated.json()["existing"] and not repeated.json()["created"] and len(sends) == 1
     with store.connect() as db:
         assert store.read_receipt(db, "text", "admin", "P") == original
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("deadline", "CHAT_BOUND_RETRY_READ_UNAVAILABLE"),
+    ("connection", "CHAT_BOUND_RETRY_READ_UNAVAILABLE"),
+    ("curl", "CHAT_BOUND_RETRY_READ_UNAVAILABLE"),
+    (429, "CHAT_BOUND_RETRY_READ_UNAVAILABLE"),
+    (502, "CHAT_BOUND_RETRY_READ_UNAVAILABLE"),
+    (403, "CHAT_BOUND_RETRY_CURSOR_UNAVAILABLE"),
+    (404, "CHAT_BOUND_RETRY_CURSOR_UNAVAILABLE"),
+    ("malformed", "CHAT_BOUND_RETRY_CURSOR_UNAVAILABLE"),
+])
+def test_retry_cursor_read_failure_is_not_a_structural_refusal(chain, monkeypatch, failure, expected):
+    import services.conversation_binding_service as binding
+    from services.account_request_pacing import AccountRequestDeadlineExceeded
+    from curl_cffi.requests.exceptions import RequestException
+    from utils.helper import UpstreamHTTPError
+
+    service, _, store, original, _, _, _, sends, _ = chain
+    errors = {"deadline": AccountRequestDeadlineExceeded("fixture read wait"),
+              "connection": ConnectionError("fixture connection"),
+              "curl": RequestException("fixture transport"),
+              "malformed": ValueError("fixture invalid response")}
+    exc = UpstreamHTTPError("fixture GET", failure, {}) if isinstance(failure, int) else errors[failure]
+    def fail_read(*_args, **_kwargs):
+        raise exc
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", fail_read)
+    with pytest.raises(ConversationBindingError) as error:
+        service.retry_bound_attempt("owner", "P")
+    assert error.value.code == expected
+    assert sends == [] and read(service, "P") == original
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
+
+
+@pytest.mark.parametrize("phase", ["token", "lock"])
+def test_retry_cursor_pre_read_deadline_keeps_temporary_failure(chain, monkeypatch, phase):
+    import services.conversation_binding_service as binding
+    from services.account_request_pacing import AccountRequestDeadlineExceeded
+
+    service, _, store, original, _, _, reads, sends, _ = chain
+    def deadline(*_args, **_kwargs):
+        raise AccountRequestDeadlineExceeded("fixture pre-read deadline")
+    if phase == "token":
+        monkeypatch.setattr(binding.account_service, "get_bound_text_access_token", deadline)
+    else:
+        monkeypatch.setattr(binding, "bounded_lock", deadline)
+    with pytest.raises(ConversationBindingError) as error:
+        service.retry_bound_attempt("owner", "P")
+    assert error.value.code == "CHAT_BOUND_RETRY_READ_UNAVAILABLE"
+    assert reads == [] and sends == [] and read(service, "P") == original
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3

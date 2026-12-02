@@ -202,7 +202,9 @@ def create_router(kind):
                 }
             return result
         except ConversationBindingError as exc:
-            raise HTTPException(409, detail={"code": exc.code}) from None
+            status = (503 if kind == "text" and body.action == "retry"
+                      and exc.code == "CHAT_BOUND_RETRY_READ_UNAVAILABLE" else 409)
+            raise HTTPException(status, detail={"code": exc.code}) from None
         except WorkLifecycleError as exc:
             raise HTTPException(exc.status, detail={"code": exc.code}) from None
     return router
