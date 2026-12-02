@@ -800,6 +800,11 @@ def test_later_original_terminal_without_visible_text_revokes_cursor_and_uses_ge
     parent_reads = []
     backend.get_conversation_parent_message_id = lambda conversation_id: (
         parent_reads.append(conversation_id) or "read-parent")
+    exact_reads = []
+    def exact_reader(_backend, receipt, **_kwargs):
+        exact_reads.append(receipt)
+        return {"status": "succeeded", "content": "saved original answer", "parent_message_id": "read-parent"}
+    monkeypatch.setattr(binding_module.ConversationBindingService, "_read_text_request_result", staticmethod(exact_reader))
     backend.close = lambda: None
     monkeypatch.setattr(binding_module, "OpenAIBackendAPI", lambda access_token: backend)
     monkeypatch.setattr(binding_module.account_service, "get_bound_account_identity", lambda *_args, **_kwargs: "account-a")
@@ -814,7 +819,10 @@ def test_later_original_terminal_without_visible_text_revokes_cursor_and_uses_ge
     })
 
     assert backend.text_stream_terminal is None
-    assert parent_reads == ["conversation-1"]
+    assert parent_reads == []
+    assert len(exact_reads) == 1
+    assert exact_reads[0]["request_message_id"] == "original-user"
+    assert result["content"] == "saved original answer"
     assert result["parent_message_id"] == "read-parent"
 
 

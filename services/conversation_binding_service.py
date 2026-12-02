@@ -3248,7 +3248,7 @@ class ConversationBindingService:
                         except Exception as exc:
                             raise ConversationBindingError("original conversation restore is temporarily unavailable",
                                                            code="CHAT_ARCHIVE_RESTORE_UNCONFIRMED") from exc
-                parts: list[str] = []
+                stream_text = ""
                 returned_conversation_id = ""
                 for event in conversation_events(
                     backend,
@@ -3266,9 +3266,14 @@ class ConversationBindingService:
                     if on_cursor and returned_conversation_id and returned_conversation_id != old_conversation_id:
                         on_cursor({"conversation_id": returned_conversation_id})
                     if event.get("type") == "conversation.delta":
-                        delta = str(event.get("delta") or "")
-                        if delta:
-                            parts.append(delta)
+                        # Protocol events carry the current assembled snapshot.
+                        # A replace/reset is not an append, even when the new
+                        # answer happens to equal an earlier one.
+                        snapshot = event.get("text")
+                        if isinstance(snapshot, str):
+                            stream_text = snapshot
+                        else:
+                            stream_text += str(event.get("delta") or "")
                 failure_phase = "result_check"
                 # A bounded stream handoff can explicitly yield its normal
                 # terminal marker after waiting for a result notification
@@ -3303,7 +3308,7 @@ class ConversationBindingService:
                         provider_account_identity=account_identity,
                         conversation_id=returned_conversation_id,
                     )
-                content = "".join(parts).strip()
+                content = stream_text.strip()
                 if body.get("product_work") is not None and returned_conversation_id:
                     certified = self._product_work_stream_terminal_result(
                         backend, body,
@@ -3316,10 +3321,16 @@ class ConversationBindingService:
                     if certified is not None:
                         account_service.mark_text_used(access_token)
                         return {**certified, "_upstream_terminal": True}
+                stream_cursor = self._stream_terminal_cursor(
+                    backend, body, returned_conversation_id, content,
+                )
                 if (body.get("_public_session_ref") or body.get("_supersedes_request_message_id")
-                        or body.get("product_work") is not None or due_exact_read):
-                    # Neither a socket EOF nor the conversation's latest answer
-                    # proves our turn finished. Use this request's unique branch.
+                        or body.get("product_work") is not None or due_exact_read
+                        or exact_request_message_id and stream_cursor is None):
+                    # Neither a socket EOF nor the conversation's latest cursor
+                    # proves that the accumulated text is our completed answer.
+                    # Without a matching stream certificate, adopt the exact
+                    # original branch's text as well as its cursor.
                     # The explicit handoff due marker may reach this same
                     # branch with no stream conversation event; then the
                     # retained bound conversation supplies only the reader's
@@ -3389,9 +3400,6 @@ class ConversationBindingService:
                         original_exception_category="empty_result",
                     )
                 failure_phase = "cursor_read"
-                stream_cursor = self._stream_terminal_cursor(
-                    backend, body, returned_conversation_id, content,
-                )
                 if stream_cursor is not None:
                     account_service.mark_text_used(access_token)
                     return {
