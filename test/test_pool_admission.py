@@ -3762,6 +3762,27 @@ class AdmissionTests(unittest.TestCase):
         record.assert_not_called()
         self.assertNotEqual(context.receipt()["status"], "success")
 
+    def test_unsent_image_preparation_failure_retires_claim_after_sender_exit(self):
+        from services.protocol.conversation import ImageGenerationError
+        def fail(payload):
+            payload["progress_callback"]("getting_token")
+            raise ImageGenerationError("preparation failed", code="IMAGE_GENERATION_NOT_SUBMITTED",
+                                       upstream_submitted=False)
+        self.images.generation_handler = fail
+        self.admission.register("image", lambda ctx, body: self.images._run_task(
+            ctx.owner + ":" + ctx.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+        self.image("unsent-preparation")
+        context = self.admission.claim_next()
+        self.admission.execute(context)
+        receipt = context.receipt()
+        self.assertEqual(receipt["error_code"], "RESULT_UNRECOVERABLE")
+        self.assertEqual(receipt["last_recovery_failure"]["phase"], "chat_requirements")
+        self.assertFalse(receipt["_executing"])
+        self.assertFalse(receipt["_turn_reserved"])
+        self.assertEqual(receipt["_claim_id"], context.claim)
+        self.assertFalse(receipt["_submission_started"])
+        self.assertIsNone(receipt.get("_last_sent_sequence"))
+
     def test_unsent_capacity_wait_is_not_logged_as_terminal_failure(self):
         self.image("unsent")
         context = self.admission.claim_next()

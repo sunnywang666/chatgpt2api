@@ -960,3 +960,79 @@ def test_get_read_snapshot_releases_transaction_when_projection_raises(runtime, 
     # A new real writer proves the failed read released its deferred transaction.
     with store.transaction(busy_timeout_secs=0.2) as db:
         store.set_runtime(db, "product_work:test_after_failed_read", {"released": True})
+
+
+def unsent_preparation_failure():
+    return dict(status="error", error_code="RESULT_UNRECOVERABLE", upstream_outcome="not_submitted",
+                _submission_started=False, upstream_submission_started=False, upstream_unfinished=False,
+                _executing=False, _turn_reserved=True, _claim_id="original-claim", _claim_until=990.0,
+                _send_sequence=0, recovery_retryable=True, data=[],
+                last_recovery_failure={"phase": "chat_requirements", "type": "ImageGenerationError", "at": 980.0},
+                _execution_timeline=[{"stage": "execution_claimed", "at": 970.0},
+                                     {"stage": "task_finished", "at": 981.0, "task_status": "failed", "image_count": None}])
+
+
+def test_restart_retires_only_unsent_image_reservation_then_original_product_closes(runtime, tmp_path):
+    from services.pool_admission import PoolAdmission
+    from services.image_task_service import _request_hash
+    service, lifecycle, store, now, calls, fail, add = runtime
+    original = add("original-image", kind="image", conversation="same-chat", **unsent_preparation_failure())
+    saved = add("retry2", kind="image", conversation="same-chat", _sequence=2,
+                _executing=False, _turn_reserved=False, data=[{"url": "saved-image"}],
+                upstream_outcome="generated", upstream_unfinished=False,
+                binding_status="bound", result_file_ids=["original-file"])
+    for receipt in (original, saved):
+        payload = {"prompt": "same product image", "model": "gpt-image-2", "provider_binding_id": "binding",
+                   "provider_account_identity": "account", "client_conversation_id": "client-chat",
+                   "conversation_id": "same-chat", "parent_message_id": "before-image",
+                   "_product_work": receipt["_product_work"]}
+        receipt.update(mode="generate", client_conversation_id="client-chat",
+                       request_hash=_request_hash("generate", payload),
+                       _input_ref=store.save_input({"mode": "generate", "payload": payload, "identity": IDENTITY}))
+        with store.transaction() as db:
+            store.write_receipt(db, "image", "owner", receipt["id"], receipt)
+    add("review", conversation="same-chat", _sequence=3, _executing=False, _turn_reserved=False)
+    assert "PRODUCT_WORK_TURN_UNFINISHED" in service.get(IDENTITY, "P")["blocked_reasons"]
+    admission = PoolAdmission(TaskStore(store.path), SimpleNamespace(), clock=lambda: now[0])
+    with store.transaction() as db:
+        admission._recover_claims(db, store.claim_receipts(db), now[0])
+    with store.connect() as db:
+        retired = store.read_receipt(db, "image", "owner", "original-image")
+        assert retired == {**original, "_turn_reserved": False}
+        assert store.read_receipt(db, "image", "owner", "retry2") == saved
+    assert service.close(IDENTITY, "P")["state"] == "closing"
+    assert lifecycle.process_one()
+    assert service.get(IDENTITY, "P")["state"] == "completed"
+    assert calls == [("owner", "review", True)]
+
+
+@pytest.mark.parametrize("change", [
+    {"_submission_started": True}, {"upstream_submission_started": True},
+    {"_last_sent_sequence": 0}, {"_send_sequence": 1}, {"send_count": 1},
+    {"status": "unknown"}, {"upstream_outcome": "unknown"}, {"upstream_unfinished": True},
+    {"_executing": True}, {"_claim_until": 2000.0}, {"recovery_claim_id": "reader"},
+    {"recovery_lease_until": 2000.0}, {"_recovery_paused": True}, {"_recovery_suppressed": True},
+    {"_send_hold": True}, {"data": [{"url": "saved"}]}, {"result_file_ids": ["file"]},
+    {"_pending_image_output": {"file": "observed"}}, {"_completion": {"state": "checking_original"}},
+    {"last_recovery_failure": {"phase": "stream_image_generation", "type": "ImageGenerationError", "at": 980.0}},
+    {"_execution_timeline": [{"stage": "send_call_started", "at": 975.0}]},
+    {"_execution_timeline": [{"stage": "task_finished", "task_status": "success"}]},
+    {"_execution_timeline": "invalid"}, {"_claim_until": float("nan")},
+])
+def test_unsent_retirement_preserves_ambiguous_or_active_receipts(change):
+    from services.task_store import retire_unsent_image_failure
+    receipt = {**unsent_preparation_failure(), **change}
+    before = copy.deepcopy(receipt)
+    assert not retire_unsent_image_failure(receipt, 1000.0)
+    assert receipt == before
+
+
+def test_unsent_retirement_sender_claim_must_match():
+    from services.task_store import retire_unsent_image_failure
+    receipt = unsent_preparation_failure()
+    receipt["_claim_until"] = 2000.0
+    before = copy.deepcopy(receipt)
+    assert not retire_unsent_image_failure(receipt, 1000.0, exiting_claim="other-sender")
+    assert receipt == before
+    assert retire_unsent_image_failure(receipt, 1000.0, exiting_claim="original-claim")
+    assert receipt == {**before, "_turn_reserved": False}

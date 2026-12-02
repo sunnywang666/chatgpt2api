@@ -54,6 +54,62 @@ _SEND_EVIDENCE_STAGES = frozenset({
 })
 
 
+
+def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
+    """Retire only a proven pre-send failure; keep its original receipt/claim.
+
+    Live retirement belongs to the exiting sender. Startup reconciliation also
+    requires an expired lease, explicit preparation failure and no send/output
+    evidence. Neither UNKNOWN nor a mere not_submitted label is sufficient.
+    """
+    failure = receipt.get("last_recovery_failure")
+    timeline = receipt.get("_execution_timeline")
+    claim = receipt.get("_claim_id")
+    if (receipt.get("status") != "error" or receipt.get("error_code") != "RESULT_UNRECOVERABLE"
+            or receipt.get("upstream_outcome") != "not_submitted"
+            or receipt.get("_submission_started") is not False
+            or receipt.get("upstream_submission_started") is not False
+            or receipt.get("upstream_unfinished") is not False
+            or receipt.get("_executing") is not False or receipt.get("_turn_reserved") is not True
+            or receipt.get("recovery_retryable") is not True
+            or not isinstance(claim, str) or not claim.strip()
+            or not isinstance(failure, dict) or failure.get("type") != "ImageGenerationError"
+            or failure.get("phase") not in {"bootstrap", "chat_requirements", "prepare_conversation"}
+            or not isinstance(timeline, list)
+            or not any(isinstance(item, dict) and item.get("stage") == "execution_claimed" for item in timeline)
+            or any(receipt.get(key) for key in ("recovery_claim_id", "_recovery_claim_id", "_send_hold",
+                "_recovery_paused", "_recovery_suppressed", "_completion", "_completion_of",
+                "result_file_ids", "result_sediment_ids", "_pending_image_result_ids", "_pending_image_output"))):
+        return False
+    if exiting_claim is not None and exiting_claim != claim:
+        return False
+    for key in ("_claim_until", "recovery_lease_until", "_recovery_claim_until"):
+        lease = receipt.get(key)
+        if key == "_claim_until" and exiting_claim == claim:
+            continue
+        if ((key == "_claim_until" or lease is not None)
+                and (type(lease) not in {int, float} or not math.isfinite(lease) or not 0 <= lease <= now)):
+            return False
+    # Reuse the existing send-evidence guard, excluding only this terminal
+    # failure's empty data and local failure observation (neither is a send).
+    probe = dict(receipt)
+    if probe.get("data") == []:
+        probe.pop("data")
+    stages = []
+    for item in timeline:
+        if not isinstance(item, dict):
+            return False
+        if (item.get("stage") == "task_finished" and item.get("task_status") in {"failed", "error"}
+                and (item.get("image_count") is None or type(item["image_count"]) is int and item["image_count"] == 0)):
+            continue
+        stages.append(item)
+    probe["_execution_timeline"] = stages
+    if _has_send_evidence(probe):
+        return False
+    receipt["_turn_reserved"] = False
+    return True
+
+
 def send_hold_control(receipt):
     """Public projection of a narrow, pre-send-only operator hold."""
     version = receipt.get("_send_hold_version", 0)

@@ -23,7 +23,7 @@ from services.admission_planner import (Need, Resource, Offer, OfferDiagnostic,
                                         RequestRef, WaitingRequest, Snapshot,
                                         choose_next, fairness_lane, fairness_subgroup_key)
 from services.request_context import AdmissionLost, executing, safe_account_ref, reserving_original_read
-from services.task_store import TaskStore, pending_image_result_ids
+from services.task_store import TaskStore, pending_image_result_ids, retire_unsent_image_failure
 from services import workflow_scheduling, product_work
 from utils.log import logger
 
@@ -2433,6 +2433,8 @@ class PoolAdmission:
     def _recover_claims(self, db, receipts, now):
         from services.text_task_service import TextTaskService
         for kind, owner, request_id, r in receipts:
+            if kind == "image" and retire_unsent_image_failure(r, now):
+                self.store.write_receipt(db, kind, owner, request_id, r)
             # Older expired-unsent recovery cleared the claim but left its
             # execution marker behind. No worker without a claim can send;
             # clear only that fenced, unsent marker so work can be paused.
@@ -3788,6 +3790,8 @@ class PoolAdmission:
                     if context.kind == "text":
                         from services.text_task_service import TextTaskService
                         TextTaskService.retire_recovered_final_after_sender_exit(r, context.claim)
+                    elif context.kind == "image":
+                        retire_unsent_image_failure(r, float(self.clock()), exiting_claim=context.claim)
                     if not r.get("_submission_started") and r.get("error_code") in {"CONVERSATION_OUTCOME_UNKNOWN", "CONVERSATION_BINDING_UNAVAILABLE", "IMAGE_RESOURCE_UNAVAILABLE"}:
                         record_unsent_failure(context, r, float(self.clock()))
                         r.update(status="queued", _claim_id=None, _claim_until=0, _executing=False,
