@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -63,11 +64,17 @@ def tool_document(cid="conversation-a", rid="request-a", parent="root"):
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
+    # Capability freshness remains validated, but against this fixture's
+    # clock rather than real wall time alongside the fake admission clock.
+    observed_at = datetime.now(timezone.utc)
+    metadata_datetime = Mock(wraps=datetime)
+    metadata_datetime.now.return_value = observed_at
+    monkeypatch.setattr("services.owned_accounts.datetime", metadata_datetime)
     rows = [{"access_token": "fixture-token", "account_id": "fixture-upstream",
              "provider_account_identity": "account-0", "type": "Plus", "status": "正常",
              "quota": 999, "source_type": "web", "conversation_binding_ids": ["binding-0"],
              "limits_progress": [{"feature_name": "image_gen", "remaining": 999}],
-             "capacity_observed_at": datetime.now(timezone.utc).isoformat()}]
+             "capacity_observed_at": observed_at.isoformat()}]
     (tmp_path / "accounts.json").write_text(json.dumps(rows))
     accounts = AccountService(JSONStorageBackend(tmp_path / "accounts.json"))
     monkeypatch.setattr(accounts, "refresh_image_capability", lambda _: None)
@@ -1192,6 +1199,7 @@ def test_bounded_image_retry_retains_original_account_thread_and_send_edge(runti
     with pytest.raises(ImageThreadError, match='IMAGE_THREAD_NOT_TERMINAL'):
         r.service.archive_thread(WHO, child_id)
     next_context = r.admission.claim_next()
+    assert next_context is not None, r.read('after-recovery').get('waiting')
     assert next_context.request_id == 'after-recovery'
     if case == 'selected_source_changed':
         with r.store.transaction() as db:

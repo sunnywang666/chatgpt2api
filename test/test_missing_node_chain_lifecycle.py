@@ -50,6 +50,9 @@ def _chain(task, before_continue=None):
     image_context = task.admission.claim_next()
     assert image_context and image_context.request_id == "queued-image"
     task.admission.execute(image_context)
+    image_result = image_context.receipt()
+    assert image_result["status"] == "success", {
+        key: image_result.get(key) for key in ("status", "error_code", "waiting", "_execution_timeline")}
     task.admission.update_claim(image_context, _claim_id=None, _claim_until=0, _turn_reserved=False)
     with task.service.store.transaction() as db:
         continued = task.service.store.read_receipt(db, "text", "owner", "missing-model-retry")
