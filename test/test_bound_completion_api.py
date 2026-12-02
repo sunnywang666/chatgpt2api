@@ -388,3 +388,21 @@ def test_internal_text_completion_keeps_body_limit(boundary):
     assert response.json()["detail"]["code"] == "COMPLETION_BODY_TOO_LARGE"
     service._root.assert_not_called()
     assert_no_attempt(service)
+
+
+@pytest.mark.parametrize("code,status", [
+    ("CHAT_BOUND_RETRY_READ_UNAVAILABLE", 503),
+    ("CHAT_BOUND_RETRY_CURSOR_UNAVAILABLE", 409),
+    ("CONVERSATION_BINDING_MISMATCH", 409),
+    ("CHAT_SUPERSEDE_CURSOR_CHANGED", 409),
+])
+def test_bound_text_retry_distinguishes_temporary_read_failure(boundary, code, status):
+    from services.conversation_binding_service import ConversationBindingError
+
+    client, _, _, service = boundary
+    service.text.retry_bound_attempt.side_effect = ConversationBindingError("fixture refusal", code=code)
+    response = client.post("/api/chat-requests/original/completion", json={"action": "retry"})
+    assert response.status_code == status
+    assert response.json() == {"detail": {"code": code}}
+    service.text.retry_bound_attempt.assert_called_once_with("admin", "original")
+    service.start.assert_not_called()

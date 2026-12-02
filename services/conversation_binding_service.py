@@ -2572,26 +2572,38 @@ class ConversationBindingService:
         binding_id = receipt["provider_binding_id"]
         if account_service.get_bound_account_identity(binding_id) != receipt["provider_account_identity"]:
             raise ConversationBindingError("provider account identity changed", code="CONVERSATION_BINDING_MISMATCH")
-        token = account_service.get_bound_text_access_token(binding_id, model="auto")
-        with bounded_lock(account_service.conversation_binding_lock(binding_id, receipt["client_conversation_id"])):
-            backend = OpenAIBackendAPI(access_token=token)
-            try:
-                document = backend._get_conversation(receipt["conversation_id"])
-                retry_parent = document.get("current_node") if isinstance(document, dict) else None
-                proof = self._check_bound_unsent_retry_cursor(
-                    document, receipt, retry_parent,
-                    completed_turns=completed_turns() if callable(completed_turns) else (),
-                )
-                return {key: receipt[key] for key in (
-                    "provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id",
-                )} | {"parent_message_id": proof["retry_parent_message_id"]}
-            except ConversationBindingError:
-                raise
-            except Exception as exc:
-                raise ConversationBindingError("bound unsent retry cursor read is unavailable",
-                                               code="CHAT_BOUND_RETRY_CURSOR_UNAVAILABLE") from exc
-            finally:
-                backend.close()
+        try:
+            token = account_service.get_bound_text_access_token(binding_id, model="auto")
+            with bounded_lock(account_service.conversation_binding_lock(binding_id, receipt["client_conversation_id"])):
+                backend = OpenAIBackendAPI(access_token=token)
+                try:
+                    document = backend._get_conversation(receipt["conversation_id"])
+                    retry_parent = document.get("current_node") if isinstance(document, dict) else None
+                    proof = self._check_bound_unsent_retry_cursor(
+                        document, receipt, retry_parent,
+                        completed_turns=completed_turns() if callable(completed_turns) else (),
+                    )
+                    return {key: receipt[key] for key in (
+                        "provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id",
+                    )} | {"parent_message_id": proof["retry_parent_message_id"]}
+                finally:
+                    backend.close()
+        except ConversationBindingError:
+            # A received conversation that fails identity/branch validation is
+            # a refusal, not a temporary transport failure.
+            raise
+        except Exception as exc:
+            transient = isinstance(exc, (TimeoutError, ConnectionError, RequestException)) or (
+                isinstance(exc, UpstreamHTTPError)
+                and (exc.status_code == 429 or 500 <= exc.status_code <= 599)
+            )
+            # This read runs before creating a child. It grants no retry or
+            # send authority; callers still resolve the original's sole child.
+            raise ConversationBindingError(
+                "bound unsent retry cursor read is unavailable",
+                code=("CHAT_BOUND_RETRY_READ_UNAVAILABLE" if transient
+                      else "CHAT_BOUND_RETRY_CURSOR_UNAVAILABLE"),
+            ) from exc
 
     @staticmethod
     def _incomplete_compact_successor_tail(backend, document, original):
