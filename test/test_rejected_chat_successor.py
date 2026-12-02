@@ -58,12 +58,19 @@ def prove_model_rejection(service, *, cursor, input_lacks_identity=False):
 
 
 @pytest.fixture
-def task(tmp_path):
+def task(tmp_path, monkeypatch):
+    # These lifecycle tests use a fake admission clock. Keep the capability
+    # observation on one controlled clock too; wall-clock rollback or a slow
+    # runner must not turn the fixture's positive quota into a different case.
+    observed_at = datetime.now(timezone.utc)
+    metadata_datetime = Mock(wraps=datetime)
+    metadata_datetime.now.return_value = observed_at
+    monkeypatch.setattr("services.owned_accounts.datetime", metadata_datetime)
     (tmp_path / "accounts.json").write_text(json.dumps([{
         "access_token": "fixture", "account_id": "physical", "provider_account_identity": "original-account",
         "conversation_binding_ids": ["original-binding"], "type": "Plus", "status": "正常", "quota": 99,
         "source_type": "web", "limits_progress": [{"feature_name": "image_gen", "remaining": 9}],
-        "capacity_observed_at": datetime.now(timezone.utc).isoformat(),
+        "capacity_observed_at": observed_at.isoformat(),
     }]))
     clock = Clock()
     _, store, admission = build(tmp_path, clock)

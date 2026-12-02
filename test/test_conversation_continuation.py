@@ -1283,6 +1283,9 @@ class ConversationContinuationPayloadTests(unittest.TestCase):
             mock.patch("services.conversation_binding_service.conversation_events", return_value=iter([
                 {"type": "conversation.delta", "conversation_id": "conversation-1", "delta": "complete answer"},
             ])),
+            mock.patch.object(service, "_read_text_request_result", return_value={
+                "status": "succeeded", "content": "saved original answer", "parent_message_id": "read-parent",
+            }) as exact_read,
         ):
             result = service.complete_text({
                 "provider_binding_id": "cb-account-a", "provider_account_identity": "account-opaque-a",
@@ -1291,7 +1294,10 @@ class ConversationContinuationPayloadTests(unittest.TestCase):
             })
 
         self.assertEqual(result["parent_message_id"], "read-parent")
-        self.assertEqual(FakeBackend.instances[0].parent_reads, 1)
+        self.assertEqual(result["content"], "saved original answer")
+        self.assertEqual(exact_read.call_args.args[1]["request_message_id"], "request-user")
+        exact_read.assert_called_once()
+        self.assertEqual(FakeBackend.instances[0].parent_reads, 0)
 
     def test_verified_stream_cursor_is_excluded_from_public_and_sequential_paths(self) -> None:
         backend = SimpleNamespace(
@@ -2092,6 +2098,84 @@ class ConversationContinuationPayloadTests(unittest.TestCase):
         self.assertIsInstance(proof[4], TimeoutError)
         events.assert_called_once()
         mark_used.assert_not_called()
+
+
+class BoundFinalTextAssemblyTests(unittest.TestCase):
+    def complete(self, payloads, final_text, *, certified=True, document_change=None):
+        from services.protocol.conversation import iter_conversation_payloads
+        document = {"conversation_id": "conversation-1", "current_node": "final-message", "mapping": {
+            "request-user": {"parent": None, "message": {"id": "request-user", "author": {"role": "user"}}},
+            "final-message": {"parent": "request-user", "message": {
+                "id": "final-message", "author": {"role": "assistant"}, "channel": "final",
+                "status": "finished_successfully", "end_turn": True,
+                "content": {"content_type": "text", "parts": [final_text]}}},
+        }}
+        if document_change:
+            document_change(document)
+        backend = SimpleNamespace(
+            text_stream_terminal={"conversation_id": "conversation-1", "message_id": "final-message",
+                "original_message_id": "request-user", "text": final_text} if certified else None,
+            _get_conversation=mock.Mock(return_value=document),
+            get_conversation_parent_message_id=mock.Mock(return_value="final-message"), close=mock.Mock())
+        events = list(iter_conversation_payloads(iter(
+            json.dumps(p) if isinstance(p, dict) else p for p in payloads)))
+        with (
+            mock.patch("services.conversation_binding_service.account_service.get_bound_account_identity", return_value="account-a"),
+            mock.patch("services.conversation_binding_service.account_service.get_bound_text_access_token", return_value="token-a"),
+            mock.patch("services.conversation_binding_service.account_service.conversation_binding_lock", return_value=nullcontext()),
+            mock.patch("services.conversation_binding_service.account_service.mark_text_used"),
+            mock.patch("services.conversation_binding_service.OpenAIBackendAPI", return_value=backend),
+            mock.patch("services.conversation_binding_service.conversation_events", return_value=iter(events)),
+        ):
+            result = ConversationBindingService().complete_text({
+                "provider_binding_id": "binding-a", "provider_account_identity": "account-a",
+                "client_conversation_id": "client-a", "_request_message_id": "request-user",
+                "messages": [{"role": "user", "content": "original request"}],
+            })
+        return result, backend
+
+    @staticmethod
+    def snapshot(text):
+        return {"conversation_id": "conversation-1", "message": {
+            "id": "final-message", "author": {"role": "assistant"}, "channel": "final",
+            "content": {"content_type": "text", "parts": [text]}}}
+
+    def test_replacement_snapshot_is_not_appended_to_prior_output(self):
+        first = '<escape>{"title":"original"}</escape>'
+        for final in (first, '<escape>{"title":"corrected"}</escape>', first + first):
+            with self.subTest(final=final):
+                result, backend = self.complete([
+                    self.snapshot(first),
+                    {"p": "/message/content/parts/0", "o": "replace", "v": ""},
+                    self.snapshot(final), "[DONE]"], final)
+                self.assertEqual(result["content"], final)
+                backend._get_conversation.assert_not_called()
+                backend.get_conversation_parent_message_id.assert_not_called()
+
+    def test_uncertified_stream_uses_exact_original_answer_not_accumulated_text(self):
+        final = '<escape>{"title":"original"}</escape>'
+        for stream in (final + final, '<escape>{"title":"different"}</escape>'):
+            with self.subTest(stream=stream):
+                result, backend = self.complete([self.snapshot(stream), "[DONE]"], final, certified=False)
+                self.assertEqual(result["content"], final)
+                backend._get_conversation.assert_called_once()
+                backend.get_conversation_parent_message_id.assert_not_called()
+
+    def test_unverified_original_read_never_saves_stream_as_success(self):
+        def incomplete(doc):
+            doc["mapping"]["final-message"]["message"].update(status="in_progress", end_turn=False)
+        def foreign(doc):
+            doc["conversation_id"] = "foreign-conversation"
+        def ambiguous(doc):
+            from copy import deepcopy
+            extra = deepcopy(doc["mapping"]["final-message"])
+            extra["message"]["id"] = "another-answer"
+            extra["message"]["content"]["parts"] = ["different answer"]
+            doc["mapping"]["another-answer"] = extra
+        for change in (incomplete, foreign, ambiguous):
+            with self.subTest(change=change.__name__), self.assertRaises(ConversationBindingError) as raised:
+                self.complete([self.snapshot("stream output"), "[DONE]"], "final", certified=False, document_change=change)
+            self.assertEqual(raised.exception.code, "CONVERSATION_OUTCOME_UNKNOWN")
 
 
 class TextResultRecoveryTests(unittest.TestCase):
