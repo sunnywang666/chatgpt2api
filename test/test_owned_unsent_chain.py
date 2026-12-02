@@ -258,3 +258,89 @@ def test_malformed_owned_turn_permission_is_rejected(chain, mutation):
         store.set_runtime(db, original["_product_work_key"], parent)
     with pytest.raises(ConversationBindingError):
         service.retry_bound_attempt("owner", "P")
+
+
+@pytest.mark.parametrize("retry", ["direct-listing.generic.recovery:P"], indirect=True)
+def test_readonly_old_cursor_then_original_completion_api_selects_current_cursor(chain, monkeypatch):
+    """The caller sends only the original ID; a receipt GET never refreshes its parent."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import api.generation_completion as completion_api
+    import api.task_results as results_api
+    import api.external_images as external_api
+    from services.generation_completion import GenerationCompletionService
+    from services.product_work import _key
+
+    service, admission, store, original, body, _doc, reads, sends, _ = chain
+    # Use the actual trusted admin route and its owner-scoped SQL checks.
+    with store.transaction() as db:
+        old_key = original["_product_work_key"]
+        key = _key(original["_source"], "admin", original["_product_work"]["product_ref"])
+        parent = store.runtime(db, old_key)
+        parent.update(key=key, owner="admin")
+        for member in parent["members"]:
+            member["owner"] = "admin"
+        store.set_runtime(db, key, parent)
+        for rid in ("P", "G1", "G2"):
+            row = store.read_receipt(db, "text", "owner", rid)
+            row["_product_work_key"] = key
+            db.execute("UPDATE requests SET owner='admin' WHERE owner='owner' AND id=?", (rid,))
+            store.write_receipt(db, "text", "admin", rid, row)
+        db.execute("UPDATE requests SET request_hash=? WHERE owner='admin' AND id='P'",
+                   (service._submission_identity("admin", body)[1],))
+        original = store.read_receipt(db, "text", "admin", "P")
+    completion = GenerationCompletionService(service, Mock(), Mock())
+    authenticate = lambda *_args, **_kwargs: {"id": "admin", "role": "admin"}
+    for module in (completion_api, results_api, external_api):
+        monkeypatch.setattr(module, "require_identity", authenticate)
+    monkeypatch.setattr(completion_api, "get_generation_completion_service", lambda: completion)
+    monkeypatch.setattr(results_api, "text_task_service", service)
+    for module in (completion_api, results_api):
+        monkeypatch.setattr(module, "require_chat_text_policy", lambda *_args, **_kwargs: None)
+    app = FastAPI()
+    app.middleware("http")(external_api.external_image_boundary)
+    app.include_router(results_api.create_router())
+    app.include_router(completion_api.create_router("text"))
+    client = TestClient(app)
+    stored = client.get("/api/task-results/text/P")
+    assert stored.status_code == 200, stored.text
+    assert stored.json()["receipt"]["parent_message_id"] == "A"
+    assert reads == [] and sends == []
+    missing = client.get("/api/chat-requests/P/completion?action=retry")
+    assert missing.status_code == 404
+    assert missing.json() == {"detail": {"code": "TASK_ATTEMPT_NOT_FOUND"}}
+    assert reads == [] and sends == []
+    created = client.post("/api/chat-requests/P/completion", json={"action": "retry"})
+    assert created.status_code == 200, created.text
+    selected = created.json()
+    assert selected["protocol"] == "task-attempt-v1" and selected["original_id"] == "P"
+    assert selected["created"] and not selected["existing"]
+    assert set(selected) == {"protocol", "kind", "original_id", "attempt_id", "status",
+                             "result_ready", "existing", "created"}
+    child_id = selected["attempt_id"]
+    child_receipt = client.get("/api/task-results/text/" + child_id)
+    assert child_receipt.status_code == 200, child_receipt.text
+    child_fields = child_receipt.json()["receipt"]
+    assert child_fields["retry_unsent_request_id"] == "P"
+    assert child_fields["parent_message_id"] == "C"
+    assert child_fields["product_work"] == {"protocol": "product-work-v1", **body["product_work"]}
+    for key in ("provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id"):
+        assert child_fields[key] == original[key]
+    adopted = client.get("/api/chat-requests/P/completion?action=retry")
+    assert adopted.status_code == 200, adopted.text
+    assert adopted.json()["attempt_id"] == child_id and adopted.json()["existing"]
+    assert len(reads) == 1 and sends == []
+    context = admission.claim_next()
+    assert context and context.request_id == child_id
+    admission.execute(context)
+    result = client.get("/api/task-results/text/" + child_id)
+    assert result.status_code == 200, result.text
+    assert result.json()["result_ready"] and result.json()["result"]["content"] == "category result"
+    assert len(sends) == 1 and sends[0]["parent_message_id"] == "C"
+    assert sends[0]["messages"] == body["messages"]
+    repeated = client.post("/api/chat-requests/P/completion", json={"action": "retry"})
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()["attempt_id"] == child_id and repeated.json()["result_ready"]
+    assert repeated.json()["existing"] and not repeated.json()["created"] and len(sends) == 1
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "admin", "P") == original
