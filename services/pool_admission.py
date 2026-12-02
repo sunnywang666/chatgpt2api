@@ -3321,6 +3321,13 @@ class PoolAdmission:
                     )
                     if stored != expected:
                         raise ValueError
+                    observed = getattr(context, "_bound_unsent_completed_turns", [])
+                    if observed:
+                        fresh = TextTaskService._unsent_retry_completed_turns_at(
+                            self.store, db, context.owner, original,
+                        )
+                        if any(turn not in fresh for turn in observed):
+                            raise ValueError
                 except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
                     raise AdmissionLost("unsent retry original changed before send") from None
             requested = r.get("_requested_account_identity")

@@ -2448,7 +2448,7 @@ class ConversationBindingService:
             reject("CHAT_SUPERSEDE_CURSOR_CHANGED")
 
     @staticmethod
-    def _check_bound_unsent_retry_cursor(document, receipt, retry_parent_message_id):
+    def _check_bound_unsent_retry_cursor(document, receipt, retry_parent_message_id, *, completed_turns=()):
         """Prove a fresh parent without treating a pre-send P as a late result."""
         def reject(code="CHAT_BOUND_RETRY_CURSOR_UNAVAILABLE"):
             raise ConversationBindingError("bound unsent retry cursor is unavailable", code=code)
@@ -2474,39 +2474,95 @@ class ConversationBindingService:
             parent_id = candidate.get("parent") if isinstance(candidate, dict) else None
             if isinstance(parent_id, str) and parent_id:
                 reverse_children.setdefault(parent_id, []).append(child_id)
-        node_id, seen = retry_parent_message_id, set()
-        while node_id != original_parent:
-            if node_id in seen:
+        completed = {}
+        users = set()
+        for turn in completed_turns:
+            if (not isinstance(turn, dict) or set(turn) != {
+                    "request_id", "request_message_id", "request_parent_message_id", "parent_message_id", "content"}
+                    or any(not isinstance(value, str) or not value.strip() for value in turn.values())
+                    or turn["parent_message_id"] in completed or turn["request_message_id"] in users):
                 reject()
-            seen.add(node_id)
+            completed[turn["parent_message_id"]] = turn
+            users.add(turn["request_message_id"])
+
+        def previous(node_id):
             node = mapping.get(node_id)
             message = node.get("message") if isinstance(node, dict) else None
             parent_id = node.get("parent") if isinstance(node, dict) else None
             if (not isinstance(message, dict) or message.get("id") != node_id
-                    or (message.get("author") or {}).get("role") == "user"
-                    or not isinstance(parent_id, str) or not parent_id or parent_id not in mapping):
-                reject()
-            if message.get("status") != "finished_successfully":
-                reject()
-            children = node.get("children")
-            if not isinstance(children, list) or children != reverse_children.get(node_id, []):
+                    or not isinstance(parent_id, str) or not parent_id or parent_id not in mapping
+                    or node.get("children") != reverse_children.get(node_id, [])):
                 reject()
             parent = mapping[parent_id]
-            children = parent.get("children") if isinstance(parent, dict) else None
-            if (not isinstance(children, list) or children != [node_id]
+            if (not isinstance(parent, dict) or parent.get("children") != [node_id]
                     or reverse_children.get(parent_id, []) != [node_id]):
                 reject()
+            return message, parent_id
+
+        node_id, seen = retry_parent_message_id, set()
+        used = []
+        unmatched = False
+        while node_id != original_parent:
+            if node_id in seen:
+                reject()
+            seen.add(node_id)
+            message, parent_id = previous(node_id)
+            turn = completed.get(node_id)
+            if turn is not None:
+                if unmatched:
+                    reject()
+                content = message.get("content") or {}
+                parts = content.get("parts")
+                if ((message.get("author") or {}).get("role") != "assistant"
+                        or message.get("status") != "finished_successfully" or message.get("end_turn") is not True
+                        or explicit_final_channel(message) is False
+                        or content.get("content_type") != "text" or not isinstance(parts, list)
+                        or any(not isinstance(part, str) for part in parts)
+                        or "".join(parts).strip() != turn["content"].strip()):
+                    reject()
+                # A completed final certifies this exact owned turn. Upstream
+                # can retain an in_progress thoughts node before that final;
+                # it does not authorize crossing any additional user/tool turn.
+                node_id = parent_id
+                while node_id != turn["request_message_id"]:
+                    if node_id == original_parent or node_id in seen:
+                        reject()
+                    seen.add(node_id)
+                    intermediate, node_id = previous(node_id)
+                    if ((intermediate.get("author") or {}).get("role") != "assistant"
+                            or intermediate.get("end_turn") is not False
+                            or intermediate.get("status") not in {"in_progress", "finished_successfully"}
+                            or (intermediate.get("content") or {}).get("content_type")
+                               not in {"thoughts", "reasoning_recap"}):
+                        reject()
+                if node_id in seen:
+                    reject()
+                seen.add(node_id)
+                user, parent_id = previous(node_id)
+                if ((user.get("author") or {}).get("role") != "user"
+                        or user.get("status") != "finished_successfully"
+                        or parent_id != turn["request_parent_message_id"]):
+                    reject()
+                used.append(turn["request_id"])
+            elif ((message.get("author") or {}).get("role") == "user"
+                    or message.get("status") != "finished_successfully"):
+                reject()
+            else:
+                unmatched = True
             node_id = parent_id
+        if used and unmatched:
+            reject()
         anchor = mapping.get(original_parent)
         anchor_message = anchor.get("message") if isinstance(anchor, dict) else None
         if (not isinstance(anchor_message, dict) or anchor_message.get("id") != original_parent
                 or anchor.get("children") != reverse_children.get(original_parent, [])):
             reject()
         return {"conversation_id": conversation_id, "original_parent_message_id": original_parent,
-                "retry_parent_message_id": retry_parent_message_id, "original_request_message_id": original_user}
+                "retry_parent_message_id": retry_parent_message_id, "original_request_message_id": original_user,
+                "completed_request_ids": used}
 
     @operation_budget(60.0)
-    def bound_unsent_retry_cursor(self, receipt: dict[str, Any]) -> dict[str, Any]:
+    def bound_unsent_retry_cursor(self, receipt: dict[str, Any], *, completed_turns=None) -> dict[str, Any]:
         """Read and prove a fresh retry cursor without submitting a message."""
         keys = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
                 "conversation_id", "parent_message_id", "request_message_id")
@@ -2522,7 +2578,10 @@ class ConversationBindingService:
             try:
                 document = backend._get_conversation(receipt["conversation_id"])
                 retry_parent = document.get("current_node") if isinstance(document, dict) else None
-                proof = self._check_bound_unsent_retry_cursor(document, receipt, retry_parent)
+                proof = self._check_bound_unsent_retry_cursor(
+                    document, receipt, retry_parent,
+                    completed_turns=completed_turns() if callable(completed_turns) else (),
+                )
                 return {key: receipt[key] for key in (
                     "provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id",
                 )} | {"parent_message_id": proof["retry_parent_message_id"]}
@@ -3088,11 +3147,23 @@ class ConversationBindingService:
                                                        code="CHAT_SUPERSEDE_READ_UNAVAILABLE")
                 backend.text_pre_send_check = check_original
             elif body.get("_bound_unsent_retry_original"):
+                def check_unsent_document(document):
+                    resolve = body.get("_bound_unsent_retry_completed_turns")
+                    turns = resolve() if callable(resolve) else []
+                    proof = self._check_bound_unsent_retry_cursor(
+                        document, body["_bound_unsent_retry_original"], parent_message_id,
+                        completed_turns=turns,
+                    )
+                    context = current_request.get()
+                    if context is not None:
+                        context._bound_unsent_completed_turns = [
+                            turn for turn in turns if turn["request_id"] in proof["completed_request_ids"]]
+
                 def check_bound_unsent_retry(send):
                     original = body["_bound_unsent_retry_original"]
                     try:
                         fresh = backend._get_conversation(conversation_id, _send=send)
-                        self._check_bound_unsent_retry_cursor(fresh, original, parent_message_id)
+                        check_unsent_document(fresh)
                     except ConversationBindingError:
                         raise
                     except Exception as exc:
@@ -3228,9 +3299,7 @@ class ConversationBindingService:
                                     document, body["_missing_successor_attempt_message_id"],
                                 )
                     elif body.get("_bound_unsent_retry_original"):
-                        self._check_bound_unsent_retry_cursor(
-                            document, body["_bound_unsent_retry_original"], parent_message_id,
-                        )
+                        check_unsent_document(document)
                     if not isinstance(document, dict) or type(document.get("is_archived")) is not bool:
                         raise ConversationBindingError("original conversation visibility is unconfirmed",
                                                        code="CHAT_ARCHIVE_RESTORE_UNCONFIRMED")
