@@ -5309,6 +5309,77 @@ class TextTaskService:
             reject("CHAT_UNSENT_RETRY_CONFLICT")
         receipt.update(_retry_unsent_of=original_id, _retry_unsent_input_hash=row[0])
 
+    @staticmethod
+    def _unsent_retry_completed_turns_at(store, db, owner, original):
+        """Read completed members that predate this unsent request, never foreign turns."""
+        from services.product_work import admission_control, _claims, _key, normalize_product_work
+        try:
+            metadata = normalize_product_work(original.get("_product_work"))
+        except Exception:
+            return []
+        if metadata is None:
+            return []
+        key = original.get("_product_work_key")
+        parent = store.runtime(db, key) if key else None
+        cutoff = original.get("created_at")
+        if (key != _key(original.get("_source"), owner, metadata["product_ref"])
+                or not isinstance(parent, dict) or parent.get("key") != key or parent.get("owner") != owner
+                or parent.get("source") != original.get("_source")
+                or metadata["product_ref"] != parent.get("product_ref")
+                or metadata.get("fairness") != parent.get("fairness")
+                or parent.get("state") != "active" or parent.get("outcome") or parent.get("paused")
+                or admission_control(parent)["state"] != "active"
+                or type(cutoff) not in (int, float) or not math.isfinite(cutoff)):
+            return []
+        control = parent.get("admission_control")
+        if "admission_control" in parent and control != admission_control(parent):
+            return []
+        members = parent.get("members")
+        if (not isinstance(members, list)
+                or [m for m in members if isinstance(m, dict) and m.get("request_id") == original.get("request_id")]
+                != [{"kind": "text", "owner": owner, "request_id": original.get("request_id"),
+                     "step_ref": metadata["step_ref"]}]):
+            return []
+        result = []
+        for member in members:
+            if (not isinstance(member, dict) or member.get("kind") != "text"
+                    or member.get("owner") != owner or member.get("request_id") == original.get("request_id")):
+                continue
+            receipt = store.read_receipt(db, "text", owner, member.get("request_id")) or {}
+            try:
+                donor_metadata = normalize_product_work(receipt.get("_product_work"))
+            except Exception:
+                continue
+            if donor_metadata is None:
+                continue
+            finished = receipt.get("finished_at")
+            if (receipt.get("request_id") != member.get("request_id")
+                    or [m for m in members if isinstance(m, dict) and m.get("request_id") == member.get("request_id")]
+                       != [member]
+                    or receipt.get("status") != "succeeded" or receipt.get("_submission_started") is not True
+                    or receipt.get("_executing") is not False or receipt.get("_turn_reserved") is not False
+                    or _claims(receipt)
+                    or receipt.get("upstream_unfinished") or receipt.get("_recovery_paused")
+                    or receipt.get("_recovery_suppressed") or receipt.get("_forward_protocol")
+                    or receipt.get("_route", "chat") != "chat" or receipt.get("_operation", "text") != "text"
+                    or receipt.get("_product_work_key") != key or receipt.get("_source") != parent.get("source")
+                    or (receipt.get("_product_work") or {}).get("product_ref") != parent.get("product_ref")
+                    or (receipt.get("_product_work") or {}).get("fairness") != parent.get("fairness")
+                    or (receipt.get("_product_work") or {}).get("step_ref") != member.get("step_ref")
+                    or any(receipt.get(k) != original.get(k) for k in (
+                        "provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id"))
+                    or type(finished) not in (int, float) or not math.isfinite(finished) or finished > cutoff
+                    or any(not isinstance(receipt.get(k), str) or not receipt[k].strip() for k in (
+                        "request_id", "request_message_id", "request_parent_message_id", "parent_message_id", "content"))):
+                continue
+            result.append({k: receipt[k] for k in (
+                "request_id", "request_message_id", "request_parent_message_id", "parent_message_id", "content")})
+        return result
+
+    def _unsent_retry_completed_turns(self, owner, original):
+        with self.store.connect() as db:
+            return self._unsent_retry_completed_turns_at(self.store, db, owner, original)
+
     def retry_bound_attempt(self, owner, request_id):
         """Resolve the original or its sole child, or authorize one strict retry."""
         def ready(receipt):
@@ -5370,7 +5441,9 @@ class TextTaskService:
         if self._known_unsent_binding_retry_source(original, now):
             # Network reads stay outside SQLite's write transaction. Acceptance
             # and before_send revalidate this original/input after the read.
-            cursor = conversation_binding_service.bound_unsent_retry_cursor(original)
+            cursor = conversation_binding_service.bound_unsent_retry_cursor(
+                original, completed_turns=lambda: self._unsent_retry_completed_turns(owner, original),
+            )
             retained = self.store.load_input(original["_input_ref"])
             child_id = "bound-retry-" + uuid.uuid4().hex
             envelope = {"retry_unsent_request_id": request_id, "client_request_id": child_id, **cursor}
@@ -6454,7 +6527,9 @@ class TextTaskService:
                 # The runner uses this execution-only original at both its
                 # initial bound-session read and the backend's pre-send read.
                 # It is never added to the immutable child input.
-                body = {**body, "_bound_unsent_retry_original": original}
+                body = {**body, "_bound_unsent_retry_original": original,
+                        "_bound_unsent_retry_completed_turns":
+                            lambda original=original: self._unsent_retry_completed_turns(owner, original)}
             if receipt.get("_supersedes_request_id"):
                 with self.store.transaction() as db:
                     previous = self._validate_supersede(self.store, db, owner, receipt, self._now())

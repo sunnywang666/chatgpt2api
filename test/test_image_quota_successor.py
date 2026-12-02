@@ -302,7 +302,7 @@ def _complete_unsent_review_retry(client, text, admission, image_id, monkeypatch
     with text.store.connect() as db:
         original = text.store.read_receipt(db, "text", "admin", "review-Q")
     assert original["upstream_outcome"] == "not_sent" and original["_submission_started"] is False
-    monkeypatch.setattr(conversation_binding_service, "bound_unsent_retry_cursor", lambda _r: authority)
+    monkeypatch.setattr(conversation_binding_service, "bound_unsent_retry_cursor", lambda _r, **_kwargs: authority)
     path = "/api/chat-requests/review-Q/completion"
     missing = client.get(path + "?action=retry")
     assert missing.status_code == 404 and missing.json()["detail"]["code"] == "TASK_ATTEMPT_NOT_FOUND"

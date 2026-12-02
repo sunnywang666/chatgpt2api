@@ -439,7 +439,7 @@ def test_bound_product_retry_closes_only_with_exact_successor(retry, monkeypatch
 
     service, admission, store, clock, original, envelope, sent, before, _ = retry
     monkeypatch.setattr(text_module.conversation_binding_service, "bound_unsent_retry_cursor",
-                        lambda _r: {k: v for k, v in envelope.items()
+                        lambda _r, **_kwargs: {k: v for k, v in envelope.items()
                                     if k not in {"retry_unsent_request_id", "client_request_id"}})
     calls = []
     def archive(owner, rid, value):
