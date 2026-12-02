@@ -261,7 +261,17 @@ def test_applied_restore_timeout_requeues_original_across_restart(bound_chat, tm
     def events(_backend, **kwargs):
         current_request.get().before_send()
         h.calls.append("send")
-        yield {"type": "conversation.delta", "conversation_id": "original-chat", "delta": "answer"}
+        user_id = _backend.text_request_message_id
+        h.document["mapping"][user_id] = {"parent": "previous-answer", "message": {
+            "id": user_id, "author": {"role": "user"}}}
+        h.document["mapping"]["new-answer"] = {"parent": user_id, "message": {
+            "id": "new-answer", "author": {"role": "assistant"}, "channel": "final",
+            "status": "finished_successfully", "end_turn": True,
+            "content": {"content_type": "text", "parts": ["answer"]}}}
+        h.document["current_node"] = "new-answer"
+        # Without a matching stream certificate, the persisted original
+        # answer must win over a duplicated stream accumulation.
+        yield {"type": "conversation.delta", "conversation_id": "original-chat", "delta": "answeranswer"}
     monkeypatch.setattr("services.conversation_binding_service.conversation_events", events)
     second = restarted.claim_next()
     assert second.request_id == first.request_id and second.claim != first.claim
@@ -270,8 +280,9 @@ def test_applied_restore_timeout_requeues_original_across_restart(bound_chat, tm
         after = restarted_store.read_receipt(db, "text", "owner", "new-original")
         assert db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", ("owner", "new-original")).fetchone()[0] == request_hash
     assert after["status"] == "succeeded" and after["_submission_started"] is True
+    assert after["content"] == "answer"
     assert after["_last_sent_sequence"] == (before.get("_send_sequence") or 0)
-    assert h.calls == ["read", "restore", "read", "read", "send"]
+    assert h.calls == ["read", "restore", "read", "read", "send", "read"]
     for key in ("request_id", "provider_binding_id", "provider_account_identity", "client_conversation_id", "request_message_id", "_sequence"):
         assert after[key] == before[key]
     assert resumed.submit("owner", h.body, source="internal:listing")["status"] == "succeeded"
