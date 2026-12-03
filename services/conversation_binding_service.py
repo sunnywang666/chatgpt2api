@@ -794,7 +794,7 @@ def _text_failure_category(exc: Exception) -> str:
     return "other"
 
 
-def _log_bound_text_failure(exc, phase):
+def _log_bound_text_failure(exc, phase, *, request_ref=None, retry_step=None, elapsed_secs=None):
     """Log the actual failure before wrapping it, without messages or DB reads."""
     try:
         allowed_types = {
@@ -850,6 +850,14 @@ def _log_bound_text_failure(exc, phase):
                  "phase": phase if phase in _TEXT_FAILURE_PHASES else "unknown", **safe(exc)}
         if isinstance(owner, str) and isinstance(request_id, str):
             entry["request_ref"] = hashlib.sha256((owner + ":" + request_id).encode()).hexdigest()[:24]
+        if isinstance(request_ref, str) and re.fullmatch(r"[0-9a-f]{24}", request_ref):
+            entry["request_ref"] = request_ref
+        if retry_step in {"token", "conversation_lock", "backend", "conversation_read", "chain_proof", "close"}:
+            entry["retry_step"] = retry_step
+            if isinstance(exc, UpstreamHTTPError) and type(exc.status_code) is int and 100 <= exc.status_code <= 599:
+                entry["http_status"] = exc.status_code
+        if type(elapsed_secs) in (int, float) and math.isfinite(elapsed_secs) and elapsed_secs >= 0:
+            entry["elapsed_secs"] = round(elapsed_secs, 6)
         causes, seen = [], {id(exc)}
         cause = exc.__cause__ or exc.__context__
         while cause is not None and id(cause) not in seen and len(causes) < 2:
@@ -2562,7 +2570,7 @@ class ConversationBindingService:
                 "completed_request_ids": used}
 
     @operation_budget(60.0)
-    def bound_unsent_retry_cursor(self, receipt: dict[str, Any], *, completed_turns=None) -> dict[str, Any]:
+    def bound_unsent_retry_cursor(self, receipt: dict[str, Any], *, completed_turns=None, request_ref=None) -> dict[str, Any]:
         """Read and prove a fresh retry cursor without submitting a message."""
         keys = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
                 "conversation_id", "parent_message_id", "request_message_id")
@@ -2572,12 +2580,17 @@ class ConversationBindingService:
         binding_id = receipt["provider_binding_id"]
         if account_service.get_bound_account_identity(binding_id) != receipt["provider_account_identity"]:
             raise ConversationBindingError("provider account identity changed", code="CONVERSATION_BINDING_MISMATCH")
+        started, retry_step = time.monotonic(), "token"
         try:
             token = account_service.get_bound_text_access_token(binding_id, model="auto")
+            retry_step = "conversation_lock"
             with bounded_lock(account_service.conversation_binding_lock(binding_id, receipt["client_conversation_id"])):
+                retry_step = "backend"
                 backend = OpenAIBackendAPI(access_token=token)
                 try:
+                    retry_step = "conversation_read"
                     document = backend._get_conversation(receipt["conversation_id"])
+                    retry_step = "chain_proof"
                     retry_parent = document.get("current_node") if isinstance(document, dict) else None
                     proof = self._check_bound_unsent_retry_cursor(
                         document, receipt, retry_parent,
@@ -2587,12 +2600,21 @@ class ConversationBindingService:
                         "provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id",
                     )} | {"parent_message_id": proof["retry_parent_message_id"]}
                 finally:
-                    backend.close()
+                    try:
+                        backend.close()
+                    except Exception:
+                        retry_step = "close"
+                        raise
         except ConversationBindingError:
             # A received conversation that fails identity/branch validation is
             # a refusal, not a temporary transport failure.
             raise
         except Exception as exc:
+            # The completion route runs before a child/request context exists.
+            # Reuse the redacted failure logger so a pre-HTTP deadline is not
+            # indistinguishable from a received upstream error. No DB writes.
+            _log_bound_text_failure(exc, "cursor_read", request_ref=request_ref,
+                                    retry_step=retry_step, elapsed_secs=time.monotonic() - started)
             transient = isinstance(exc, (TimeoutError, ConnectionError, RequestException)) or (
                 isinstance(exc, UpstreamHTTPError)
                 and (exc.status_code == 429 or 500 <= exc.status_code <= 599)

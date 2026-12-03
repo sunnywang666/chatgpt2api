@@ -5443,6 +5443,7 @@ class TextTaskService:
             # and before_send revalidate this original/input after the read.
             cursor = conversation_binding_service.bound_unsent_retry_cursor(
                 original, completed_turns=lambda: self._unsent_retry_completed_turns(owner, original),
+                request_ref=hashlib.sha256((owner + ":" + request_id).encode()).hexdigest()[:24],
             )
             retained = self.store.load_input(original["_input_ref"])
             child_id = "bound-retry-" + uuid.uuid4().hex

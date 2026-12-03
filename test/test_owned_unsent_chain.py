@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 from copy import deepcopy
 import json
+import hashlib
 from unittest.mock import Mock
 
 import pytest
@@ -368,12 +369,21 @@ def test_retry_cursor_read_failure_is_not_a_structural_refusal(chain, monkeypatc
               "curl": RequestException("fixture transport"),
               "malformed": ValueError("fixture invalid response")}
     exc = UpstreamHTTPError("fixture GET", failure, {}) if isinstance(failure, int) else errors[failure]
+    logged = []
+    monkeypatch.setattr(binding.logger, "warning", logged.append)
     def fail_read(*_args, **_kwargs):
         raise exc
     monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", fail_read)
     with pytest.raises(ConversationBindingError) as error:
         service.retry_bound_attempt("owner", "P")
     assert error.value.code == expected
+    assert len(logged) == 1
+    diagnostic = logged[0]
+    assert diagnostic["phase"] == "cursor_read" and diagnostic["retry_step"] == "conversation_read"
+    assert diagnostic["request_ref"] == hashlib.sha256(b"owner:P").hexdigest()[:24]
+    assert diagnostic["elapsed_secs"] >= 0
+    assert diagnostic.get("http_status") == (failure if isinstance(failure, int) else None)
+    assert "fixture" not in json.dumps(diagnostic) and "isolated-token" not in json.dumps(diagnostic)
     assert sends == [] and read(service, "P") == original
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
@@ -385,6 +395,8 @@ def test_retry_cursor_pre_read_deadline_keeps_temporary_failure(chain, monkeypat
     from services.account_request_pacing import AccountRequestDeadlineExceeded
 
     service, _, store, original, _, _, reads, sends, _ = chain
+    logged = []
+    monkeypatch.setattr(binding.logger, "warning", logged.append)
     def deadline(*_args, **_kwargs):
         raise AccountRequestDeadlineExceeded("fixture pre-read deadline")
     if phase == "token":
@@ -394,6 +406,9 @@ def test_retry_cursor_pre_read_deadline_keeps_temporary_failure(chain, monkeypat
     with pytest.raises(ConversationBindingError) as error:
         service.retry_bound_attempt("owner", "P")
     assert error.value.code == "CHAT_BOUND_RETRY_READ_UNAVAILABLE"
+    assert len(logged) == 1
+    assert logged[0]["retry_step"] == ("token" if phase == "token" else "conversation_lock")
+    assert logged[0]["error_type"] == "AccountRequestDeadlineExceeded"
     assert reads == [] and sends == [] and read(service, "P") == original
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
