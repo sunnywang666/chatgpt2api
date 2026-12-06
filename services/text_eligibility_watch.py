@@ -46,6 +46,27 @@ def _projection(marker: dict | None) -> dict | None:
         "request_id", "state", "version", "ready_version", "reason", "next_observe_at")}
 
 
+def _eligibility_from_proof(account_reason: str, proof: dict) -> tuple[str, str]:
+    """Apply one fresh persisted model result to current local account facts.
+
+    The in-memory model catalog can disappear between pages after a process
+    restart. The send edge still independently checks the current catalog;
+    this only advances the no-send watch revision.
+    """
+    model_state = proof.get("state")
+    if account_reason not in {"ready", "paid_account_required", "model_quota_exhausted"}:
+        return "blocked", account_reason
+    if account_reason == "model_quota_exhausted":
+        return "blocked", account_reason
+    if model_state == "model_not_listed":
+        return "blocked", "model_not_listed"
+    if model_state != "listed":
+        return "unknown", str(proof.get("reason") or "catalog_unavailable")
+    if account_reason != "ready":
+        return "blocked", account_reason
+    return "eligible", "listed"
+
+
 def _source(store, db, owner, request_id, digest, now):
     """Use the existing strict frozen-source checks, including retained input."""
     from services.advanced_session_successor import _idle
@@ -292,7 +313,6 @@ class TextEligibilityWatch:
 
     def _apply_page(self, group_key, nonce):
         from services.account_service import account_service
-        from services.text_account_handoff import original_bound_model_eligibility
         now = float(self.clock())
         with self.store.transaction() as db:
             group = self.store.runtime(db, group_key, {})
@@ -365,9 +385,8 @@ class TextEligibilityWatch:
                                 # unrelated five-minute transport backoff.
                                 due = now + max(1.0, float(retry))
                         else:
-                            eligibility = original_bound_model_eligibility(original)
-                            reason = eligibility["reason"]
-                            state = ("ready" if eligibility["state"] == "eligible" else
+                            eligibility, reason = _eligibility_from_proof(snapshot["reason"], observation)
+                            state = ("ready" if eligibility == "eligible" else
                                      "owner_required" if reason in _OWNER_REASONS else
                                      "stopped" if reason in _MIGRATION_REASONS else "watching")
                             due = now + TECHNICAL_BACKOFF_SECONDS if state == "watching" else None

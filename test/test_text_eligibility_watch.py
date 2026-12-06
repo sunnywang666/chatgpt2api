@@ -364,9 +364,18 @@ def test_paged_observation_resumes_after_interruption_without_second_directory_g
     assert len(calls) == 1
     assert watch.next_due_at() == service.clock() + 30
     service.clock.now += 31
-    monkeypatch.setattr(watch, "_apply_page", apply_page)
-    assert watch.observe_due(max_groups=1) == 2
+    from services.text_eligibility_watch import TextEligibilityWatch
+    from services.model_service import ModelCatalogService
+    import services.model_service as model_module
+    accounts = account_service.inspect_bound_chat_for_watch.__self__
+    fresh_catalog = ModelCatalogService(accounts, clock=service.clock)
+    assert fresh_catalog.inspect_prepared_bound_model("old-account", "fixture-model")[0] == "catalog_unavailable"
+    monkeypatch.setattr(model_module, "model_catalog_service", fresh_catalog)
+    restarted_watch = TextEligibilityWatch(store, clock=service.clock)
+    assert restarted_watch.observe_due(max_groups=1) == 2
     assert len(calls) == 1
+    assert all(restarted_watch.read("owner", rid, source="internal:listing")["state"] == "ready"
+               for rid in ["first", *(f"due-{index}" for index in range(9))])
 
 
 def test_paged_proof_stops_on_credential_change_before_later_members(h, monkeypatch):
@@ -389,6 +398,34 @@ def test_paged_proof_stops_on_credential_change_before_later_members(h, monkeypa
             accounts.update_account("old-token", {"refresh_token": "rotated"}, quiet=True)
         return result
     monkeypatch.setattr(watch, "_apply_page", changed_after_page)
+    assert watch.observe_due(max_groups=1) == 8
+    assert len(calls) == 1
+    assert sum(watch.read("owner", rid, source="internal:listing")["state"] == "ready"
+               for rid in ids) == 8
+    assert sum(watch.read("owner", rid, source="internal:listing")["state"] == "watching"
+               for rid in ids) == 2
+
+
+def test_paged_proof_stops_on_plan_change_before_later_members(h, monkeypatch):
+    service, store, body, calls, _catalog = _watch(h, monkeypatch)
+    watch = service.eligibility_watch
+    watch.register("owner", "first", body, source="internal:listing")
+    ids = ["first"]
+    for index in range(9):
+        request_id = f"due-{index}"
+        _register_other_product(service, store, request_id)
+        ids.append(request_id)
+    accounts = account_service.inspect_bound_chat_for_watch.__self__
+    apply_page = watch._apply_page
+    pages = 0
+    def plan_changed_after_page(*args):
+        nonlocal pages
+        result = apply_page(*args)
+        pages += 1
+        if pages == 1:
+            accounts.update_account("old-token", {"type": "Free"}, quiet=True)
+        return result
+    monkeypatch.setattr(watch, "_apply_page", plan_changed_after_page)
     assert watch.observe_due(max_groups=1) == 8
     assert len(calls) == 1
     assert sum(watch.read("owner", rid, source="internal:listing")["state"] == "ready"
