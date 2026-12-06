@@ -13,6 +13,14 @@ from services.conversation_binding_service import ConversationBindingError
 PROTOCOL = "text-account-handoff-v1"
 FIELD = "_text_account_handoff"
 NON_TEXT_MODE = "terminal_non_text_recognition"
+_MIGRATION_REASONS = frozenset({"model_not_listed", "model_quota_exhausted"})
+
+
+def migration_allowed(eligibility, *, non_text):
+    """Only an explicit same-model loss may move the original work to another account."""
+    reasons = _MIGRATION_REASONS | ({"paid_account_required"} if non_text else set())
+    return (isinstance(eligibility, dict) and eligibility.get("state") == "blocked"
+            and eligibility.get("reason") in reasons)
 
 
 def _non_text_recognition(original):
@@ -319,15 +327,13 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
         eligibility = original_bound_model_eligibility(old)
         same_account = child.get("provider_account_identity") == old["provider_account_identity"]
         if (same_account and (not non_text or eligibility["state"] != "eligible")
-                or not same_account and (eligibility["state"] != "blocked"
-                    or eligibility["reason"] not in {"model_not_listed", "model_quota_exhausted"})):
+                or not same_account and not migration_allowed(eligibility, non_text=non_text)):
             reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_NOT_BLOCKED")
     elif non_text and require_target_current and child.get("_submission_started") is not True:
         eligibility = original_bound_model_eligibility(old)
         same_account = child.get("provider_account_identity") == old["provider_account_identity"]
         if (same_account and eligibility["state"] != "eligible"
-                or not same_account and (eligibility["state"] != "blocked"
-                    or eligibility["reason"] not in {"model_not_listed", "model_quota_exhausted"})):
+                or not same_account and not migration_allowed(eligibility, non_text=True)):
             reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_CHANGED")
     if not order_link(old, child):
         reject()

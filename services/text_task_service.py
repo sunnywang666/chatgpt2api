@@ -5734,7 +5734,8 @@ class TextTaskService:
     def read_account_handoff(self, owner, original_id, *, source):
         """Read a known old turn and its one fresh-account next-step child."""
         from services.text_account_handoff import (source as handoff_source, FIELD, validate,
-            original_bound_model_eligibility, _non_text_recognition, original_account_target)
+            original_bound_model_eligibility, _non_text_recognition, original_account_target,
+            migration_allowed)
         from services.account_service import account_service
         if source != "internal:listing":
             raise ConversationBindingError("listing owner required", code="CHAT_ACCOUNT_HANDOFF_INVALID")
@@ -5773,13 +5774,13 @@ class TextTaskService:
                     "eligibility": "eligible", "observed_at": eligibility["observed_at"]}] if same_ref else
                     account_service.text_successor_targets(original["model"],
                         original["provider_account_identity"]) if not _non_text_recognition(original)
-                        or eligibility["state"] == "blocked" else [])}
+                        or migration_allowed(eligibility, non_text=True) else [])}
 
     def submit_account_handoff(self, owner, original_id, payload, *, source):
         """Register one new physical session for the next workbench message."""
         from services.text_account_handoff import (source as handoff_source, _context, _image_context,
             body_from_source, FIELD, validate, _non_text_recognition, original_bound_model_eligibility,
-            original_account_target)
+            original_account_target, migration_allowed)
         from services.account_service import account_service
         from services.product_work import locking_product_conversations
         required = {"client_request_id", "original_input_hash", "target_account_ref",
@@ -5821,7 +5822,7 @@ class TextTaskService:
         same_ref = original_account_target(old) if _non_text_recognition(old) and eligibility["state"] == "eligible" else None
         targets = ([{"target_account_ref": same_ref}] if same_ref else
             account_service.text_successor_targets(old["model"], old["provider_account_identity"])
-            if not _non_text_recognition(old) or eligibility["state"] == "blocked" else [])
+            if not _non_text_recognition(old) or migration_allowed(eligibility, non_text=True) else [])
         if target_ref not in {row["target_account_ref"] for row in targets}:
             raise ConversationBindingError("target account unavailable",
                                            code="CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
