@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 import uuid
 from datetime import datetime, timezone
@@ -21,7 +22,9 @@ PREFIX = "eligibility_watch:request:"
 GROUP = "eligibility_watch:group:"
 LEASE_SECONDS = 300.0
 TECHNICAL_BACKOFF_SECONDS = 300.0
-MAX_DUE_PER_TICK = 8
+MAX_MARKERS_PER_PAGE = 8
+MAX_PAGES_PER_TICK = 32
+APPLY_LEASE_SECONDS = 30.0
 _OWNER_REASONS = frozenset({"operator_disabled", "account_disabled", "reauthorization_required",
                             "binding_unavailable", "account_identity_changed"})
 _MIGRATION_REASONS = frozenset({"paid_account_required", "model_not_listed",
@@ -77,6 +80,12 @@ class TextEligibilityWatch:
         self.store = store
         self.clock = clock
 
+    def _registration_sequence(self, db, group_key):
+        group = self.store.runtime(db, group_key, {})
+        group["registration_seq"] = int(group.get("registration_seq") or 0) + 1
+        self.store.set_runtime(db, group_key, group)
+        return group["registration_seq"]
+
     def read(self, owner: str, request_id: str, *, source: str):
         if source != "internal:listing":
             raise ConversationBindingError("listing owner required", code="CHAT_ELIGIBILITY_WATCH_INVALID")
@@ -124,6 +133,7 @@ class TextEligibilityWatch:
                         current["ready_version"] += 1
                     current.update(state=desired, reason=current_eligibility["reason"],
                                    next_observe_at=now if desired == "watching" else None,
+                                   registration_seq=self._registration_sequence(db, current["group_key"]),
                                    control_version=admission_control(parent)["version"],
                                    version=current["version"] + 1)
                     self.store.set_runtime(db, key, current)
@@ -142,6 +152,7 @@ class TextEligibilityWatch:
                           lease_deadline=None,
                           control_version=admission_control(parent)["version"],
                           observed_at=eligibility.get("observed_at"))
+            marker["registration_seq"] = self._registration_sequence(db, marker["group_key"])
             self.store.set_runtime(db, key, marker)
             return _projection(marker)
 
@@ -154,7 +165,7 @@ class TextEligibilityWatch:
                               "AND COALESCE(json_extract(g.value,'$.lease_deadline'),0)<=? "
                               "AND COALESCE(json_extract(g.value,'$.not_before'),0)<=? "
                               "ORDER BY json_extract(r.value,'$.next_observe_at') LIMIT ?",
-                              (PREFIX + "*", now, now, now, MAX_DUE_PER_TICK)).fetchall()
+                              (PREFIX + "*", now, now, now, MAX_MARKERS_PER_PAGE)).fetchall()
             for name, raw in rows:
                 marker = json.loads(raw)
                 before = (marker["state"], marker.get("reason"))
@@ -180,9 +191,11 @@ class TextEligibilityWatch:
                             continue
                         nonce = uuid.uuid4().hex
                         group.update(lease_nonce=nonce, lease_deadline=now + LEASE_SECONDS,
-                                     account_identity=marker["account_identity"], model=marker["model"])
+                                     account_identity=marker["account_identity"], model=marker["model"],
+                                     claim_seq=int(group.get("registration_seq") or 0))
                         self.store.set_runtime(db, marker["group_key"], group)
                         marker.update(lease_nonce=nonce, lease_deadline=now + LEASE_SECONDS,
+                                      claimed_at=now,
                                       control_version=admission_control(parent)["version"],
                                       next_observe_at=now + LEASE_SECONDS)
                         self.store.set_runtime(db, name, marker)
@@ -202,7 +215,8 @@ class TextEligibilityWatch:
             refresh = account_service.refresh_bound_chat_for_watch(
                 marker["binding_id"], marker["account_identity"], snapshot["revision"])
             if refresh["state"] != "observed":
-                return refresh
+                return {**refresh, "credential_revision": snapshot["revision"],
+                        "account_reason": reason}
             snapshot = account_service.inspect_bound_chat_for_watch(
                 marker["binding_id"], marker["account_identity"], marker["model"])
             reason = snapshot["reason"]
@@ -216,47 +230,103 @@ class TextEligibilityWatch:
                 retry = None
             # No restore_at means only a technical local-state recheck is
             # due; it is never a fabricated quota restoration time.
-            return {"state": "unknown", "reason": reason, "retry_after": retry}
+            return {"state": "unknown", "reason": reason, "retry_after": retry,
+                    "credential_revision": snapshot["revision"], "account_reason": reason}
         if reason in _OWNER_REASONS:
-            return {"state": "owner_required", "reason": reason}
+            return {"state": "owner_required", "reason": reason,
+                    "credential_revision": snapshot["revision"], "account_reason": reason}
         if reason in _MIGRATION_REASONS:
-            return {"state": "blocked", "reason": reason}
+            return {"state": "blocked", "reason": reason,
+                    "credential_revision": snapshot["revision"], "account_reason": reason}
         if reason != "ready":
-            return {"state": "unknown", "reason": reason}
+            return {"state": "unknown", "reason": reason,
+                    "credential_revision": snapshot["revision"], "account_reason": reason}
         token = account_service._bound_chat_token_for_watch(
             marker["binding_id"], marker["account_identity"], snapshot["revision"])
         if not token:
-            return {"state": "unknown", "reason": "account_identity_changed"}
+            return {"state": "unknown", "reason": "account_identity_changed",
+                    "credential_revision": snapshot["revision"], "account_reason": reason}
         result = model_catalog_service.observe_bound_model_for_watch(
             token, marker["account_identity"], marker["model"])
-        return {**result, "credential_revision": snapshot["revision"]}
+        return {**result, "credential_revision": snapshot["revision"],
+                "account_reason": reason}
 
     def _finish(self, marker, observation):
+        """Persist a non-secret proof before any bounded database page."""
         from services.account_service import account_service
-        from services.text_account_handoff import original_bound_model_eligibility
+        from services.model_service import model_catalog_service
         now = float(self.clock())
         with self.store.transaction() as db:
             group = self.store.runtime(db, marker["group_key"], {})
             if group.get("lease_nonce") != marker["lease_nonce"]:
                 return 0
-            # One verified physical-account/model observation is shared with
-            # all due originals; each original is fenced independently below.
+            snapshot = account_service.inspect_bound_chat_for_watch(
+                marker["binding_id"], marker["account_identity"], marker["model"])
+            proof = {key: observation.get(key) for key in
+                     ("state", "reason", "retry_after", "observed_at",
+                      "credential_revision", "account_reason")}
+            if proof["reason"] == "observation_failed":
+                proof.update(credential_revision=snapshot["revision"],
+                             account_reason=snapshot["reason"])
+            if (proof["credential_revision"] != snapshot["revision"]
+                    or proof["account_reason"] != snapshot["reason"]):
+                group["seed_key"] = _key(marker["owner"], marker["request_id"])
+                self._end_proof(db, marker["group_key"], group, retry_seed=True)
+                return 0
+            ttl = model_catalog_service._cache_ttl_seconds
+            valid_until = now + min(LEASE_SECONDS, ttl)
+            observed_at = proof.get("observed_at")
+            if type(observed_at) in {int, float} and math.isfinite(observed_at):
+                valid_until = min(valid_until, float(observed_at) + ttl)
+            group.update(phase="applying", observation=proof, due_cutoff=marker["claimed_at"],
+                         seed_key=_key(marker["owner"], marker["request_id"]),
+                         binding_id=marker["binding_id"], proof_valid_until=valid_until,
+                         lease_deadline=now + APPLY_LEASE_SECONDS)
+            retry = observation.get("retry_after")
+            if (observation.get("reason") in {"catalog_rate_limited", "rate_limited"}
+                    and type(retry) in {int, float} and math.isfinite(retry) and retry >= 0):
+                group["not_before"] = max(float(group.get("not_before") or 0),
+                                          now + max(1.0, float(retry)))
+            self.store.set_runtime(db, marker["group_key"], group)
+        return self._drain(marker["group_key"], marker["lease_nonce"])
+
+    def _apply_page(self, group_key, nonce):
+        from services.account_service import account_service
+        from services.text_account_handoff import original_bound_model_eligibility
+        now = float(self.clock())
+        with self.store.transaction() as db:
+            group = self.store.runtime(db, group_key, {})
+            if group.get("phase") != "applying" or group.get("lease_nonce") != nonce:
+                return 0, False
+            if group.get("proof_valid_until", 0) <= now:
+                self._end_proof(db, group_key, group, retry_seed=True)
+                return 0, False
+            observation = group["observation"]
+            snapshot = account_service.inspect_bound_chat_for_watch(
+                group["binding_id"], group["account_identity"], group["model"])
+            if (snapshot["revision"] != observation["credential_revision"]
+                    or snapshot["reason"] != observation["account_reason"]):
+                self._end_proof(db, group_key, group, retry_seed=True)
+                return 0, False
+            seed_key = group["seed_key"]
             rows = db.execute("SELECT name,value FROM task_runtime WHERE name GLOB ? AND "
                               "json_extract(value,'$.group_key')=? AND "
-                              "(name=? OR json_extract(value,'$.next_observe_at')<=?) "
+                              "COALESCE(json_extract(value,'$.registration_seq'),0)<=? AND "
+                              "json_extract(value,'$.state') IN ('watching','suspended') AND "
+                              "((name=? AND json_extract(value,'$.lease_nonce')=?) OR "
+                              "json_extract(value,'$.next_observe_at')<=?) "
                               "ORDER BY CASE WHEN name=? THEN 0 ELSE 1 END, "
                               "json_extract(value,'$.next_observe_at') LIMIT ?",
-                              (PREFIX + "*", marker["group_key"],
-                               _key(marker["owner"], marker["request_id"]), now,
-                               _key(marker["owner"], marker["request_id"]),
-                               MAX_DUE_PER_TICK)).fetchall()
+                              (PREFIX + "*", group_key, group["claim_seq"], seed_key, nonce,
+                               group["due_cutoff"], seed_key,
+                               MAX_MARKERS_PER_PAGE)).fetchall()
+            if not rows:
+                self._end_proof(db, group_key, group)
+                return 0, False
             count = 0
             for name, raw in rows:
                 current = json.loads(raw)
                 if current["state"] not in {"watching", "suspended"}:
-                    continue
-                if (name != _key(marker["owner"], marker["request_id"])
-                        and observation.get("reason") in {"binding_unavailable", "account_identity_changed"}):
                     continue
                 parent = self.store.runtime(db, current["product_work_key"])
                 if not isinstance(parent, dict) or parent.get("state") not in {"queued", "active"}:
@@ -279,15 +349,17 @@ class TextEligibilityWatch:
                             current["binding_id"], current["account_identity"], current["model"])
                         if snapshot["reason"] in _OWNER_REASONS:
                             state, reason, due = "owner_required", snapshot["reason"], None
-                        elif (observation.get("credential_revision")
-                                and snapshot["revision"] != observation["credential_revision"]):
+                        elif snapshot["revision"] != observation["credential_revision"]:
                             state, reason, due = "watching", "credential_changed", now + TECHNICAL_BACKOFF_SECONDS
+                        elif (name != seed_key and observation["reason"] in
+                              {"binding_unavailable", "account_identity_changed"}):
+                            state, reason, due = "watching", "group_identity_unverified", now + TECHNICAL_BACKOFF_SECONDS
                         elif observation["state"] in {"unknown", "owner_required"}:
                             state = "owner_required" if observation["state"] == "owner_required" else "watching"
                             reason = observation["reason"]
                             due = None if state == "owner_required" else now + TECHNICAL_BACKOFF_SECONDS
                             retry = observation.get("retry_after")
-                            if isinstance(retry, (float, int)) and not isinstance(retry, bool) and retry >= 0:
+                            if type(retry) in {int, float} and math.isfinite(retry) and retry >= 0:
                                 # An explicit upstream Retry-After controls
                                 # this read; do not replace 7 seconds by our
                                 # unrelated five-minute transport backoff.
@@ -309,24 +381,74 @@ class TextEligibilityWatch:
                                lease_nonce=None, lease_deadline=None, observed_at=now)
                 self.store.set_runtime(db, name, current)
                 count += 1
-            # A real upstream 429 applies to the physical account/model, not
-            # only to the first product that happened to claim the observation.
-            # Keep the deadline even if another marker is registered later.
-            retry = observation.get("retry_after")
-            if (observation.get("reason") in {"catalog_rate_limited", "rate_limited"}
-                    and isinstance(retry, (int, float)) and not isinstance(retry, bool)
-                    and retry >= 0):
-                group["not_before"] = max(float(group.get("not_before") or 0),
-                                          now + max(1.0, float(retry)))
-            group.update(lease_nonce=None, lease_deadline=0,
-                         account_identity=marker["account_identity"], model=marker["model"])
-            self.store.set_runtime(db, marker["group_key"], group)
-            return count
+            group["lease_deadline"] = now + APPLY_LEASE_SECONDS
+            self.store.set_runtime(db, group_key, group)
+            return count, True
+
+    def _end_proof(self, db, group_key, group, *, retry_seed=False):
+        if retry_seed:
+            seed = self.store.runtime(db, group.get("seed_key"))
+            if (isinstance(seed, dict) and seed.get("state") == "watching"
+                    and seed.get("lease_nonce") == group.get("lease_nonce")):
+                seed.update(lease_nonce=None, lease_deadline=None,
+                            next_observe_at=float(self.clock()))
+                self.store.set_runtime(db, group["seed_key"], seed)
+        group.update(phase=None, observation=None, due_cutoff=None, seed_key=None,
+                     claim_seq=None,
+                     binding_id=None, proof_valid_until=None,
+                     lease_nonce=None, lease_deadline=0)
+        self.store.set_runtime(db, group_key, group)
+
+    def _resume_pending(self):
+        """Resume a still-fresh persisted proof after interruption or yield."""
+        now = float(self.clock())
+        with self.store.transaction() as db:
+            row = db.execute("SELECT name,value FROM task_runtime WHERE name GLOB ? AND "
+                             "json_extract(value,'$.phase')='applying' AND "
+                             "json_extract(value,'$.lease_deadline')<=? "
+                             "ORDER BY name LIMIT 1", (GROUP + "*", now)).fetchone()
+            if row is None:
+                return None
+            group_key, raw = row
+            group = json.loads(raw)
+            if not group.get("observation") or group.get("proof_valid_until", 0) <= now:
+                self._end_proof(db, group_key, group, retry_seed=True)
+                return None
+            nonce = uuid.uuid4().hex
+            seed = self.store.runtime(db, group.get("seed_key"))
+            if (isinstance(seed, dict) and seed.get("state") == "watching"
+                    and seed.get("lease_nonce") == group["lease_nonce"]):
+                seed.update(lease_nonce=nonce, lease_deadline=now + APPLY_LEASE_SECONDS)
+                self.store.set_runtime(db, group["seed_key"], seed)
+            group.update(lease_nonce=nonce, lease_deadline=now + APPLY_LEASE_SECONDS)
+            self.store.set_runtime(db, group_key, group)
+            return group_key, nonce
+
+    def _drain(self, group_key, nonce):
+        processed = 0
+        for _ in range(MAX_PAGES_PER_TICK):
+            count, more = self._apply_page(group_key, nonce)
+            processed += count
+            if not more:
+                return processed
+        # Yield local work; the next watcher tick resumes this proof without
+        # another upstream directory read. Every individual transaction stays
+        # bounded while small groups finish in the same watcher call.
+        with self.store.transaction() as db:
+            group = self.store.runtime(db, group_key, {})
+            if group.get("phase") == "applying" and group.get("lease_nonce") == nonce:
+                group["lease_deadline"] = 0
+                self.store.set_runtime(db, group_key, group)
+        return processed
 
     def observe_due(self, *, max_groups: int = 2) -> int:
         """Called from the existing watcher tick; no new timer or queue."""
         processed = 0
         for _ in range(max(0, min(int(max_groups), 4))):
+            pending = self._resume_pending()
+            if pending is not None:
+                processed += self._drain(*pending)
+                continue
             marker = self._claim_one()
             if marker is None:
                 break
@@ -351,4 +473,11 @@ class TextEligibilityWatch:
                              "WHERE r.name GLOB ? AND "
                              "COALESCE(json_extract(g.value,'$.lease_deadline'),0)<=?",
                              (PREFIX + "*", float(self.clock()))).fetchone()
-        return float(row[0]) if row and isinstance(row[0], (int, float)) else None
+            pending = db.execute("SELECT MIN(json_extract(value,'$.lease_deadline')) "
+                                 "FROM task_runtime WHERE name GLOB ? AND "
+                                 "json_extract(value,'$.phase')='applying'",
+                                 (GROUP + "*",)).fetchone()
+        due = [float(value) for value in (row[0] if row else None,
+                                           pending[0] if pending else None)
+               if type(value) in {int, float}]
+        return min(due) if due else None

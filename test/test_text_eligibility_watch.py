@@ -33,7 +33,7 @@ def _watch(h, monkeypatch):
     def observe(token, identity, model):
         calls.append((token, identity, model))
         catalog["state"] = "listed"
-        return {"state": "listed", "reason": "listed", "observed_at": 1000.0,
+        return {"state": "listed", "reason": "listed", "observed_at": service.clock(),
                 "retry_after": None}
     monkeypatch.setattr(model_catalog_service, "observe_bound_model_for_watch", observe)
     body = {"original_input_hash": digest,
@@ -306,19 +306,139 @@ def test_group_fanout_is_bounded_and_preserves_future_due(h, monkeypatch):
         _register_other_product(service, store, request_id)
         due_ids.append(request_id)
     _register_other_product(service, store, "future")
-    from services.text_eligibility_watch import _key, MAX_DUE_PER_TICK
+    from services.text_eligibility_watch import _key, MAX_MARKERS_PER_PAGE
     with store.transaction() as db:
         future = store.runtime(db, _key("owner", "future"))
         future["next_observe_at"] = service.clock() + 1000
         store.set_runtime(db, _key("owner", "future"), future)
-    assert watch.observe_due(max_groups=1) == MAX_DUE_PER_TICK
+    page_counts = []
+    apply_page = watch._apply_page
+    def record_page(*args):
+        result = apply_page(*args)
+        page_counts.append(result[0])
+        return result
+    monkeypatch.setattr(watch, "_apply_page", record_page)
+    assert watch.observe_due(max_groups=1) == len(due_ids)
     assert len(calls) == 1
+    assert page_counts[:2] == [MAX_MARKERS_PER_PAGE, len(due_ids) - MAX_MARKERS_PER_PAGE]
     assert sum(watch.read("owner", request_id, source="internal:listing")["state"] == "ready"
-               for request_id in due_ids) == MAX_DUE_PER_TICK
+               for request_id in due_ids) == len(due_ids)
     assert watch.read("owner", "future", source="internal:listing")["next_observe_at"] == service.clock() + 1000
-    assert watch.observe_due(max_groups=1) == len(due_ids) - MAX_DUE_PER_TICK
-    assert len(calls) == 2
+    assert watch.observe_due(max_groups=1) == 0 and len(calls) == 1
     assert watch.read("owner", "future", source="internal:listing")["state"] == "watching"
+
+
+def test_registration_during_network_does_not_borrow_earlier_proof(h, monkeypatch):
+    service, store, body, calls, catalog = _watch(h, monkeypatch)
+    watch = service.eligibility_watch
+    watch.register("owner", "first", body, source="internal:listing")
+    def observe(token, identity, model):
+        calls.append((token, identity, model))
+        _register_other_product(service, store, "during-network")
+        catalog["state"] = "listed"
+        return {"state": "listed", "reason": "listed", "observed_at": service.clock()}
+    monkeypatch.setattr(model_catalog_service, "observe_bound_model_for_watch", observe)
+    assert watch.observe_due(max_groups=1) == 1
+    assert watch.read("owner", "first", source="internal:listing")["state"] == "ready"
+    assert watch.read("owner", "during-network", source="internal:listing")["state"] == "watching"
+    assert len(calls) == 1
+
+
+def test_paged_observation_resumes_after_interruption_without_second_directory_get(h, monkeypatch):
+    service, store, body, calls, _catalog = _watch(h, monkeypatch)
+    watch = service.eligibility_watch
+    watch.register("owner", "first", body, source="internal:listing")
+    for index in range(9):
+        _register_other_product(service, store, f"due-{index}")
+    apply_page = watch._apply_page
+    pages = 0
+    def interrupted_page(*args):
+        nonlocal pages
+        pages += 1
+        if pages == 2:
+            raise RuntimeError("watcher process stopped between transactions")
+        return apply_page(*args)
+    monkeypatch.setattr(watch, "_apply_page", interrupted_page)
+    with pytest.raises(RuntimeError, match="between transactions"):
+        watch.observe_due(max_groups=1)
+    assert len(calls) == 1
+    assert watch.next_due_at() == service.clock() + 30
+    service.clock.now += 31
+    monkeypatch.setattr(watch, "_apply_page", apply_page)
+    assert watch.observe_due(max_groups=1) == 2
+    assert len(calls) == 1
+
+
+def test_paged_proof_stops_on_credential_change_before_later_members(h, monkeypatch):
+    service, store, body, calls, _catalog = _watch(h, monkeypatch)
+    watch = service.eligibility_watch
+    watch.register("owner", "first", body, source="internal:listing")
+    ids = ["first"]
+    for index in range(9):
+        request_id = f"due-{index}"
+        _register_other_product(service, store, request_id)
+        ids.append(request_id)
+    accounts = account_service.inspect_bound_chat_for_watch.__self__
+    apply_page = watch._apply_page
+    pages = 0
+    def changed_after_page(*args):
+        nonlocal pages
+        result = apply_page(*args)
+        pages += 1
+        if pages == 1:
+            accounts.update_account("old-token", {"refresh_token": "rotated"}, quiet=True)
+        return result
+    monkeypatch.setattr(watch, "_apply_page", changed_after_page)
+    assert watch.observe_due(max_groups=1) == 8
+    assert len(calls) == 1
+    assert sum(watch.read("owner", rid, source="internal:listing")["state"] == "ready"
+               for rid in ids) == 8
+    assert sum(watch.read("owner", rid, source="internal:listing")["state"] == "watching"
+               for rid in ids) == 2
+
+
+def test_account_change_during_directory_read_cannot_create_ready_proof(h, monkeypatch):
+    service, _store, body, calls, catalog = _watch(h, monkeypatch)
+    watch = service.eligibility_watch
+    watch.register("owner", "first", body, source="internal:listing")
+    accounts = account_service.inspect_bound_chat_for_watch.__self__
+    def changed_during_read(token, identity, model):
+        calls.append((token, identity, model))
+        catalog["state"] = "listed"
+        accounts.update_account("old-token", {"managed_disabled": True}, quiet=True)
+        return {"state": "listed", "reason": "listed", "observed_at": service.clock()}
+    monkeypatch.setattr(model_catalog_service, "observe_bound_model_for_watch", changed_during_read)
+    assert watch.observe_due(max_groups=1) == 0
+    assert watch.read("owner", "first", source="internal:listing")["ready_version"] == 0
+    assert len(calls) == 1
+
+
+def test_paged_proof_rechecks_each_product_work_before_adoption(h, monkeypatch):
+    service, store, body, calls, _catalog = _watch(h, monkeypatch)
+    watch = service.eligibility_watch
+    watch.register("owner", "first", body, source="internal:listing")
+    ids = ["first"]
+    for index in range(9):
+        request_id = f"due-{index}"
+        _register_other_product(service, store, request_id)
+        ids.append(request_id)
+    work = ProductWorkService(service, None, clock=service.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    apply_page = watch._apply_page
+    pages = 0
+    paused_id = None
+    def pause_between_pages(*args):
+        nonlocal pages, paused_id
+        result = apply_page(*args)
+        pages += 1
+        if pages == 1:
+            paused_id = next(rid for rid in ids if watch.read("owner", rid, source="internal:listing")["state"] == "watching")
+            work.admission_control(identity, f"product-{paused_id}", True, 0)
+        return result
+    monkeypatch.setattr(watch, "_apply_page", pause_between_pages)
+    assert watch.observe_due(max_groups=1) == len(ids)
+    assert len(calls) == 1
+    assert watch.read("owner", paused_id, source="internal:listing")["state"] == "suspended"
 
 
 def test_durable_group_lease_prevents_parallel_network_reads(h, monkeypatch):
