@@ -482,6 +482,7 @@ class AccountRequestClock:
         local_started_at = time.time()
         local_started_monotonic = time.monotonic()
         transport_started_monotonic = None
+        transport_finished_monotonic = None
         local_stage = "before_http"
         local_seconds = {"clock_wait_secs": 0.0, "turn_wait_secs": 0.0,
                          "pace_wait_secs": 0.0, "send_guard_secs": 0.0,
@@ -663,7 +664,7 @@ class AccountRequestClock:
         retry_after = received_at = None
 
         def observed_send(send_method, send_url, send_phase, *, read_started=None, **send_kwargs):
-            nonlocal retry_after, received_at, transport_started_monotonic
+            nonlocal retry_after, received_at, transport_started_monotonic, transport_finished_monotonic
             # Count actual transport attempts, including metadata/preflight GETs.
             # Never log URLs, request bodies/headers, response bodies or exception
             # messages: conversation URLs and signed downloads can contain secrets.
@@ -726,6 +727,11 @@ class AccountRequestClock:
                     pass
                 raise
             finally:
+                if is_conversation_read:
+                    # The caller may still wait to reacquire the account lock
+                    # after this I/O thread completes. Keep that wait out of
+                    # the measured upstream transport duration.
+                    transport_finished_monotonic = time.monotonic()
                 verb = str(send_method).upper()
                 status = getattr(response, "status_code", None)
                 try:
@@ -1204,8 +1210,9 @@ class AccountRequestClock:
                         "read_stage": ("transport_started" if transport_started_monotonic is not None
                                        else local_stage),
                         "local_wait_secs": round(max(0.0, waited), 3),
-                        "transport_elapsed_secs": (round(max(0.0, time.monotonic() - transport_started_monotonic), 3)
-                                                   if transport_started_monotonic is not None else None),
+                        "transport_elapsed_secs": (round(max(0.0, transport_finished_monotonic - transport_started_monotonic), 3)
+                                                   if transport_started_monotonic is not None
+                                                   and transport_finished_monotonic is not None else None),
                         "elapsed_secs": round(max(0.0, time.monotonic() - local_started_monotonic), 3),
                     }
                 except Exception:

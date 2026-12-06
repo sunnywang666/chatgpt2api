@@ -5,6 +5,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from services.account_request_pacing import AccountRequestClock, AccountRequestDeadlineExceeded
 from services.conversation_binding_service import safe_recovery_read_error
@@ -43,6 +44,35 @@ class OriginalReadStageDiagnosticsTests(unittest.TestCase):
         self.assertIsNotNone(evidence["transport_elapsed_secs"])
         self.assertNotIn("secret-chat", json.dumps(evidence))
         self.assertNotIn("token", json.dumps(evidence))
+
+    def test_post_transport_account_lock_wait_is_not_network_time(self):
+        clock = AccountRequestClock("original-read-stage-" + uuid.uuid4().hex)
+        actual_acquire = clock.lock.acquire
+        completed = False
+        delayed = False
+
+        def acquire(*args, **kwargs):
+            nonlocal delayed
+            if completed and not delayed:
+                delayed = True
+                time.sleep(0.2)
+            return actual_acquire(*args, **kwargs)
+
+        def fail_immediately(*_args, **_kwargs):
+            nonlocal completed
+            completed = True
+            raise TimeoutError("private transport failure")
+
+        with patch.object(clock.lock, "acquire", side_effect=acquire):
+            with self.assertRaises(TimeoutError) as caught:
+                clock.request(fail_immediately, "GET",
+                              "https://provider/backend-api/conversation/secret-chat",
+                              _account_request_deadline_monotonic=time.monotonic() + 10)
+        evidence = TextTaskService._generic_recovery_read_error(caught.exception, exact_original_read=True)
+        self.assertTrue(delayed)
+        self.assertEqual(evidence["read_stage"], "transport_started")
+        self.assertLess(evidence["transport_elapsed_secs"], 0.1)
+        self.assertGreaterEqual(evidence["elapsed_secs"] - evidence["transport_elapsed_secs"], 0.18)
 
     def test_pacing_deadline_before_http_is_explicit_account_wait(self):
         clock = AccountRequestClock("original-read-stage-" + uuid.uuid4().hex)
