@@ -41,6 +41,7 @@ from services.conversation_binding_service import (
     _VERIFIED_EXACT_INCOMPLETE,
     _VERIFIED_SENDER_READ,
     conversation_binding_service,
+    finished_image_tool_leaf_stream,
     is_recovery_image_pointer,
 )
 
@@ -1172,11 +1173,16 @@ class TextTaskService:
         if status == "failed":
             evidence = recovered.get(NON_TEXT_RESULT_FIELD)
             receipt = receipt or {}
+            terminal_mode = evidence.get("terminal_mode") if isinstance(evidence, dict) else None
+            valid_terminal_tool_leaf = (terminal_mode == "finished_image_tool_leaf"
+                                        and finished_image_tool_leaf_stream(receipt))
             if (recovered.get("error_code") != "CHAT_RESPONSE_NOT_TEXT"
                     or recovered.get("recovery_reason") != TextRecoveryReason.REQUEST_RESULT_NON_TEXT.value
                     or recovered.get("binding_status") != "bound"
                     or not isinstance(evidence, dict)
-                    or set(evidence) != {"conversation_id", "request_message_id", "final_message_id", "artifacts"}
+                    or set(evidence) != ({"conversation_id", "request_message_id", "final_message_id", "artifacts",
+                                         "terminal_mode"} if valid_terminal_tool_leaf else
+                                        {"conversation_id", "request_message_id", "final_message_id", "artifacts"})
                     or any(not isinstance(evidence.get(key), str) or not evidence[key].strip()
                            for key in ("conversation_id", "request_message_id", "final_message_id"))
                     or evidence["request_message_id"] != receipt.get("request_message_id")
@@ -1191,7 +1197,9 @@ class TextTaskService:
             if (not isinstance(artifacts, list) or not artifacts or any(
                 not isinstance(artifact, dict) or set(artifact) != {"tool_message_id", "asset_pointer"}
                 or not isinstance(artifact["tool_message_id"], str) or not artifact["tool_message_id"].strip()
-                or artifact["tool_message_id"] in {evidence["request_message_id"], evidence["final_message_id"]}
+                or artifact["tool_message_id"] == evidence["request_message_id"]
+                or (artifact["tool_message_id"] == evidence["final_message_id"] and not valid_terminal_tool_leaf)
+                or (valid_terminal_tool_leaf and artifact["tool_message_id"] != evidence["final_message_id"])
                 or not is_recovery_image_pointer(artifact["asset_pointer"])
                 for artifact in artifacts
             )):
@@ -5725,7 +5733,9 @@ class TextTaskService:
 
     def read_account_handoff(self, owner, original_id, *, source):
         """Read a known old turn and its one fresh-account next-step child."""
-        from services.text_account_handoff import source as handoff_source, FIELD, validate, original_bound_model_eligibility
+        from services.text_account_handoff import (source as handoff_source, FIELD, validate,
+            original_bound_model_eligibility, _non_text_recognition, original_account_target,
+            migration_allowed)
         from services.account_service import account_service
         if source != "internal:listing":
             raise ConversationBindingError("listing owner required", code="CHAT_ACCOUNT_HANDOFF_INVALID")
@@ -5747,22 +5757,30 @@ class TextTaskService:
             finally:
                 if db.in_transaction:
                     db.rollback()
+        eligibility = original_bound_model_eligibility(original)
+        same_ref = original_account_target(original) if _non_text_recognition(original) and eligibility["state"] == "eligible" else None
         return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
                 "original_input_hash": digest, "original_status": original["status"],
                 "model": original["model"], "product_work": original["_product_work"],
-                "original_bound_model_eligibility": original_bound_model_eligibility(original),
+                "original_bound_model_eligibility": eligibility,
+                **({"restart_mode": "terminal_non_text_recognition"} if _non_text_recognition(original) else {}),
                 "existing": {"request_id": child["request_id"], "status": child["status"],
                              "client_conversation_id": child["client_conversation_id"],
                              "target_account_ref": child[FIELD]["target_account_ref"],
                              "account_binding": {"provider_binding_id": child["provider_binding_id"],
                                                  "provider_account_identity": child["provider_account_identity"]}}
                              if child else None,
-                "targets": [] if child else account_service.text_successor_targets(
-                    original["model"], original["provider_account_identity"])}
+                "targets": [] if child else ([{"target_account_ref": same_ref,
+                    "eligibility": "eligible", "observed_at": eligibility["observed_at"]}] if same_ref else
+                    account_service.text_successor_targets(original["model"],
+                        original["provider_account_identity"]) if not _non_text_recognition(original)
+                        or migration_allowed(eligibility, non_text=True) else [])}
 
     def submit_account_handoff(self, owner, original_id, payload, *, source):
         """Register one new physical session for the next workbench message."""
-        from services.text_account_handoff import source as handoff_source, _context, _image_context, body_from_source, FIELD, validate
+        from services.text_account_handoff import (source as handoff_source, _context, _image_context,
+            body_from_source, FIELD, validate, _non_text_recognition, original_bound_model_eligibility,
+            original_account_target, migration_allowed)
         from services.account_service import account_service
         from services.product_work import locking_product_conversations
         required = {"client_request_id", "original_input_hash", "target_account_ref",
@@ -5774,7 +5792,8 @@ class TextTaskService:
         with self._db() as db:
             digest, old, parent = handoff_source(self.store, db, owner, original_id, self._now(),
                                                   input_hash=payload["original_input_hash"])
-            _context(self.store, db, owner, parent, payload["context_refs"])
+            if payload["context_refs"] or not _non_text_recognition(old):
+                _context(self.store, db, owner, parent, payload["context_refs"])
             _image_context(self.store, db, owner, parent, payload.get("image_task_ids", []))
             rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
                               "json_extract(receipt,'$._supersedes_request_id')=?",
@@ -5799,7 +5818,11 @@ class TextTaskService:
                 raise ConversationBindingError("account handoff already exists",
                                                code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
         target_ref = payload["target_account_ref"]
-        targets = account_service.text_successor_targets(old["model"], old["provider_account_identity"])
+        eligibility = original_bound_model_eligibility(old)
+        same_ref = original_account_target(old) if _non_text_recognition(old) and eligibility["state"] == "eligible" else None
+        targets = ([{"target_account_ref": same_ref}] if same_ref else
+            account_service.text_successor_targets(old["model"], old["provider_account_identity"])
+            if not _non_text_recognition(old) or migration_allowed(eligibility, non_text=True) else [])
         if target_ref not in {row["target_account_ref"] for row in targets}:
             raise ConversationBindingError("target account unavailable",
                                            code="CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")

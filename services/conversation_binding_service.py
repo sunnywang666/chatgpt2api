@@ -507,8 +507,34 @@ def is_recovery_image_pointer(value: object) -> bool:
     ))
 
 
-def _completed_image_result(mapping, children, request_message_id, conversation_id):
-    """Require one completed lineage from this user through an image to an empty final.
+def finished_image_tool_leaf_stream(receipt: object) -> bool:
+    """The exact original text send ended cleanly after an upstream image result."""
+    if not isinstance(receipt, dict) or receipt.get("_submission_started") is not True \
+            or receipt.get("_executing"):
+        return False
+    timeline = receipt.get("_execution_timeline")
+    if not isinstance(timeline, list):
+        return False
+    stages = [event.get("stage") if isinstance(event, dict) else None for event in timeline]
+    names = ("send_call_started", "response_headers_received", "first_output",
+             "stream_finished", "task_finished")
+    try:
+        positions = [max(i for i, stage in enumerate(stages) if stage == name) for name in names]
+    except ValueError:
+        return False
+    # A retry can append another send to the original timeline. An earlier
+    # clean stream must not certify that later send's unfinished result.
+    if positions != sorted(positions) or positions[-1] != len(timeline) - 1:
+        return False
+    stream, task = timeline[positions[3]], timeline[positions[4]]
+    return (stream.get("stream_end") == "done"
+            and stream.get("sse_error_event") is False and stream.get("sse_parse_errors") == 0
+            and task.get("task_status") in {"unknown", "failed"})
+
+
+def _completed_image_result(mapping, children, request_message_id, conversation_id, *,
+                            current_node=None, receipt=None):
+    """Require one completed lineage through an image to a final or finished tool leaf.
 
     A generic empty answer, a tool invocation, a sibling result, or an input
     attachment is not proof of this outcome. Later user turns are not ours.
@@ -543,6 +569,34 @@ def _completed_image_result(mapping, children, request_message_id, conversation_
                     artifact = {"tool_message_id": node_id, "asset_pointer": part["asset_pointer"]}
                     if artifact not in artifacts:
                         artifacts.append(artifact)
+            # Some native image turns end at the image tool itself: there is
+            # no assistant empty-final node. The tool leaf is a completed
+            # non-text result only when the exact original request's stream
+            # already recorded both terminal events and this tool is the
+            # conversation's current, unbranched node. A merely visible image
+            # or a local read timeout never supplies this proof.
+            prior = mapping.get(node.get("parent"))
+            prior_message = prior.get("message") if isinstance(prior, dict) else None
+            prior_content = prior_message.get("content") if isinstance(prior_message, dict) else None
+            if (current_node == node_id and not children.get(node_id)
+                    and finished_image_tool_leaf_stream(receipt)
+                    and isinstance(prior_message, dict)
+                    and prior_message.get("id") == node.get("parent")
+                    and prior.get("parent") == request_message_id
+                    and isinstance(prior_message.get("author"), dict)
+                    and prior_message["author"].get("role") == "assistant"
+                    and prior_message.get("status") == "finished_successfully"
+                    and prior_message.get("end_turn") is False
+                    and isinstance(prior_content, dict)
+                    and prior_content.get("content_type") == "code"
+                    and len(artifacts) == len(parts) and artifacts):
+                return {
+                    "conversation_id": conversation_id,
+                    "request_message_id": request_message_id,
+                    "final_message_id": node_id,
+                    "artifacts": artifacts,
+                    "terminal_mode": "finished_image_tool_leaf",
+                }
         if role == "assistant" and message.get("end_turn") is True:
             if (explicit_final_channel(message) is not True or content.get("content_type") != "text"
                     or not isinstance(parts, list) or not all(isinstance(part, str) for part in parts)
@@ -2315,6 +2369,7 @@ class ConversationBindingService:
             continuation = retry_cursor(document, receipt)
             non_text_result = None if incomplete_result_seen else _completed_image_result(
                 mapping, children, request_message_id, conversation_id,
+                current_node=document.get("current_node"), receipt=receipt,
             )
             if non_text_result:
                 return {
