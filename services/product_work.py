@@ -458,6 +458,18 @@ def _codex_bridge_successor(store, db, owner, previous, receipt):
 
 def _rejected_chat_replaced(store, db, owner, receipt, members):
     rid = receipt.get("request_id") or receipt.get("id")
+    if rid and receipt.get("status") == "failed":
+        from services.text_account_successor import FIELD, validate
+        from services.conversation_binding_service import ConversationBindingError
+        for _member, child in members:
+            if (child.get("_supersedes_request_id") != rid
+                    or child.get("status") != "succeeded" or not child.get(FIELD)):
+                continue
+            try:
+                validate(store, db, owner, child, time.time(), require_target_current=False)
+                return True
+            except ConversationBindingError:
+                continue
     return bool(
         rid
         and receipt.get("status") == "failed"
