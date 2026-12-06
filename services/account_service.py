@@ -792,6 +792,9 @@ class AccountService:
         expected_revision: str | None = None, chat_info: dict | None = None,
         expected_capacity_observation: tuple[int, int, str] | None = None,
         capacity_observed_at: str | None = None,
+        watch_identity: str | None = None,
+        watch_binding_id: str | None = None,
+        watch_source_type: str | None = None,
     ) -> str:
         now = datetime.now(timezone.utc).isoformat()
         # OAuth may already have rotated the refresh token. Finish installing
@@ -805,6 +808,23 @@ class AccountService:
                 old_token != old_access_token or self._authorization_revision(current) != expected_revision
             ):
                 raise CodexAuthorizationAttachError("chat_authorization_stale_target")
+            if watch_identity is not None and (
+                self._stable_account_identity(current) != watch_identity
+                or sum(self._stable_account_identity(a) == watch_identity
+                       for a in self._accounts.values()) != 1
+                or current.get("managed_disabled") or current.get("status") == "禁用"
+                or current.get("refresh_token_invalidated") is True
+            ):
+                raise CodexAuthorizationAttachError("chat_authorization_stale_target")
+            if watch_binding_id is not None:
+                try:
+                    current_binding_token = self._bound_token_locked(watch_binding_id)
+                except RuntimeError:
+                    raise CodexAuthorizationAttachError("chat_authorization_stale_target") from None
+                if (current_binding_token != old_token
+                        or current.get("source_type") != watch_source_type
+                        or not self._chat_authorization_saved(current)):
+                    raise CodexAuthorizationAttachError("chat_authorization_stale_target")
             new_token = str(token_data.get("access_token") or old_token).strip()
             if not new_token:
                 return old_token
@@ -918,6 +938,115 @@ class AccountService:
                         t.start()
                 return active_token
             return self._apply_refreshed_tokens(active_token, token_data, event)
+
+    def refresh_bound_chat_for_watch(self, binding_id: str, account_identity: str,
+                                     expected_revision: str) -> dict[str, str]:
+        """Refresh one saved Chat authorization without password login or enabling it.
+
+        This is only for a preclaimed maintenance observation.  A changed
+        credential, principal, disabled state or ambiguous binding fails closed.
+        The caller never receives token material.
+        """
+        identity = str(account_identity or "").strip()
+        with self._lock:
+            try:
+                token = self._bound_token_locked(binding_id)
+            except RuntimeError:
+                return {"state": "owner_required", "reason": "binding_unavailable"}
+            account = self._accounts.get(token) or {}
+            if (not identity or self._stable_account_identity(account) != identity
+                    or sum(self._stable_account_identity(a) == identity for a in self._accounts.values()) != 1):
+                return {"state": "owner_required", "reason": "account_identity_changed"}
+            if self._authorization_revision(account) != expected_revision:
+                return {"state": "unknown", "reason": "credential_changed"}
+            if account.get("managed_disabled") or account.get("status") == "禁用":
+                return {"state": "owner_required", "reason": "operator_disabled" if account.get("managed_disabled") else "account_disabled"}
+            if account.get("refresh_token_invalidated") is True:
+                return {"state": "owner_required", "reason": "reauthorization_required"}
+            refresh_token = str(account.get("refresh_token") or "").strip()
+            if not self._chat_authorization_saved(account) or not refresh_token:
+                return {"state": "owner_required", "reason": "reauthorization_required"}
+            expected_user = str(account.get("user_id") or "").strip()
+            expected_workspace = self._validated_workspace_id(account.get("account_id"))
+            if not expected_user or not expected_workspace:
+                return {"state": "owner_required", "reason": "account_identity_changed"}
+            expected_source = str(account.get("source_type") or "")
+            account_snapshot = dict(account)
+        exchanged = False
+        try:
+            # Deliberately bypass refresh_access_token: that method can start
+            # a password-login thread on app_session_terminated.
+            token_data = self._request_access_token_refresh(refresh_token, account_snapshot)
+            exchanged = True
+            new_token = str(token_data.get("access_token") or "").strip()
+            observed_identity, info = self._verified_chat_info(new_token)
+            if (observed_identity[0] != expected_user
+                    or str(observed_identity[1] or "") != str(expected_workspace or "")):
+                return {"state": "owner_required", "reason": "account_identity_changed"}
+            self._apply_refreshed_tokens(token, token_data, "eligibility_watch",
+                                         expected_revision=expected_revision,
+                                         chat_info=info, watch_identity=identity,
+                                         watch_binding_id=binding_id,
+                                         watch_source_type=expected_source)
+        except CodexAuthorizationAttachError as exc:
+            current_reason = self.inspect_bound_text_model_account(binding_id, identity, "")
+            if current_reason in {"operator_disabled", "account_disabled",
+                                  "reauthorization_required", "binding_unavailable",
+                                  "account_identity_changed"}:
+                return {"state": "owner_required", "reason": current_reason}
+            return ({"state": "unknown", "reason": "credential_changed"}
+                    if exc.code == "chat_authorization_stale_target" else
+                    {"state": "owner_required", "reason": "account_identity_changed"})
+        except AccountCommitUncertain:
+            # The rotated refresh token may already have been persisted. A
+            # blind second exchange could consume another one-time token.
+            return {"state": "owner_required", "reason": "authorization_write_uncertain"}
+        except Exception as exc:
+            # A failed exchange/read never starts password login and never
+            # changes the stored authorization. If the exchange succeeded,
+            # however, its refresh token may have rotated even if the later
+            # Chat verification failed; require a same-account owner repair.
+            if any(code in str(exc).lower() for code in (
+                    "app_session_terminated", "invalid_grant", "oauth_refresh_http_401")):
+                return {"state": "owner_required", "reason": "reauthorization_required"}
+            return ({"state": "owner_required", "reason": "authorization_refresh_unverified"}
+                    if exchanged else {"state": "unknown", "reason": "authorization_refresh_unavailable"})
+        return {"state": "observed", "reason": "same_account_authorization_refreshed"}
+
+    def inspect_bound_chat_for_watch(self, binding_id: str, account_identity: str,
+                                     model: str) -> dict[str, object]:
+        """Return only local, non-secret evidence for one original binding."""
+        with self._lock:
+            try:
+                token = self._bound_token_locked(binding_id)
+            except RuntimeError:
+                return {"reason": "binding_unavailable", "revision": None, "restore_at": None}
+            account = self._accounts.get(token) or {}
+            if (self._stable_account_identity(account) != account_identity
+                    or sum(self._stable_account_identity(a) == account_identity
+                           for a in self._accounts.values()) != 1):
+                return {"reason": "account_identity_changed", "revision": None, "restore_at": None}
+            reason = self.inspect_bound_text_model_account(binding_id, account_identity, model)
+            return {"reason": reason, "revision": self._authorization_revision(account),
+                    "restore_at": account.get("restore_at")}
+
+    def _bound_chat_token_for_watch(self, binding_id: str, account_identity: str,
+                                    expected_revision: str) -> str | None:
+        """Internal token lookup fenced by the original binding and revision."""
+        with self._lock:
+            try:
+                token = self._bound_token_locked(binding_id)
+            except RuntimeError:
+                return None
+            account = self._accounts.get(token) or {}
+            if (self._stable_account_identity(account) != account_identity
+                    or sum(self._stable_account_identity(a) == account_identity
+                           for a in self._accounts.values()) != 1
+                    or self._authorization_revision(account) != expected_revision
+                    or account.get("managed_disabled") or account.get("status") != "正常"
+                    or account.get("refresh_token_invalidated") is True):
+                return None
+            return token
 
     def _record_codex_token_refresh_error(
         self,

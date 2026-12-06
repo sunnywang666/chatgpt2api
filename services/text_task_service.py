@@ -347,6 +347,8 @@ class TextTaskService:
         self.runner = runner or conversation_binding_service.complete_text
         self.executor = executor or ContinuationExecutor()
         self.clock = clock or time.time
+        from services.text_eligibility_watch import TextEligibilityWatch
+        self.eligibility_watch = TextEligibilityWatch(self.store, clock=self.clock)
         self.recovery_reader = recovery_reader or conversation_binding_service.read_text_request
         self.boot = uuid.uuid4().hex
         if self.store.path.exists():
@@ -5722,6 +5724,7 @@ class TextTaskService:
         return {"protocol": "text-account-successor-v1", "original_request_id": original_id,
                 "original_input_hash": digest, "original_status": original["status"],
                 "model": original["model"],
+                "eligibility_watch": self.eligibility_watch.read(owner, original_id, source=source),
                 "existing": {"request_id": child["request_id"], "status": child["status"],
                              "client_conversation_id": child["client_conversation_id"],
                              "target_account_ref": child[FIELD]["target_account_ref"],
@@ -5763,6 +5766,7 @@ class TextTaskService:
                 "original_input_hash": digest, "original_status": original["status"],
                 "model": original["model"], "product_work": original["_product_work"],
                 "original_bound_model_eligibility": eligibility,
+                "eligibility_watch": self.eligibility_watch.read(owner, original_id, source=source),
                 **({"restart_mode": "terminal_non_text_recognition"} if _non_text_recognition(original) else {}),
                 "existing": {"request_id": child["request_id"], "status": child["status"],
                              "client_conversation_id": child["client_conversation_id"],

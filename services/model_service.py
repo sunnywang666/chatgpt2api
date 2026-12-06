@@ -467,25 +467,41 @@ class ModelCatalogService:
         the existing route cache so the subsequent bound-token call checks the
         same evidence rather than a stale peer observation.
         """
+        return self.observe_bound_model_for_watch(access_token, account_identity, model)["state"] == "listed"
+
+    def observe_bound_model_for_watch(self, access_token: str, account_identity: str,
+                                      model: str) -> dict[str, object]:
+        """One exact-account directory read with a typed, secret-free result.
+
+        The existing send guard still independently checks the local cache.
+        This method does not refresh credentials, create a request or reserve a
+        model/message slot. Callers must already hold a durable watch lease.
+        """
         identity = str(account_identity or "").strip()
         requested = str(model or "").strip()
         accounts = self._active_accounts()
         account = accounts.get(identity)
         if (not identity or not requested or account is None or account[0] != access_token
                 or account[2] != "active"):
-            return False
+            return {"state": "unknown", "reason": "account_unavailable", "retry_after": None}
         try:
             models, read_at, observed_at = self._fetch_models(access_token)
-        except Exception:
-            return False
+        except Exception as exc:
+            retry_after = getattr(exc, "retry_after", None)
+            if (getattr(exc, "status_code", None) != 429
+                    or type(retry_after) not in {int, float}
+                    or not math.isfinite(float(retry_after)) or retry_after < 0):
+                retry_after = None
+            return {"state": "unknown", "reason": "catalog_rate_limited" if retry_after is not None
+                    else "catalog_unavailable", "retry_after": retry_after}
         now = self._clock()
         if read_at + self._cache_ttl_seconds <= now:
-            return False
+            return {"state": "unknown", "reason": "catalog_stale", "retry_after": None}
         # Recheck the physical binding after the read; a refresh/login change
         # must never lend its capability evidence to the former account.
         current = self._active_accounts()
         if current.get(identity) != account:
-            return False
+            return {"state": "unknown", "reason": "account_identity_changed", "retry_after": None}
         account_type = account[1]
         observation = {
             "models": models,
@@ -506,7 +522,9 @@ class ModelCatalogService:
             self._account_types = {**self._account_types, identity: account_type}
             expires = read_at + self._cache_ttl_seconds
             self._expires_at = expires if self._expires_at <= now else min(self._expires_at, expires)
-        return requested in models
+        return {"state": "listed" if requested in models else "model_not_listed",
+                "reason": "listed" if requested in models else "model_not_listed",
+                "observed_at": observed_at, "retry_after": None}
 
     def prepared_bound_model_route_at_send(self, account_identity: str, model: str) -> ModelRoute | None:
         """Return only still-fresh, exact-account send evidence without I/O.

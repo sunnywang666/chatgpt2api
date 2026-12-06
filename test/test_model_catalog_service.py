@@ -258,6 +258,15 @@ class ModelCatalogServiceTests(unittest.TestCase):
         self.assertEqual(self.calls.count("plus"), 2)
         self.assertEqual(self.calls.count("pro"), 1)
 
+    def test_exact_watch_observation_preserves_real_retry_after(self) -> None:
+        identity = self.accounts._stable_account_identity(
+            next(account for account in self.accounts.list_accounts() if account.get("access_token") == "plus"))
+        self.outcomes["plus"] = UpstreamHTTPError("auth_models", 429, {}, retry_after=7)
+        result = self.catalog.observe_bound_model_for_watch("plus", identity, "wanted")
+        self.assertEqual(result, {"state": "unknown", "reason": "catalog_rate_limited", "retry_after": 7})
+        self.assertIsNone(self.catalog.prepared_bound_model_route_at_send(identity, "wanted"))
+        self.assertEqual(self.calls, ["plus"])
+
     def test_prepared_bound_send_route_expires_or_rejects_changed_credential_without_io(self) -> None:
         identity = self.accounts._stable_account_identity(
             next(account for account in self.accounts.list_accounts() if account.get("access_token") == "plus"))
