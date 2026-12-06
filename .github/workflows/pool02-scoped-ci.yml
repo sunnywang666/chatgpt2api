@@ -16,6 +16,8 @@ on:
       - api/chat_requests.py
       - api/company_requests.py
       - api/external_images.py
+      - api/image_inputs.py
+      - api/image_tasks.py
       - api/send_hold_control.py
       - api/task_results.py
       - api/task_events.py
@@ -25,6 +27,8 @@ on:
       - services/image_quota_successor.py
       - test/test_generation_completion.py
       - test/test_image_quota_successor.py
+      - test/test_image_account_handoff.py
+      - test/test_image_account_selection.py
       - test/test_bound_completion_api.py
       - test/test_owned_unsent_chain.py
       - test/test_bound_unsent_execution.py
@@ -44,6 +48,7 @@ on:
       - uv.lock
       - services/admission_planner.py
       - services/image_task_service.py
+      - services/image_account_handoff.py
       - services/request_context.py
       - services/work_lifecycle.py
       - test/test_original_operation_budget.py
@@ -211,6 +216,8 @@ jobs:
             test/test_model_catalog_service.py \
             test/test_workflow_scheduling.py \
             test/test_image_task_service.py \
+            test/test_image_account_handoff.py \
+            test/test_image_account_selection.py \
             test/test_reliable_pool_routes.py \
             test/test_non_text_recovery.py \
             test/test_image_thread_continuity.py \
