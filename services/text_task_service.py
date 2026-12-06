@@ -635,6 +635,9 @@ class TextTaskService:
         from services.public_chat_service import project_text_execution
         from utils.upstream_error import safe_upstream_error
         result = {k: v for k, v in receipt.items() if k not in TextTaskService._INTERNAL_RECEIPT_FIELDS and not k.startswith("_")}
+        # Only the trusted snapshot endpoint may compute this live account
+        # preflight. Never echo an old or forged persisted projection.
+        result.pop("bound_model_eligibility", None)
         result.pop("recovery_deferred", None)  # This is only a current-call projection.
         # Only the validated acceptance read may attest the immutable input
         # parent. Never echo a persisted public-looking proof on ordinary GET.

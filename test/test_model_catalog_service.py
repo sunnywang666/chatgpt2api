@@ -274,6 +274,56 @@ class ModelCatalogServiceTests(unittest.TestCase):
         self.assertIsNone(self.catalog.prepared_bound_model_route_at_send(identity, "gpt-5-6-instant"))
         self.assertEqual(self.calls, calls)
 
+    def test_bound_snapshot_preflight_uses_exact_account_and_fresh_directory_without_io(self) -> None:
+        plus = next(account for account in self.accounts.list_accounts() if account.get("access_token") == "plus")
+        identity = self.accounts._stable_account_identity(plus)
+        binding = self.accounts.admission_binding(identity)
+        self.assertEqual(self.accounts.inspect_bound_text_model_account(binding, identity, "wanted"), "ready")
+        self.assertEqual(self.accounts.inspect_bound_text_model_account(binding, "foreign", "wanted"),
+                         "account_identity_changed")
+        self.assertEqual(self.accounts.inspect_bound_text_model_account("wrong", identity, "wanted"),
+                         "binding_unavailable")
+        self.assertEqual(self.catalog.inspect_prepared_bound_model(identity, "wanted"),
+                         ("catalog_unavailable", None, None))
+
+        self.outcomes["plus"] = model_list("wanted")
+        self.assertTrue(self.catalog.observe_bound_model_at_send("plus", identity, "wanted"))
+        calls = list(self.calls)
+        status, observed_at, route = self.catalog.inspect_prepared_bound_model(identity, "wanted")
+        self.assertEqual((status, observed_at), ("listed", self.now))
+        self.assertEqual(route.account_identities, frozenset({identity}))
+        self.assertEqual(self.catalog.inspect_prepared_bound_model(identity, "missing")[:2],
+                         ("model_not_listed", self.now))
+        self.assertEqual(self.calls, calls)
+
+        self.accounts.update_account("plus", {"status": "异常"})
+        self.assertEqual(self.accounts.inspect_bound_text_model_account(binding, identity, "wanted"),
+                         "account_unavailable")
+        self.assertIsNone(self.catalog.prepared_bound_model_route_at_send(identity, "wanted"))
+        with mock.patch("services.model_service.model_catalog_service.route_for_model", return_value=route):
+            with self.assertRaisesRegex(RuntimeError, "cannot serve text"):
+                self.accounts.get_bound_text_access_token(binding, model="wanted", for_message=True,
+                                                          requested_account_identity=identity)
+        self.accounts.update_account("plus", {"status": "正常", "limits_progress": [
+            {"feature_name": "wanted", "remaining": 0}]})
+        self.assertEqual(self.accounts.inspect_bound_text_model_account(binding, identity, "wanted"),
+                         "model_quota_exhausted")
+        self.accounts.update_account("plus", {"limits_progress": []})
+        self.now += 301
+        self.assertEqual(self.catalog.inspect_prepared_bound_model(identity, "wanted"),
+                         ("catalog_unavailable", None, None))
+        self.now -= 301
+        self.catalog._model_observations[identity]["credential_fingerprint"] = "rotated"
+        self.assertEqual(self.catalog.inspect_prepared_bound_model(identity, "wanted"),
+                         ("catalog_unavailable", None, None))
+        self.assertEqual(self.calls, calls)
+
+        free = next(account for account in self.accounts.list_accounts() if account.get("access_token") == "free-good")
+        free_identity = self.accounts._stable_account_identity(free)
+        free_binding = self.accounts.admission_binding(free_identity)
+        self.assertEqual(self.accounts.inspect_bound_text_model_account(free_binding, free_identity, "wanted"),
+                         "paid_account_required")
+
     def test_bound_send_observation_does_not_validate_a_changed_peer_cache(self) -> None:
         self.catalog.list_models()
         identity = self.accounts._stable_account_identity(
