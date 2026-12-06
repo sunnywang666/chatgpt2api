@@ -274,6 +274,16 @@ class ModelCatalogServiceTests(unittest.TestCase):
         self.assertIsNone(self.catalog.prepared_bound_model_route_at_send(identity, "gpt-5-6-instant"))
         self.assertEqual(self.calls, calls)
 
+    def test_exact_bound_directory_read_retains_missing_model_evidence_without_send(self) -> None:
+        identity = self.accounts._stable_account_identity(
+            next(account for account in self.accounts.list_accounts() if account.get("access_token") == "plus"))
+        self.outcomes["plus"] = model_list("another-model")
+        self.assertFalse(self.catalog.observe_bound_model_at_send("plus", identity, "wanted"))
+        self.assertEqual(self.catalog.inspect_prepared_bound_model(identity, "wanted")[:2],
+                         ("model_not_listed", self.now))
+        self.assertIsNone(self.catalog.prepared_bound_model_route_at_send(identity, "wanted"))
+        self.assertEqual(self.calls, ["plus"])
+
     def test_bound_snapshot_preflight_uses_exact_account_and_fresh_directory_without_io(self) -> None:
         plus = next(account for account in self.accounts.list_accounts() if account.get("access_token") == "plus")
         identity = self.accounts._stable_account_identity(plus)

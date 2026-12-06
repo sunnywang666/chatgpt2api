@@ -479,7 +479,7 @@ class ModelCatalogService:
         except Exception:
             return False
         now = self._clock()
-        if read_at + self._cache_ttl_seconds <= now or requested not in models:
+        if read_at + self._cache_ttl_seconds <= now:
             return False
         # Recheck the physical binding after the read; a refresh/login change
         # must never lend its capability evidence to the former account.
@@ -506,7 +506,7 @@ class ModelCatalogService:
             self._account_types = {**self._account_types, identity: account_type}
             expires = read_at + self._cache_ttl_seconds
             self._expires_at = expires if self._expires_at <= now else min(self._expires_at, expires)
-        return True
+        return requested in models
 
     def prepared_bound_model_route_at_send(self, account_identity: str, model: str) -> ModelRoute | None:
         """Return only still-fresh, exact-account send evidence without I/O.
