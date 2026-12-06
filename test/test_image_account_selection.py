@@ -201,6 +201,7 @@ def test_metadata_read_recovers_same_selected_queue_without_resubmit(runtime,mon
     metadata=Mock(return_value=(('fixture-user',''),{**fresh(3),'quota':3,'status':'正常'}))
     monkeypatch.setattr(rt.accounts,'_verified_chat_info',metadata)
     monkeypatch.setattr(rt.accounts,'refresh_image_capability',rt.accounts._refresh_pool_chat)
+    assert rt.admission._refresh_waiting_image_capabilities() is True
     ctx=rt.admission.claim_next()
     assert ctx is not None and ctx.request_id=='original'
     assert ctx.selected_account()['provider_account_identity']=='account-B'
@@ -220,12 +221,14 @@ def test_inactive_work_does_not_probe_capacity_and_resume_keeps_original(runtime
     metadata=Mock(return_value=(('fixture-user',''),{**fresh(3),'quota':3,'status':'正常'}))
     monkeypatch.setattr(rt.accounts,'_verified_chat_info',metadata)
     monkeypatch.setattr(rt.accounts,'refresh_image_capability',rt.accounts._refresh_pool_chat)
+    assert rt.admission._refresh_waiting_image_capabilities() is None
     assert rt.admission.claim_next() is None
     metadata.assert_not_called()
     assert row(rt)['_input_ref']==original['_input_ref'] and not rt.calls
     with rt.store.transaction() as db:
         work=rt.store.runtime(db,original['_work_key']);work['state']='active'
         rt.store.set_runtime(db,original['_work_key'],work)
+    assert rt.admission._refresh_waiting_image_capabilities() is True
     ctx=rt.admission.claim_next()
     assert ctx is not None and ctx.request_id=='original'
     assert ctx.selected_account()['provider_account_identity']=='account-B'
