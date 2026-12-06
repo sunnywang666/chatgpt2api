@@ -1,0 +1,283 @@
+"""One trusted listing handoff to a new account after a known text turn.
+
+The workbench supplies the next business message.  The Provider verifies the
+saved context and owns the new binding, request lineage and send guard.  No
+previous message is sent again.
+"""
+from copy import deepcopy
+import hashlib
+import json
+
+from services.conversation_binding_service import ConversationBindingError
+
+PROTOCOL = "text-account-handoff-v1"
+FIELD = "_text_account_handoff"
+
+
+def reject(code="CHAT_ACCOUNT_HANDOFF_INVALID"):
+    raise ConversationBindingError("account handoff evidence changed", code=code)
+
+
+def client_conversation_id(original_id, child_id):
+    return "account-handoff:" + hashlib.sha256((original_id + "\0" + child_id).encode()).hexdigest()
+
+
+def _later_members_safe(store, db, parent, original_id):
+    """A saved image after the text cursor need not force a new text turn."""
+    from services.product_work import _claims
+    members = parent["members"]
+    index = next((i for i, item in enumerate(members)
+                  if item.get("kind") == "text" and item.get("request_id") == original_id), None)
+    if index is None:
+        return False
+    for member in members[index + 1:]:
+        if member.get("kind") not in {"text", "image"}:
+            return False
+        row = store.read_receipt(db, member["kind"], parent["owner"], member["request_id"])
+        if (row and member["kind"] == "text"
+                and row.get("_supersedes_request_id") == original_id
+                and isinstance(row.get(FIELD), dict)
+                and row[FIELD].get("original_request_id") == original_id):
+            continue
+        if (not row or row.get("_product_work_key") != parent["key"]
+                or row.get("status") != ("succeeded" if member["kind"] == "text" else "success")
+                or row.get("upstream_unfinished") or row.get("upstream_outcome") == "unknown"
+                or _claims(row)):
+            return False
+    return True
+
+
+def source(store, db, owner, original_id, now, *, input_hash=None):
+    from services.advanced_session_successor import _idle
+    from services.product_work import admission_control
+    from services.text_task_service import TextTaskService
+
+    row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                     (owner, original_id)).fetchone()
+    if not row or input_hash is not None and row[0] != input_hash:
+        reject()
+    original = json.loads(row[1])
+    if (original.get("_source") != "internal:listing"
+            or original.get("_route", "chat") != "chat"
+            or original.get("_operation", "text") != "text"
+            or original.get("_forward_protocol") or original.get("_public_session_ref")
+            or original.get("status") not in {"succeeded", "failed"}
+            or not _idle(original, now)
+            or original.get("upstream_unfinished")
+            or original.get("upstream_outcome") == "unknown"
+            or any(not isinstance(original.get(key), str) or not original[key] for key in (
+                "request_id", "client_conversation_id", "provider_binding_id",
+                "provider_account_identity", "conversation_id", "_product_work_key", "_input_ref", "model"))):
+        reject()
+    if original["status"] == "succeeded":
+        if (original.get("_upstream_terminal") is False
+                or not isinstance(original.get("content"), str) or not original["content"].strip()):
+            reject()
+    elif (original.get("error_code") != "MODEL_NOT_FOUND"
+          or original.get("original_failure_phase") != "stream_open"
+          or original.get("original_http_status") != 404
+          or original.get("upstream_outcome") != "rejected"
+          or original.get("_submission_started") is not True
+          or any(key in original for key in ("content", "result", "data"))):
+        reject()
+    parent = store.runtime(db, original["_product_work_key"])
+    if (not isinstance(parent, dict) or parent.get("owner") != owner
+            or parent.get("source") != "internal:listing"
+            or parent.get("state") not in {"queued", "active"}
+            or admission_control(parent).get("state") != "active"
+            or not isinstance(parent.get("members"), list)
+            or original.get("_product_work_key") != parent.get("key")
+            or not isinstance(original.get("_product_work"), dict)
+            or original["_product_work"].get("product_ref") != parent.get("product_ref")
+            or {"kind": "text", "owner": owner, "request_id": original_id,
+                "step_ref": original["_product_work"].get("step_ref")} not in parent["members"]):
+        reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+    if not _later_members_safe(store, db, parent, original_id):
+        reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+    try:
+        retained = store.load_input(original["_input_ref"])
+        if TextTaskService._submission_identity(owner, retained) != (original_id, row[0]):
+            reject()
+    except (OSError, ValueError, TypeError, KeyError):
+        reject()
+    return row[0], original, parent
+
+
+def _context(store, db, owner, parent, references):
+    from services.advanced_session_successor import retained_context_input
+    from services.product_work import _claims
+    from services.text_task_service import TextTaskService
+
+    if (not isinstance(references, list) or not 1 <= len(references) <= 8
+            or any(not isinstance(r, dict) or set(r) != {"request_id", "input_hash", "result_sha256"}
+                   or any(not isinstance(value, str) or not value for value in r.values())
+                   for r in references)
+            or len({r["request_id"] for r in references}) != len(references)):
+        reject()
+    for ref in references:
+        row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                         (owner, ref["request_id"])).fetchone()
+        if not row or row[0] != ref["input_hash"]:
+            reject()
+        receipt = json.loads(row[1])
+        content = receipt.get("content")
+        if (receipt.get("_product_work_key") != parent["key"]
+                or receipt.get("_source") != parent["source"]
+                or receipt.get("status") != "succeeded" or receipt.get("_upstream_terminal") is False
+                or receipt.get("_submission_started") is not True
+                or _claims(receipt) or receipt.get("upstream_unfinished")
+                or not isinstance(content, str) or not content.strip()
+                or hashlib.sha256(content.encode()).hexdigest() != ref["result_sha256"]):
+            reject()
+        try:
+            body = store.load_input(receipt["_input_ref"])
+        except (OSError, ValueError, TypeError, KeyError):
+            reject()
+        if (TextTaskService._submission_identity(owner, body) != (ref["request_id"], row[0])
+                or not retained_context_input(owner, ref["request_id"], row[0], receipt, body)):
+            reject()
+
+
+def _image_context(store, db, owner, parent, task_ids):
+    from services.generation_completion import successful
+    if (not isinstance(task_ids, list) or len(task_ids) > 8
+            or any(not isinstance(item, str) or not item or len(item) > 300 for item in task_ids)
+            or len(set(task_ids)) != len(task_ids)):
+        reject()
+    for task_id in task_ids:
+        receipt = store.read_receipt(db, "image", owner, task_id)
+        if (not successful("image", receipt)
+                or receipt.get("_product_work_key") != parent["key"]
+                or receipt.get("upstream_unfinished")
+                or receipt.get("upstream_outcome") == "unknown"):
+            reject()
+
+
+def body_from_source(original_id, digest, original, parent, payload,
+                     target_identity, binding_id):
+    from services.product_work import normalize_product_work
+    from services.text_task_service import TextTaskService
+
+    child_id = payload.get("client_request_id")
+    metadata = normalize_product_work(payload.get("product_work"))
+    if (not isinstance(child_id, str) or not child_id.strip() or child_id != child_id.strip()
+            or len(child_id) > 200 or child_id == original_id
+            or not isinstance(target_identity, str) or not target_identity
+            or target_identity == original["provider_account_identity"]
+            or not isinstance(binding_id, str) or not binding_id
+            or metadata is None or metadata["product_ref"] != parent["product_ref"]
+            or metadata.get("fairness") != parent.get("fairness")
+            or (metadata["step_ref"] == original["_product_work"].get("step_ref"))
+               != (original["status"] == "failed")
+            or original["status"] == "succeeded" and original_id not in {
+                ref.get("request_id") for ref in payload.get("context_refs", []) if isinstance(ref, dict)}
+            or not isinstance(payload.get("messages"), list) or not payload["messages"]
+            or not TextTaskService._json_exportable(payload["messages"])):
+        reject()
+    marker = {"protocol": PROTOCOL, "original_request_id": original_id,
+              "original_input_hash": digest, "child_request_id": child_id,
+              "target_account_ref": payload["target_account_ref"],
+              "target_account_identity": target_identity,
+              "child_client_conversation_id": client_conversation_id(original_id, child_id),
+              "context_refs": deepcopy(payload["context_refs"]),
+              "image_task_ids": deepcopy(payload.get("image_task_ids", [])),
+              "product_work": metadata}
+    body = {"client_request_id": child_id,
+            "client_conversation_id": marker["child_client_conversation_id"],
+            "model": original["model"], "messages": deepcopy(payload["messages"]),
+            "provider_binding_id": binding_id,
+            "provider_account_identity": target_identity,
+            "product_work": metadata,
+            "supersedes_request_id": original_id,
+            "_requested_account_ref": payload["target_account_ref"],
+            FIELD: marker}
+    if payload.get("thinking_effort") is not None:
+        body["thinking_effort"] = payload["thinking_effort"]
+    return body
+
+
+def order_link(previous, child):
+    marker = child.get(FIELD)
+    return bool(isinstance(marker, dict) and marker.get("protocol") == PROTOCOL
+        and marker.get("original_request_id") == previous.get("request_id")
+        and child.get("_supersedes_request_id") == previous.get("request_id")
+        and child.get("_supersedes_input_hash") == marker.get("original_input_hash")
+        and marker.get("child_request_id") == child.get("request_id")
+        and marker.get("child_client_conversation_id") == child.get("client_conversation_id")
+        and child.get("client_conversation_id") == client_conversation_id(previous["request_id"], child["request_id"])
+        and marker.get("target_account_identity") == child.get("provider_account_identity")
+        and child.get("_requested_account_ref") == marker.get("target_account_ref")
+        and child.get("_requested_account_identity") == marker.get("target_account_identity")
+        and child.get("provider_account_identity") != previous.get("provider_account_identity")
+        and child.get("model") == previous.get("model")
+        and child.get("_source") == previous.get("_source") == "internal:listing"
+        and child.get("_product_work_key") == previous.get("_product_work_key")
+        and child.get("_product_work") == marker.get("product_work"))
+
+
+def validate(store, db, owner, child, now, *, body=None, registering=False,
+             require_target_current=True):
+    from services.account_service import account_service
+    from services.model_service import model_catalog_service
+    from services.text_task_service import TextTaskService
+
+    marker = child.get(FIELD)
+    if (not isinstance(marker, dict) or set(marker) != {
+            "protocol", "original_request_id", "original_input_hash", "child_request_id",
+            "target_account_ref", "target_account_identity", "child_client_conversation_id",
+            "context_refs", "image_task_ids", "product_work"}
+            or any(not isinstance(marker[key], str) or not marker[key] for key in (
+                "protocol", "original_request_id", "original_input_hash", "child_request_id",
+                "target_account_ref", "target_account_identity", "child_client_conversation_id"))):
+        reject()
+    original_id = marker.get("original_request_id")
+    digest, old, parent = source(store, db, owner, original_id, now,
+                                  input_hash=marker.get("original_input_hash"))
+    if not order_link(old, child):
+        reject()
+    children = db.execute("SELECT id FROM requests WHERE owner=? AND "
+                          "json_extract(receipt,'$._supersedes_request_id')=?",
+                          (owner, original_id)).fetchall()
+    if children != ([] if registering else [(child["request_id"],)]):
+        reject("CHAT_ACCOUNT_HANDOFF_CONFLICT")
+    if registering and not _later_members_safe(store, db, parent, original_id):
+        reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+    if body is None:
+        try:
+            body = store.load_input(child["_input_ref"])
+        except (OSError, ValueError, TypeError, KeyError):
+            reject()
+    payload = {"client_request_id": child["request_id"],
+               "target_account_ref": marker["target_account_ref"],
+               "context_refs": marker["context_refs"],
+               "image_task_ids": marker["image_task_ids"],
+               "product_work": marker["product_work"],
+               "messages": body.get("messages"),
+               "thinking_effort": body.get("thinking_effort")}
+    _context(store, db, owner, parent, payload["context_refs"])
+    _image_context(store, db, owner, parent, payload["image_task_ids"])
+    expected = body_from_source(original_id, digest, old, parent, payload,
+                                marker["target_account_identity"], child["provider_binding_id"])
+    if body != expected or marker != expected[FIELD]:
+        reject()
+    saved = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                       (owner, child["request_id"])).fetchone()
+    if saved and TextTaskService._submission_identity(owner, body) != (child["request_id"], saved[0]):
+        reject()
+    if not registering and (child.get("_product_work_key") != old["_product_work_key"]
+                            or type(child.get("_sequence")) is not int
+                            or child["_sequence"] <= old.get("_sequence", 0)):
+        reject()
+    if require_target_current:
+        try:
+            identity = account_service.resolve_public_chat_account(marker["target_account_ref"])
+            account_reason = account_service.inspect_bound_text_model_account(
+                child["provider_binding_id"], identity, old["model"])
+            model_reason, _observed_at, _route = model_catalog_service.inspect_prepared_bound_model(
+                identity, old["model"])
+        except (RuntimeError, ValueError, KeyError):
+            reject("CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
+        if (identity != marker["target_account_identity"] or account_reason != "ready"
+                or model_reason != "listed"):
+            reject("CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
+    return old

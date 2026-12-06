@@ -4597,6 +4597,9 @@ class TextTaskService:
         if successor.get("_text_account_successor") is not None:
             from services.text_account_successor import order_link
             return order_link(previous, successor)
+        if successor.get("_text_account_handoff") is not None:
+            from services.text_account_handoff import order_link
+            return order_link(previous, successor)
         if rejected_model is None:
             rejected_model = (TextTaskService._rejected_chat_successor_source(previous)
                               or previous.get("_supersedes_no_final") is True
@@ -4651,6 +4654,11 @@ class TextTaskService:
             return validate(store, db, owner, successor, now,
                             body=successor.get("_text_account_successor_body"),
                             registering="_text_account_successor_body" in successor)
+        if successor.get("_text_account_handoff") is not None:
+            from services.text_account_handoff import validate
+            return validate(store, db, owner, successor, now,
+                            body=successor.get("_text_account_handoff_body"),
+                            registering="_text_account_handoff_body" in successor)
         if successor.get("_advanced_session") is not None:
             from services.advanced_session_successor import validate_successor
             return validate_successor(store, db, owner, successor, now)
@@ -5131,6 +5139,27 @@ class TextTaskService:
 
     def _prepare_supersede(self, db, owner, body, receipt):
         if "supersedes_request_id" not in body:
+            return
+        if body.get("_text_account_handoff") is not None:
+            from services.text_account_handoff import FIELD, validate
+            original_id = body["supersedes_request_id"]
+            row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                             (owner, original_id)).fetchone()
+            if not row:
+                raise ConversationBindingError("account handoff original missing",
+                                               code="CHAT_ACCOUNT_HANDOFF_INVALID")
+            old = json.loads(row[1])
+            receipt.update({"_supersedes_request_id": original_id,
+                            "_supersedes_input_hash": row[0],
+                            FIELD: body[FIELD],
+                            "provider_binding_id": body["provider_binding_id"],
+                            "provider_account_identity": body["provider_account_identity"],
+                            "_requested_account_ref": body["_requested_account_ref"],
+                            "_requested_account_identity": body["provider_account_identity"],
+                            "_source": old.get("_source"),
+                            "_product_work": body["product_work"],
+                            "_product_work_key": old.get("_product_work_key")})
+            validate(self.store, db, owner, receipt, self._now(), body=body, registering=True)
             return
         if body.get("_text_account_successor") is not None:
             from services.text_account_successor import FIELD, validate
@@ -5694,6 +5723,104 @@ class TextTaskService:
                 "targets": [] if child else account_service.text_successor_targets(
                     original["model"], original["provider_account_identity"])}
 
+    def read_account_handoff(self, owner, original_id, *, source):
+        """Read a known old turn and its one fresh-account next-step child."""
+        from services.text_account_handoff import source as handoff_source, FIELD, validate
+        from services.account_service import account_service
+        if source != "internal:listing":
+            raise ConversationBindingError("listing owner required", code="CHAT_ACCOUNT_HANDOFF_INVALID")
+        with self._db() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN DEFERRED")
+            try:
+                digest, original, _parent = handoff_source(self.store, db, owner, original_id, self._now())
+                rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
+                                  "json_extract(receipt,'$._supersedes_request_id')=?",
+                                  (owner, original_id)).fetchall()
+                if len(rows) > 1:
+                    raise ConversationBindingError("account handoff fork", code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
+                child = json.loads(rows[0][0]) if rows else None
+                if child and not isinstance(child.get(FIELD), dict):
+                    raise ConversationBindingError("another successor exists", code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
+                if child:
+                    validate(self.store, db, owner, child, self._now(), require_target_current=False)
+            finally:
+                if db.in_transaction:
+                    db.rollback()
+        return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
+                "original_input_hash": digest, "original_status": original["status"],
+                "model": original["model"], "product_work": original["_product_work"],
+                "existing": {"request_id": child["request_id"], "status": child["status"],
+                             "client_conversation_id": child["client_conversation_id"],
+                             "target_account_ref": child[FIELD]["target_account_ref"],
+                             "account_binding": {"provider_binding_id": child["provider_binding_id"],
+                                                 "provider_account_identity": child["provider_account_identity"]}}
+                             if child else None,
+                "targets": [] if child else account_service.text_successor_targets(
+                    original["model"], original["provider_account_identity"])}
+
+    def submit_account_handoff(self, owner, original_id, payload, *, source):
+        """Register one new physical session for the next workbench message."""
+        from services.text_account_handoff import source as handoff_source, _context, _image_context, body_from_source, FIELD, validate
+        from services.account_service import account_service
+        from services.product_work import locking_product_conversations
+        required = {"client_request_id", "original_input_hash", "target_account_ref",
+                    "messages", "context_refs", "product_work"}
+        if (source != "internal:listing" or not isinstance(payload, dict)
+                or not required <= set(payload)
+                or set(payload) - required - {"thinking_effort", "image_task_ids"}):
+            raise ConversationBindingError("listing handoff input invalid", code="CHAT_ACCOUNT_HANDOFF_INVALID")
+        with self._db() as db:
+            digest, old, parent = handoff_source(self.store, db, owner, original_id, self._now(),
+                                                  input_hash=payload["original_input_hash"])
+            _context(self.store, db, owner, parent, payload["context_refs"])
+            _image_context(self.store, db, owner, parent, payload.get("image_task_ids", []))
+            rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
+                              "json_extract(receipt,'$._supersedes_request_id')=?",
+                              (owner, original_id)).fetchall()
+            if rows:
+                child = json.loads(rows[0][0]) if len(rows) == 1 else {}
+                if (child.get("request_id") == payload["client_request_id"]
+                        and child.get(FIELD, {}).get("target_account_ref") == payload["target_account_ref"]):
+                    validate(self.store, db, owner, child, self._now(), require_target_current=False)
+                    expected = body_from_source(original_id, digest, old, parent, payload,
+                        child["provider_account_identity"], child["provider_binding_id"])
+                    retained = self.store.load_input(child["_input_ref"])
+                    if expected != retained:
+                        raise ConversationBindingError("account handoff input changed",
+                                                       code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
+                    return {"protocol": "text-account-handoff-v1", "existing": True,
+                            "request_id": child["request_id"], "status": child["status"],
+                            "client_conversation_id": child["client_conversation_id"],
+                            "account_binding": {"provider_binding_id": child["provider_binding_id"],
+                                                "provider_account_identity": child["provider_account_identity"]},
+                            "result": self._public(child)}
+                raise ConversationBindingError("account handoff already exists",
+                                               code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
+        target_ref = payload["target_account_ref"]
+        targets = account_service.text_successor_targets(old["model"], old["provider_account_identity"])
+        if target_ref not in {row["target_account_ref"] for row in targets}:
+            raise ConversationBindingError("target account unavailable",
+                                           code="CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
+        try:
+            target_identity = account_service.resolve_public_chat_account(target_ref)
+            binding_id, bound_identity = account_service.create_text_conversation_binding(
+                text_model=old["model"], requested_account_identity=target_identity)
+        except (RuntimeError, ValueError):
+            raise ConversationBindingError("target account unavailable",
+                                           code="CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE") from None
+        if bound_identity != target_identity:
+            raise ConversationBindingError("target account changed",
+                                           code="CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
+        body = body_from_source(original_id, digest, old, parent, payload, target_identity, binding_id)
+        with locking_product_conversations([body]):
+            result = self._submit_prepared(owner, body, source=source)
+        return {"protocol": "text-account-handoff-v1", "existing": False,
+                "request_id": body["client_request_id"], "status": result.get("status"),
+                "client_conversation_id": body["client_conversation_id"],
+                "account_binding": {"provider_binding_id": binding_id,
+                                    "provider_account_identity": bound_identity}, "result": result}
+
     def submit_account_successor(self, owner, original_id, payload, *, source):
         """Register exactly one fresh-account child; never re-send an old ID."""
         from services.text_account_successor import source as eligible_source, body_from_source, FIELD, validate
@@ -5996,7 +6123,12 @@ class TextTaskService:
                             and product.get("step_ref")
                             == "direct-listing.content.copy:" + request_id
                         )
-                        if (not unsent_retry_product and not invalid_image_product and (not codex_product_bridge
+                        account_handoff_product = bool(
+                            receipt.get("_text_account_handoff")
+                            and product.get("product_ref") == original["_product_work"].get("product_ref")
+                            and product == receipt["_text_account_handoff"].get("product_work")
+                        )
+                        if (not account_handoff_product and not unsent_retry_product and not invalid_image_product and (not codex_product_bridge
                                 or product.get("product_ref") != original["_product_work"].get("product_ref"))):
                             raise WorkLifecycleError("PRODUCT_WORK_BINDING_CONFLICT")
                     else:

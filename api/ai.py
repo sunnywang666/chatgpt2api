@@ -190,6 +190,26 @@ class AccountSuccessorRequest(BaseModel):
         return value
 
 
+class AccountHandoffRequest(BaseModel):
+    """The next business turn, with bounded references to adopted saved text."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    client_request_id: str = Field(min_length=1, max_length=200)
+    original_input_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    target_account_ref: str = Field(pattern=r"^car_[A-Za-z0-9_-]{43}$")
+    messages: list[dict[str, object]] = Field(min_length=1)
+    context_refs: list[WorkbenchContextReference] = Field(min_length=1, max_length=8)
+    image_task_ids: list[str] = Field(default_factory=list, max_length=8)
+    product_work: dict[str, object]
+    thinking_effort: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @field_validator("client_request_id")
+    @classmethod
+    def stable_child_id(cls, value):
+        if value != value.strip() or any(ord(char) < 32 for char in value):
+            raise ValueError("invalid child request identity")
+        return value
+
+
 class WorkbenchDerivedSuccessorRequest(BaseModel):
     """Business content only; Provider supplies the immutable transport identity."""
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -915,6 +935,39 @@ def create_router() -> APIRouter:
             return await run_in_threadpool(text_task_service.submit_account_successor,
                 str(identity.get("id") or "anonymous"), request_id,
                 body.model_dump(mode="python"), source=source)
+        except WorkLifecycleError as exc:
+            raise HTTPException(exc.status, detail={"code": exc.code}) from None
+        except ConversationBindingError as exc:
+            raise HTTPException(409, detail={"code": exc.code}) from None
+
+    @router.get("/api/conversation-bindings/text-requests/{request_id}/account-handoff")
+    async def read_account_handoff(request_id: str, request: Request, response: Response,
+                                   authorization: str | None = Header(default=None)):
+        identity, source = workbench_input_identity(request, authorization)
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return await run_in_threadpool(text_task_service.read_account_handoff,
+                str(identity.get("id") or "anonymous"), request_id, source=source)
+        except ConversationBindingError as exc:
+            raise HTTPException(409, detail={"code": exc.code}) from None
+
+    @router.post("/api/conversation-bindings/text-requests/{request_id}/account-handoff")
+    async def submit_account_handoff(request_id: str, body: AccountHandoffRequest,
+                                     request: Request, response: Response,
+                                     authorization: str | None = Header(default=None)):
+        identity, source = workbench_input_identity(request, authorization)
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            owner = str(identity.get("id") or "anonymous")
+            original = await run_in_threadpool(text_task_service.read_account_handoff,
+                                               owner, request_id, source=source)
+            preview = request_text(body.messages)
+            await filter_or_log(LoggedCall(identity,
+                "/api/conversation-bindings/text-requests/account-handoff", original["model"],
+                "绑定会话文本", request_text=preview), preview)
+            return await run_in_threadpool(text_task_service.submit_account_handoff,
+                owner, request_id,
+                body.model_dump(mode="python", exclude_none=True), source=source)
         except WorkLifecycleError as exc:
             raise HTTPException(exc.status, detail={"code": exc.code}) from None
         except ConversationBindingError as exc:

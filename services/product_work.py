@@ -460,6 +460,7 @@ def _rejected_chat_replaced(store, db, owner, receipt, members):
     rid = receipt.get("request_id") or receipt.get("id")
     if rid and receipt.get("status") == "failed":
         from services.text_account_successor import FIELD, validate
+        from services.text_account_handoff import FIELD as HANDOFF_FIELD, validate as validate_handoff
         from services.conversation_binding_service import ConversationBindingError
         for _member, child in members:
             if (child.get("_supersedes_request_id") != rid
@@ -467,6 +468,15 @@ def _rejected_chat_replaced(store, db, owner, receipt, members):
                 continue
             try:
                 validate(store, db, owner, child, time.time(), require_target_current=False)
+                return True
+            except ConversationBindingError:
+                continue
+        for _member, child in members:
+            if (child.get("_supersedes_request_id") != rid
+                    or child.get("status") != "succeeded" or not child.get(HANDOFF_FIELD)):
+                continue
+            try:
+                validate_handoff(store, db, owner, child, time.time(), require_target_current=False)
                 return True
             except ConversationBindingError:
                 continue
