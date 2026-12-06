@@ -74,6 +74,20 @@ def payload(target, digest, context, *, step="copy"):
             "messages": [{"role": "user", "content": "saved recognition\nproduce remaining copy"}]}
 
 
+def saved_terminal_non_text(store):
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(status="failed", error_code="CHAT_RESPONSE_NOT_TEXT",
+            recovery_reason="REQUEST_RESULT_NON_TEXT", upstream_outcome="completed",
+            result={"type": "non_text", "artifact_type": "image", "artifact_count": 1},
+            request_message_id="original-user", parent_message_id="empty-final",
+            _non_text_result={"conversation_id": "old-chat", "request_message_id": "original-user",
+                "final_message_id": "empty-final", "artifacts": [{"tool_message_id": "image-tool",
+                    "asset_pointer": "file-service://test-image"}]})
+        store.write_receipt(db, "text", "owner", "first", original)
+
+
 def test_terminal_non_text_recognition_restarts_in_new_chat_on_same_eligible_account(h, monkeypatch):
     service, store, _target, digest, _context = h
     rows = account_service.admission_accounts()
@@ -205,6 +219,68 @@ def test_non_text_restart_send_edge_stops_after_original_account_changes(h, monk
         child = store.read_receipt(db, "text", "owner", "child")
     assert child["status"] != "succeeded"
     assert child.get("_submission_started") is not True
+
+
+def test_non_text_restart_moves_from_free_only_when_same_model_is_listed(h, monkeypatch):
+    service, store, target, digest, _context = h
+    path = store.path.parent / "accounts.json"
+    rows = json.loads(path.read_text())
+    next(row for row in rows if row["provider_account_identity"] == "old-account")["type"] = "Free"
+    path.write_text(json.dumps(rows))
+    service.admission.accounts._accounts = service.admission.accounts._load_accounts()
+    saved_terminal_non_text(store)
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("listed", 1002.0, None))
+    before = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert before["original_bound_model_eligibility"] == {
+        "state": "blocked", "reason": "paid_account_required", "observed_at": 1002.0}
+    assert before["targets"][0]["target_account_ref"] == target
+    body = {"client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": target, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "identify accessory"}]}
+    receipt = service.submit_account_handoff("owner", "first", body, source="internal:listing")
+    assert receipt["request_id"] == "child" and receipt["existing"] is False
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+    assert child["provider_account_identity"] == "new-account"
+    assert child["model"] == "fixture-model"
+
+
+@pytest.mark.parametrize("after_reason,after_model", [
+    ("account_unavailable", "listed"), ("ready", "listed"),
+    ("paid_account_required", "catalog_unavailable"),
+])
+def test_non_text_restart_rejects_changed_or_other_blocked_before_binding(
+        h, monkeypatch, after_reason, after_model):
+    service, store, target, digest, _context = h
+    saved_terminal_non_text(store)
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda binding, identity, model: "paid_account_required"
+                        if identity == "old-account" else "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("listed", 1002.0, None))
+    assert service.read_account_handoff("owner", "first", source="internal:listing")["targets"][0][
+        "target_account_ref"] == target
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda binding, identity, model: after_reason if identity == "old-account" else "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: (after_model, 1003.0, None)
+                        if identity == "old-account" else ("listed", 1003.0, None))
+    created = []
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **kw: created.append(kw))
+    after = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert target not in {row["target_account_ref"] for row in after["targets"]}
+    with pytest.raises(ConversationBindingError):
+        service.submit_account_handoff("owner", "first", {
+            "client_request_id": "child", "original_input_hash": digest,
+            "target_account_ref": target, "context_refs": [],
+            "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+            "messages": [{"role": "user", "content": "identify accessory"}]}, source="internal:listing")
+    assert created == []
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
 
 
 def test_successful_prior_step_new_account_and_lost_response(h):
