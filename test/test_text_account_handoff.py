@@ -23,7 +23,7 @@ def h(tmp_path, monkeypatch):
     now = datetime.now(timezone.utc).isoformat()
     rows = [
         {"access_token": "old-token", "account_id": "old-physical", "provider_account_identity": "old-account",
-         "conversation_binding_ids": ["old-binding"], "type": "Free", "status": "正常",
+         "conversation_binding_ids": ["old-binding"], "type": "Plus", "status": "正常",
          "source_type": "web", "capacity_observed_at": now},
         {"access_token": "new-token", "account_id": "new-physical", "provider_account_identity": "new-account",
          "conversation_binding_ids": ["new-binding"], "type": "Plus", "status": "正常",
@@ -36,6 +36,7 @@ def h(tmp_path, monkeypatch):
                         lambda identity, model: ("listed", 1000.0, None)
                         if identity == "new-account" else ("model_not_listed", 1000.0, None))
     monkeypatch.setattr(account_service, "text_successor_targets", accounts.text_successor_targets)
+    monkeypatch.setattr(account_service, "admission_accounts", accounts.admission_accounts)
     monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
     monkeypatch.setattr(account_service, "inspect_bound_text_model_account", accounts.inspect_bound_text_model_account)
     monkeypatch.setattr(account_service, "create_text_conversation_binding",
@@ -71,6 +72,139 @@ def payload(target, digest, context, *, step="copy"):
             "target_account_ref": target, "context_refs": [context],
             "product_work": {"product_ref": "one-product", "step_ref": step},
             "messages": [{"role": "user", "content": "saved recognition\nproduce remaining copy"}]}
+
+
+def test_terminal_non_text_recognition_restarts_in_new_chat_on_same_eligible_account(h, monkeypatch):
+    service, store, _target, digest, _context = h
+    rows = account_service.admission_accounts()
+    original_ref = AccountService.pool_account_ref(next(row for row in rows
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda binding, identity, model: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("listed", 1002.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **kw: ("old-binding", "old-account") if kw == {
+                            "text_model": "fixture-model", "requested_account_identity": "old-account"} else None)
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(status="failed", error_code="CHAT_RESPONSE_NOT_TEXT",
+            recovery_reason="REQUEST_RESULT_NON_TEXT", upstream_outcome="completed",
+            result={"type": "non_text", "artifact_type": "image", "artifact_count": 1},
+            request_message_id="original-user", parent_message_id="image-tool",
+            _execution_timeline=[{"stage": "send_call_started"},
+                {"stage": "response_headers_received"}, {"stage": "first_output"},
+                {"stage": "stream_finished", "stream_end": "done", "sse_error_event": False,
+                 "sse_parse_errors": 0},
+                {"stage": "task_finished", "task_status": "unknown"}],
+            _non_text_result={
+                "conversation_id": "old-chat", "request_message_id": "original-user",
+                "final_message_id": "image-tool", "artifacts": [{"tool_message_id": "image-tool",
+                "asset_pointer": "file-service://test-image"}],
+                "terminal_mode": "finished_image_tool_leaf"})
+        store.write_receipt(db, "text", "owner", "first", original)
+    before = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert before["restart_mode"] == "terminal_non_text_recognition"
+    assert before["targets"] == [{"target_account_ref": original_ref,
+                                  "eligibility": "eligible", "observed_at": 1002.0}]
+    body = {"client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "identify accessory from frozen images"}]}
+    first = service.submit_account_handoff("owner", "first", body, source="internal:listing")
+    again = service.submit_account_handoff("owner", "first", body, source="internal:listing")
+    assert not first["existing"] and again["existing"]
+    assert first["request_id"] == again["request_id"] == "child"
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+    assert child["provider_account_identity"] == "old-account"
+    assert child["provider_binding_id"] == "old-binding"
+    assert child["client_conversation_id"] != original["client_conversation_id"]
+    assert not child.get("conversation_id") and not child.get("parent_message_id")
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "child")["status"] == "succeeded"
+    product = ProductWorkService(service, None, clock=service.clock)
+    view = product.get({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}, "one-product")
+    closed = product.close({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+                           "one-product", expected_version=view["version"])
+    assert closed["archive"]["total"] == 2
+
+
+def test_non_text_restart_stops_if_original_account_becomes_unknown_after_get(h, monkeypatch):
+    service, store, _target, digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(status="failed", error_code="CHAT_RESPONSE_NOT_TEXT",
+            recovery_reason="REQUEST_RESULT_NON_TEXT", upstream_outcome="completed",
+            result={"type": "non_text", "artifact_type": "image", "artifact_count": 1},
+            request_message_id="original-user", parent_message_id="empty-final",
+            _non_text_result={"conversation_id": "old-chat", "request_message_id": "original-user",
+                "final_message_id": "empty-final", "artifacts": [{"tool_message_id": "image-tool",
+                    "asset_pointer": "file-service://test-image"}]})
+        store.write_receipt(db, "text", "owner", "first", original)
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda binding, identity, model: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("listed", 1002.0, None))
+    assert service.read_account_handoff("owner", "first", source="internal:listing")["targets"][0][
+        "target_account_ref"] == original_ref
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("catalog_unavailable", 1003.0, None)
+                        if identity == "old-account" else ("listed", 1003.0, None))
+    body = {"client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "identify accessory"}]}
+    with pytest.raises(ConversationBindingError):
+        service.submit_account_handoff("owner", "first", body, source="internal:listing")
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+
+def test_non_text_restart_send_edge_stops_after_original_account_changes(h, monkeypatch):
+    service, store, _target, digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda binding, identity, model: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("listed", 1002.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **kw: ("old-binding", "old-account"))
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(status="failed", error_code="CHAT_RESPONSE_NOT_TEXT",
+            recovery_reason="REQUEST_RESULT_NON_TEXT", upstream_outcome="completed",
+            result={"type": "non_text", "artifact_type": "image", "artifact_count": 1},
+            request_message_id="original-user", parent_message_id="empty-final",
+            _non_text_result={"conversation_id": "old-chat", "request_message_id": "original-user",
+                "final_message_id": "empty-final", "artifacts": [{"tool_message_id": "image-tool",
+                    "asset_pointer": "file-service://test-image"}]})
+        store.write_receipt(db, "text", "owner", "first", original)
+    service.submit_account_handoff("owner", "first", {
+        "client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "identify accessory"}]}, source="internal:listing")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("catalog_unavailable", 1003.0, None)
+                        if identity == "old-account" else ("listed", 1003.0, None))
+    claim = service.admission.claim_next()
+    if claim is not None:
+        service.admission.execute(claim)
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+    assert child["status"] != "succeeded"
+    assert child.get("_submission_started") is not True
 
 
 def test_successful_prior_step_new_account_and_lost_response(h):
