@@ -148,12 +148,13 @@ class TextEligibilityWatch:
     def _claim_one(self):
         now = float(self.clock())
         with self.store.transaction() as db:
-            rows = db.execute("SELECT r.name,r.value FROM task_runtime r WHERE r.name GLOB ? AND "
-                              "json_extract(r.value,'$.next_observe_at')<=? AND NOT EXISTS ("
-                              "SELECT 1 FROM task_runtime g WHERE g.name=json_extract(r.value,'$.group_key') "
-                              "AND json_extract(g.value,'$.lease_deadline')>?) "
+            rows = db.execute("SELECT r.name,r.value FROM task_runtime r "
+                              "LEFT JOIN task_runtime g ON g.name=json_extract(r.value,'$.group_key') "
+                              "WHERE r.name GLOB ? AND json_extract(r.value,'$.next_observe_at')<=? "
+                              "AND COALESCE(json_extract(g.value,'$.lease_deadline'),0)<=? "
+                              "AND COALESCE(json_extract(g.value,'$.not_before'),0)<=? "
                               "ORDER BY json_extract(r.value,'$.next_observe_at') LIMIT ?",
-                              (PREFIX + "*", now, now, MAX_DUE_PER_TICK)).fetchall()
+                              (PREFIX + "*", now, now, now, MAX_DUE_PER_TICK)).fetchall()
             for name, raw in rows:
                 marker = json.loads(raw)
                 before = (marker["state"], marker.get("reason"))
@@ -175,12 +176,12 @@ class TextEligibilityWatch:
                         marker.update(state="stopped", reason="original_changed", next_observe_at=None)
                     else:
                         group = self.store.runtime(db, marker["group_key"], {})
-                        if group.get("lease_deadline", 0) > now:
+                        if group.get("lease_deadline", 0) > now or group.get("not_before", 0) > now:
                             continue
                         nonce = uuid.uuid4().hex
-                        self.store.set_runtime(db, marker["group_key"], {
-                            "lease_nonce": nonce, "lease_deadline": now + LEASE_SECONDS,
-                            "account_identity": marker["account_identity"], "model": marker["model"]})
+                        group.update(lease_nonce=nonce, lease_deadline=now + LEASE_SECONDS,
+                                     account_identity=marker["account_identity"], model=marker["model"])
+                        self.store.set_runtime(db, marker["group_key"], group)
                         marker.update(lease_nonce=nonce, lease_deadline=now + LEASE_SECONDS,
                                       control_version=admission_control(parent)["version"],
                                       next_observe_at=now + LEASE_SECONDS)
@@ -241,8 +242,14 @@ class TextEligibilityWatch:
             # One verified physical-account/model observation is shared with
             # all due originals; each original is fenced independently below.
             rows = db.execute("SELECT name,value FROM task_runtime WHERE name GLOB ? AND "
-                              "json_extract(value,'$.group_key')=?",
-                              (PREFIX + "*", marker["group_key"])).fetchall()
+                              "json_extract(value,'$.group_key')=? AND "
+                              "(name=? OR json_extract(value,'$.next_observe_at')<=?) "
+                              "ORDER BY CASE WHEN name=? THEN 0 ELSE 1 END, "
+                              "json_extract(value,'$.next_observe_at') LIMIT ?",
+                              (PREFIX + "*", marker["group_key"],
+                               _key(marker["owner"], marker["request_id"]), now,
+                               _key(marker["owner"], marker["request_id"]),
+                               MAX_DUE_PER_TICK)).fetchall()
             count = 0
             for name, raw in rows:
                 current = json.loads(raw)
@@ -302,9 +309,18 @@ class TextEligibilityWatch:
                                lease_nonce=None, lease_deadline=None, observed_at=now)
                 self.store.set_runtime(db, name, current)
                 count += 1
-            self.store.set_runtime(db, marker["group_key"], {
-                "lease_nonce": None, "lease_deadline": 0,
-                "account_identity": marker["account_identity"], "model": marker["model"]})
+            # A real upstream 429 applies to the physical account/model, not
+            # only to the first product that happened to claim the observation.
+            # Keep the deadline even if another marker is registered later.
+            retry = observation.get("retry_after")
+            if (observation.get("reason") in {"catalog_rate_limited", "rate_limited"}
+                    and isinstance(retry, (int, float)) and not isinstance(retry, bool)
+                    and retry >= 0):
+                group["not_before"] = max(float(group.get("not_before") or 0),
+                                          now + max(1.0, float(retry)))
+            group.update(lease_nonce=None, lease_deadline=0,
+                         account_identity=marker["account_identity"], model=marker["model"])
+            self.store.set_runtime(db, marker["group_key"], group)
             return count
 
     def observe_due(self, *, max_groups: int = 2) -> int:
@@ -325,9 +341,14 @@ class TextEligibilityWatch:
         """Pure local wake hint for the existing watcher, not an action."""
         with self.store.connect() as db:
             db.execute("PRAGMA query_only=ON")
-            row = db.execute("SELECT MIN(json_extract(r.value,'$.next_observe_at')) "
-                             "FROM task_runtime r WHERE r.name GLOB ? AND NOT EXISTS ("
-                             "SELECT 1 FROM task_runtime g WHERE g.name=json_extract(r.value,'$.group_key') "
-                             "AND json_extract(g.value,'$.lease_deadline')>?)",
+            row = db.execute("SELECT MIN(CASE WHEN "
+                             "COALESCE(json_extract(g.value,'$.not_before'),0)>"
+                             "json_extract(r.value,'$.next_observe_at') THEN "
+                             "json_extract(g.value,'$.not_before') ELSE "
+                             "json_extract(r.value,'$.next_observe_at') END) "
+                             "FROM task_runtime r LEFT JOIN task_runtime g "
+                             "ON g.name=json_extract(r.value,'$.group_key') "
+                             "WHERE r.name GLOB ? AND "
+                             "COALESCE(json_extract(g.value,'$.lease_deadline'),0)<=?",
                              (PREFIX + "*", float(self.clock()))).fetchone()
         return float(row[0]) if row and isinstance(row[0], (int, float)) else None

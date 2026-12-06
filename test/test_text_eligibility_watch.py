@@ -251,6 +251,76 @@ def test_model_429_retains_retry_after_as_observation_delay(h, monkeypatch):
     assert watch.observe_due() == 0 and len(calls) == 1
 
 
+def _register_other_product(service, store, request_id):
+    product = f"product-{request_id}"
+    service.submit("owner", {
+        "client_request_id": request_id, "client_conversation_id": f"client-{request_id}",
+        "model": "fixture-model", "provider_binding_id": "old-binding",
+        "provider_account_identity": "old-account",
+        "messages": [{"role": "user", "content": product}],
+        "product_work": {"product_ref": product, "step_ref": "recognition"},
+    }, source="internal:listing")
+    with store.transaction() as db:
+        receipt = store.read_receipt(db, "text", "owner", request_id)
+        receipt.update(status="succeeded", upstream_outcome="completed", content="saved",
+                       conversation_id=f"chat-{request_id}", parent_message_id=f"answer-{request_id}",
+                       _submission_started=True, _upstream_terminal=True,
+                       _executing=False, _turn_reserved=False)
+        store.write_receipt(db, "text", "owner", request_id, receipt)
+        digest = db.execute("SELECT request_hash FROM requests WHERE id=?", (request_id,)).fetchone()[0]
+    service.eligibility_watch.register("owner", request_id, {
+        "original_input_hash": digest,
+        "product_work": {"product_ref": product, "step_ref": "recognition"},
+    }, source="internal:listing")
+
+
+def test_actual_429_deadline_is_shared_with_new_same_account_product(h, monkeypatch):
+    service, store, body, calls, _catalog = _watch(h, monkeypatch)
+    watch = service.eligibility_watch
+    def rate_limited(token, identity, model):
+        calls.append((token, identity, model))
+        return {"state": "unknown", "reason": "catalog_rate_limited", "retry_after": 3600}
+    monkeypatch.setattr(model_catalog_service, "observe_bound_model_for_watch", rate_limited)
+    watch.register("owner", "first", body, source="internal:listing")
+    assert watch.observe_due() == 1
+    deadline = service.clock() + 3600
+    assert watch.read("owner", "first", source="internal:listing")["next_observe_at"] == deadline
+    _register_other_product(service, store, "later")
+    assert watch.next_due_at() == deadline
+    assert watch.observe_due() == 0 and len(calls) == 1
+    service.clock.now += 3599
+    assert watch.observe_due() == 0 and len(calls) == 1
+    assert watch.next_due_at() == deadline
+    service.clock.now += 1
+    assert watch.observe_due(max_groups=1) == 2
+    assert len(calls) == 2
+
+
+def test_group_fanout_is_bounded_and_preserves_future_due(h, monkeypatch):
+    service, store, body, calls, _catalog = _watch(h, monkeypatch)
+    watch = service.eligibility_watch
+    watch.register("owner", "first", body, source="internal:listing")
+    due_ids = ["first"]
+    for index in range(9):
+        request_id = f"due-{index}"
+        _register_other_product(service, store, request_id)
+        due_ids.append(request_id)
+    _register_other_product(service, store, "future")
+    from services.text_eligibility_watch import _key, MAX_DUE_PER_TICK
+    with store.transaction() as db:
+        future = store.runtime(db, _key("owner", "future"))
+        future["next_observe_at"] = service.clock() + 1000
+        store.set_runtime(db, _key("owner", "future"), future)
+    assert watch.observe_due(max_groups=1) == MAX_DUE_PER_TICK
+    assert len(calls) == 1
+    assert sum(watch.read("owner", request_id, source="internal:listing")["state"] == "ready"
+               for request_id in due_ids) == MAX_DUE_PER_TICK
+    assert watch.read("owner", "future", source="internal:listing")["next_observe_at"] == service.clock() + 1000
+    assert watch.observe_due(max_groups=1) == len(due_ids) - MAX_DUE_PER_TICK
+    assert len(calls) == 2
+    assert watch.read("owner", "future", source="internal:listing")["state"] == "watching"
+
+
 def test_durable_group_lease_prevents_parallel_network_reads(h, monkeypatch):
     service, store, body, calls, catalog = _watch(h, monkeypatch)
     entered, release = Event(), Event()
