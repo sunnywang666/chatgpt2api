@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from threading import Event, Thread
+import time
 
 from fastapi import HTTPException, Request
 
@@ -92,31 +93,51 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
     interval_seconds = config.refresh_account_interval_minute * 60
 
     def worker() -> None:
+        next_account_refresh_at = 0.0
         while not stop_event.is_set():
+            next_watch_due = None
             try:
-                limited_tokens = account_service.list_limited_tokens()
-                normal_tokens = account_service.list_normal_tokens()
-                expiring_tokens = account_service.list_expiring_access_tokens()
-                keepalive_tokens = account_service.list_refresh_token_keepalive_tokens()
-                tokens = list(dict.fromkeys([*limited_tokens, *normal_tokens, *expiring_tokens]))
-                expiring_token_set = set(expiring_tokens)
-                keepalive_tokens = [token for token in keepalive_tokens if token not in expiring_token_set]
-                if tokens:
-                    print(
-                        "[account-watcher] checking "
-                        f"{len(limited_tokens)} limited accounts, "
-                        f"{len(normal_tokens)} normal accounts, "
-                        f"{len(expiring_tokens)} expiring access tokens"
-                    )
-                    account_service.refresh_accounts(tokens)
-                if keepalive_tokens:
-                    print(f"[account-watcher] keepalive {len(keepalive_tokens)} refresh tokens")
-                    result = account_service.keepalive_refresh_tokens(keepalive_tokens)
-                    if result.get("errors"):
-                        print(f"[account-watcher] keepalive errors: {result['errors']}")
+                if time.time() >= next_account_refresh_at:
+                    # The watch's short local wake must not run the legacy
+                    # all-account refresh more often than its old interval.
+                    next_account_refresh_at = time.time() + interval_seconds
+                    limited_tokens = account_service.list_limited_tokens()
+                    normal_tokens = account_service.list_normal_tokens()
+                    expiring_tokens = account_service.list_expiring_access_tokens()
+                    keepalive_tokens = account_service.list_refresh_token_keepalive_tokens()
+                    tokens = list(dict.fromkeys([*limited_tokens, *normal_tokens, *expiring_tokens]))
+                    expiring_token_set = set(expiring_tokens)
+                    keepalive_tokens = [token for token in keepalive_tokens if token not in expiring_token_set]
+                    if tokens:
+                        print(
+                            "[account-watcher] checking "
+                            f"{len(limited_tokens)} limited accounts, "
+                            f"{len(normal_tokens)} normal accounts, "
+                            f"{len(expiring_tokens)} expiring access tokens"
+                        )
+                        account_service.refresh_accounts(tokens)
+                    if keepalive_tokens:
+                        print(f"[account-watcher] keepalive {len(keepalive_tokens)} refresh tokens")
+                        result = account_service.keepalive_refresh_tokens(keepalive_tokens)
+                        if result.get("errors"):
+                            print(f"[account-watcher] keepalive errors: {result['errors']}")
+                # Only explicitly registered original listing requests enter
+                # this bounded, leased, no-send observation lane. It never
+                # invokes refresh_accounts or the owner account-management API.
+                from services.text_task_service import text_task_service
+                text_task_service.eligibility_watch.observe_due(max_groups=2)
+                next_watch_due = text_task_service.eligibility_watch.next_due_at()
             except Exception as exc:
                 print(f"[account-watcher] fail {exc}")
-            stop_event.wait(interval_seconds)
+            now = time.time()
+            # At most a ten-second local metadata wake discovers a newly
+            # registered request in another worker process. A real upstream
+            # Retry-After can therefore be honored without refreshing every
+            # account or sending any product message.
+            wait = min(10.0, max(1.0, next_account_refresh_at - now))
+            if next_watch_due is not None:
+                wait = min(wait, max(1.0, next_watch_due - now))
+            stop_event.wait(wait)
 
     thread = Thread(target=worker, name="account-watcher", daemon=True)
     thread.start()

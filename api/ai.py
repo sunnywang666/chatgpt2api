@@ -175,6 +175,13 @@ class WorkbenchContextReference(BaseModel):
     result_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class EligibilityWatchRequest(BaseModel):
+    """Register one original listing request for no-send account observation."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    original_input_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    product_work: dict[str, str]
+
+
 class AccountSuccessorRequest(BaseModel):
     """Stable child ID and target only; Provider retains the original input."""
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -912,6 +919,20 @@ def create_router() -> APIRouter:
                 str(identity.get("id") or "anonymous"), request_id, source=source)
         except ConversationBindingError as exc:
             raise HTTPException(404 if exc.code == "CHAT_WORKBENCH_DERIVED_INPUT_NOT_FOUND" else 409,
+                                detail={"code": exc.code}) from None
+
+    @router.post("/api/conversation-bindings/text-requests/{request_id}/eligibility-watch")
+    async def register_eligibility_watch(request_id: str, body: EligibilityWatchRequest,
+                                         request: Request, response: Response,
+                                         authorization: str | None = Header(default=None)):
+        identity, source = workbench_input_identity(request, authorization)
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return await run_in_threadpool(text_task_service.eligibility_watch.register,
+                str(identity.get("id") or "anonymous"), request_id,
+                body.model_dump(mode="python"), source=source)
+        except ConversationBindingError as exc:
+            raise HTTPException(404 if exc.code == "CHAT_ELIGIBILITY_WATCH_NOT_FOUND" else 409,
                                 detail={"code": exc.code}) from None
 
     @router.get("/api/conversation-bindings/text-requests/{request_id}/account-successor")
