@@ -77,6 +77,8 @@ def test_successful_prior_step_new_account_and_lost_response(h):
     service, store, target, digest, context = h
     before = service.read_account_handoff("owner", "first", source="internal:listing")
     assert before["original_input_hash"] == digest and before["targets"][0]["target_account_ref"] == target
+    assert before["original_bound_model_eligibility"] == {
+        "state": "blocked", "reason": "model_not_listed", "observed_at": 1000.0}
     first = service.submit_account_handoff("owner", "first", payload(target, digest, context), source="internal:listing")
     again = service.submit_account_handoff("owner", "first", payload(target, digest, context), source="internal:listing")
     assert not first["existing"] and again["existing"]
@@ -120,6 +122,46 @@ def test_unknown_foreign_fork_and_changed_context_stop_without_child(h):
         service.submit_account_handoff("owner", "first", payload(target, digest, context), source="internal:listing")
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("account_reason,model_reason,expected_state,expected_reason", [
+    ("ready", "listed", "eligible", "listed"),
+    ("ready", "catalog_unavailable", "unknown", "catalog_unavailable"),
+    ("paid_account_required", "listed", "blocked", "paid_account_required"),
+    ("account_unavailable", "model_not_listed", "blocked", "account_unavailable"),
+])
+def test_handoff_registration_rechecks_original_after_get(h, monkeypatch,
+        account_reason, model_reason, expected_state, expected_reason):
+    service, store, target, digest, context = h
+    assert service.read_account_handoff("owner", "first", source="internal:listing")[
+        "original_bound_model_eligibility"]["reason"] == "model_not_listed"
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda binding, identity, model: account_reason if identity == "old-account" else "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: (model_reason, 1001.0, None)
+                        if identity == "old-account" else ("listed", 1001.0, None))
+    current = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert current["original_bound_model_eligibility"] == {
+        "state": expected_state, "reason": expected_reason, "observed_at": 1001.0}
+    with pytest.raises(ConversationBindingError) as caught:
+        service.submit_account_handoff("owner", "first", payload(target, digest, context),
+                                       source="internal:listing")
+    assert caught.value.code == "CHAT_ACCOUNT_HANDOFF_ORIGINAL_NOT_BLOCKED"
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+
+def test_handoff_registration_accepts_current_original_model_quota_exhaustion(h, monkeypatch):
+    service, store, target, digest, context = h
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda binding, identity, model: "model_quota_exhausted"
+                        if identity == "old-account" else "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("listed", 1001.0, None))
+    assert service.submit_account_handoff("owner", "first", payload(target, digest, context),
+                                          source="internal:listing")["request_id"] == "child"
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
 
 
 def test_known_failed_current_step_is_replaced_without_repeating_prior_success(h):
@@ -226,7 +268,9 @@ def test_trusted_http_get_and_post(h, monkeypatch):
     app = FastAPI(); app.include_router(ai.create_router())
     with TestClient(app) as client:
         url = "/api/conversation-bindings/text-requests/first/account-handoff"
-        assert client.get(url).json()["original_input_hash"] == digest
+        before = client.get(url).json()
+        assert before["original_input_hash"] == digest
+        assert before["original_bound_model_eligibility"]["reason"] == "model_not_listed"
         post = client.post(url, json=payload(target, digest, context))
         assert post.status_code == 200, post.text
         assert client.get(url).json()["existing"]["request_id"] == "child"

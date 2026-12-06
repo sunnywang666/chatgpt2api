@@ -14,6 +14,33 @@ PROTOCOL = "text-account-handoff-v1"
 FIELD = "_text_account_handoff"
 
 
+def original_bound_model_eligibility(original):
+    """Observe the original account and exact model without refreshing or sending."""
+    from services.account_service import account_service
+    from services.model_service import model_catalog_service
+
+    try:
+        account_reason = account_service.inspect_bound_text_model_account(
+            original["provider_binding_id"], original["provider_account_identity"], original["model"])
+        model_reason, observed_at, _route = model_catalog_service.inspect_prepared_bound_model(
+            original["provider_account_identity"], original["model"])
+    except (KeyError, RuntimeError, ValueError, TypeError):
+        return {"state": "unknown", "reason": "inspection_unavailable", "observed_at": None}
+    # A verified missing model is more precise than a Free account's general
+    # paid-account restriction. Account identity failures still take priority.
+    if account_reason not in {"ready", "paid_account_required", "model_quota_exhausted"}:
+        return {"state": "blocked", "reason": account_reason, "observed_at": observed_at}
+    if account_reason == "model_quota_exhausted":
+        return {"state": "blocked", "reason": account_reason, "observed_at": observed_at}
+    if model_reason == "model_not_listed":
+        return {"state": "blocked", "reason": model_reason, "observed_at": observed_at}
+    if model_reason != "listed":
+        return {"state": "unknown", "reason": model_reason, "observed_at": observed_at}
+    if account_reason != "ready":
+        return {"state": "blocked", "reason": account_reason, "observed_at": observed_at}
+    return {"state": "eligible", "reason": "listed", "observed_at": observed_at}
+
+
 def reject(code="CHAT_ACCOUNT_HANDOFF_INVALID"):
     raise ConversationBindingError("account handoff evidence changed", code=code)
 
@@ -233,6 +260,11 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     original_id = marker.get("original_request_id")
     digest, old, parent = source(store, db, owner, original_id, now,
                                   input_hash=marker.get("original_input_hash"))
+    if registering:
+        eligibility = original_bound_model_eligibility(old)
+        if (eligibility["state"] != "blocked" or eligibility["reason"] not in {
+                "model_not_listed", "model_quota_exhausted"}):
+            reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_NOT_BLOCKED")
     if not order_link(old, child):
         reject()
     children = db.execute("SELECT id FROM requests WHERE owner=? AND "

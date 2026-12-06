@@ -5725,7 +5725,7 @@ class TextTaskService:
 
     def read_account_handoff(self, owner, original_id, *, source):
         """Read a known old turn and its one fresh-account next-step child."""
-        from services.text_account_handoff import source as handoff_source, FIELD, validate
+        from services.text_account_handoff import source as handoff_source, FIELD, validate, original_bound_model_eligibility
         from services.account_service import account_service
         if source != "internal:listing":
             raise ConversationBindingError("listing owner required", code="CHAT_ACCOUNT_HANDOFF_INVALID")
@@ -5750,6 +5750,7 @@ class TextTaskService:
         return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
                 "original_input_hash": digest, "original_status": original["status"],
                 "model": original["model"], "product_work": original["_product_work"],
+                "original_bound_model_eligibility": original_bound_model_eligibility(original),
                 "existing": {"request_id": child["request_id"], "status": child["status"],
                              "client_conversation_id": child["client_conversation_id"],
                              "target_account_ref": child[FIELD]["target_account_ref"],
