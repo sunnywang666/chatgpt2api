@@ -1,0 +1,295 @@
+"""A saved product turn can continue on a different physical account once."""
+import hashlib
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from api import ai
+from services.account_service import account_service, AccountService
+from services.conversation_binding_service import ConversationBindingError
+from services.model_service import model_catalog_service
+from services.product_work import ProductWorkService
+from services.request_context import current_request
+from services.text_task_service import TextTaskService
+from test.test_pool_admission import Clock, build
+
+
+@pytest.fixture
+def h(tmp_path, monkeypatch):
+    now = datetime.now(timezone.utc).isoformat()
+    rows = [
+        {"access_token": "old-token", "account_id": "old-physical", "provider_account_identity": "old-account",
+         "conversation_binding_ids": ["old-binding"], "type": "Free", "status": "正常",
+         "source_type": "web", "capacity_observed_at": now},
+        {"access_token": "new-token", "account_id": "new-physical", "provider_account_identity": "new-account",
+         "conversation_binding_ids": ["new-binding"], "type": "Plus", "status": "正常",
+         "source_type": "web", "capacity_observed_at": now},
+    ]
+    (tmp_path / "accounts.json").write_text(json.dumps(rows))
+    clock = Clock()
+    accounts, store, admission = build(tmp_path, clock)
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("listed", 1000.0, None)
+                        if identity == "new-account" else ("model_not_listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "text_successor_targets", accounts.text_successor_targets)
+    monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", accounts.inspect_bound_text_model_account)
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **kw: ("new-binding", "new-account") if kw == {
+                            "text_model": "fixture-model", "requested_account_identity": "new-account"} else None)
+    def runner(body, on_cursor):
+        current_request.get().before_send()
+        on_cursor({"conversation_id": "new-chat", "parent_message_id": "new-answer"})
+        return {"content": "new answer", "conversation_id": "new-chat", "parent_message_id": "new-answer"}
+    service = TextTaskService(store.path, runner=runner, clock=clock, admission=admission)
+    admission.register("text", lambda ctx, body: service._run(ctx.owner, ctx.request_id, body))
+    first = {"client_request_id": "first", "client_conversation_id": "old-client", "model": "fixture-model",
+             "provider_binding_id": "old-binding", "provider_account_identity": "old-account",
+             "messages": [{"role": "user", "content": "source facts"}],
+             "product_work": {"product_ref": "one-product", "step_ref": "recognition"}}
+    service.submit("owner", first, source="internal:listing")
+    with store.transaction() as db:
+        receipt = store.read_receipt(db, "text", "owner", "first")
+        receipt.update(status="succeeded", upstream_outcome="completed", content="saved recognition",
+                       conversation_id="old-chat", parent_message_id="old-answer",
+                       _submission_started=True, _upstream_terminal=True,
+                       _executing=False, _turn_reserved=False)
+        store.write_receipt(db, "text", "owner", "first", receipt)
+        digest = db.execute("SELECT request_hash FROM requests WHERE id='first'").fetchone()[0]
+    context = {"request_id": "first", "input_hash": digest,
+               "result_sha256": hashlib.sha256(b"saved recognition").hexdigest()}
+    target = AccountService.pool_account_ref(rows[1])
+    return service, store, target, digest, context
+
+
+def payload(target, digest, context, *, step="copy"):
+    return {"client_request_id": "child", "original_input_hash": digest,
+            "target_account_ref": target, "context_refs": [context],
+            "product_work": {"product_ref": "one-product", "step_ref": step},
+            "messages": [{"role": "user", "content": "saved recognition\nproduce remaining copy"}]}
+
+
+def test_successful_prior_step_new_account_and_lost_response(h):
+    service, store, target, digest, context = h
+    before = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert before["original_input_hash"] == digest and before["targets"][0]["target_account_ref"] == target
+    assert before["original_bound_model_eligibility"] == {
+        "state": "blocked", "reason": "model_not_listed", "observed_at": 1000.0}
+    first = service.submit_account_handoff("owner", "first", payload(target, digest, context), source="internal:listing")
+    again = service.submit_account_handoff("owner", "first", payload(target, digest, context), source="internal:listing")
+    assert not first["existing"] and again["existing"]
+    assert first["request_id"] == again["request_id"] == "child"
+    with store.connect() as db:
+        old = store.read_receipt(db, "text", "owner", "first")
+        child = store.read_receipt(db, "text", "owner", "child")
+        saved = store.load_input(child["_input_ref"])
+        count = db.execute("SELECT count(*) FROM requests").fetchone()[0]
+    assert count == 2 and old["content"] == "saved recognition"
+    assert saved["model"] == old["model"] == "fixture-model"
+    assert child["provider_account_identity"] == "new-account"
+    assert not saved.get("conversation_id") and not saved.get("parent_message_id")
+    assert child["_product_work_key"] == old["_product_work_key"]
+    assert child["_product_work"]["step_ref"] == "copy"
+    assert service.read_account_handoff("owner", "first", source="internal:listing")["existing"]["request_id"] == "child"
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "child")["status"] == "succeeded"
+    product = ProductWorkService(service, None, clock=service.clock)
+    view = product.get({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}, "one-product")
+    closed = product.close({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+                           "one-product", expected_version=view["version"])
+    assert closed["archive"]["total"] == 2
+
+
+def test_unknown_foreign_fork_and_changed_context_stop_without_child(h):
+    service, store, target, digest, context = h
+    with pytest.raises(ConversationBindingError):
+        service.submit_account_handoff("foreign", "first", payload(target, digest, context), source="internal:listing")
+    with pytest.raises(ConversationBindingError):
+        service.submit_account_handoff("owner", "first", payload(target, digest, {**context,
+            "result_sha256": "0" * 64}), source="internal:listing")
+    with store.transaction() as db:
+        receipt = store.read_receipt(db, "text", "owner", "first")
+        receipt.update(status="unknown", upstream_outcome="unknown")
+        store.write_receipt(db, "text", "owner", "first", receipt)
+    with pytest.raises(ConversationBindingError):
+        service.submit_account_handoff("owner", "first", payload(target, digest, context), source="internal:listing")
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("account_reason,model_reason,expected_state,expected_reason", [
+    ("ready", "listed", "eligible", "listed"),
+    ("ready", "catalog_unavailable", "unknown", "catalog_unavailable"),
+    ("paid_account_required", "listed", "blocked", "paid_account_required"),
+    ("account_unavailable", "model_not_listed", "blocked", "account_unavailable"),
+])
+def test_handoff_registration_rechecks_original_after_get(h, monkeypatch,
+        account_reason, model_reason, expected_state, expected_reason):
+    service, store, target, digest, context = h
+    assert service.read_account_handoff("owner", "first", source="internal:listing")[
+        "original_bound_model_eligibility"]["reason"] == "model_not_listed"
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda binding, identity, model: account_reason if identity == "old-account" else "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: (model_reason, 1001.0, None)
+                        if identity == "old-account" else ("listed", 1001.0, None))
+    current = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert current["original_bound_model_eligibility"] == {
+        "state": expected_state, "reason": expected_reason, "observed_at": 1001.0}
+    with pytest.raises(ConversationBindingError) as caught:
+        service.submit_account_handoff("owner", "first", payload(target, digest, context),
+                                       source="internal:listing")
+    assert caught.value.code == "CHAT_ACCOUNT_HANDOFF_ORIGINAL_NOT_BLOCKED"
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+
+def test_handoff_registration_accepts_current_original_model_quota_exhaustion(h, monkeypatch):
+    service, store, target, digest, context = h
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda binding, identity, model: "model_quota_exhausted"
+                        if identity == "old-account" else "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("listed", 1001.0, None))
+    assert service.submit_account_handoff("owner", "first", payload(target, digest, context),
+                                          source="internal:listing")["request_id"] == "child"
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+
+
+def test_known_failed_current_step_is_replaced_without_repeating_prior_success(h):
+    service, store, target, _first_digest, context = h
+    service.submit("owner", {"client_request_id": "old", "client_conversation_id": "old-client",
+        "model": "fixture-model", "provider_binding_id": "old-binding",
+        "provider_account_identity": "old-account", "conversation_id": "old-chat",
+        "parent_message_id": "old-answer",
+        "messages": [{"role": "user", "content": "saved recognition\ncreate copy"}],
+        "product_work": {"product_ref": "one-product", "step_ref": "copy"}}, source="internal:listing")
+    with store.transaction() as db:
+        old = store.read_receipt(db, "text", "owner", "old")
+        old.update(status="failed", error_code="MODEL_NOT_FOUND", upstream_outcome="rejected",
+                   original_failure_phase="stream_open", original_http_status=404,
+                   _submission_started=True, _executing=False, _turn_reserved=False)
+        store.write_receipt(db, "text", "owner", "old", old)
+        digest = db.execute("SELECT request_hash FROM requests WHERE id='old'").fetchone()[0]
+    result = service.submit_account_handoff("owner", "old",
+        payload(target, digest, context), source="internal:listing")
+    assert result["request_id"] == "child"
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "first")["content"] == "saved recognition"
+        assert store.read_receipt(db, "text", "owner", "old")["status"] == "failed"
+        assert store.read_receipt(db, "text", "owner", "child")["status"] == "succeeded"
+    product = ProductWorkService(service, None, clock=service.clock)
+    view = product.get({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}, "one-product")
+    assert "PRODUCT_WORK_RESULT_REQUIRED" not in view["blocked_reasons"]
+    closed = product.close({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+                           "one-product", expected_version=view["version"])
+    assert closed["archive"]["total"] == 2
+
+
+def test_send_guard_rejects_stale_target_or_original(h, monkeypatch):
+    service, store, target, digest, context = h
+    service.submit_account_handoff("owner", "first", payload(target, digest, context), source="internal:listing")
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        TextTaskService._validate_supersede(store, db, "owner", child, service._now())
+        monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                            lambda *_a: ("model_not_listed", 1000.0, None))
+        with pytest.raises(ConversationBindingError) as caught:
+            TextTaskService._validate_supersede(store, db, "owner", child, service._now())
+        assert caught.value.code == "CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE"
+    with store.transaction() as db:
+        old = store.read_receipt(db, "text", "owner", "first")
+        old.update(status="unknown", upstream_outcome="unknown")
+        store.write_receipt(db, "text", "owner", "first", old)
+        child = store.read_receipt(db, "text", "owner", "child")
+        with pytest.raises(ConversationBindingError):
+            TextTaskService._validate_supersede(store, db, "owner", child, service._now())
+
+
+def test_saved_image_after_old_text_can_be_referenced_without_repeating_it(h):
+    service, store, target, digest, context = h
+    with store.transaction() as db:
+        first = store.read_receipt(db, "text", "owner", "first")
+        key = first["_product_work_key"]
+        store.write_receipt(db, "image", "owner", "saved-image", {
+            "id": "saved-image", "owner_id": "owner", "status": "success", "data": ["saved-asset"],
+            "_source": "internal:listing", "_product_work_key": key,
+            "provider_account_identity": "old-account", "provider_binding_id": "old-binding",
+            "conversation_id": "old-chat", "_executing": False, "_turn_reserved": False})
+        parent = store.runtime(db, key)
+        parent["members"].append({"kind": "image", "owner": "owner", "request_id": "saved-image",
+                                  "step_ref": "main-image"})
+        store.set_runtime(db, key, parent)
+    body = {**payload(target, digest, context), "image_task_ids": ["saved-image"]}
+    assert service.submit_account_handoff("owner", "first", body, source="internal:listing")["request_id"] == "child"
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert child["_text_account_handoff"]["image_task_ids"] == ["saved-image"]
+        assert store.read_receipt(db, "image", "owner", "saved-image")["status"] == "success"
+
+
+def test_malformed_proof_and_ambiguous_failure_fail_closed(h):
+    service, store, target, digest, context = h
+    service.submit_account_handoff("owner", "first", payload(target, digest, context), source="internal:listing")
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        child["_text_account_handoff"]["image_task_ids"] = [{}]
+        store.write_receipt(db, "text", "owner", "child", child)
+    with pytest.raises(ConversationBindingError):
+        service.read_account_handoff("owner", "first", source="internal:listing")
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        child["_text_account_handoff"]["image_task_ids"] = []
+        store.write_receipt(db, "text", "owner", "child", child)
+        old = store.read_receipt(db, "text", "owner", "first")
+        old.update(status="failed", error_code="RATE_LIMITED", upstream_outcome="rejected")
+        old.pop("content")
+        store.write_receipt(db, "text", "owner", "first", old)
+    with pytest.raises(ConversationBindingError):
+        service.submit_account_handoff("owner", "first", payload(target, digest, context), source="internal:listing")
+
+
+def test_trusted_http_get_and_post(h, monkeypatch):
+    service, _store, target, digest, context = h
+    monkeypatch.setattr(ai, "text_task_service", service)
+    monkeypatch.setattr(ai, "require_identity", lambda *_a, **_k: {"role": "admin", "id": "owner"})
+    monkeypatch.setattr(ai, "trusted_source", lambda *_a: "internal:listing")
+    app = FastAPI(); app.include_router(ai.create_router())
+    with TestClient(app) as client:
+        url = "/api/conversation-bindings/text-requests/first/account-handoff"
+        before = client.get(url).json()
+        assert before["original_input_hash"] == digest
+        assert before["original_bound_model_eligibility"]["reason"] == "model_not_listed"
+        post = client.post(url, json=payload(target, digest, context))
+        assert post.status_code == 200, post.text
+        assert client.get(url).json()["existing"]["request_id"] == "child"
+        assert client.post(url, json={**payload(target, digest, context), "client_request_id": "fork"}).status_code == 409
+        assert client.post(url, json={**payload(target, digest, context), "unused": True}).status_code == 422
+
+
+def test_two_concurrent_child_ids_admit_only_one(h):
+    service, store, target, digest, context = h
+    def attempt(child_id):
+        try:
+            return service.submit_account_handoff("owner", "first",
+                {**payload(target, digest, context), "client_request_id": child_id},
+                source="internal:listing")["request_id"]
+        except ConversationBindingError as exc:
+            return exc.code
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(attempt, ["child-a", "child-b"]))
+    assert len([value for value in outcomes if value.startswith("child-")]) == 1
+    assert "CHAT_ACCOUNT_HANDOFF_CONFLICT" in outcomes
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
