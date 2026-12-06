@@ -1787,7 +1787,10 @@ class AccountService:
         """Read the original physical account's current text-send prerequisites.
 
         This is a local preflight, never a reservation or credential refresh.
-        The send edge still repeats these checks after any intervening change.
+        Preserve distinct recovery causes for the caller. In particular, an
+        operator hold, expired authorization, and temporary rate limit do not
+        all authorize moving this conversation to another account. The send
+        edge still repeats these checks after any intervening change.
         """
         with bounded_lock(self._lock):
             try:
@@ -1800,9 +1803,16 @@ class AccountService:
                     or sum(self._stable_account_identity(item) == identity
                            for item in self._accounts.values()) != 1):
                 return "account_identity_changed"
-            if (account.get("managed_disabled") or account.get("status") != "正常"
-                    or account.get("refresh_token_invalidated") is True):
-                return "account_unavailable"
+            if account.get("managed_disabled"):
+                return "operator_disabled"
+            if account.get("status") == "禁用":
+                return "account_disabled"
+            if account.get("refresh_token_invalidated") is True:
+                return "reauthorization_required"
+            if account.get("status") == "限流":
+                return "rate_limited"
+            if account.get("status") != "正常":
+                return "account_refresh_required"
             if self._normalize_account_type(account.get("type")) not in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}:
                 return "paid_account_required"
             if any(isinstance(limit, dict) and limit.get("feature_name") == model

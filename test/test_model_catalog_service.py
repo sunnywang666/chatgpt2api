@@ -298,12 +298,25 @@ class ModelCatalogServiceTests(unittest.TestCase):
 
         self.accounts.update_account("plus", {"status": "异常"})
         self.assertEqual(self.accounts.inspect_bound_text_model_account(binding, identity, "wanted"),
-                         "account_unavailable")
+                         "account_refresh_required")
         self.assertIsNone(self.catalog.prepared_bound_model_route_at_send(identity, "wanted"))
         with mock.patch("services.model_service.model_catalog_service.route_for_model", return_value=route):
             with self.assertRaisesRegex(RuntimeError, "cannot serve text"):
                 self.accounts.get_bound_text_access_token(binding, model="wanted", for_message=True,
                                                           requested_account_identity=identity)
+        self.accounts.update_account("plus", {"status": "限流"})
+        self.assertEqual(self.accounts.inspect_bound_text_model_account(binding, identity, "wanted"),
+                         "rate_limited")
+        self.accounts.update_account("plus", {"status": "异常", "refresh_token_invalidated": True})
+        self.assertEqual(self.accounts.inspect_bound_text_model_account(binding, identity, "wanted"),
+                         "reauthorization_required")
+        self.accounts.update_account("plus", {"managed_disabled": True})
+        self.assertEqual(self.accounts.inspect_bound_text_model_account(binding, identity, "wanted"),
+                         "operator_disabled")
+        self.accounts.update_account("plus", {"managed_disabled": False, "status": "禁用",
+                                             "refresh_token_invalidated": False})
+        self.assertEqual(self.accounts.inspect_bound_text_model_account(binding, identity, "wanted"),
+                         "account_disabled")
         self.accounts.update_account("plus", {"status": "正常", "limits_progress": [
             {"feature_name": "wanted", "remaining": 0}]})
         self.assertEqual(self.accounts.inspect_bound_text_model_account(binding, identity, "wanted"),

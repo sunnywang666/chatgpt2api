@@ -283,6 +283,27 @@ def test_non_text_restart_rejects_changed_or_other_blocked_before_binding(
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
 
 
+@pytest.mark.parametrize("changes,reason", [
+    ({"managed_disabled": True}, "operator_disabled"),
+    ({"status": "禁用"}, "account_disabled"),
+    ({"refresh_token_invalidated": True}, "reauthorization_required"),
+    ({"status": "限流"}, "rate_limited"),
+    ({"status": "异常"}, "account_refresh_required"),
+])
+def test_non_text_handoff_reports_original_account_blocker_without_moving(
+        h, changes, reason):
+    service, store, _target, _digest, _context = h
+    saved_terminal_non_text(store)
+    path = store.path.parent / "accounts.json"
+    rows = json.loads(path.read_text())
+    next(row for row in rows if row["provider_account_identity"] == "old-account").update(changes)
+    path.write_text(json.dumps(rows))
+    service.admission.accounts._accounts = service.admission.accounts._load_accounts()
+    result = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert result["original_bound_model_eligibility"]["reason"] == reason
+    assert result["targets"] == []
+
+
 def test_successful_prior_step_new_account_and_lost_response(h):
     service, store, target, digest, context = h
     before = service.read_account_handoff("owner", "first", source="internal:listing")
