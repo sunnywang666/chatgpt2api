@@ -938,9 +938,10 @@ _READ_CODES = frozenset({"RECOVERY_READ_FAILED", "CONVERSATION_BINDING_CONTRACT_
 
 
 def safe_recovery_read_error(value):
-    if not isinstance(value, dict) or set(value) != {
-        "phase", "category", "http_status", "retry_after_seconds", "candidate_ref",
-    }:
+    required = {"phase", "category", "http_status", "retry_after_seconds", "candidate_ref"}
+    diagnostic = {"read_stage", "local_wait_secs", "transport_elapsed_secs", "elapsed_secs"}
+    if (not isinstance(value, dict) or not required <= set(value)
+            or set(value) - required - diagnostic):
         return None
     status, delay = value["http_status"], value["retry_after_seconds"]
     ref = value["candidate_ref"]
@@ -950,6 +951,16 @@ def safe_recovery_read_error(value):
             or delay is not None and (type(delay) is not int or not 0 <= delay <= 2147483647)
             or ref is not None and (not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{16}", ref))):
         return None
+    if "read_stage" in value and (not isinstance(value["read_stage"], str)
+            or value["read_stage"] not in {"before_account_request", "before_http",
+                                           "account_wait", "transport_started"}):
+        return None
+    for key in diagnostic - {"read_stage"}:
+        number = value.get(key)
+        if key in value and number is not None and (
+                type(number) not in (int, float) or not math.isfinite(number)
+                or number < 0 or number > 3600):
+            return None
     return dict(value)
 
 
