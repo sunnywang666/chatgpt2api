@@ -517,17 +517,26 @@ class ModelCatalogService:
         clock.  This checks the prepared observation against the current
         account state and credential fingerprint, but never refreshes it.
         """
+        status, _, route = self.inspect_prepared_bound_model(account_identity, model)
+        return route if status == "listed" else None
+
+    def inspect_prepared_bound_model(self, account_identity: str, model: str) -> tuple[str, float | None, ModelRoute | None]:
+        """Inspect the same local, exact-account directory used by the send guard.
+
+        A fresh observation can disprove model membership. Missing, stale, or
+        credential-mismatched observations cannot prove absence or capability.
+        """
         identity = str(account_identity or "").strip()
         requested = str(model or "").strip()
         account = self._active_accounts().get(identity)
         if not identity or not requested or account is None or account[2] != "active":
-            return None
+            return "catalog_unavailable", None, None
         now = self._clock()
         with self._lock:
             observation = self._model_observations.get(identity)
             models = observation.get("models") if isinstance(observation, dict) else None
             refresh_after = observation.get("refresh_after") if isinstance(observation, dict) else None
-            if (not isinstance(models, dict) or requested not in models
+            if (not isinstance(models, dict)
                     or observation.get("observation_state") != "observed"
                     or observation.get("observed_account_state") != "active"
                     or observation.get("account_type") != account[1]
@@ -535,9 +544,14 @@ class ModelCatalogService:
                     or not isinstance(refresh_after, (int, float))
                     or isinstance(refresh_after, bool) or not math.isfinite(refresh_after)
                     or refresh_after <= now):
-                return None
-        return ModelRoute(account_types=frozenset({account[1]}),
-                          account_identities=frozenset({identity}))
+                return "catalog_unavailable", None, None
+            observed_at = observation.get("observed_at")
+            observed_at = (float(observed_at) if isinstance(observed_at, (int, float))
+                           and not isinstance(observed_at, bool) and math.isfinite(observed_at) else None)
+            if requested not in models:
+                return "model_not_listed", observed_at, None
+        return "listed", observed_at, ModelRoute(
+            account_types=frozenset({account[1]}), account_identities=frozenset({identity}))
 
     def list_models(self) -> dict[str, Any]:
         self._ensure_catalog()

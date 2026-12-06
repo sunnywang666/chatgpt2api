@@ -1783,6 +1783,33 @@ class AccountService:
             access_token = self._bound_token_locked(binding_id)
             return self._provider_account_identity_for_token_locked(access_token)
 
+    def inspect_bound_text_model_account(self, binding_id: str, account_identity: str, model: str) -> str:
+        """Read the original physical account's current text-send prerequisites.
+
+        This is a local preflight, never a reservation or credential refresh.
+        The send edge still repeats these checks after any intervening change.
+        """
+        with bounded_lock(self._lock):
+            try:
+                token = self._bound_token_locked(binding_id)
+            except RuntimeError:
+                return "binding_unavailable"
+            account = self._accounts.get(token) or {}
+            identity = str(account_identity or "").strip()
+            if (not identity or self._stable_account_identity(account) != identity
+                    or sum(self._stable_account_identity(item) == identity
+                           for item in self._accounts.values()) != 1):
+                return "account_identity_changed"
+            if (account.get("managed_disabled") or account.get("status") != "正常"
+                    or account.get("refresh_token_invalidated") is True):
+                return "account_unavailable"
+            if self._normalize_account_type(account.get("type")) not in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}:
+                return "paid_account_required"
+            if any(isinstance(limit, dict) and limit.get("feature_name") == model
+                   and limit.get("remaining") == 0 for limit in account.get("limits_progress") or []):
+                return "model_quota_exhausted"
+            return "ready"
+
     def acquire_bound_image_access_token(
             self,
             binding_id: str,

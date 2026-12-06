@@ -701,6 +701,62 @@ class TextTaskTests(unittest.TestCase):
         reader.assert_called_once()
         runner.assert_not_called()
 
+    def test_bound_model_eligibility_only_on_trusted_original_failed_snapshot(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from api.ai import create_router
+
+        runner = mock.Mock(side_effect=AssertionError("snapshot must not submit"))
+        reader = mock.Mock(side_effect=AssertionError("snapshot must not recover"))
+        service = TextTaskService(self.path, runner, self.queue, recovery_reader=reader)
+        service.submit("owner", self.body)
+        service._update("owner", "attempt-1", status="failed", error_code="MODEL_NOT_FOUND",
+                        upstream_outcome="rejected", model="gpt-5-6-instant",
+                        provider_binding_id="binding", provider_account_identity="identity",
+                        bound_model_eligibility={"state": "eligible", "reason": "forged"})
+        app = FastAPI()
+        app.include_router(create_router())
+        with (
+            mock.patch("api.ai.text_task_service", service),
+            mock.patch("api.ai.require_identity", side_effect=lambda token, request=None: {
+                "id": token, "role": "admin"}),
+            mock.patch("services.account_service.account_service.inspect_bound_text_model_account", return_value="ready") as account,
+            mock.patch("services.model_service.model_catalog_service.inspect_prepared_bound_model",
+                       return_value=("listed", 1234.0, object())) as catalog,
+            TestClient(app) as client,
+        ):
+            headers = {"Authorization": "owner", "x-workbench-consumer": "listing"}
+            trusted = client.get("/api/conversation-bindings/text-requests/attempt-1/snapshot", headers=headers)
+            ordinary = client.get("/api/conversation-bindings/text-requests/attempt-1/snapshot",
+                                  headers={"Authorization": "owner"})
+            foreign = client.get("/api/conversation-bindings/text-requests/attempt-1/snapshot",
+                                 headers={**headers, "Authorization": "other"})
+            external = client.get("/api/conversation-bindings/text-requests/attempt-1/snapshot",
+                                  headers={**headers, "x-workbench-image-client": "1"})
+            self.assertEqual(trusted.json()["bound_model_eligibility"], {
+                "state": "eligible", "reason": "listed", "observed_at": 1234.0})
+            self.assertNotIn("bound_model_eligibility", ordinary.json())
+            self.assertEqual(foreign.json(), {"request_id": "attempt-1", "status": "not_found"})
+            self.assertNotIn("bound_model_eligibility", external.json())
+            account.assert_called_once_with("binding", "identity", "gpt-5-6-instant")
+            catalog.assert_called_once_with("identity", "gpt-5-6-instant")
+            account.return_value = "paid_account_required"
+            blocked = client.get("/api/conversation-bindings/text-requests/attempt-1/snapshot", headers=headers)
+            self.assertEqual(blocked.json()["bound_model_eligibility"], {
+                "state": "blocked", "reason": "paid_account_required", "observed_at": None})
+            self.assertEqual(catalog.call_count, 1, "blocked account must not inspect a model directory")
+            account.return_value = "ready"
+            catalog.return_value = ("catalog_unavailable", None, None)
+            unknown = client.get("/api/conversation-bindings/text-requests/attempt-1/snapshot", headers=headers)
+            self.assertEqual(unknown.json()["bound_model_eligibility"], {
+                "state": "unknown", "reason": "catalog_unavailable", "observed_at": None})
+            catalog.return_value = ("model_not_listed", 1234.0, None)
+            absent = client.get("/api/conversation-bindings/text-requests/attempt-1/snapshot", headers=headers)
+            self.assertEqual(absent.json()["bound_model_eligibility"], {
+                "state": "blocked", "reason": "model_not_listed", "observed_at": 1234.0})
+        reader.assert_not_called()
+        runner.assert_not_called()
+
     def test_snapshot_reads_all_terminal_and_control_states_while_sqlite_writer_is_held(self):
         runner = mock.Mock(side_effect=AssertionError("snapshot must not submit"))
         reader = mock.Mock(side_effect=AssertionError("snapshot must not recover"))

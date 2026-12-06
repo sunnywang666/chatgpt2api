@@ -606,9 +606,36 @@ def create_router() -> APIRouter:
                           and trusted_source(identity, request) == "internal:listing"
                           and getattr(request.state, "company_identity", None) is None
                           and not is_external(request))
-        return await run_in_threadpool(text_task_service.read_snapshot,
-                                       str(identity.get("id") or "anonymous"), request_id,
-                                       include_manual_result=include_manual)
+        result = await run_in_threadpool(text_task_service.read_snapshot,
+                                         str(identity.get("id") or "anonymous"), request_id,
+                                         include_manual_result=include_manual)
+        if (include_manual and result.get("status") == "failed"
+                and result.get("error_code") == "MODEL_NOT_FOUND"
+                and result.get("upstream_outcome") == "rejected"
+                and not result.get("content")
+                and result.get("provider_binding_id")
+                and result.get("provider_account_identity")
+                and result.get("model")):
+            from services.account_service import account_service
+            from services.model_service import model_catalog_service
+
+            account_reason = await run_in_threadpool(
+                account_service.inspect_bound_text_model_account,
+                result["provider_binding_id"], result["provider_account_identity"], result["model"])
+            if account_reason != "ready":
+                result["bound_model_eligibility"] = {
+                    "state": "blocked", "reason": account_reason, "observed_at": None,
+                }
+            else:
+                catalog_reason, observed_at, route = await run_in_threadpool(
+                    model_catalog_service.inspect_prepared_bound_model,
+                    result["provider_account_identity"], result["model"])
+                result["bound_model_eligibility"] = {
+                    "state": "eligible" if route is not None else
+                             "blocked" if catalog_reason == "model_not_listed" else "unknown",
+                    "reason": catalog_reason, "observed_at": observed_at,
+                }
+        return result
 
     @router.post("/api/conversation-bindings/text-requests/{request_id}/recovery-control")
     async def control_bound_text_recovery(request_id: str, body: RecoveryControlRequest, response: Response,
