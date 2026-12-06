@@ -4594,6 +4594,9 @@ class TextTaskService:
     @staticmethod
     def _supersede_order_link(previous, successor, *, rejected_model=None):
         """A server-registered successor releases only its own predecessor's order head."""
+        if successor.get("_text_account_successor") is not None:
+            from services.text_account_successor import order_link
+            return order_link(previous, successor)
         if rejected_model is None:
             rejected_model = (TextTaskService._rejected_chat_successor_source(previous)
                               or previous.get("_supersedes_no_final") is True
@@ -4643,6 +4646,11 @@ class TextTaskService:
     @staticmethod
     def _validate_supersede(store, db, owner, successor, now):
         """Recheck the immutable original and live claims in the existing transaction."""
+        if successor.get("_text_account_successor") is not None:
+            from services.text_account_successor import validate
+            return validate(store, db, owner, successor, now,
+                            body=successor.get("_text_account_successor_body"),
+                            registering="_text_account_successor_body" in successor)
         if successor.get("_advanced_session") is not None:
             from services.advanced_session_successor import validate_successor
             return validate_successor(store, db, owner, successor, now)
@@ -5123,6 +5131,25 @@ class TextTaskService:
 
     def _prepare_supersede(self, db, owner, body, receipt):
         if "supersedes_request_id" not in body:
+            return
+        if body.get("_text_account_successor") is not None:
+            from services.text_account_successor import FIELD, validate
+            original_id = body["supersedes_request_id"]
+            row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                             (owner, original_id)).fetchone()
+            if not row:
+                raise ConversationBindingError("account successor original missing",
+                                               code="CHAT_ACCOUNT_SUCCESSOR_INVALID")
+            old = json.loads(row[1])
+            receipt.update({"_supersedes_request_id": original_id,
+                            "_supersedes_input_hash": row[0],
+                            FIELD: body[FIELD],
+                            "provider_binding_id": body["provider_binding_id"],
+                            "provider_account_identity": body["provider_account_identity"],
+                            "_source": old.get("_source"),
+                            "_product_work": old.get("_product_work"),
+                            "_product_work_key": old.get("_product_work_key")})
+            validate(self.store, db, owner, receipt, self._now(), body=body, registering=True)
             return
         if body.get("_advanced_session") is not None:
             from services.advanced_session_successor import prepare_receipt
@@ -5630,6 +5657,95 @@ class TextTaskService:
         with locking_product_conversations([body] if body.get("product_work") else []):
             return self._submit_prepared(owner, body, source=source,
                                          _resume_absent_successor=_resume_absent_successor)
+
+    def read_account_successor(self, owner, original_id, *, source):
+        """Read the original hash and its one child without recovery or sending."""
+        from services.text_account_successor import source as eligible_source, FIELD, validate
+        from services.account_service import account_service
+        if source != "internal:listing":
+            raise ConversationBindingError("listing owner required", code="CHAT_ACCOUNT_SUCCESSOR_INVALID")
+        with self._db() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN DEFERRED")
+            try:
+                digest, original, _retained = eligible_source(self.store, db, owner, original_id)
+                rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
+                                  "json_extract(receipt,'$._supersedes_request_id')=?",
+                                  (owner, original_id)).fetchall()
+                if len(rows) > 1:
+                    raise ConversationBindingError("account successor fork", code="CHAT_ACCOUNT_SUCCESSOR_CONFLICT")
+                child = json.loads(rows[0][0]) if rows else None
+                if child and not isinstance(child.get(FIELD), dict):
+                    raise ConversationBindingError("another successor exists", code="CHAT_ACCOUNT_SUCCESSOR_CONFLICT")
+                if child:
+                    validate(self.store, db, owner, child, self._now(), require_target_current=False)
+            finally:
+                if db.in_transaction:
+                    db.rollback()
+        return {"protocol": "text-account-successor-v1", "original_request_id": original_id,
+                "original_input_hash": digest, "original_status": original["status"],
+                "model": original["model"],
+                "existing": {"request_id": child["request_id"], "status": child["status"],
+                             "client_conversation_id": child["client_conversation_id"],
+                             "target_account_ref": child[FIELD]["target_account_ref"],
+                             "account_binding": {"provider_binding_id": child["provider_binding_id"],
+                                                 "provider_account_identity": child["provider_account_identity"]}}
+                             if child else None,
+                "targets": [] if child else account_service.text_successor_targets(
+                    original["model"], original["provider_account_identity"])}
+
+    def submit_account_successor(self, owner, original_id, payload, *, source):
+        """Register exactly one fresh-account child; never re-send an old ID."""
+        from services.text_account_successor import source as eligible_source, body_from_source, FIELD, validate
+        from services.account_service import account_service
+        from services.model_service import model_catalog_service
+        from services.product_work import locking_product_conversations
+        if source != "internal:listing" or set(payload) != {
+                "client_request_id", "original_input_hash", "target_account_ref"}:
+            raise ConversationBindingError("listing successor input invalid", code="CHAT_ACCOUNT_SUCCESSOR_INVALID")
+        with self._db() as db:
+            digest, old, retained = eligible_source(self.store, db, owner, original_id,
+                                                      input_hash=payload["original_input_hash"])
+            rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
+                              "json_extract(receipt,'$._supersedes_request_id')=?",
+                              (owner, original_id)).fetchall()
+            if rows:
+                child = json.loads(rows[0][0]) if len(rows) == 1 else {}
+                if (child.get("request_id") == payload["client_request_id"]
+                        and child.get(FIELD, {}).get("target_account_ref") == payload["target_account_ref"]):
+                    validate(self.store, db, owner, child, self._now(), require_target_current=False)
+                    return {"protocol": "text-account-successor-v1", "existing": True,
+                            "request_id": child["request_id"], "status": child["status"],
+                            "client_conversation_id": child["client_conversation_id"],
+                            "account_binding": {"provider_binding_id": child["provider_binding_id"],
+                                                "provider_account_identity": child["provider_account_identity"]},
+                            "result": self._public(child)}
+                raise ConversationBindingError("account successor already exists",
+                                               code="CHAT_ACCOUNT_SUCCESSOR_CONFLICT")
+        target_ref = payload["target_account_ref"]
+        targets = account_service.text_successor_targets(old["model"], old["provider_account_identity"])
+        if target_ref not in {row["target_account_ref"] for row in targets}:
+            raise ConversationBindingError("target account unavailable",
+                                           code="CHAT_ACCOUNT_SUCCESSOR_TARGET_UNAVAILABLE")
+        try:
+            target_identity = account_service.resolve_public_chat_account(target_ref)
+            binding_id, bound_identity = account_service.create_text_conversation_binding(
+                text_model=old["model"], requested_account_identity=target_identity)
+        except (RuntimeError, ValueError):
+            raise ConversationBindingError("target account unavailable",
+                                           code="CHAT_ACCOUNT_SUCCESSOR_TARGET_UNAVAILABLE") from None
+        if bound_identity != target_identity:
+            raise ConversationBindingError("target account changed",
+                                           code="CHAT_ACCOUNT_SUCCESSOR_TARGET_UNAVAILABLE")
+        body = body_from_source(original_id, digest, old, retained, payload["client_request_id"],
+                                target_ref, target_identity, binding_id)
+        with locking_product_conversations([body]):
+            result = self._submit_prepared(owner, body, source=source)
+        return {"protocol": "text-account-successor-v1", "existing": False,
+                "request_id": body["client_request_id"], "status": result.get("status"),
+                "client_conversation_id": body["client_conversation_id"],
+                "account_binding": {"provider_binding_id": binding_id,
+                                    "provider_account_identity": bound_identity}, "result": result}
 
     def submit_codex_fallback(self, owner, original_id, client_request_id, model, account_ref, reasoning_effort=None, *, source=None):
         """Create one native Responses successor from an immutable rejected Chat input."""

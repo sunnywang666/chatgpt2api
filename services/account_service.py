@@ -1810,6 +1810,37 @@ class AccountService:
                 return "model_quota_exhausted"
             return "ready"
 
+    def text_successor_targets(self, model: str, excluded_identity: str) -> list[dict]:
+        """Local, secret-free choices for a fresh paid Chat binding.
+
+        This is only an observation. Binding creation and the send edge repeat
+        the account and model checks after any intervening change.
+        """
+        from services.model_service import model_catalog_service
+        paid = {"Plus", "Pro", "ProLite", "Team", "Enterprise"}
+        with bounded_lock(self._lock):
+            identities = [self._stable_account_identity(account) for account in self._accounts.values()]
+            candidates = [
+                (self.pool_account_ref(account), self._stable_account_identity(account))
+                for account in self._accounts.values()
+                if self._stable_account_identity(account) != excluded_identity
+                and identities.count(self._stable_account_identity(account)) == 1
+                and self._normalize_account_type(account.get("type")) in paid
+                and account.get("status") == "正常"
+                and not account.get("managed_disabled")
+                and not account.get("refresh_token_invalidated")
+                and bool(account.get("access_token"))
+                and not any(isinstance(limit, dict) and limit.get("feature_name") == model
+                            and limit.get("remaining") == 0 for limit in account.get("limits_progress") or [])
+            ]
+        result = []
+        for ref, identity in candidates:
+            state, observed_at, _route = model_catalog_service.inspect_prepared_bound_model(identity, model)
+            if state == "listed":
+                result.append({"target_account_ref": ref, "eligibility": "eligible",
+                               "observed_at": observed_at})
+        return sorted(result, key=lambda item: item["target_account_ref"])
+
     def acquire_bound_image_access_token(
             self,
             binding_id: str,
