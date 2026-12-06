@@ -97,7 +97,8 @@ def test_exact_finished_image_tool_leaf_is_non_text_only_with_original_terminal_
 
 @pytest.mark.parametrize("change", ["no_finished_event", "no_stream_end", "not_submitted", "executing",
                                     "not_current", "extra_child", "tool_in_progress", "invalid_pointer",
-                                    "stream_error", "stream_parse_error", "missing_headers"])
+                                    "stream_error", "stream_parse_error", "missing_headers",
+                                    "old_clean_new_send", "out_of_order_stream"])
 def test_image_tool_leaf_without_full_original_proof_remains_unknown(change):
     receipt = finished_tool_leaf_receipt()
     document = finished_tool_leaf_document()
@@ -125,6 +126,18 @@ def test_image_tool_leaf_without_full_original_proof_remains_unknown(change):
     elif change == "missing_headers":
         receipt["_execution_timeline"] = [e for e in receipt["_execution_timeline"]
                                           if e["stage"] != "response_headers_received"]
+    elif change == "old_clean_new_send":
+        receipt["_execution_timeline"].extend([
+            {"stage": "reserved"}, {"stage": "send_call_started"},
+            {"stage": "response_headers_received"}, {"stage": "first_output"},
+            {"stage": "task_finished", "task_status": "failed"},
+        ])
+    elif change == "out_of_order_stream":
+        receipt["_execution_timeline"][-2:] = [
+            {"stage": "task_finished", "task_status": "unknown"},
+            {"stage": "stream_finished", "stream_end": "done", "sse_error_event": False,
+             "sse_parse_errors": 0},
+        ]
     else:
         document["mapping"]["image-tool"]["message"]["content"]["parts"][0]["asset_pointer"] = "https://example.test/unsafe"
     assert read_document(receipt, document)["status"] in {"unknown", "running"}

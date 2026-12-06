@@ -515,16 +515,21 @@ def finished_image_tool_leaf_stream(receipt: object) -> bool:
     timeline = receipt.get("_execution_timeline")
     if not isinstance(timeline, list):
         return False
-    stages = [event.get("stage") for event in timeline if isinstance(event, dict)]
-    stream = next((event for event in reversed(timeline) if isinstance(event, dict)
-                   and event.get("stage") == "stream_finished"), None)
-    task = next((event for event in reversed(timeline) if isinstance(event, dict)
-                 and event.get("stage") == "task_finished"), None)
-    return (stages[-1:] == ["task_finished"]
-            and {"send_call_started", "response_headers_received", "first_output", "stream_finished"} <= set(stages)
-            and isinstance(stream, dict) and stream.get("stream_end") == "done"
+    stages = [event.get("stage") if isinstance(event, dict) else None for event in timeline]
+    names = ("send_call_started", "response_headers_received", "first_output",
+             "stream_finished", "task_finished")
+    try:
+        positions = [max(i for i, stage in enumerate(stages) if stage == name) for name in names]
+    except ValueError:
+        return False
+    # A retry can append another send to the original timeline. An earlier
+    # clean stream must not certify that later send's unfinished result.
+    if positions != sorted(positions) or positions[-1] != len(timeline) - 1:
+        return False
+    stream, task = timeline[positions[3]], timeline[positions[4]]
+    return (stream.get("stream_end") == "done"
             and stream.get("sse_error_event") is False and stream.get("sse_parse_errors") == 0
-            and isinstance(task, dict) and task.get("task_status") in {"unknown", "failed"})
+            and task.get("task_status") in {"unknown", "failed"})
 
 
 def _completed_image_result(mapping, children, request_message_id, conversation_id, *,
