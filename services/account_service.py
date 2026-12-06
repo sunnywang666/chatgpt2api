@@ -793,6 +793,8 @@ class AccountService:
         expected_capacity_observation: tuple[int, int, str] | None = None,
         capacity_observed_at: str | None = None,
         watch_identity: str | None = None,
+        watch_binding_id: str | None = None,
+        watch_source_type: str | None = None,
     ) -> str:
         now = datetime.now(timezone.utc).isoformat()
         # OAuth may already have rotated the refresh token. Finish installing
@@ -814,6 +816,15 @@ class AccountService:
                 or current.get("refresh_token_invalidated") is True
             ):
                 raise CodexAuthorizationAttachError("chat_authorization_stale_target")
+            if watch_binding_id is not None:
+                try:
+                    current_binding_token = self._bound_token_locked(watch_binding_id)
+                except RuntimeError:
+                    raise CodexAuthorizationAttachError("chat_authorization_stale_target") from None
+                if (current_binding_token != old_token
+                        or current.get("source_type") != watch_source_type
+                        or not self._chat_authorization_saved(current)):
+                    raise CodexAuthorizationAttachError("chat_authorization_stale_target")
             new_token = str(token_data.get("access_token") or old_token).strip()
             if not new_token:
                 return old_token
@@ -959,6 +970,7 @@ class AccountService:
             expected_workspace = self._validated_workspace_id(account.get("account_id"))
             if not expected_user or not expected_workspace:
                 return {"state": "owner_required", "reason": "account_identity_changed"}
+            expected_source = str(account.get("source_type") or "")
             account_snapshot = dict(account)
         exchanged = False
         try:
@@ -973,7 +985,9 @@ class AccountService:
                 return {"state": "owner_required", "reason": "account_identity_changed"}
             self._apply_refreshed_tokens(token, token_data, "eligibility_watch",
                                          expected_revision=expected_revision,
-                                         chat_info=info, watch_identity=identity)
+                                         chat_info=info, watch_identity=identity,
+                                         watch_binding_id=binding_id,
+                                         watch_source_type=expected_source)
         except CodexAuthorizationAttachError as exc:
             current_reason = self.inspect_bound_text_model_account(binding_id, identity, "")
             if current_reason in {"operator_disabled", "account_disabled",

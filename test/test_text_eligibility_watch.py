@@ -178,6 +178,25 @@ def test_watch_refresh_accepts_verified_same_account_oauth_rotation(tmp_path, mo
     assert accounts._bound_chat_token_for_watch("bound", "same", fresh["revision"]) == "new"
 
 
+def test_watch_refresh_rejects_binding_removed_during_network(tmp_path, monkeypatch):
+    path = tmp_path / "accounts.json"
+    workspace = "11111111-1111-4111-8111-111111111111"
+    path.write_text('[{"access_token":"old","refresh_token":"saved",'
+                    f'"user_id":"person","account_id":"{workspace}","provider_account_identity":"same",'
+                    '"conversation_binding_ids":["bound"],"source_type":"web","type":"Plus","status":"异常"}]')
+    accounts = AccountService(JSONStorageBackend(path))
+    revision = accounts.inspect_bound_chat_for_watch("bound", "same", "fixture-model")["revision"]
+    monkeypatch.setattr(accounts, "_request_access_token_refresh",
+                        lambda *_: {"access_token": "new", "refresh_token": "rotated"})
+    def verified(_token):
+        accounts.update_account("old", {"conversation_binding_ids": ["rebound"]}, quiet=True)
+        return ("person", workspace), {"status": "正常"}
+    monkeypatch.setattr(accounts, "_verified_chat_info", verified)
+    result = accounts.refresh_bound_chat_for_watch("bound", "same", revision)
+    assert result["state"] == "owner_required" and result["reason"] == "binding_unavailable"
+    assert "new" not in accounts._accounts
+
+
 def test_missing_stable_principal_never_exchanges_refresh_token(tmp_path, monkeypatch):
     path = tmp_path / "accounts.json"
     path.write_text('[{"access_token":"old","refresh_token":"saved",'
