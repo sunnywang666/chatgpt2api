@@ -12,6 +12,48 @@ from services.conversation_binding_service import ConversationBindingError
 
 PROTOCOL = "text-account-handoff-v1"
 FIELD = "_text_account_handoff"
+NON_TEXT_MODE = "terminal_non_text_recognition"
+
+
+def _non_text_recognition(original):
+    """Only an already persisted, exact original non-text terminal can restart."""
+    from services.conversation_binding_service import (
+        finished_image_tool_leaf_stream, is_recovery_image_pointer)
+    proof = original.get("_non_text_result")
+    artifacts = proof.get("artifacts") if isinstance(proof, dict) else None
+    return bool(original.get("status") == "failed"
+        and original.get("error_code") == "CHAT_RESPONSE_NOT_TEXT"
+        and original.get("recovery_reason") == "REQUEST_RESULT_NON_TEXT"
+        and original.get("upstream_outcome") == "completed"
+        and original.get("_submission_started") is True
+        and not original.get("content")
+        and isinstance(proof, dict)
+        and proof.get("conversation_id") == original.get("conversation_id")
+        and proof.get("request_message_id") == original.get("request_message_id")
+        and isinstance(proof.get("final_message_id"), str)
+        and proof["final_message_id"] == original.get("parent_message_id")
+        and proof["final_message_id"] != proof["request_message_id"]
+        and isinstance(artifacts, list) and bool(artifacts)
+        and all(isinstance(item, dict) and set(item) == {"tool_message_id", "asset_pointer"}
+                and isinstance(item["tool_message_id"], str)
+                and is_recovery_image_pointer(item["asset_pointer"]) for item in artifacts)
+        and (proof.get("terminal_mode") is None and all(
+            item["tool_message_id"] != proof["final_message_id"] for item in artifacts)
+            or proof.get("terminal_mode") == "finished_image_tool_leaf"
+            and all(item["tool_message_id"] == proof["final_message_id"] for item in artifacts)
+            and finished_image_tool_leaf_stream(original))
+        and isinstance(original.get("result"), dict)
+        and original["result"].get("type") == "non_text"
+        and original["result"].get("artifact_type") == "image"
+        and original["result"].get("artifact_count") == len(artifacts))
+
+
+def original_account_target(original):
+    from services.account_service import account_service
+    identity = original.get("provider_account_identity")
+    matches = [account_service.pool_account_ref(row) for row in account_service.admission_accounts()
+               if row.get("provider_account_identity") == identity]
+    return matches[0] if len(matches) == 1 else None
 
 
 def original_bound_model_eligibility(original):
@@ -84,6 +126,7 @@ def source(store, db, owner, original_id, now, *, input_hash=None):
     if not row or input_hash is not None and row[0] != input_hash:
         reject()
     original = json.loads(row[1])
+    non_text = _non_text_recognition(original)
     if (original.get("_source") != "internal:listing"
             or original.get("_route", "chat") != "chat"
             or original.get("_operation", "text") != "text"
@@ -100,7 +143,7 @@ def source(store, db, owner, original_id, now, *, input_hash=None):
         if (original.get("_upstream_terminal") is False
                 or not isinstance(original.get("content"), str) or not original["content"].strip()):
             reject()
-    elif (original.get("error_code") != "MODEL_NOT_FOUND"
+    elif not non_text and (original.get("error_code") != "MODEL_NOT_FOUND"
           or original.get("original_failure_phase") != "stream_open"
           or original.get("original_http_status") != 404
           or original.get("upstream_outcome") != "rejected"
@@ -187,10 +230,12 @@ def body_from_source(original_id, digest, original, parent, payload,
 
     child_id = payload.get("client_request_id")
     metadata = normalize_product_work(payload.get("product_work"))
+    non_text = _non_text_recognition(original)
+    refs = payload.get("context_refs")
     if (not isinstance(child_id, str) or not child_id.strip() or child_id != child_id.strip()
             or len(child_id) > 200 or child_id == original_id
             or not isinstance(target_identity, str) or not target_identity
-            or target_identity == original["provider_account_identity"]
+            or target_identity == original["provider_account_identity"] and not non_text
             or not isinstance(binding_id, str) or not binding_id
             or metadata is None or metadata["product_ref"] != parent["product_ref"]
             or metadata.get("fairness") != parent.get("fairness")
@@ -199,6 +244,8 @@ def body_from_source(original_id, digest, original, parent, payload,
             or original["status"] == "succeeded" and original_id not in {
                 ref.get("request_id") for ref in payload.get("context_refs", []) if isinstance(ref, dict)}
             or not isinstance(payload.get("messages"), list) or not payload["messages"]
+            or not isinstance(refs, list) or len(refs) > 8
+            or not non_text and not refs
             or not TextTaskService._json_exportable(payload["messages"])):
         reject()
     marker = {"protocol": PROTOCOL, "original_request_id": original_id,
@@ -208,7 +255,8 @@ def body_from_source(original_id, digest, original, parent, payload,
               "child_client_conversation_id": client_conversation_id(original_id, child_id),
               "context_refs": deepcopy(payload["context_refs"]),
               "image_task_ids": deepcopy(payload.get("image_task_ids", [])),
-              "product_work": metadata}
+              "product_work": metadata,
+              **({"mode": NON_TEXT_MODE} if non_text else {})}
     body = {"client_request_id": child_id,
             "client_conversation_id": marker["child_client_conversation_id"],
             "model": original["model"], "messages": deepcopy(payload["messages"]),
@@ -235,7 +283,8 @@ def order_link(previous, child):
         and marker.get("target_account_identity") == child.get("provider_account_identity")
         and child.get("_requested_account_ref") == marker.get("target_account_ref")
         and child.get("_requested_account_identity") == marker.get("target_account_identity")
-        and child.get("provider_account_identity") != previous.get("provider_account_identity")
+        and (child.get("provider_account_identity") != previous.get("provider_account_identity")
+             or marker.get("mode") == NON_TEXT_MODE and _non_text_recognition(previous))
         and child.get("model") == previous.get("model")
         and child.get("_source") == previous.get("_source") == "internal:listing"
         and child.get("_product_work_key") == previous.get("_product_work_key")
@@ -249,10 +298,13 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     from services.text_task_service import TextTaskService
 
     marker = child.get(FIELD)
-    if (not isinstance(marker, dict) or set(marker) != {
+    if (not isinstance(marker, dict) or set(marker) not in ({
             "protocol", "original_request_id", "original_input_hash", "child_request_id",
             "target_account_ref", "target_account_identity", "child_client_conversation_id",
-            "context_refs", "image_task_ids", "product_work"}
+            "context_refs", "image_task_ids", "product_work"}, {
+            "protocol", "original_request_id", "original_input_hash", "child_request_id",
+            "target_account_ref", "target_account_identity", "child_client_conversation_id",
+            "context_refs", "image_task_ids", "product_work", "mode"})
             or any(not isinstance(marker[key], str) or not marker[key] for key in (
                 "protocol", "original_request_id", "original_input_hash", "child_request_id",
                 "target_account_ref", "target_account_identity", "child_client_conversation_id"))):
@@ -260,11 +312,23 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     original_id = marker.get("original_request_id")
     digest, old, parent = source(store, db, owner, original_id, now,
                                   input_hash=marker.get("original_input_hash"))
+    non_text = _non_text_recognition(old)
+    if (marker.get("mode") == NON_TEXT_MODE) != non_text:
+        reject()
     if registering:
         eligibility = original_bound_model_eligibility(old)
-        if (eligibility["state"] != "blocked" or eligibility["reason"] not in {
-                "model_not_listed", "model_quota_exhausted"}):
+        same_account = child.get("provider_account_identity") == old["provider_account_identity"]
+        if (same_account and (not non_text or eligibility["state"] != "eligible")
+                or not same_account and (eligibility["state"] != "blocked"
+                    or eligibility["reason"] not in {"model_not_listed", "model_quota_exhausted"})):
             reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_NOT_BLOCKED")
+    elif non_text and require_target_current and child.get("_submission_started") is not True:
+        eligibility = original_bound_model_eligibility(old)
+        same_account = child.get("provider_account_identity") == old["provider_account_identity"]
+        if (same_account and eligibility["state"] != "eligible"
+                or not same_account and (eligibility["state"] != "blocked"
+                    or eligibility["reason"] not in {"model_not_listed", "model_quota_exhausted"})):
+            reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_CHANGED")
     if not order_link(old, child):
         reject()
     children = db.execute("SELECT id FROM requests WHERE owner=? AND "
@@ -286,7 +350,8 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
                "product_work": marker["product_work"],
                "messages": body.get("messages"),
                "thinking_effort": body.get("thinking_effort")}
-    _context(store, db, owner, parent, payload["context_refs"])
+    if payload["context_refs"] or not non_text:
+        _context(store, db, owner, parent, payload["context_refs"])
     _image_context(store, db, owner, parent, payload["image_task_ids"])
     expected = body_from_source(original_id, digest, old, parent, payload,
                                 marker["target_account_identity"], child["provider_binding_id"])
