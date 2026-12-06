@@ -206,12 +206,18 @@ def validate_external_input(request: Request, payload: dict, *, synchronous: boo
         raise HTTPException(400, detail={"error": "synchronous image service uses b64_json; use image-tasks for downloadable results"})
 
 
-def client_task(task: dict, request: Request) -> dict:
+def client_task(task: dict, request: Request, identity: dict | None = None) -> dict:
+    from services.request_context import trusted_source
+    trusted_handoff = (not is_external(request) and isinstance(identity, dict)
+                       and identity.get("role") == "admin"
+                       and trusted_source(identity, request) == "internal:listing")
     if not is_external(request):
-        return task
+        return task if trusted_handoff or "image_account_handoff_v1" not in task else {
+            key: value for key, value in task.items() if key != "image_account_handoff_v1"}
     result = {key: value for key, value in task.items() if key not in {
         "provider_binding_id", "provider_account_identity", "client_conversation_id",
         "image_session_id", "image_session_parent_id", "upstream_model",
+        "image_account_handoff_v1",
         "adopted_from_error",
     }}
     if isinstance(result.get("data"), list):

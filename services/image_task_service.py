@@ -442,6 +442,8 @@ def _request_hash(mode: str, payload: dict[str, Any]) -> str:
         contract["_scheduling"] = payload["_scheduling"]
     if "_product_work" in payload:
         contract["_product_work"] = payload["_product_work"]
+    if "image_account_handoff_v1" in payload:
+        contract["image_account_handoff_v1"] = payload["image_account_handoff_v1"]
     contract.update(input_fields(payload))
     encoded = json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -768,6 +770,14 @@ def _public_task(task: dict[str, Any]) -> dict[str, Any]:
             if k in task["_completion"]}
     if task.get("_requested_account_ref"):
         item["account_ref"] = task["_requested_account_ref"]
+    if isinstance(task.get("_image_account_handoff"), dict):
+        from services.image_account_handoff import INPUT_FIELD
+        marker = task["_image_account_handoff"]
+        item[INPUT_FIELD] = {k: marker[k] for k in (
+            "protocol", "original_text_request_id", "original_input_hash",
+            "original_result_sha256", "target_account_ref", "client_task_id",
+            "client_conversation_id", "context_refs", "image_task_ids", "product_work",
+            "upstream_model") if k in marker}
     if public_thread(task):
         item["image_thread"] = public_thread(task)
     if task.get("conversation_id"):
@@ -998,12 +1008,14 @@ class ImageTaskService:
         account_ref: str | None = None,
         scheduling: dict | None = None,
         product_work: dict | None = None,
+        image_account_handoff_v1: dict | None = None,
     ) -> dict[str, Any]:
         payload = {
             "prompt": prompt,
             **({"_requested_account_ref": account_ref} if account_ref is not None else {}),
             **({"_scheduling": scheduling} if scheduling is not None else {}),
             **({"_product_work": product_work} if product_work is not None else {}),
+            **({"image_account_handoff_v1": image_account_handoff_v1} if image_account_handoff_v1 is not None else {}),
             "images": images or [],
             "mask": masks or [],
             "model": model,
@@ -1540,6 +1552,22 @@ class ImageTaskService:
                         raise ImageThreadError("IMAGE_ACCOUNT_SELECTION_CONFLICT")
                 task.update(_requested_account_ref=payload["_requested_account_ref"],
                             _requested_account_identity=requested_identity)
+            if "image_account_handoff_v1" in payload:
+                from services.image_account_handoff import FIELD, prepare_registration
+                from services.account_service import account_service
+                marker = prepare_registration(self.store, self._transaction_local.db, owner,
+                                              task_id, payload, time.time())
+                accounts = self.admission.accounts if self.admission is not None else account_service
+                if task.get("_requested_account_identity") != marker["target_account_identity"]:
+                    raise ImageThreadError("IMAGE_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
+                try:
+                    binding = accounts.admission_binding(marker["target_account_identity"])
+                except RuntimeError:
+                    raise ImageThreadError("IMAGE_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE") from None
+                task.update({FIELD: marker, "provider_binding_id": binding,
+                             "provider_account_identity": marker["target_account_identity"],
+                             "client_conversation_id": marker["client_conversation_id"],
+                             "binding_status": "bound"})
             accept_thread(task, self._tasks.values(), payload, mode, output_reader=read_source)
             from services.generation_completion import attach_replacement
             attach_replacement(self.store, self._transaction_local.db, "image", owner, task_id, payload, task)
@@ -1598,7 +1626,12 @@ class ImageTaskService:
         with self._transaction():
             original = self._tasks.get(key) or {}
             payload = {**payload, **{k: original[k] for k in ("_requested_account_ref", "_requested_account_identity") if original.get(k)}}
-        if (identity.get("external_image_client") or payload.get("_requested_account_ref")) and not payload.get("_admission_claim"):
+            handoff = original.get("_image_account_handoff")
+            if handoff:
+                payload = {**payload, **{k: original[k] for k in (
+                    "provider_binding_id", "provider_account_identity", "client_conversation_id") if original.get(k)}}
+        if ((identity.get("external_image_client") or payload.get("_requested_account_ref"))
+                and not payload.get("_admission_claim") and not handoff):
             # Allocate once for this newly persisted task, before any generation.
             # Duplicate submissions never enter this thread. Account selection
             # only performs readiness reads; a failure here is NOT submitted.

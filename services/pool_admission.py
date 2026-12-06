@@ -3292,6 +3292,13 @@ class PoolAdmission:
                 excluded = excluded_account(r)
                 if excluded and r.get("provider_account_identity") == excluded:
                     raise AdmissionLost("quota failover selected original image account")
+                if r.get("_image_account_handoff") is not None:
+                    from services.image_account_handoff import validate_before_send
+                    from services.image_thread import ImageThreadError
+                    try:
+                        validate_before_send(self.store, db, context.owner, r, now)
+                    except ImageThreadError:
+                        raise AdmissionLost("image account handoff changed before send") from None
             if r.get("_completion_of"):
                 original = self.store.read_receipt(db, context.kind, context.owner, r["_completion_of"]) or {}
                 original_work = self.store.runtime(db, original.get("_work_key", ""))

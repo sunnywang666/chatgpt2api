@@ -183,6 +183,16 @@ def _payload_from_fields(fields: dict[str, Any]) -> dict[str, Any]:
             payload["product_work"] = ProductWorkInput.model_validate(value).model_dump()
         except (ValidationError, ValueError, TypeError):
             raise HTTPException(400, detail={"code": "PRODUCT_WORK_INVALID"}) from None
+    if "image_account_handoff_v1" in fields:
+        value = fields["image_account_handoff_v1"]
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                raise HTTPException(400, detail={"code": "IMAGE_ACCOUNT_HANDOFF_INVALID"}) from None
+        if not isinstance(value, dict):
+            raise HTTPException(400, detail={"code": "IMAGE_ACCOUNT_HANDOFF_INVALID"})
+        payload["image_account_handoff_v1"] = value
     for field in (
         "provider_binding_id",
         "provider_account_identity",
@@ -319,10 +329,10 @@ async def parse_image_edit_request(request: Request) -> tuple[dict[str, Any], li
 
     form = await request.form()
     fields: dict[str, Any] = {}
-    for key in ("client_task_id", "prompt", "model", "n", "size", "quality", "response_format", "stream", "account_ref", "scheduling",
+    for key in ("client_task_id", "prompt", "model", "n", "size", "quality", "response_format", "stream", "account_ref", "scheduling", "product_work",
                 "image_thread_id", "edit_source_task_id", "edit_source_index", "provider_binding_id",
                 "provider_account_identity", "client_conversation_id", "conversation_id", "parent_message_id",
-                "retain_conversation", "upstream_model"):
+                "retain_conversation", "upstream_model", "image_account_handoff_v1"):
         value = form.get(key)
         if isinstance(value, str):
             fields[key] = value
