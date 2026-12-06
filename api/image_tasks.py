@@ -154,7 +154,7 @@ def create_router() -> APIRouter:
         result = await run_in_threadpool(image_task_service.list_tasks, identity, task_ids)
         if getattr(request.state, "company_identity", None) and result.get("missing_ids"):
             raise HTTPException(404, detail={"code": "IMAGE_TASK_NOT_FOUND"})
-        response = {**result, "items": [client_task(item, request) for item in result["items"]]}
+        response = {**result, "items": [client_task(item, request, identity) for item in result["items"]]}
         if include_failure_continuation and not result.get("missing_ids"):
             try:
                 continuation = await run_in_threadpool(
@@ -255,7 +255,7 @@ def create_router() -> APIRouter:
                 edit_source_task_id=body.edit_source_task_id,
                 edit_source_index=body.edit_source_index,
             )
-            return client_task(result, request)
+            return client_task(result, request, identity)
         except ImageThreadError as exc:
             raise HTTPException(exc.status, detail={"code": exc.code}) from None
         except WorkLifecycleError as exc:
@@ -273,6 +273,13 @@ def create_router() -> APIRouter:
     ):
         identity = require_identity(authorization, request=request)
         payload, image_sources, mask_sources = await parse_image_edit_request(request)
+        if "image_account_handoff_v1" in payload:
+            if (identity.get("role") != "admin" or trusted_source(identity, request) != "internal:listing"
+                    or getattr(request.state, "company_identity", None) or is_external(request)):
+                raise HTTPException(404, detail={"code": "IMAGE_TASK_NOT_FOUND"})
+            if (payload.get("n") != 1 or payload.get("model") != "gpt-image-2"
+                    or payload.get("account_ref") != payload["image_account_handoff_v1"].get("target_account_ref")):
+                raise HTTPException(400, detail={"code": "IMAGE_ACCOUNT_HANDOFF_INVALID"})
         validate_external_input(request, payload)
         if "product_work" in payload:
             try:
@@ -315,8 +322,10 @@ def create_router() -> APIRouter:
                 image_thread_id=payload.get("image_thread_id", ""),
                 edit_source_task_id=payload.get("edit_source_task_id", ""),
                 edit_source_index=payload.get("edit_source_index", 0),
+                **({"image_account_handoff_v1": payload["image_account_handoff_v1"]}
+                   if "image_account_handoff_v1" in payload else {}),
             )
-            return client_task(result, request)
+            return client_task(result, request, identity)
         except ImageThreadError as exc:
             raise HTTPException(exc.status, detail={"code": exc.code}) from None
         except WorkLifecycleError as exc:
@@ -354,7 +363,7 @@ def create_router() -> APIRouter:
                 resolve_image_base_url(request),
                 body.allow_unrecoverable_retry,
             )
-            return client_task(result, request)
+            return client_task(result, request, identity)
         except ImageThreadError as exc:
             raise HTTPException(exc.status, detail={"code": exc.code}) from None
         except ValueError as exc:
@@ -468,7 +477,7 @@ def create_router() -> APIRouter:
                 source_image_message_id=body.source_image_message_id,
                 base_url=resolve_image_base_url(request),
             )
-            return client_task(result, request)
+            return client_task(result, request, identity)
         except ImageThreadError as exc:
             raise HTTPException(exc.status, detail={"code": exc.code}) from None
         except ValueError as exc:
@@ -492,7 +501,7 @@ def create_router() -> APIRouter:
                 client_conversation_id=body.client_conversation_id,
                 base_url=resolve_image_base_url(request),
             )
-            return client_task(result, request)
+            return client_task(result, request, identity)
         except ImageThreadError as exc:
             if exc.code == "RECOVERY_RATE_LIMITED":
                 retry_after = getattr(exc, "retry_after", None)
