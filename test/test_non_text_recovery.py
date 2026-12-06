@@ -48,6 +48,25 @@ def original_receipt():
     }
 
 
+def finished_tool_leaf_document(request_id="request-user"):
+    document = image_document(request_id=request_id)
+    for node_id in ("recap", "empty-final", "later-user", "later-answer"):
+        document["mapping"].pop(node_id)
+    document["current_node"] = "image-tool"
+    return document
+
+
+def finished_tool_leaf_receipt():
+    return {**original_receipt(), "_submission_started": True, "_executing": False,
+            "_execution_timeline": [
+                {"stage": "send_call_started"}, {"stage": "response_headers_received"},
+                {"stage": "first_output"},
+                {"stage": "stream_finished", "stream_end": "done", "sse_error_event": False,
+                 "sse_parse_errors": 0},
+                {"stage": "task_finished", "task_status": "unknown"},
+            ]}
+
+
 def read_document(receipt, document=None):
     return ConversationBindingService._read_text_request_result(
         Mock(), receipt, document=document or image_document(receipt["request_message_id"]),
@@ -66,6 +85,49 @@ def test_exact_completed_image_lineage_with_empty_final_is_non_text(pointer):
         "final_message_id": "empty-final",
         "artifacts": [{"tool_message_id": "image-tool", "asset_pointer": pointer}],
     }
+
+
+def test_exact_finished_image_tool_leaf_is_non_text_only_with_original_terminal_events():
+    result = read_document(finished_tool_leaf_receipt(), finished_tool_leaf_document())
+    assert result["status"] == "failed"
+    assert result["error_code"] == "CHAT_RESPONSE_NOT_TEXT"
+    assert result[NON_TEXT_RESULT_FIELD]["terminal_mode"] == "finished_image_tool_leaf"
+    assert result[NON_TEXT_RESULT_FIELD]["final_message_id"] == "image-tool"
+
+
+@pytest.mark.parametrize("change", ["no_finished_event", "no_stream_end", "not_submitted", "executing",
+                                    "not_current", "extra_child", "tool_in_progress", "invalid_pointer",
+                                    "stream_error", "stream_parse_error", "missing_headers"])
+def test_image_tool_leaf_without_full_original_proof_remains_unknown(change):
+    receipt = finished_tool_leaf_receipt()
+    document = finished_tool_leaf_document()
+    if change == "no_finished_event":
+        receipt["_execution_timeline"].pop()
+    elif change == "no_stream_end":
+        receipt["_execution_timeline"] = [e for e in receipt["_execution_timeline"]
+                                          if e["stage"] != "stream_finished"]
+    elif change == "not_submitted":
+        receipt["_submission_started"] = False
+    elif change == "executing":
+        receipt["_executing"] = True
+    elif change == "not_current":
+        document["current_node"] = "code"
+    elif change == "extra_child":
+        document["mapping"]["extra"] = copy.deepcopy(document["mapping"]["image-tool"])
+        document["mapping"]["extra"]["parent"] = "image-tool"
+        document["mapping"]["extra"]["message"]["id"] = "extra"
+    elif change == "tool_in_progress":
+        document["mapping"]["image-tool"]["message"]["status"] = "in_progress"
+    elif change == "stream_error":
+        receipt["_execution_timeline"][-2]["stream_end"] = "transport_error"
+    elif change == "stream_parse_error":
+        receipt["_execution_timeline"][-2]["sse_parse_errors"] = 1
+    elif change == "missing_headers":
+        receipt["_execution_timeline"] = [e for e in receipt["_execution_timeline"]
+                                          if e["stage"] != "response_headers_received"]
+    else:
+        document["mapping"]["image-tool"]["message"]["content"]["parts"][0]["asset_pointer"] = "https://example.test/unsafe"
+    assert read_document(receipt, document)["status"] in {"unknown", "running"}
 
 
 @pytest.mark.parametrize("node_id,patch", [
@@ -189,6 +251,34 @@ def test_non_text_is_durable_private_nonretryable_and_same_id_never_resubmits(tm
         restarted.submit("owner", {**body, "thinking_effort": "extended"})
     service._update("owner", "original-request", status="unknown", parent_message_id="late-progress")
     assert service.read("owner", "original-request") == result
+
+
+def test_finished_image_tool_leaf_persists_without_resending(tmp_path):
+    reader = Mock(side_effect=lambda receipt: read_document(
+        receipt, finished_tool_leaf_document(receipt["request_message_id"])))
+    service, body, _, executor = recovering_service(tmp_path, reader=reader)
+    proof = finished_tool_leaf_receipt()
+    service._update("owner", "original-request", _submission_started=True, _executing=False,
+                    _execution_timeline=proof["_execution_timeline"])
+    result = service.recover("owner", "original-request", allow_unrecoverable_retry=True)
+    assert result["status"] == "failed"
+    assert result["error_code"] == "CHAT_RESPONSE_NOT_TEXT"
+    assert result["result"] == {"type": "non_text", "artifact_type": "image", "artifact_count": 1}
+    assert service.submit("owner", body) == result
+    assert reader.call_count == 1
+    assert executor.submit.call_count == 1
+
+
+def test_finished_image_tool_leaf_proof_cannot_be_injected_without_original_terminal_events(tmp_path):
+    def forged_reader(receipt):
+        evidence_receipt = {**receipt, "_submission_started": True,
+                            "_execution_timeline": finished_tool_leaf_receipt()["_execution_timeline"]}
+        return read_document(evidence_receipt, finished_tool_leaf_document(receipt["request_message_id"]))
+    reader = Mock(side_effect=forged_reader)
+    service, _, _, _ = recovering_service(tmp_path, reader=reader)
+    result = service.recover("owner", "original-request", allow_unrecoverable_retry=True)
+    assert result["status"] == "unknown"
+    assert result["recovery_error_code"] == "RECOVERY_INVALID_RESULT"
 
 
 @pytest.mark.parametrize("change", ["request", "conversation", "account", "binding", "final", "pointer", "extra", "missing"])

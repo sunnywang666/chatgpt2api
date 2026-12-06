@@ -41,6 +41,7 @@ from services.conversation_binding_service import (
     _VERIFIED_EXACT_INCOMPLETE,
     _VERIFIED_SENDER_READ,
     conversation_binding_service,
+    finished_image_tool_leaf_stream,
     is_recovery_image_pointer,
 )
 
@@ -1172,11 +1173,16 @@ class TextTaskService:
         if status == "failed":
             evidence = recovered.get(NON_TEXT_RESULT_FIELD)
             receipt = receipt or {}
+            terminal_mode = evidence.get("terminal_mode") if isinstance(evidence, dict) else None
+            valid_terminal_tool_leaf = (terminal_mode == "finished_image_tool_leaf"
+                                        and finished_image_tool_leaf_stream(receipt))
             if (recovered.get("error_code") != "CHAT_RESPONSE_NOT_TEXT"
                     or recovered.get("recovery_reason") != TextRecoveryReason.REQUEST_RESULT_NON_TEXT.value
                     or recovered.get("binding_status") != "bound"
                     or not isinstance(evidence, dict)
-                    or set(evidence) != {"conversation_id", "request_message_id", "final_message_id", "artifacts"}
+                    or set(evidence) != ({"conversation_id", "request_message_id", "final_message_id", "artifacts",
+                                         "terminal_mode"} if valid_terminal_tool_leaf else
+                                        {"conversation_id", "request_message_id", "final_message_id", "artifacts"})
                     or any(not isinstance(evidence.get(key), str) or not evidence[key].strip()
                            for key in ("conversation_id", "request_message_id", "final_message_id"))
                     or evidence["request_message_id"] != receipt.get("request_message_id")
@@ -1191,7 +1197,9 @@ class TextTaskService:
             if (not isinstance(artifacts, list) or not artifacts or any(
                 not isinstance(artifact, dict) or set(artifact) != {"tool_message_id", "asset_pointer"}
                 or not isinstance(artifact["tool_message_id"], str) or not artifact["tool_message_id"].strip()
-                or artifact["tool_message_id"] in {evidence["request_message_id"], evidence["final_message_id"]}
+                or artifact["tool_message_id"] == evidence["request_message_id"]
+                or (artifact["tool_message_id"] == evidence["final_message_id"] and not valid_terminal_tool_leaf)
+                or (valid_terminal_tool_leaf and artifact["tool_message_id"] != evidence["final_message_id"])
                 or not is_recovery_image_pointer(artifact["asset_pointer"])
                 for artifact in artifacts
             )):
