@@ -74,9 +74,9 @@ def _text_projection(receipt: dict) -> tuple[dict, object, bool]:
     return public, content if ready else None, ready
 
 
-def _image_projection(receipt: dict, request: Request, *, private_bound: bool) -> tuple[dict, object, bool]:
+def _image_projection(receipt: dict, request: Request, identity: dict, *, private_bound: bool) -> tuple[dict, object, bool]:
     # client_task supplies the established external download-URL projection.
-    public = client_task(_public_task(receipt), request)
+    public = client_task(_public_task(receipt), request, identity)
     if not private_bound:
         # Existing public/company reads must never acquire the trusted bound
         # cursor fields retained by private Content/admin snapshots.
@@ -164,7 +164,7 @@ def create_router() -> APIRouter:
                 compatibility = TextTaskService._public(receipt)
         else:
             require_image_policy(identity, receipt.get("model"))
-            compatibility, result, result_ready = _image_projection(receipt, request, private_bound=private_bound)
+            compatibility, result, result_ready = _image_projection(receipt, request, identity, private_bound=private_bound)
 
         return JSONResponse({
             "protocol": "task-result-v1",
