@@ -741,6 +741,12 @@ class ConversationContinuationPayloadTests(unittest.TestCase):
             "message": {"id": "late-assistant", "author": {"role": "assistant"},
                         "status": "in_progress"},
         }
+        missing_user_node = json.loads(json.dumps(late))
+        del missing_user_node["mapping"]["missing-user"]
+        parent_edge_only = json.loads(json.dumps(missing_user_node))
+        del parent_edge_only["mapping"]["late-assistant"]
+        assistant_edge_only = json.loads(json.dumps(missing_user_node))
+        assistant_edge_only["mapping"]["prior"]["children"].remove("missing-user")
 
         class FakeBackend:
             documents = []
@@ -779,13 +785,20 @@ class ConversationContinuationPayloadTests(unittest.TestCase):
             mock.patch("services.protocol.conversation.stream_image_outputs", side_effect=stream),
             executing(context),
         ):
-            FakeBackend.documents = [json.loads(json.dumps(clean)), late]
-            with self.assertRaises(ImageGenerationError) as captured:
-                _generate_bound_single_image(request, 1, 1)
-            self.assertEqual(captured.exception.code, "CONVERSATION_BINDING_MISMATCH")
-            self.assertFalse(captured.exception.upstream_submitted)
-            self.assertEqual(sent, [])
-            self.assertEqual(context.legacy_missing_message_anchors, (("prior", "missing-user"),))
+            for name, second_read in (
+                ("complete late sibling", late),
+                ("missing user node with both edges", missing_user_node),
+                ("missing user node with parent child edge", parent_edge_only),
+                ("missing user node with assistant parent edge", assistant_edge_only),
+            ):
+                with self.subTest(name=name):
+                    FakeBackend.documents = [json.loads(json.dumps(clean)), second_read]
+                    with self.assertRaises(ImageGenerationError) as captured:
+                        _generate_bound_single_image(request, 1, 1)
+                    self.assertEqual(captured.exception.code, "CONVERSATION_BINDING_MISMATCH")
+                    self.assertFalse(captured.exception.upstream_submitted)
+                    self.assertEqual(sent, [])
+                    self.assertEqual(context.legacy_missing_message_anchors, (("prior", "missing-user"),))
 
             FakeBackend.documents = [json.loads(json.dumps(clean)), json.loads(json.dumps(clean))]
             result = _generate_bound_single_image(request, 1, 1)

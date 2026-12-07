@@ -1627,14 +1627,22 @@ def _generate_bound_single_image(
                 mapping, request.parent_message_id,
             )
         # The legacy listing occupancy exception is valid only while the
-        # original user node is still absent upstream. A late sibling can
-        # coexist with the saved successor as current_node, so checking the
-        # current leaf alone does not prove the old turn is inactive. Reuse
-        # this already-required GET both before streaming and at the POST edge.
+        # original user node and every reference to it are still absent
+        # upstream. A late sibling can coexist with the saved successor as
+        # current_node; malformed mappings can omit the user node but retain
+        # its parent's child edge or an assistant's parent edge. Reuse this
+        # already-required GET before streaming and at the POST edge.
         legacy_anchors = getattr(current_request.get(), "legacy_missing_message_anchors", ())
         legacy_branch_absent = all(
             isinstance(prior, str) and prior and isinstance(missing_user, str) and missing_user
-            and isinstance(mapping.get(prior), dict) and missing_user not in mapping
+            and isinstance(mapping.get(prior), dict)
+            and isinstance(mapping[prior].get("children"), list)
+            and missing_user not in mapping
+            and not any(
+                node.get("parent") == missing_user
+                or (isinstance(node.get("children"), list) and missing_user in node["children"])
+                for node in mapping.values()
+            )
             for prior, missing_user in legacy_anchors
         ) if mapping_valid else False
         if (
