@@ -1111,7 +1111,8 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.read("image", "other-owner", "legacy-image"), legacy)
 
     def test_legacy_image_uses_only_terminal_missing_message_successor_cursor(self):
-        from services.pool_admission import _image_follows_terminal_missing_message_successor
+        from services.pool_admission import (_image_follows_terminal_missing_message_successor,
+                                             _legacy_image_missing_message_anchors)
 
         self.admission.settings = lambda: {"chat_account_concurrency": 6, "image_account_concurrency": 4}
         binding = dict(client_conversation_id="legacy-listing", provider_binding_id="binding-0",
@@ -1151,6 +1152,10 @@ class AdmissionTests(unittest.TestCase):
                 self.store, db, "happy", image, old, self.clock()))
         context = self.admission.claim_next()
         self.assertEqual(context.request_id, "original-image")
+        with self.store.connect() as db:
+            context.legacy_missing_message_anchors = _legacy_image_missing_message_anchors(
+                self.store, db, "happy", self.read("image", "happy", "original-image"), self.clock())
+        self.assertEqual(context.legacy_missing_message_anchors, (("prior-final", "missing-user"),))
         with self.store.transaction() as db:
             fork = dict(child, request_id="competing-successor", conversation_id="different-thread")
             db.execute("INSERT INTO requests VALUES(?,?,?,?)",
@@ -1163,6 +1168,9 @@ class AdmissionTests(unittest.TestCase):
         self.clock.now += 2
         context = self.admission.claim_next()
         self.assertEqual(context.request_id, "original-image")
+        with self.store.connect() as db:
+            context.legacy_missing_message_anchors = _legacy_image_missing_message_anchors(
+                self.store, db, "happy", self.read("image", "happy", "original-image"), self.clock())
         context.before_send_with_marker()
         self.assertTrue(self.read("image", "happy", "original-image")["_submission_started"])
         self.assertEqual(self.read("text", "happy", "missing-original"), old)

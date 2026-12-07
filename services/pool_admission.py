@@ -504,6 +504,8 @@ def _image_follows_terminal_missing_message_successor(store, db, owner, image, o
             or not product_work._advanced_session_terminal(child, now)
             or child.get("_product_work_key")
             or not isinstance(prior, str) or not prior
+            or not isinstance(original.get("request_message_id"), str)
+            or not original["request_message_id"]
             or child.get("_submission_parent_message_id") != prior
             or not isinstance(final, str) or not final
             or not child.get("request_message_id") or child["request_message_id"] == final
@@ -516,6 +518,22 @@ def _image_follows_terminal_missing_message_successor(store, db, owner, image, o
         return False
     expiry = original.get("_claim_until")
     return expiry is None or (type(expiry) in (int, float) and math.isfinite(expiry) and expiry <= now)
+
+
+def _legacy_image_missing_message_anchors(store, db, owner, image, now):
+    """Return only the old request nodes whose narrow send exception applies."""
+    physical = physical_conversation_key(image)
+    if not physical:
+        return ()
+    anchors = []
+    for kind, peer_owner, _, original in store.claim_receipts(db, statuses=("failed",)):
+        if (kind == "text" and peer_owner == owner
+                and physical_conversation_key(original) == physical
+                and _image_follows_terminal_missing_message_successor(
+                    store, db, owner, image, original, now)):
+            anchors.append((original.get("_submission_parent_message_id") or original["parent_message_id"],
+                            original["request_message_id"]))
+    return tuple(anchors)
 
 
 def _missing_node_retry_image_parent(store, db, owner, image_id, now):
@@ -3529,7 +3547,10 @@ class PoolAdmission:
                         if (context.kind == "image" and other_kind == "text" and other_owner == context.owner
                                 and (_image_follows_completed_text(self.store, db, context.owner, r, other, now)
                                      or _image_follows_terminal_missing_message_successor(
-                                         self.store, db, context.owner, r, other, now))):
+                                         self.store, db, context.owner, r, other, now)
+                                     and ((other.get("_submission_parent_message_id") or other.get("parent_message_id")),
+                                          other.get("request_message_id")) in getattr(
+                                              context, "legacy_missing_message_anchors", ()))):
                             continue
                         raise AdmissionLost("original physical conversation is occupied before send")
             sequence = int(r.get("_send_sequence") or 0)
@@ -3719,6 +3740,10 @@ class PoolAdmission:
             with self.store.connect() as db:
                 r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
                 expected_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (context.owner, context.request_id)).fetchone()[0] if context.kind == "text" else r.get("request_hash")
+                context.legacy_missing_message_anchors = (
+                    _legacy_image_missing_message_anchors(
+                        self.store, db, context.owner, r, float(self.clock()))
+                    if context.kind == "image" else ())
             try:
                 body = self.store.load_input(r["_input_ref"])
             except (OSError, ValueError, TypeError):

@@ -1626,11 +1626,23 @@ def _generate_bound_single_image(
             image_tool_final = ConversationBindingService._completed_image_tool_parent(
                 mapping, request.parent_message_id,
             )
+        # The legacy listing occupancy exception is valid only while the
+        # original user node is still absent upstream. A late sibling can
+        # coexist with the saved successor as current_node, so checking the
+        # current leaf alone does not prove the old turn is inactive. Reuse
+        # this already-required GET both before streaming and at the POST edge.
+        legacy_anchors = getattr(current_request.get(), "legacy_missing_message_anchors", ())
+        legacy_branch_absent = all(
+            isinstance(prior, str) and prior and isinstance(missing_user, str) and missing_user
+            and isinstance(mapping.get(prior), dict) and missing_user not in mapping
+            for prior, missing_user in legacy_anchors
+        ) if mapping_valid else False
         if (
             not isinstance(document, dict)
             or not mapping_valid
             or str(document.get("conversation_id") or "").strip() != request.conversation_id
             or str(document.get("current_node") or "").strip() != request.parent_message_id
+            or not legacy_branch_absent
             or not (assistant_final or image_tool_final)
         ):
             raise ImageGenerationError(

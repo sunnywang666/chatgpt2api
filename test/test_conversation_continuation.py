@@ -712,6 +712,86 @@ class ConversationContinuationPayloadTests(unittest.TestCase):
         self.assertFalse(captured.exception.upstream_submitted)
         self.assertEqual(submitted, [])
 
+    def test_legacy_image_rechecks_late_original_sibling_at_send_edge(self) -> None:
+        request = ConversationRequest(
+            model="gpt-image-2", prompt="continue", provider_binding_id="binding",
+            provider_account_identity="account", client_conversation_id="listing",
+            conversation_id="chat", parent_message_id="successor-final",
+            retain_conversation=True,
+        )
+        final = {"children": [], "parent": "successor-user", "message": {
+            "id": "successor-final", "author": {"role": "assistant"},
+            "status": "finished_successfully", "end_turn": True, "channel": "final",
+        }}
+        clean = {"conversation_id": "chat", "current_node": "successor-final", "mapping": {
+            "prior": {"children": ["successor-user"]},
+            "successor-user": {"parent": "prior", "children": ["successor-final"],
+                               "message": {"id": "successor-user", "author": {"role": "user"}}},
+            "successor-final": final,
+        }}
+        late = json.loads(json.dumps(clean))
+        late["mapping"]["prior"]["children"].append("missing-user")
+        late["mapping"]["missing-user"] = {
+            "parent": "prior", "children": ["late-assistant"],
+            "message": {"id": "missing-user", "author": {"role": "user"},
+                        "status": "finished_successfully"},
+        }
+        late["mapping"]["late-assistant"] = {
+            "parent": "missing-user", "children": [],
+            "message": {"id": "late-assistant", "author": {"role": "assistant"},
+                        "status": "in_progress"},
+        }
+
+        class FakeBackend:
+            documents = []
+
+            def __init__(self, access_token: str) -> None:
+                self.progress_callback = None
+
+            def _get_conversation(self, conversation_id: str, **_kwargs) -> dict:
+                return self.documents.pop(0)
+
+            def get_conversation_parent_message_id(self, _conversation_id: str) -> str:
+                return "image-final"
+
+            def close(self) -> None:
+                pass
+
+        sent = []
+        output = ImageOutput(kind="result", model="gpt-image-2", index=1, total=1,
+                             data=[{"url": "image.png"}], conversation_id="chat")
+
+        def stream(backend, _request, *_args):
+            backend.image_pre_send_check()
+            sent.append(True)
+            return iter([output])
+
+        context = SimpleNamespace(legacy_missing_message_anchors=(("prior", "missing-user"),))
+        with (
+            mock.patch("services.protocol.conversation.account_service.acquire_bound_image_access_token",
+                       return_value="token"),
+            mock.patch("services.protocol.conversation.account_service.get_bound_account_identity",
+                       return_value="account"),
+            mock.patch("services.protocol.conversation.account_service.get_account", return_value={}),
+            mock.patch("services.protocol.conversation.account_service.conversation_binding_lock",
+                       return_value=nullcontext()),
+            mock.patch("services.protocol.conversation.OpenAIBackendAPI", FakeBackend),
+            mock.patch("services.protocol.conversation.stream_image_outputs", side_effect=stream),
+            executing(context),
+        ):
+            FakeBackend.documents = [json.loads(json.dumps(clean)), late]
+            with self.assertRaises(ImageGenerationError) as captured:
+                _generate_bound_single_image(request, 1, 1)
+            self.assertEqual(captured.exception.code, "CONVERSATION_BINDING_MISMATCH")
+            self.assertFalse(captured.exception.upstream_submitted)
+            self.assertEqual(sent, [])
+            self.assertEqual(context.legacy_missing_message_anchors, (("prior", "missing-user"),))
+
+            FakeBackend.documents = [json.loads(json.dumps(clean)), json.loads(json.dumps(clean))]
+            result = _generate_bound_single_image(request, 1, 1)
+            self.assertEqual(len(result), 1)
+            self.assertEqual(sent, [True])
+
     def test_bound_image_without_thread_accepts_completed_image_tool_parent(self) -> None:
         request = ConversationRequest(
             model="gpt-image-2",
