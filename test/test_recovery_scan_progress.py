@@ -515,6 +515,35 @@ def test_sqlite_restart_retains_provisional_match_errors_and_original_input_iden
     assert len(queue.calls) == 1  # the original queued placeholder, never executed or resubmitted
 
 
+def test_exact_parent_mismatch_persists_bounded_evidence_without_resending(tmp_path, clock):
+    backend = Backend([])
+    service, queue, _ = stored_service(tmp_path, clock, backend)
+    service._update('owner', 'original', conversation_id='match',
+                    _submission_parent_message_id='original-parent')
+    doc = document('match', True)
+    doc['mapping']['original-user']['parent'] = 'unexpected-parent-secret'
+    doc['mapping']['original-parent'] = {'parent': None, 'message': None}
+    service.recovery_reader = lambda row: Binding._read_text_request_result(
+        backend, row, document=doc,
+    )
+    result = service.recover('owner', 'original', True)
+    assert result['status'] == 'unknown'
+    assert result['recovery_reason'] == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value
+    evidence = result['recovery_last_read_error']
+    assert evidence['observed_parent_ref'] == hashlib.sha256(
+        b'unexpected-parent-secret',
+    ).hexdigest()[:16]
+    assert evidence['expected_parent_present'] is True
+    assert evidence['submission_parent_present'] is True
+    with service._db() as db:
+        saved = json.loads(db.execute('SELECT receipt FROM requests WHERE id=?',
+                                      ('original',)).fetchone()[0])
+    assert saved['recovery_last_read_error'] == evidence
+    assert 'unexpected-parent-secret' not in json.dumps(saved['recovery_last_read_error'])
+    assert len(queue.calls) == 1
+    assert backend.calls == []
+
+
 def test_wrapped_429_persists_rate_limit_and_original_id_without_more_gets(tmp_path, clock):
     backend = Backend([('bad', http_error(429, 120)), ('later', document('later', True))])
     service, queue, _ = stored_service(tmp_path, clock, backend)
