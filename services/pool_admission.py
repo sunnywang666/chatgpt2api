@@ -465,6 +465,59 @@ def _image_follows_completed_text(store, db, owner, image, original, now):
                          store, db, owner, image, child, now))))
 
 
+def _image_follows_terminal_missing_message_successor(store, db, owner, image, original, now):
+    """Let a legacy image use only its saved successor's final branch.
+
+    The ended original remains UNKNOWN. Its sole registered replacement has
+    finished on the same bound conversation, and the image must target that
+    replacement's exact final cursor. The image handler still performs its
+    fresh upstream cursor check before any generation POST.
+    """
+    from services.text_task_service import TextTaskService as Text
+
+    if (original.get("_source") != "internal:listing"
+            or any(item.get("_product_work_key") for item in (original, image))
+            or original.get("status") != "failed"
+            or original.get("error_code") != "RESULT_UNRECOVERABLE"
+            or original.get("upstream_outcome") != "unknown"
+            or original.get("recovery_reason") != "REQUEST_MESSAGE_NOT_FOUND"
+            or original.get("_attempt_reason") != "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
+            or type(original.get("_attempt_finished_at")) not in (int, float)
+            or not 0 < original["_attempt_finished_at"] <= now
+            or type(original.get("_execution_wait_ended_at")) not in (int, float)
+            or not 0 < original["_execution_wait_ended_at"] <= now
+            or original.get("_executing") or original.get("_turn_reserved")
+            or original.get("_recovery_paused") or original.get("_recovery_suppressed")
+            or original.get("_send_hold") or original.get("_upstream_terminal")
+            or any(original.get(key) for key in ("_claim_id", "recovery_claim_id", "_recovery_claim_id"))
+            or any(original.get(key) is not None for key in ("content", "result", "data"))):
+        return False
+    row = store.sole_text_successor(db, owner, original.get("request_id"))
+    if not row:
+        return False
+    child_id, _, raw = row
+    child = json.loads(raw)
+    final = child.get("parent_message_id")
+    prior = original.get("_submission_parent_message_id") or original.get("parent_message_id")
+    if (child.get("request_id") != child_id
+            or not Text._supersede_order_link(original, child)
+            or not product_work._advanced_session_terminal(child, now)
+            or child.get("_product_work_key")
+            or not isinstance(prior, str) or not prior
+            or child.get("_submission_parent_message_id") != prior
+            or not isinstance(final, str) or not final
+            or not child.get("request_message_id") or child["request_message_id"] == final
+            or image.get("parent_message_id") != final
+            or not all(original.get(key) and original[key] == child.get(key) == image.get(key)
+                       for key in ("_source", "provider_account_identity", "provider_binding_id",
+                                   "client_conversation_id", "conversation_id"))
+            or not Text._strict_successor_sequence(original, child)
+            or not Text._strict_successor_sequence(child, image)):
+        return False
+    expiry = original.get("_claim_until")
+    return expiry is None or (type(expiry) in (int, float) and math.isfinite(expiry) and expiry <= now)
+
+
 def _missing_node_retry_image_parent(store, db, owner, image_id, now):
     """Return C's only safe terminal parent for its linked A4, if any.
 
@@ -3474,7 +3527,9 @@ class PoolAdmission:
                             and (other.get("status") == "running" or unresolved_result(other_kind, other)
                                  or int(other.get("_sequence") or 0) < int(r.get("_sequence") or 0))):
                         if (context.kind == "image" and other_kind == "text" and other_owner == context.owner
-                                and _image_follows_completed_text(self.store, db, context.owner, r, other, now)):
+                                and (_image_follows_completed_text(self.store, db, context.owner, r, other, now)
+                                     or _image_follows_terminal_missing_message_successor(
+                                         self.store, db, context.owner, r, other, now))):
                             continue
                         raise AdmissionLost("original physical conversation is occupied before send")
             sequence = int(r.get("_send_sequence") or 0)

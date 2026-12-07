@@ -1110,6 +1110,103 @@ class AdmissionTests(unittest.TestCase):
         self.assertFalse(self.read("text", "happy", "text-next")["_submission_started"])
         self.assertEqual(self.read("image", "other-owner", "legacy-image"), legacy)
 
+    def test_legacy_image_uses_only_terminal_missing_message_successor_cursor(self):
+        from services.pool_admission import _image_follows_terminal_missing_message_successor
+
+        self.admission.settings = lambda: {"chat_account_concurrency": 6, "image_account_concurrency": 4}
+        binding = dict(client_conversation_id="legacy-listing", provider_binding_id="binding-0",
+                       provider_account_identity="account-0", conversation_id="legacy-thread")
+        self.submit("missing-original", source="internal:listing", **binding,
+                    parent_message_id="prior-final")
+        with self.store.transaction() as db:
+            old = self.store.read_receipt(db, "text", "happy", "missing-original")
+            old.update(status="failed", error_code="RESULT_UNRECOVERABLE", upstream_outcome="unknown",
+                       _submission_started=True, _executing=False, _turn_reserved=False,
+                       recovery_reason="REQUEST_MESSAGE_NOT_FOUND",
+                       _attempt_reason="ORIGINAL_REQUEST_MESSAGE_NOT_FOUND",
+                       _attempt_finished_at=self.clock(), _execution_wait_ended_at=self.clock(),
+                       request_message_id="missing-user", _submission_parent_message_id="prior-final")
+            self.store.write_receipt(db, "text", "happy", "missing-original", old)
+            digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                ("happy", "missing-original")).fetchone()[0]
+            child = dict(old, request_id="saved-successor", status="succeeded", error_code=None,
+                         upstream_outcome="completed", _upstream_terminal=True,
+                         _attempt_reason=None, _attempt_finished_at=None, recovery_reason=None,
+                         request_message_id="successor-user", parent_message_id="successor-final",
+                         content="saved prompt", _sequence=old["_sequence"] + 1,
+                         _supersedes_request_id="missing-original", _supersedes_input_hash=digest,
+                         _supersedes_request_message_id="missing-user",
+                         _submission_parent_message_id="prior-final")
+            db.execute("INSERT INTO requests VALUES(?,?,?,?)",
+                       ("happy", "saved-successor", "successor-hash", json.dumps(child)))
+        identity = {"id": "happy", "role": "admin", "_trusted_source": "internal:listing"}
+        self.images.submit_generation(identity, client_task_id="original-image", prompt="image", size=None,
+                                      model="gpt-image-2", **binding, parent_message_id="successor-final")
+        with self.store.transaction() as db:
+            image = self.store.read_receipt(db, "image", "happy", "original-image")
+            image["_sequence"] = child["_sequence"] + 1
+            self.store.write_receipt(db, "image", "happy", "original-image", image)
+        with self.store.connect() as db:
+            self.assertTrue(_image_follows_terminal_missing_message_successor(
+                self.store, db, "happy", image, old, self.clock()))
+        context = self.admission.claim_next()
+        self.assertEqual(context.request_id, "original-image")
+        with self.store.transaction() as db:
+            fork = dict(child, request_id="competing-successor", conversation_id="different-thread")
+            db.execute("INSERT INTO requests VALUES(?,?,?,?)",
+                       ("happy", "competing-successor", "fork-hash", json.dumps(fork)))
+        with self.assertRaisesRegex(AdmissionLost, "physical conversation is occupied"):
+            context.before_send_with_marker()
+        self.assertFalse(self.read("image", "happy", "original-image")["_submission_started"])
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM requests WHERE owner=? AND id=?", ("happy", "competing-successor"))
+        self.clock.now += 2
+        context = self.admission.claim_next()
+        self.assertEqual(context.request_id, "original-image")
+        context.before_send_with_marker()
+        self.assertTrue(self.read("image", "happy", "original-image")["_submission_started"])
+        self.assertEqual(self.read("text", "happy", "missing-original"), old)
+
+    def test_missing_message_successor_never_releases_other_image_or_unknown_original(self):
+        from services.pool_admission import _image_follows_terminal_missing_message_successor
+
+        old = dict(request_id="old", status="failed", error_code="RESULT_UNRECOVERABLE",
+                   upstream_outcome="unknown", recovery_reason="REQUEST_MESSAGE_NOT_FOUND",
+                   _attempt_reason="ORIGINAL_REQUEST_MESSAGE_NOT_FOUND", _attempt_finished_at=self.clock(),
+                   _execution_wait_ended_at=self.clock(), _source="internal:listing",
+                   provider_account_identity="account-0", provider_binding_id="binding-0",
+                   client_conversation_id="same", conversation_id="chat", parent_message_id="prior",
+                   request_message_id="old-user", _input_ref="input", _route="chat",
+                   _operation="text", model="fixture-text", _sequence=1)
+        child = dict(old, request_id="child", status="succeeded", error_code=None,
+                     upstream_outcome="completed", _upstream_terminal=True, _submission_started=True,
+                     recovery_reason=None, _attempt_reason=None, _attempt_finished_at=None,
+                     _supersedes_request_id="old", _supersedes_input_hash="hash",
+                     _supersedes_request_message_id="old-user",
+                     _submission_parent_message_id="prior", request_message_id="child-user",
+                     parent_message_id="child-final", content="saved", _sequence=2)
+        image = dict(old, parent_message_id="child-final", _sequence=3)
+
+        class Sole:
+            def sole_text_successor(self, _db, _owner, _request_id):
+                return ("child", "child-hash", json.dumps(child))
+
+        store = Sole()
+        self.assertTrue(_image_follows_terminal_missing_message_successor(
+            store, None, "happy", image, old, self.clock()))
+        for changed in ({"parent_message_id": "different-final"}, {"client_conversation_id": "other"},
+                        {"_product_work_key": "foreign-product"}):
+            with self.subTest(changed=changed):
+                self.assertFalse(_image_follows_terminal_missing_message_successor(
+                    store, None, "happy", {**image, **changed}, old, self.clock()))
+        with self.subTest(changed="old still active"):
+            self.assertFalse(_image_follows_terminal_missing_message_successor(
+                store, None, "happy", image, {**old, "_executing": True}, self.clock()))
+        with self.subTest(changed="successor incomplete"):
+            child["_upstream_terminal"] = False
+            self.assertFalse(_image_follows_terminal_missing_message_successor(
+                store, None, "happy", image, old, self.clock()))
+
     def test_independent_image_preparation_uses_capacity_before_next_send_clock(self):
         self.admission.settings = lambda: {"chat_account_concurrency": 2, "image_account_concurrency": 2}
         self.admission.pacing = lambda account, now: {"next_at": now + 30, "cooldown_until": 0}
