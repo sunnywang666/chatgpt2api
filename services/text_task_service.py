@@ -1135,7 +1135,7 @@ class TextTaskService:
         return cls._safe_recovery_code(exc), safe_retry_after if evidence else None
 
     @staticmethod
-    def _generic_recovery_read_error(exc):
+    def _generic_recovery_read_error(exc, *, exact_original_read=False):
         """Persist only typed evidence when a direct bound read raises.
 
         Direct known-conversation reads do not pass through the bounded scan,
@@ -1156,7 +1156,24 @@ class TextTaskService:
             "parse" if isinstance(exc, (ValueError, TypeError, KeyError)) else
             "http" if status is not None else "other"
         )
-        return {
+        evidence = {
+            "phase": "conversation_detail", "category": category,
+            "http_status": status, "retry_after_seconds": retry_after,
+            "candidate_ref": None,
+        }
+        diagnostic = getattr(exc, "_account_read_diagnostic", None) if exact_original_read else None
+        if isinstance(diagnostic, dict):
+            for key in ("read_stage", "local_wait_secs", "transport_elapsed_secs", "elapsed_secs"):
+                if key in diagnostic:
+                    evidence[key] = diagnostic[key]
+        elif exact_original_read and getattr(exc, "_original_result_get_attempted", False) is True:
+            # JSON/status handling after a received GET lives above the pacer.
+            evidence["read_stage"] = "transport_started"
+        elif exact_original_read:
+            # Token lookup and the per-conversation binding lock precede the
+            # account pacer. Keep them distinct from a socket timeout.
+            evidence["read_stage"] = "before_account_request"
+        return safe_recovery_read_error(evidence) or {
             "phase": "conversation_detail", "category": category,
             "http_status": status, "retry_after_seconds": retry_after,
             "candidate_ref": None,
@@ -2696,7 +2713,7 @@ class TextTaskService:
                 # enough to make the request retryable without hammering GET.
                 from services.account_request_pacing import AccountRequestDeadlineExceeded
                 recovery_error_code, retry_after_seconds = self._recovery_failure(exc)
-                recovery_error = self._generic_recovery_read_error(exc)
+                recovery_error = self._generic_recovery_read_error(exc, exact_original_read=True)
                 result = self._finish_recovery(
                     owner, request_id, recovery_claim[0],
                     error_code=recovery_error_code,

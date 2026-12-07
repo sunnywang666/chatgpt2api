@@ -480,6 +480,10 @@ class AccountRequestClock:
         # Existing attempt logs separate local waiting from upstream response
         # time without adding a receipt write or changing any pacing decision.
         local_started_at = time.time()
+        local_started_monotonic = time.monotonic()
+        transport_started_monotonic = None
+        transport_finished_monotonic = None
+        local_stage = "before_http"
         local_seconds = {"clock_wait_secs": 0.0, "turn_wait_secs": 0.0,
                          "pace_wait_secs": 0.0, "send_guard_secs": 0.0,
                          "send_marker_secs": 0.0, "post_guard_to_http_secs": 0.0}
@@ -490,14 +494,18 @@ class AccountRequestClock:
             return float(deadline_at) - time.monotonic()
 
         def acquire_with_budget(lock) -> None:
+            nonlocal local_stage
+            local_stage = "account_wait"
             started = time.monotonic()
             try:
                 remaining = remaining_budget()
                 if remaining is None:
                     lock.acquire()
+                    local_stage = "before_http"
                     return
                 if remaining <= 0 or not lock.acquire(timeout=remaining):
                     raise AccountRequestDeadlineExceeded("account request deadline elapsed before upstream send")
+                local_stage = "before_http"
             finally:
                 key = "turn_wait_secs" if lock is self.turn_lock else "clock_wait_secs"
                 local_seconds[key] += max(0.0, time.monotonic() - started)
@@ -515,7 +523,8 @@ class AccountRequestClock:
                 kwargs["timeout"] = max(0.001, min(float(timeout), remaining))
 
         def wait_for_pace(delay: float, message: str, reason="account_pace") -> None:
-            nonlocal deadline_at
+            nonlocal deadline_at, local_stage
+            local_stage = "account_wait"
             remaining = remaining_budget()
             # Credit only our configured pacing wait. A provider cooldown is
             # still bounded by the caller's deadline and is never shortened.
@@ -551,6 +560,7 @@ class AccountRequestClock:
                 credited = max(0.0, min(elapsed, float(credited)))
                 if deadline_at is not None:
                     deadline_at += credited
+            local_stage = "before_http"
 
         request_target = str(url).split("#", 1)[0]
         parsed_url = urlparse(request_target)
@@ -654,11 +664,13 @@ class AccountRequestClock:
         retry_after = received_at = None
 
         def observed_send(send_method, send_url, send_phase, *, read_started=None, **send_kwargs):
-            nonlocal retry_after, received_at
+            nonlocal retry_after, received_at, transport_started_monotonic, transport_finished_monotonic
             # Count actual transport attempts, including metadata/preflight GETs.
             # Never log URLs, request bodies/headers, response bodies or exception
             # messages: conversation URLs and signed downloads can contain secrets.
             started_at, started = time.time(), time.monotonic()
+            if is_conversation_read:
+                transport_started_monotonic = started
             endpoint = urlparse(str(send_url)).path.rstrip("/")
             endpoint_kind = metadata_kind or send_phase
             if "/attachment/" in endpoint:
@@ -715,6 +727,11 @@ class AccountRequestClock:
                     pass
                 raise
             finally:
+                if is_conversation_read:
+                    # The caller may still wait to reacquire the account lock
+                    # after this I/O thread completes. Keep that wait out of
+                    # the measured upstream transport duration.
+                    transport_finished_monotonic = time.monotonic()
                 verb = str(send_method).upper()
                 status = getattr(response, "status_code", None)
                 try:
@@ -1181,7 +1198,25 @@ class AccountRequestClock:
                         setattr(response, name, finish_read_iterator(iterator))
                 read_slot_transferred = True
             return response
-        except BaseException:
+        except BaseException as exc:
+            if is_conversation_read:
+                # Only typed timings and a transport-edge bit leave this layer.
+                # In particular, neither the conversation URL nor exception
+                # text is retained on the original request receipt.
+                try:
+                    waited = sum(local_seconds[key] for key in (
+                        "clock_wait_secs", "pace_wait_secs", "turn_wait_secs"))
+                    exc._account_read_diagnostic = {
+                        "read_stage": ("transport_started" if transport_started_monotonic is not None
+                                       else local_stage),
+                        "local_wait_secs": round(max(0.0, waited), 3),
+                        "transport_elapsed_secs": (round(max(0.0, transport_finished_monotonic - transport_started_monotonic), 3)
+                                                   if transport_started_monotonic is not None
+                                                   and transport_finished_monotonic is not None else None),
+                        "elapsed_secs": round(max(0.0, time.monotonic() - local_started_monotonic), 3),
+                    }
+                except Exception:
+                    pass  # Diagnostics must never alter recovery cleanup.
             release_pacing()
             release_turn()
             raise

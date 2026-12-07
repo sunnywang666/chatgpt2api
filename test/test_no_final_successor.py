@@ -360,6 +360,7 @@ def test_failed_explicit_read_keeps_qualified_no_final_source_and_sanitizes_erro
     assert original["recovery_last_read_error"] == {
         "phase": "conversation_detail", "category": "other",
         "http_status": None, "retry_after_seconds": None, "candidate_ref": None,
+        "read_stage": "before_account_request",
     }
     assert "secret-value" not in json.dumps(original)
     assert h.service._no_final_successor_source(original, h.clock())
