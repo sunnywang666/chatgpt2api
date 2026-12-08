@@ -3104,6 +3104,61 @@ class TextTaskService:
         )
 
     @classmethod
+    def _first_turn_terminal_retained_input(cls, owner, request_id, request_hash, receipt, body, now):
+        """Export an originally unbound first turn only after its exact empty final.
+
+        The later physical binding lives in the receipt.  It must never be
+        copied into the frozen input or used to recompute its original hash.
+        """
+        from services.confirmed_terminal_attempt import saved_text_terminal_kind
+        from services.product_work import _key
+
+        if not isinstance(body, dict) or not isinstance(receipt, dict):
+            return False
+        work = receipt.get("_product_work")
+        physical = ("provider_binding_id", "provider_account_identity",
+                    "conversation_id", "parent_message_id")
+        return bool(
+            receipt.get("request_id") == request_id
+            and receipt.get("_source") == cls._WORKBENCH_DERIVED_SOURCE
+            and receipt.get("_route", "chat") == body.get("_route", "chat") == "chat"
+            and receipt.get("_operation", "text") == body.get("_operation", "text") == "text"
+            and not any(key in body for key in physical)
+            and not any(receipt.get(key) for key in (
+                "_forward", "_forward_protocol", "_public_session_ref", "_public_route",
+                "_editable", "_codex_origin_request_id", "_codex_fallback_of",
+                "_codex_continue_of", "_codex_rejected_retry_of", "_completion_of",
+                "_supersedes_request_id"))
+            and not any(body.get(key) for key in (
+                "_forward", "_forward_protocol", "_public_session_ref", "_public_route",
+                "_editable", "supersedes_request_id", "retry_unsent_request_id"))
+            and not any(str(key).startswith("_codex") for key in body)
+            and isinstance(work, dict)
+            and all(isinstance(work.get(key), str) and work[key]
+                    for key in ("product_ref", "step_ref"))
+            and receipt.get("_product_work_key") == _key(
+                cls._WORKBENCH_DERIVED_SOURCE, owner, work["product_ref"])
+            and body.get("product_work") == work
+            and body.get("client_request_id") == request_id
+            and isinstance(request_id, str) and 0 < len(request_id) <= 200
+            and isinstance(body.get("client_conversation_id"), str)
+            and bool(body["client_conversation_id"])
+            and receipt.get("client_conversation_id") == body["client_conversation_id"]
+            and isinstance(body.get("model"), str) and bool(body["model"])
+            and receipt.get("model") == body["model"]
+            and isinstance(body.get("messages"), list) and bool(body["messages"])
+            and all(isinstance(receipt.get(key), str) and receipt[key]
+                    for key in ("provider_binding_id", "provider_account_identity",
+                                "conversation_id", "request_message_id"))
+            and (not receipt.get("_requested_account_identity")
+                 or receipt["_requested_account_identity"] == receipt["provider_account_identity"])
+            and isinstance(receipt.get("_input_ref"), str) and bool(receipt["_input_ref"])
+            and cls._json_exportable(body)
+            and cls._submission_identity(owner, body) == (request_id, request_hash)
+            and saved_text_terminal_kind(receipt, now) == "terminal_empty"
+        )
+
+    @classmethod
     def _workbench_derived_mode_eligible(cls, original, mode, now):
         # A paused/suppressed recovery branch is not an authority to derive or
         # send a child, including the otherwise terminal 413 path.
@@ -3377,7 +3432,9 @@ class TextTaskService:
                 body = self.store.load_input(receipt["_input_ref"])
                 from services.advanced_session_successor import retained_context_input
                 if (not self._bound_workbench_retained_input(owner, request_id, row[0], receipt, body)
-                        and not retained_context_input(owner, request_id, row[0], receipt, body)):
+                        and not retained_context_input(owner, request_id, row[0], receipt, body)
+                        and not self._first_turn_terminal_retained_input(
+                            owner, request_id, row[0], receipt, body, self._now())):
                     raise ValueError
             except (OSError, ValueError, TypeError, KeyError):
                 self._workbench_derived_error("CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE")

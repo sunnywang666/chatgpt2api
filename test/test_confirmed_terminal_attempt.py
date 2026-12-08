@@ -151,6 +151,116 @@ def test_bound_original_retained_input_independently_matches_completion_hash(lis
     assert saved["input"]["product_work"] == {"product_ref": "product", "step_ref": "copy"}
 
 
+def first_turn_without_cursor(text):
+    """Keep the submitted bytes unbound while the original receipt binds later."""
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        frozen = text.store.load_input(root["_input_ref"])
+        for field in ("provider_binding_id", "provider_account_identity",
+                      "conversation_id", "parent_message_id"):
+            frozen.pop(field)
+        root["_input_ref"] = text.store.save_input(frozen)
+        root.pop("_submission_parent_message_id", None)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+        digest = text._submission_identity("admin", frozen)[1]
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (digest, "admin", "original"))
+    return frozen, digest
+
+
+def test_real_initial_unbound_submission_keeps_original_input_for_terminal_empty(listing):
+    text, _completion, _clock, _digest = listing
+    body = {"client_request_id": "new-first-turn", "client_conversation_id": "new-session",
+            "model": "fixture-text", "messages": [{"role": "user", "content": "new frozen prompt"}],
+            "product_work": {"product_ref": "new-product", "step_ref": "gallery"}}
+    text.submit("admin", body, source="internal:listing")
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "new-first-turn")
+        assert text.store.load_input(root["_input_ref"]) == body
+        root.update(receipt(), request_id="new-first-turn", client_conversation_id="new-session",
+                    provider_binding_id="binding", provider_account_identity="account",
+                    binding_status="bound")
+        text.store.write_receipt(db, "text", "admin", "new-first-turn", root)
+        digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                            ("admin", "new-first-turn")).fetchone()[0]
+    saved = text.read_retained_input("admin", "new-first-turn", source="internal:listing")
+    assert saved["input"] == body and saved["input_hash"] == digest
+
+
+def test_terminal_empty_first_turn_exports_original_unbound_input_without_changing_receipt(listing):
+    text, completion, _clock, _digest = listing
+    frozen, digest = first_turn_without_cursor(text)
+    with text.store.connect() as db:
+        before = text.store.read_receipt(db, "text", "admin", "original")
+    saved = text.read_retained_input("admin", "original", source="internal:listing")
+    view = completion.read_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original")
+    assert saved == {"protocol": "task-input-v1", "kind": "text", "request_id": "original",
+                     "input_hash": digest, "input": frozen}
+    assert all(key not in saved["input"] for key in (
+        "provider_binding_id", "provider_account_identity", "conversation_id", "parent_message_id"))
+    assert view["proof_kind"] == "terminal_empty" and view["original_request_hash"] == digest
+    with text.store.connect() as db:
+        assert text.store.read_receipt(db, "text", "admin", "original") == before
+
+
+@pytest.mark.parametrize("change", [
+    {"_turn_end_evidence": None},
+    {"_source": "other"},
+    {"provider_binding_id": ""},
+    {"_requested_account_identity": "other-account"},
+    {"client_conversation_id": "other"},
+    {"_product_work": {"product_ref": "other", "step_ref": "copy"}},
+    {"_executing": True},
+])
+def test_first_turn_retained_input_rejects_changed_proof_or_identity(listing, change):
+    text, _completion, _clock, _digest = listing
+    first_turn_without_cursor(text)
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(change)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    with pytest.raises(Exception) as error:
+        text.read_retained_input("admin", "original", source="internal:listing")
+    assert getattr(error.value, "code", None) == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+
+
+def test_first_turn_retained_input_rejects_live_claim(listing):
+    text, _completion, clock, _digest = listing
+    first_turn_without_cursor(text)
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(_claim_id="live", _claim_until=clock() + 100.0)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    with pytest.raises(Exception) as error:
+        text.read_retained_input("admin", "original", source="internal:listing")
+    assert getattr(error.value, "code", None) == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+
+
+def test_first_turn_retained_input_preserves_existing_successful_read(listing):
+    text, _completion, _clock, _digest = listing
+    frozen, digest = first_turn_without_cursor(text)
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(status="succeeded", content="later answer", upstream_outcome="completed")
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    saved = text.read_retained_input("admin", "original", source="internal:listing")
+    assert saved["input"] == frozen and saved["input_hash"] == digest
+
+
+def test_first_turn_retained_input_rejects_wrong_hash_and_foreign_owner(listing):
+    text, _completion, _clock, _digest = listing
+    first_turn_without_cursor(text)
+    with text.store.transaction() as db:
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   ("0" * 64, "admin", "original"))
+    with pytest.raises(Exception) as error:
+        text.read_retained_input("admin", "original", source="internal:listing")
+    assert getattr(error.value, "code", None) == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+    with pytest.raises(Exception) as error:
+        text.read_retained_input("foreign", "original", source="internal:listing")
+    assert getattr(error.value, "code", None) == "CHAT_WORKBENCH_DERIVED_INPUT_NOT_FOUND"
+
+
 def test_registered_child_uses_existing_send_guard(listing):
     text, completion, _clock, digest = listing
     result = completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
