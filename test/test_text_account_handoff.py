@@ -338,7 +338,9 @@ def test_bound_compact_copy_handoff_uses_proven_old_step_only(h, monkeypatch, dr
         bound_accounts.append(kwargs)
         return "old-binding", "old-account"
     monkeypatch.setattr(account_service, "create_text_conversation_binding", create_binding)
-    old_step = "direct-listing.content.copy:first"
+    old_write_id = "11111111-1111-4111-8111-111111111111"
+    old_step = "direct-listing.content.copy:" + old_write_id
+    assert old_write_id != "first"  # W write ID and Provider request ID differ.
     with store.transaction() as db:
         old = store.read_receipt(db, "text", "owner", "first")
         old_body = store.load_input(old["_input_ref"])
