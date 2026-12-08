@@ -43,6 +43,18 @@ def test_unknown_and_stale_proof_do_not_authorize_successor():
         assert saved_text_terminal_kind({**saved, **change}, 101.0) is None
 
 
+def test_model_rejection_and_saved_non_text_result_do_not_spend_empty_reply_budget():
+    saved = receipt()
+    model_rejected = {**saved, "status": "failed", "error_code": "MODEL_NOT_FOUND",
+                      "upstream_outcome": "rejected", "recovery_reason": None,
+                      "_turn_end_evidence": None}
+    non_text = {**saved, "status": "failed", "error_code": "CHAT_RESPONSE_NOT_TEXT",
+                "upstream_outcome": "completed", "recovery_reason": "REQUEST_RESULT_NON_TEXT",
+                "result": {"type": "non_text", "artifact_type": "image", "artifact_count": 1}}
+    assert saved_text_terminal_kind(model_rejected, 101.0) is None
+    assert saved_text_terminal_kind(non_text, 101.0) is None
+
+
 @pytest.fixture
 def listing(tmp_path):
     (tmp_path / "accounts.json").write_text(json.dumps([{
