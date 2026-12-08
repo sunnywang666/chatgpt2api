@@ -4620,6 +4620,18 @@ class TextTaskService:
 
     @staticmethod
     def _supersede_order_link(previous, successor, *, rejected_model=None):
+        if successor.get("_confirmed_terminal_successor") is not None:
+            from services.confirmed_terminal_attempt import FIELD, saved_text_terminal_kind
+            marker = successor[FIELD]
+            proof = saved_text_terminal_kind(previous or {}, time.time())
+            evidence = (previous or {}).get("_turn_end_evidence") or {}
+            return bool(isinstance(marker, dict) and proof
+                and marker.get("previous_request_id") == previous.get("request_id")
+                and successor.get("_supersedes_request_id") == previous.get("request_id")
+                and successor.get("_submission_parent_message_id") == evidence.get("final_message_id")
+                and all(successor.get(k) == previous.get(k) and previous.get(k) for k in (
+                    "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                    "conversation_id", "model")))
         """A server-registered successor releases only its own predecessor's order head."""
         if successor.get("_text_account_successor") is not None:
             from services.text_account_successor import order_link
@@ -4676,6 +4688,9 @@ class TextTaskService:
     @staticmethod
     def _validate_supersede(store, db, owner, successor, now):
         """Recheck the immutable original and live claims in the existing transaction."""
+        if successor.get("_confirmed_terminal_successor") is not None:
+            from services.confirmed_terminal_attempt import validate_text_receipt
+            return validate_text_receipt(store, db, owner, successor, now)
         if successor.get("_text_account_successor") is not None:
             from services.text_account_successor import validate
             return validate(store, db, owner, successor, now,
@@ -5166,6 +5181,28 @@ class TextTaskService:
 
     def _prepare_supersede(self, db, owner, body, receipt):
         if "supersedes_request_id" not in body:
+            return
+        if body.get("_confirmed_terminal_successor") is not None:
+            from services.confirmed_terminal_attempt import FIELD, text_body, validate_text_receipt
+            marker = body[FIELD]
+            if not isinstance(marker, dict):
+                raise ConversationBindingError("confirmed terminal marker invalid",
+                                               code="CHAT_CONFIRMED_TERMINAL_INVALID")
+            expected = text_body(self.store, db, owner, marker.get("root_request_id"),
+                                 marker.get("root_input_hash"), marker.get("ordinal"), self._now(),
+                                 max_extra_requests=marker.get("max_extra_requests"))
+            if body != expected:
+                raise ConversationBindingError("confirmed terminal input changed",
+                                               code="CHAT_CONFIRMED_TERMINAL_INVALID")
+            receipt.update({"_supersedes_request_id": marker["previous_request_id"],
+                            "_supersedes_input_hash": marker["previous_input_hash"],
+                            "_submission_parent_message_id": body["parent_message_id"],
+                            FIELD: marker})
+            receipt.update({key: body[key] for key in (
+                "provider_binding_id", "provider_account_identity", "conversation_id",
+                "parent_message_id")})
+            validate_text_receipt(self.store, db, owner,
+                                  {**receipt, "_confirmed_terminal_body": body}, self._now())
             return
         if body.get("_text_account_handoff") is not None:
             from services.text_account_handoff import FIELD, validate

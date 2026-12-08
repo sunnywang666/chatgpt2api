@@ -329,7 +329,7 @@ class GenerationCompletionService:
         self.store, self.clock = text_service.store, clock
 
     def _root(self, db, kind, owner, request_id, *, read_only_original=False, trusted_bound_retry=False,
-              trusted_quota_failover=False):
+              trusted_quota_failover=False, trusted_confirmed_terminal=False):
         row = self.store.read_receipt(db, kind, owner, request_id)
         if not row:
             raise CompletionError("COMPLETION_REQUEST_NOT_FOUND", 404)
@@ -350,7 +350,8 @@ class GenerationCompletionService:
                     "provider_account_identity", "client_conversation_id",
                 ))
             )
-            pure = public_chat or bound_admin and (read_only_original or trusted_bound_retry)
+            pure = public_chat or bound_admin and (read_only_original or trusted_bound_retry
+                                                    or trusted_confirmed_terminal)
         else:
             pure = (row.get("retain_receipt") and row.get("model") == "gpt-image-2"
                     and row.get("mode") in {"generate", "edit"} and row.get("_route", "chat") != "codex")
@@ -372,7 +373,8 @@ class GenerationCompletionService:
             pure = pure or legacy_admin_original and (
                 (read_only_original and row.get("status") == "error"
                  and row.get("error_code") == "RESULT_UNRECOVERABLE")
-                or trusted_bound_retry or trusted_quota_failover or persisted_bound_retry or persisted_quota_failover
+                or trusted_bound_retry or trusted_quota_failover or trusted_confirmed_terminal
+                or persisted_bound_retry or persisted_quota_failover
                 or read_only_original_recovery(row.get("_completion"))
                 or (read_only_original_selected(row.get("_completion"), request_id)
                     and successful(kind, row))
@@ -380,6 +382,164 @@ class GenerationCompletionService:
         if not pure:
             raise CompletionError("COMPLETION_PURE_GENERATION_REQUIRED")
         return row
+
+    def read_confirmed_terminal(self, kind, identity, request_id):
+        """Pure persisted view of one listing stage and its two fixed IDs.
+
+        This GET does not run the ordinary completion reader, whose scheduler
+        can advance a request.  In particular it does not treat a missing
+        child, an old UNKNOWN, or a retry cursor as send authority.
+        """
+        from services.confirmed_terminal_attempt import attempt_id, saved_text_terminal_kind
+
+        owner, now = str(identity["id"]), float(self.clock())
+        if identity.get("role") != "admin" or kind != "text":
+            raise CompletionError("COMPLETION_CONFIRMED_OWNER_REQUIRED", 403)
+        with self.store.connect() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN DEFERRED")
+            try:
+                root = self._root(db, kind, owner, request_id, trusted_confirmed_terminal=True)
+                metadata = root.get("_product_work")
+                if (root.get("_source") != "internal:listing" or not isinstance(metadata, dict)
+                        or not root.get("_product_work_key") or root.get("_completion")
+                        or root.get("_completion_of")
+                        or kind == "text" and (root.get("_public_session_ref") or root.get("route")
+                            or root.get("_route", "chat") != "chat" or root.get("_operation", "text") != "text"
+                            or root.get("_forward_protocol") or not all(root.get(key) for key in (
+                                "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                                "conversation_id", "request_message_id")))):
+                    raise CompletionError("COMPLETION_CONFIRMED_SCOPE_INVALID", 409)
+                saved = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                   (owner, request_id)).fetchone() if kind == "text" else None
+                root_hash = saved[0] if saved else root.get("request_hash")
+                if not isinstance(root_hash, str) or not root_hash:
+                    raise CompletionError("COMPLETION_ORIGINAL_INPUT_UNAVAILABLE", 409)
+                parent = self.store.runtime(db, root["_product_work_key"])
+                work_active = bool(parent and parent.get("state") == "active"
+                                   and parent.get("owner") == owner
+                                   and parent.get("source") == "internal:listing"
+                                   and parent.get("product_ref") == metadata.get("product_ref"))
+                attempts = []
+                predecessor = root
+                predecessor_hash = root_hash
+                max_extra_requests = 2
+                for ordinal in (1, 2):
+                    child_id = attempt_id(owner, kind, request_id, ordinal)
+                    child = self.store.read_receipt(db, kind, owner, child_id)
+                    if child is not None:
+                        if ordinal == 2 and attempts[0]["status"] == "not_found":
+                            raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                        marker = child.get("_confirmed_terminal_successor")
+                        expected_max = (marker.get("max_extra_requests") if ordinal == 1
+                                        and isinstance(marker, dict) else max_extra_requests)
+                        if (marker != {"root_request_id": request_id,
+                                       "root_input_hash": root_hash,
+                                       "previous_request_id": predecessor.get("request_id") or predecessor.get("id"),
+                                       "previous_input_hash": predecessor_hash,
+                                       "ordinal": ordinal,
+                                       "max_extra_requests": expected_max}
+                                or child.get("_product_work_key") != root["_product_work_key"]
+                                or child.get("_product_work") != metadata
+                                or child.get("_source") != root["_source"]
+                                or any(child.get(key) != root.get(key) for key in (
+                                    "provider_binding_id", "provider_account_identity",
+                                    "client_conversation_id", "conversation_id", "model"))):
+                            raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                        if ordinal == 1:
+                            max_extra_requests = marker.get("max_extra_requests")
+                        if max_extra_requests not in (1, 2) or marker.get("max_extra_requests") != max_extra_requests:
+                            raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                        predecessor = child
+                        if kind == "text":
+                            child_row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                                   (owner, child_id)).fetchone()
+                            if not child_row:
+                                raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                            predecessor_hash = child_row[0]
+                        else:
+                            predecessor_hash = child.get("request_hash")
+                    attempts.append({"ordinal": ordinal, "request_id": child_id,
+                                     "status": child.get("status") if child else "not_found",
+                                     "result_ready": successful(kind, child),
+                                     "submission_state": ("started" if child.get("_submission_started")
+                                                          else child.get("upstream_outcome") or "unknown") if child else "not_created"})
+                if successful(kind, root) or any(item["result_ready"] for item in attempts):
+                    state = "original_succeeded" if successful(kind, root) else "result_ready"
+                elif not work_active:
+                    state = "waiting"
+                elif kind == "text" and saved_text_terminal_kind(predecessor, now) and all(
+                        item["status"] != "not_found" for item in attempts[:max_extra_requests]):
+                    state = "exhausted"
+                elif kind == "text" and saved_text_terminal_kind(predecessor, now):
+                    state = "eligible"
+                else:
+                    # Image evidence needs a fresh, exact same-task branch read.
+                    # A pure GET cannot perform or claim that observation.
+                    state = "waiting"
+                proof_kind = saved_text_terminal_kind(predecessor, now) if kind == "text" else None
+                return {"protocol": "confirmed-terminal-attempt-v1", "kind": kind,
+                        "original_request_id": request_id, "original_request_hash": root_hash,
+                        "product_work": {"protocol": "product-work-v1", **metadata},
+                        "model": root.get("model"), "max_extra_requests": max_extra_requests,
+                        "state": state, "proof_kind": proof_kind, "attempts": attempts}
+            finally:
+                if db.in_transaction:
+                    db.rollback()
+
+    def start_confirmed_terminal(self, kind, identity, request_id, *, expected_original_request_hash,
+                                 max_extra_requests, ordinal):
+        """Register one deterministic private-text child under the normal admission.
+
+        The preflight is intentionally advisory. ``_prepare_supersede`` and
+        ``_validate_supersede`` repeat the exact proof in the insert and final
+        send transactions. Repeating the ordinal only reads its existing ID.
+        """
+        from services.confirmed_terminal_attempt import attempt_id, text_body
+
+        if kind != "text" or identity.get("role") != "admin":
+            raise CompletionError("COMPLETION_CONFIRMED_SCOPE_INVALID", 403)
+        if (type(max_extra_requests) is not int or max_extra_requests not in (1, 2)
+                or type(ordinal) is not int or not 1 <= ordinal <= max_extra_requests):
+            raise CompletionError("COMPLETION_CONFIRMED_POLICY_INVALID", 400)
+        owner = str(identity["id"])
+        child_id = attempt_id(owner, kind, request_id, ordinal)
+        with self.store.connect() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN DEFERRED")
+            try:
+                root = self._root(db, kind, owner, request_id, trusted_confirmed_terminal=True)
+                row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                 (owner, request_id)).fetchone()
+                if (not row or row[0] != expected_original_request_hash
+                        or root.get("_source") != "internal:listing"):
+                    raise CompletionError("COMPLETION_CONFIRMED_IDENTITY_CHANGED", 409)
+                existing = self.store.read_receipt(db, kind, owner, child_id)
+                if existing:
+                    marker = existing.get("_confirmed_terminal_successor") or {}
+                    if (marker.get("root_request_id") != request_id
+                            or marker.get("root_input_hash") != row[0]
+                            or marker.get("ordinal") != ordinal
+                            or marker.get("max_extra_requests") != max_extra_requests):
+                        raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                    created = False
+                    body = None
+                else:
+                    body = text_body(self.store, db, owner, request_id, row[0], ordinal,
+                                     float(self.clock()), max_extra_requests=max_extra_requests)
+                    created = True
+            finally:
+                if db.in_transaction:
+                    db.rollback()
+        if created:
+            # _submit_prepared owns the existing ProductWork/send transaction.
+            # A competing identical caller sees the same ID and frozen body.
+            self.text._submit_prepared(owner, body, source="internal:listing")
+        current = self.read_confirmed_terminal(kind, identity, request_id)
+        item = current["attempts"][ordinal - 1]
+        return {**current, "ordinal": ordinal, "request_id": child_id,
+                "status": item["status"], "result_ready": item["result_ready"],
+                "existing": not created, "created": created}
 
     @staticmethod
     def _bound_text_attempt(root, root_hash, request_id, child_id, child, *, retained_parent=None):
