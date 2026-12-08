@@ -254,6 +254,71 @@ def test_unavailable_first_turn_exports_its_frozen_unbound_input(h):
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
 
 
+def test_unavailable_handoff_accepts_derived_step_and_retains_exhausted_child_input(h, monkeypatch):
+    service, store, _target, _digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda *_: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **_: ("old-binding", "old-account"))
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        parent = store.runtime(db, original["_product_work_key"])
+        parent["members"][0]["step_ref"] = "direct-listing.gallery.review:first"
+        store.set_runtime(db, parent["key"], parent)
+        original["_product_work"]["step_ref"] = "direct-listing.gallery.review:first"
+        original.pop("content", None)
+        original.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                        _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                        _attempt_finished_at=service._now())
+        frozen = store.load_input(original["_input_ref"])
+        frozen["product_work"]["step_ref"] = "direct-listing.gallery.review:first"
+        original["_input_ref"] = store.save_input(frozen)
+        store.write_receipt(db, "text", "owner", "first", original)
+        digest = service._submission_identity("owner", frozen)[1]
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (digest, "owner", "first"))
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    body = {"client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "direct-listing.gallery.review:child"},
+        "messages": [{"role": "user", "content": "frozen candidate and current gallery"}],
+        "mode": "unavailable_new_session", "expected_product_work_version": prepared["expected_product_work_version"]}
+    with pytest.raises(ConversationBindingError):
+        service.submit_account_handoff("owner", "first",
+            {**body, "product_work": {"product_ref": "one-product", "step_ref": "arbitrary:child"}},
+            source="internal:listing")
+    assert service.submit_account_handoff("owner", "first", body, source="internal:listing")["request_id"] == "child"
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        child.pop("content", None)
+        child.pop("_claim_id", None)
+        child.pop("_claim_until", None)
+        child.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                     _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                     _attempt_finished_at=service._now(), recovery_next_at=None,
+                     _executing=False, _turn_reserved=False)
+        store.write_receipt(db, "text", "owner", "child", child)
+        child_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                ("owner", "child")).fetchone()[0]
+    retained = service.read_retained_input("owner", "child", source="internal:listing")
+    assert retained["request_id"] == "child" and retained["input_hash"] == child_hash
+    assert retained["input"]["supersedes_request_id"] == "first"
+    assert retained["input"]["product_work"]["step_ref"] == "direct-listing.gallery.review:child"
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        child.pop("_attempt_finished_at", None)
+        store.write_receipt(db, "text", "owner", "child", child)
+    with pytest.raises(ConversationBindingError) as blocked:
+        service.read_retained_input("owner", "child", source="internal:listing")
+    assert blocked.value.code == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+
+
 @pytest.mark.parametrize("invalid", ["empty_content", "unfinished_outcome", "nonterminal_marker"])
 def test_retired_session_archive_requires_saved_completed_child(h, monkeypatch, invalid):
     service, store, _target, digest, _context = h

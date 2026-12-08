@@ -240,7 +240,44 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
     return row[0], original, parent
 
 
-def _context(store, db, owner, parent, references):
+def _codex_fallback_context(store, db, owner, parent, receipt, body):
+    """Accept only a saved native fallback with its server-owned origin chain."""
+    from services.codex_text_fallback import validate_prepared
+
+    original_id = receipt.get("_codex_fallback_of")
+    if (not isinstance(original_id, str) or not original_id
+            or receipt.get("_codex_origin_request_id") != original_id
+            or receipt.get("_codex_fallback_protocol") != "codex-responses-v1"
+            or receipt.get("_route") != "codex"
+            or receipt.get("_operation") != "text"
+            or receipt.get("_forward_protocol") != "codex"
+            or receipt.get("upstream_outcome") != "completed"
+            or receipt.get("_upstream_terminal") is not True
+            or not isinstance(receipt.get("_codex_response_id"), str)
+            or not receipt["_codex_response_id"]
+            or body.get("_codex_fallback_of") != original_id
+            or body.get("_codex_origin_request_id") != original_id
+            or body.get("_codex_fallback_protocol") != "codex-responses-v1"
+            or body.get("product_work") != receipt.get("_product_work")):
+        return False
+    row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                     (owner, original_id)).fetchone()
+    if not row:
+        return False
+    original = json.loads(row[1])
+    if (original.get("_product_work_key") != parent["key"]
+            or original.get("_product_work") != receipt.get("_product_work")
+            or original.get("_source") != parent["source"]
+            or receipt.get("_codex_fallback_input_hash") != row[0]):
+        return False
+    try:
+        validate_prepared(store, db, owner, body)
+    except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+        return False
+    return True
+
+
+def _context(store, db, owner, parent, references, *, allow_codex_fallback=False):
     from services.advanced_session_successor import retained_context_input
     from services.product_work import _claims
     from services.text_task_service import TextTaskService
@@ -271,7 +308,9 @@ def _context(store, db, owner, parent, references):
         except (OSError, ValueError, TypeError, KeyError):
             reject()
         if (TextTaskService._submission_identity(owner, body) != (ref["request_id"], row[0])
-                or not retained_context_input(owner, ref["request_id"], row[0], receipt, body)):
+                or not (retained_context_input(owner, ref["request_id"], row[0], receipt, body)
+                        or allow_codex_fallback and _codex_fallback_context(
+                            store, db, owner, parent, receipt, body))):
             reject()
 
 
@@ -300,6 +339,11 @@ def body_from_source(original_id, digest, original, parent, payload,
     non_text = _non_text_recognition(original)
     unavailable = payload.get("mode") == UNAVAILABLE_SESSION_MODE
     refs = payload.get("context_refs")
+    original_step = original["_product_work"].get("step_ref")
+    next_step = metadata.get("step_ref") if metadata else None
+    unavailable_step = (next_step == original_step or isinstance(original_step, str)
+        and original_step.endswith(":" + original_id)
+        and next_step == original_step[:-len(original_id)] + child_id)
     if (not isinstance(child_id, str) or not child_id.strip() or child_id != child_id.strip()
             or len(child_id) > 200 or child_id == original_id
             or not isinstance(target_identity, str) or not target_identity
@@ -307,8 +351,8 @@ def body_from_source(original_id, digest, original, parent, payload,
             or not isinstance(binding_id, str) or not binding_id
             or metadata is None or metadata["product_ref"] != parent["product_ref"]
             or metadata.get("fairness") != parent.get("fairness")
-            or (metadata["step_ref"] == original["_product_work"].get("step_ref"))
-               != (original["status"] == "failed" or unavailable)
+            or unavailable and not unavailable_step
+            or not unavailable and (next_step == original_step) != (original["status"] == "failed")
             or original["status"] == "succeeded" and not unavailable and original_id not in {
                 ref.get("request_id") for ref in payload.get("context_refs", []) if isinstance(ref, dict)}
             or not isinstance(payload.get("messages"), list) or not payload["messages"]
@@ -450,7 +494,7 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
                    "expected_product_work_version": marker["expected_product_work_version"]}
                   if unavailable else {})}
     if payload["context_refs"] or not (non_text or unavailable):
-        _context(store, db, owner, parent, payload["context_refs"])
+        _context(store, db, owner, parent, payload["context_refs"], allow_codex_fallback=unavailable)
     _image_context(store, db, owner, parent, payload["image_task_ids"])
     expected = body_from_source(original_id, digest, old, parent, payload,
                                 marker["target_account_identity"], child["provider_binding_id"])

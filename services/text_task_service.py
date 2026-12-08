@@ -3192,6 +3192,33 @@ class TextTaskService:
         return True
 
     @classmethod
+    def _unavailable_child_retained_input(cls, store, db, owner, request_id,
+                                           request_hash, receipt, body, now):
+        """Read an exhausted registered handoff child for its one next session."""
+        from services.text_account_handoff import (
+            FIELD, UNAVAILABLE_SESSION_MODE, _unavailable_session, validate)
+
+        marker = receipt.get(FIELD) if isinstance(receipt, dict) else None
+        if (not isinstance(body, dict) or not isinstance(marker, dict)
+                or marker.get("mode") != UNAVAILABLE_SESSION_MODE
+                or body.get(FIELD) != marker
+                or body.get("client_request_id") != request_id
+                or body.get("client_conversation_id") != receipt.get("client_conversation_id")
+                or body.get("product_work") != receipt.get("_product_work")
+                or body.get("model") != receipt.get("model")
+                or body.get("supersedes_request_id") != marker.get("original_request_id")
+                or not isinstance(body.get("messages"), list) or not body["messages"]
+                or not _unavailable_session(receipt, now)
+                or not cls._json_exportable(body)
+                or cls._submission_identity(owner, body) != (request_id, request_hash)):
+            return False
+        try:
+            validate(store, db, owner, receipt, now, require_target_current=False)
+        except ConversationBindingError:
+            return False
+        return True
+
+    @classmethod
     def _workbench_derived_mode_eligible(cls, original, mode, now):
         # A paused/suppressed recovery branch is not an authority to derive or
         # send a child, including the otherwise terminal 413 path.
@@ -3469,6 +3496,8 @@ class TextTaskService:
                         and not self._first_turn_terminal_retained_input(
                             owner, request_id, row[0], receipt, body, self._now())
                         and not self._first_turn_unavailable_retained_input(
+                            self.store, db, owner, request_id, row[0], receipt, body, self._now())
+                        and not self._unavailable_child_retained_input(
                             self.store, db, owner, request_id, row[0], receipt, body, self._now())):
                     raise ValueError
             except (OSError, ValueError, TypeError, KeyError):
@@ -5969,7 +5998,8 @@ class TextTaskService:
                 raise ConversationBindingError("product version changed",
                     code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
             if payload["context_refs"] or not (_non_text_recognition(old) or unavailable):
-                _context(self.store, db, owner, parent, payload["context_refs"])
+                _context(self.store, db, owner, parent, payload["context_refs"],
+                         allow_codex_fallback=unavailable)
             _image_context(self.store, db, owner, parent, payload.get("image_task_ids", []))
             rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
                               "json_extract(receipt,'$._supersedes_request_id')=?",
