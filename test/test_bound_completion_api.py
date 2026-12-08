@@ -52,9 +52,10 @@ def assert_no_attempt(service):
     service.rework.assert_not_called()
 
 
-def test_confirmed_terminal_requires_trusted_admin_and_exact_hash(boundary):
+@pytest.mark.parametrize("path", ["/api/chat-requests/original/completion",
+                                  "/api/image-tasks/original/completion"])
+def test_confirmed_terminal_requires_trusted_admin_and_exact_hash(boundary, path):
     client, identity, company, service = boundary
-    path = "/api/chat-requests/original/completion"
     payload = {"action": "confirmed_terminal", "original_request_id": "original",
                "expected_original_request_hash": "a" * 64,
                "max_extra_requests": 2, "ordinal": 1}

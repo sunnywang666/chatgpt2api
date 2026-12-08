@@ -595,6 +595,10 @@ def _successor(store, db, owner, previous, receipt):
     from services.generation_completion import same_session_retry
     if same_session_retry(previous, receipt):
         return True
+    if (receipt.get("_confirmed_terminal_successor") is not None
+            and previous.get("mode") in {"generate", "edit"}):
+        from services.confirmed_terminal_attempt import image_order_link
+        return image_order_link(previous, receipt)
     if _unsent_retry_successor(store, db, owner, previous, receipt, time.time(), registering=True):
         return True
     if previous.get("mode") in {"generate", "edit"} and receipt.get("mode") in {"generate", "edit"}:
@@ -2725,6 +2729,8 @@ class ProductWorkService:
         waived.update(self._codex_rejected_retry_waivers(db, parent, owned))
         waived.update(self._advanced_session_waivers(db, parent, owned))
         waived.update(_manual_followup_waivers(self.store, db, parent, owned))
+        from services.confirmed_terminal_attempt import completed_chain_waivers
+        waived.update(completed_chain_waivers(self.store, db, parent, owned, float(self.clock())))
         for member, receipt in owned:
             if receipt.get(_CANCELLED_UNSENT_STEP) and not _cancelled_unsent_step(
                     self.store, db, parent, member, receipt):
@@ -2752,6 +2758,10 @@ class ProductWorkService:
         waived.update(self._codex_rejected_retry_waivers(db, parent, members))
         waived.update(self._advanced_session_waivers(db, parent, members))
         waived.update(_manual_followup_waivers(self.store, db, parent, members))
+        from services.confirmed_terminal_attempt import confirmed_chain_resolution
+        confirmed_waived, confirmed_exhausted = confirmed_chain_resolution(
+            self.store, db, parent, members, float(self.clock()))
+        waived.update(confirmed_waived)
         # A strict quota terminal is retained for audit and old-session
         # archive, but its one proved fresh-account child resolves that exact
         # ProductWork step.  No generic error/UNKNOWN is waived here.
@@ -2791,9 +2801,11 @@ class ProductWorkService:
                         or status in {"unknown", "failed", "error"} and not _unresolved(receipt, receipts)
                         and (receipt.get("upstream_outcome") == "unknown" or receipt.get("upstream_unfinished"))):
                     reasons.add("PRODUCT_WORK_RESULT_REQUIRED")
-            if outcome in {"failed", "cancelled"} and status not in {"succeeded", "success", "failed", "error", "cancelled"}:
+            if (outcome in {"failed", "cancelled"} and receipt_id not in waived
+                    and status not in {"succeeded", "success", "failed", "error", "cancelled"}):
                 reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
-        if outcome == "failed" and not any(r.get("status") in {"failed", "error"} for r in receipts):
+        if outcome == "failed" and not confirmed_exhausted and not any(
+                r.get("status") in {"failed", "error"} for r in receipts):
             reasons.add("PRODUCT_WORK_FAILURE_REQUIRED")
         for kind, owner, rid, receipt in self.store.receipts(db):
             if any(_same_conversation(receipt, own) for own in receipts):

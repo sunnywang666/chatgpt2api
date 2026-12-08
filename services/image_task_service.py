@@ -444,6 +444,8 @@ def _request_hash(mode: str, payload: dict[str, Any]) -> str:
         contract["_product_work"] = payload["_product_work"]
     if "image_account_handoff_v1" in payload:
         contract["image_account_handoff_v1"] = payload["image_account_handoff_v1"]
+    if "_confirmed_terminal_successor" in payload:
+        contract["_confirmed_terminal_successor"] = payload["_confirmed_terminal_successor"]
     contract.update(input_fields(payload))
     encoded = json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -1435,12 +1437,15 @@ class ImageTaskService:
         client_task_id: str,
         mode: str,
         payload: dict[str, Any],
+        confirmed_terminal_proof: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         from services.product_work import locking_product_conversations
         with locking_product_conversations([payload] if payload.get("_product_work") else []):
-            return self._submit_prepared(identity, client_task_id=client_task_id, mode=mode, payload=payload)
+            return self._submit_prepared(identity, client_task_id=client_task_id, mode=mode,
+                                         payload=payload, confirmed_terminal_proof=confirmed_terminal_proof)
 
-    def _submit_prepared(self, identity, *, client_task_id, mode, payload):
+    def _submit_prepared(self, identity, *, client_task_id, mode, payload,
+                         confirmed_terminal_proof=None):
         from services.workflow_scheduling import normalize_scheduling
         if "_scheduling" in payload:
             payload = {**payload, "_scheduling": normalize_scheduling(payload["_scheduling"])}
@@ -1533,6 +1538,23 @@ class ImageTaskService:
                 "_turn_reserved": False,
                 "_execution_timeline": [{"stage": "accepted", "at": time.time()}],
             }
+            if payload.get("_confirmed_terminal_successor") is not None:
+                from services.confirmed_terminal_attempt import image_body
+                marker = payload["_confirmed_terminal_successor"]
+                if not isinstance(marker, dict) or not isinstance(confirmed_terminal_proof, dict):
+                    raise ImageThreadError("COMPLETION_CONFIRMED_IMAGE_INVALID")
+                expected = image_body(self.store, self._transaction_local.db, owner,
+                    marker.get("root_request_id"), marker.get("root_input_hash"),
+                    marker.get("ordinal"), time.time(),
+                    max_extra_requests=marker.get("max_extra_requests"),
+                    fresh_proof=confirmed_terminal_proof)
+                if expected["mode"] != mode or expected["payload"] != payload:
+                    raise ImageThreadError("COMPLETION_CONFIRMED_IMAGE_INVALID")
+                task["_confirmed_terminal_successor"] = marker
+                predecessor = self.store.read_receipt(self._transaction_local.db, "image", owner,
+                                                       marker["previous_request_id"])
+                task["_product_work_key"] = predecessor["_product_work_key"]
+                task["_product_work"] = predecessor["_product_work"]
             if is_codex_image_model(task["model"]):
                 task["_route"] = "codex"
                 if any(payload.get(k) for k in ("provider_binding_id", "conversation_id", "parent_message_id", "retain_conversation")):
@@ -1575,7 +1597,8 @@ class ImageTaskService:
                 root_id = task["_same_session_retry_of"]
                 self._tasks[owner + ":" + root_id] = self.store.read_receipt(
                     self._transaction_local.db, "image", owner, root_id)
-            if task.get("retain_receipt") and not task.get("_completion_of") and task.get("_route", "chat") == "chat":
+            if (task.get("retain_receipt") and not task.get("_completion_of")
+                    and not task.get("_confirmed_terminal_successor") and task.get("_route", "chat") == "chat"):
                 task["_automatic_generation_recovery"] = True
             from services.workflow_scheduling import prepare_receipt
             from services.work_lifecycle import ensure_work
@@ -1630,6 +1653,25 @@ class ImageTaskService:
             if handoff:
                 payload = {**payload, **{k: original[k] for k in (
                     "provider_binding_id", "provider_account_identity", "client_conversation_id") if original.get(k)}}
+        marker = original.get("_confirmed_terminal_successor")
+        if marker:
+            # This fresh exact-chat read only checks a terminated image attempt.
+            # It never creates a request or changes the old receipt.  A claim
+            # restart repeats it before reaching the image generation handler.
+            try:
+                proof = self.failure_continuation(identity, marker["previous_request_id"])
+            except ImageThreadError:
+                proof = None
+            if (not proof or proof.get("parent_message_id") != payload.get("parent_message_id")
+                    or proof.get("source_request_message_id") != marker.get("previous_request_message_id")
+                    or any(proof.get(k) != original.get(k) for k in (
+                        "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                        "conversation_id"))):
+                self._update_task(key, status=TASK_STATUS_ERROR,
+                    error_code="COMPLETION_CONFIRMED_IMAGE_UNAVAILABLE",
+                    upstream_outcome="not_sent", upstream_unfinished=False,
+                    _turn_reserved=False)
+                return
         if ((identity.get("external_image_client") or payload.get("_requested_account_ref"))
                 and not payload.get("_admission_claim") and not handoff):
             # Allocate once for this newly persisted task, before any generation.

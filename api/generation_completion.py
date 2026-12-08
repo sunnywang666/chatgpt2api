@@ -190,7 +190,7 @@ def create_router(kind):
                 raise HTTPException(403, detail={"code": "COMPANY_ORIGINAL_RECOVERY_REQUIRED"})
         try:
             if body.action == "confirmed_terminal":
-                if (kind != "text" or body.original_request_id != request_id):
+                if body.original_request_id != request_id:
                     raise HTTPException(400, detail={"code": "COMPLETION_CONFIRMED_SCOPE_INVALID"})
                 result = await run_in_threadpool(
                     service.start_confirmed_terminal, kind, identity, request_id,

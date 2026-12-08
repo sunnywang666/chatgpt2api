@@ -390,10 +390,11 @@ class GenerationCompletionService:
         can advance a request.  In particular it does not treat a missing
         child, an old UNKNOWN, or a retry cursor as send authority.
         """
-        from services.confirmed_terminal_attempt import attempt_id, saved_text_terminal_kind
+        from services.confirmed_terminal_attempt import (attempt_id, saved_text_terminal_kind,
+                                                        saved_image_terminal_kind)
 
         owner, now = str(identity["id"]), float(self.clock())
-        if identity.get("role") != "admin" or kind != "text":
+        if identity.get("role") != "admin" or kind not in {"text", "image"}:
             raise CompletionError("COMPLETION_CONFIRMED_OWNER_REQUIRED", 403)
         with self.store.connect() as db:
             db.execute("PRAGMA query_only=ON")
@@ -402,7 +403,9 @@ class GenerationCompletionService:
                 root = self._root(db, kind, owner, request_id, trusted_confirmed_terminal=True)
                 metadata = root.get("_product_work")
                 if (root.get("_source") != "internal:listing" or not isinstance(metadata, dict)
-                        or not root.get("_product_work_key") or root.get("_completion")
+                        or not root.get("_product_work_key")
+                        or root.get("_completion") and not (kind == "image"
+                            and read_only_original_completion(root["_completion"]))
                         or root.get("_completion_of")
                         or kind == "text" and (root.get("_public_session_ref") or root.get("route")
                             or root.get("_route", "chat") != "chat" or root.get("_operation", "text") != "text"
@@ -433,12 +436,15 @@ class GenerationCompletionService:
                         marker = child.get("_confirmed_terminal_successor")
                         expected_max = (marker.get("max_extra_requests") if ordinal == 1
                                         and isinstance(marker, dict) else max_extra_requests)
-                        if (marker != {"root_request_id": request_id,
+                        expected_marker = {"root_request_id": request_id,
                                        "root_input_hash": root_hash,
                                        "previous_request_id": predecessor.get("request_id") or predecessor.get("id"),
                                        "previous_input_hash": predecessor_hash,
                                        "ordinal": ordinal,
                                        "max_extra_requests": expected_max}
+                        if kind == "image":
+                            expected_marker["previous_request_message_id"] = predecessor.get("request_message_id")
+                        if (marker != expected_marker
                                 or child.get("_product_work_key") != root["_product_work_key"]
                                 or child.get("_product_work") != metadata
                                 or child.get("_source") != root["_source"]
@@ -473,11 +479,19 @@ class GenerationCompletionService:
                     state = "exhausted"
                 elif kind == "text" and saved_text_terminal_kind(predecessor, now):
                     state = "eligible"
+                elif (kind == "image" and saved_image_terminal_kind(predecessor, now)
+                        and all(item["status"] != "not_found" for item in attempts[:max_extra_requests])):
+                    state = "exhausted"
+                elif kind == "image" and saved_image_terminal_kind(predecessor, now):
+                    # This is only the saved local half. POST must obtain a
+                    # fresh exact-chat no-image tail before it can register.
+                    state = "verification_required"
                 else:
                     # Image evidence needs a fresh, exact same-task branch read.
                     # A pure GET cannot perform or claim that observation.
                     state = "waiting"
-                proof_kind = saved_text_terminal_kind(predecessor, now) if kind == "text" else None
+                proof_kind = (saved_text_terminal_kind(predecessor, now) if kind == "text"
+                              else saved_image_terminal_kind(predecessor, now))
                 return {"protocol": "confirmed-terminal-attempt-v1", "kind": kind,
                         "original_request_id": request_id, "original_request_hash": root_hash,
                         "product_work": {"protocol": "product-work-v1", **metadata},
@@ -495,9 +509,9 @@ class GenerationCompletionService:
         ``_validate_supersede`` repeat the exact proof in the insert and final
         send transactions. Repeating the ordinal only reads its existing ID.
         """
-        from services.confirmed_terminal_attempt import attempt_id, text_body
+        from services.confirmed_terminal_attempt import attempt_id, text_body, image_body
 
-        if kind != "text" or identity.get("role") != "admin":
+        if kind not in {"text", "image"} or identity.get("role") != "admin":
             raise CompletionError("COMPLETION_CONFIRMED_SCOPE_INVALID", 403)
         if (type(max_extra_requests) is not int or max_extra_requests not in (1, 2)
                 or type(ordinal) is not int or not 1 <= ordinal <= max_extra_requests):
@@ -510,31 +524,53 @@ class GenerationCompletionService:
             try:
                 root = self._root(db, kind, owner, request_id, trusted_confirmed_terminal=True)
                 row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
-                                 (owner, request_id)).fetchone()
-                if (not row or row[0] != expected_original_request_hash
+                                 (owner, request_id)).fetchone() if kind == "text" else None
+                root_hash = row[0] if row else root.get("request_hash")
+                if (root_hash != expected_original_request_hash
                         or root.get("_source") != "internal:listing"):
                     raise CompletionError("COMPLETION_CONFIRMED_IDENTITY_CHANGED", 409)
                 existing = self.store.read_receipt(db, kind, owner, child_id)
                 if existing:
                     marker = existing.get("_confirmed_terminal_successor") or {}
                     if (marker.get("root_request_id") != request_id
-                            or marker.get("root_input_hash") != row[0]
+                            or marker.get("root_input_hash") != root_hash
                             or marker.get("ordinal") != ordinal
                             or marker.get("max_extra_requests") != max_extra_requests):
                         raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
                     created = False
                     body = None
                 else:
-                    body = text_body(self.store, db, owner, request_id, row[0], ordinal,
-                                     float(self.clock()), max_extra_requests=max_extra_requests)
+                    body = (text_body(self.store, db, owner, request_id, root_hash, ordinal,
+                                      float(self.clock()), max_extra_requests=max_extra_requests)
+                            if kind == "text" else None)
                     created = True
             finally:
                 if db.in_transaction:
                     db.rollback()
         if created:
+            if kind == "image":
+                predecessor_id = (request_id if ordinal == 1 else attempt_id(owner, kind, request_id, ordinal - 1))
+                proof = self.images.failure_continuation(identity, predecessor_id)
+                if not proof:
+                    raise CompletionError("COMPLETION_CONFIRMED_IMAGE_UNAVAILABLE", 409)
+                with self.store.connect() as db:
+                    db.execute("PRAGMA query_only=ON")
+                    db.execute("BEGIN DEFERRED")
+                    try:
+                        body = image_body(self.store, db, owner, request_id,
+                                          expected_original_request_hash, ordinal, float(self.clock()),
+                                          max_extra_requests=max_extra_requests, fresh_proof=proof)
+                    finally:
+                        if db.in_transaction:
+                            db.rollback()
             # _submit_prepared owns the existing ProductWork/send transaction.
             # A competing identical caller sees the same ID and frozen body.
-            self.text._submit_prepared(owner, body, source="internal:listing")
+            if kind == "text":
+                self.text._submit_prepared(owner, body, source="internal:listing")
+            else:
+                self.images._submit(body["identity"], client_task_id=child_id,
+                                    mode=body["mode"], payload=body["payload"],
+                                    confirmed_terminal_proof=proof)
         current = self.read_confirmed_terminal(kind, identity, request_id)
         item = current["attempts"][ordinal - 1]
         return {**current, "ordinal": ordinal, "request_id": child_id,
