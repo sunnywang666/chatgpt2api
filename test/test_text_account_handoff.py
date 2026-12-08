@@ -319,6 +319,119 @@ def test_unavailable_handoff_accepts_derived_step_and_retains_exhausted_child_in
     assert blocked.value.code == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
 
 
+@pytest.mark.parametrize("drift", [None, "wrong_origin_hash", "wrong_origin_work",
+    "wrong_frozen_work", "wrong_derived_body", "wrong_derived_audit",
+    "wrong_step", "wrong_sequence", "missing_proof"])
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_bound_compact_copy_handoff_uses_proven_old_step_only(h, monkeypatch, drift, incomplete):
+    from services.category_directory_derivation import derive_retained_input
+    from test.test_combined_copy_derivation import branch, legacy_prompt
+
+    service, store, _target, _digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda *_: ("listed", 1000.0, None))
+    bound_accounts = []
+    def create_binding(**kwargs):
+        bound_accounts.append(kwargs)
+        return "old-binding", "old-account"
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", create_binding)
+    old_step = "direct-listing.content.copy:first"
+    with store.transaction() as db:
+        old = store.read_receipt(db, "text", "owner", "first")
+        old_body = store.load_input(old["_input_ref"])
+        old_body.update(model="gpt-5-6-thinking", thinking_effort="high",
+            product_work={"product_ref": "one-product", "step_ref": old_step},
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text": legacy_prompt([branch(0), branch(1)])},
+                {"type": "text", "text": '{"image_ref":"source-a"}'},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDRA=="}}]}])
+        old_hash = service._submission_identity("owner", old_body)[1]
+        old.update(_input_ref=store.save_input(old_body), model=old_body["model"],
+            _product_work=old_body["product_work"], _sequence=1)
+        store.write_receipt(db, "text", "owner", "first", old)
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (old_hash, "owner", "first"))
+        bound_body, audit = derive_retained_input(old_body, "bound", "first",
+            {"kind": "combined_copy_compact_v1"},
+            no_final=not incomplete, incomplete=incomplete)
+        bound_hash = service._submission_identity("owner", bound_body)[1]
+        bound = dict(old)
+        bound.pop("content", None)
+        bound.update(request_id="bound", _input_ref=store.save_input(bound_body),
+            _sequence=2, _supersedes_request_id="first", _supersedes_input_hash=old_hash,
+            _supersedes_no_final=not incomplete, _supersedes_incomplete=incomplete,
+            _derived_input={**audit, "original_input_hash": old_hash},
+            status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+            _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+            _attempt_finished_at=service._now(), _executing=False, _turn_reserved=False)
+        bound.pop("_claim_id", None)
+        bound.pop("_claim_until", None)
+        if drift == "wrong_origin_hash":
+            bound["_supersedes_input_hash"] = "0" * 64
+        elif drift == "wrong_frozen_work":
+            old_body["product_work"] = {"product_ref": "one-product", "step_ref": "other:first"}
+            old["_input_ref"] = store.save_input(old_body)
+            old_hash = service._submission_identity("owner", old_body)[1]
+            db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                       (old_hash, "owner", "first"))
+            bound["_supersedes_input_hash"] = old_hash
+            bound["_derived_input"]["original_input_hash"] = old_hash
+        elif drift == "wrong_derived_body":
+            tampered = {**bound_body, "messages": [{"role": "user", "content": "not the original copy"}]}
+            bound["_input_ref"] = store.save_input(tampered)
+            bound_hash = service._submission_identity("owner", tampered)[1]
+        elif drift == "wrong_derived_audit":
+            bound["_derived_input"] = {**bound["_derived_input"], "original_input_hash": "0" * 64}
+        elif drift == "wrong_step":
+            bound["_product_work"] = {"product_ref": "one-product", "step_ref": "other:first"}
+            bound_body["product_work"] = bound["_product_work"]
+            bound["_input_ref"] = store.save_input(bound_body)
+            bound_hash = service._submission_identity("owner", bound_body)[1]
+        elif drift == "wrong_sequence":
+            bound["_sequence"] = 1
+        elif drift == "missing_proof":
+            bound.pop("_supersedes_no_final", None)
+            bound.pop("_supersedes_incomplete", None)
+        db.execute("INSERT INTO requests VALUES(?,?,?,?)",
+                   ("owner", "bound", bound_hash, json.dumps(bound)))
+        store.set_runtime(db, "acceptance_sequence", 2)
+        parent = store.runtime(db, old["_product_work_key"])
+        parent["members"][0]["step_ref"] = old_step
+        parent["members"].append({"kind": "text", "owner": "owner", "request_id": "bound",
+                                  "step_ref": bound["_product_work"]["step_ref"]})
+        store.set_runtime(db, parent["key"], parent)
+        if drift == "wrong_origin_work":
+            old["_product_work"] = {"product_ref": "one-product", "step_ref": "other:first"}
+            store.write_receipt(db, "text", "owner", "first", old)
+    body = {"client_request_id": "child", "original_input_hash": bound_hash,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "direct-listing.content.copy:child"},
+        "messages": [{"role": "user", "content": "adopted data and remaining copy"}],
+        "mode": "unavailable_new_session", "expected_product_work_version": 1}
+    if drift is None:
+        assert service.submit_account_handoff("owner", "bound", body,
+            source="internal:listing")["request_id"] == "child"
+        claim = service.admission.claim_next()
+        assert claim is not None and claim.request_id == "child"
+        service.admission.execute(claim)
+        with store.connect() as db:
+            child = store.read_receipt(db, "text", "owner", "child")
+            assert child["_product_work"]["step_ref"] == "direct-listing.content.copy:child"
+            assert child["_text_account_handoff"]["original_request_id"] == "bound"
+            assert child["status"] == "succeeded", (child.get("error_code"), child.get("waiting"))
+            assert store.read_receipt(db, "text", "owner", "bound")["status"] == "unknown"
+    else:
+        with pytest.raises(ConversationBindingError) as blocked:
+            service.submit_account_handoff("owner", "bound", body, source="internal:listing")
+        assert blocked.value.code == "CHAT_ACCOUNT_HANDOFF_INVALID"
+        with store.connect() as db:
+            assert store.read_receipt(db, "text", "owner", "child") is None
+    assert len(bound_accounts) == (1 if drift is None else 0)
+
+
 @pytest.mark.parametrize("invalid", ["empty_content", "unfinished_outcome", "nonterminal_marker"])
 def test_retired_session_archive_requires_saved_completed_child(h, monkeypatch, invalid):
     service, store, _target, digest, _context = h

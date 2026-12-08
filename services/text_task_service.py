@@ -6035,6 +6035,14 @@ class TextTaskService:
                                            code="CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
         try:
             target_identity = account_service.resolve_public_chat_account(target_ref)
+        except (RuntimeError, ValueError):
+            raise ConversationBindingError("target account unavailable",
+                                           code="CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE") from None
+        # Check the exact step lineage before creating even a new binding.
+        # The final prepared body is rebuilt with the real binding below.
+        body_from_source(original_id, digest, old, parent, payload,
+                         target_identity, "prebinding-validation")
+        try:
             binding_id, bound_identity = account_service.create_text_conversation_binding(
                 text_model=old["model"], requested_account_identity=target_identity)
         except (RuntimeError, ValueError):

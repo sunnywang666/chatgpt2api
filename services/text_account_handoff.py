@@ -165,6 +165,62 @@ def _later_members_safe(store, db, parent, original_id):
     return True
 
 
+def _bound_copy_step_origin(store, db, owner, original_id, original, parent, retained):
+    """Prove the old step ID kept by the closed combined-copy derivation."""
+    from services.category_directory_derivation import derive_retained_input
+    from services.text_task_service import TextTaskService
+
+    old_id = original.get("_supersedes_request_id")
+    step = original.get("_product_work", {}).get("step_ref")
+    if (not isinstance(old_id, str) or not old_id or old_id == original_id
+            or step != "direct-listing.content.copy:" + old_id
+            or original.get("_supersedes_input_hash") is None
+            or original.get("_supersedes_no_final") is not True
+                and original.get("_supersedes_incomplete") is not True
+            or original.get("_supersedes_no_final") is True
+                and original.get("_supersedes_incomplete") is True
+            or not isinstance(original.get("_derived_input"), dict)
+            or original["_derived_input"].get("kind") != "combined_copy_compact_v1"):
+        return None
+    row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                     (owner, old_id)).fetchone()
+    if not row or original["_supersedes_input_hash"] != row[0]:
+        return None
+    old = json.loads(row[1])
+    if (old.get("_source") != parent["source"]
+            or old.get("_product_work_key") != parent["key"]
+            or old.get("_product_work") != original.get("_product_work")
+            or old.get("_supersedes_request_id")
+            or any(not old.get(k) or old.get(k) != original.get(k) for k in (
+                "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                "conversation_id", "model"))
+            or type(old.get("_sequence")) is not int
+            or type(original.get("_sequence")) is not int
+            or old["_sequence"] >= original["_sequence"]):
+        return None
+    try:
+        old_body = store.load_input(old["_input_ref"])
+        if TextTaskService._submission_identity(owner, old_body) != (old_id, row[0]):
+            return None
+        fields = ("provider_binding_id", "provider_account_identity",
+                  "client_conversation_id", "model", "product_work")
+        if (any(old_body.get(key) != old.get(
+                "_product_work" if key == "product_work" else key) for key in fields)
+                or any(retained.get(key) != original.get(
+                    "_product_work" if key == "product_work" else key) for key in fields)):
+            return None
+        expected, audit = derive_retained_input(
+            old_body, original_id, old_id, {"kind": "combined_copy_compact_v1"},
+            no_final=original.get("_supersedes_no_final") is True,
+            incomplete=original.get("_supersedes_incomplete") is True)
+    except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
+        return None
+    if (retained != expected
+            or original["_derived_input"] != {**audit, "original_input_hash": row[0]}):
+        return None
+    return old_id
+
+
 def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
            allow_late_original=False):
     from services.advanced_session_successor import _idle
@@ -237,6 +293,10 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
             reject()
     except (OSError, ValueError, TypeError, KeyError):
         reject()
+    if mode == UNAVAILABLE_SESSION_MODE:
+        # Local, request-scoped proof only; this field is never persisted.
+        original["_handoff_bound_copy_step_origin"] = _bound_copy_step_origin(
+            store, db, owner, original_id, original, parent, retained)
     return row[0], original, parent
 
 
@@ -341,9 +401,13 @@ def body_from_source(original_id, digest, original, parent, payload,
     refs = payload.get("context_refs")
     original_step = original["_product_work"].get("step_ref")
     next_step = metadata.get("step_ref") if metadata else None
-    unavailable_step = (next_step == original_step or isinstance(original_step, str)
-        and original_step.endswith(":" + original_id)
-        and next_step == original_step[:-len(original_id)] + child_id)
+    unavailable_step = (next_step == original_step
+        or (isinstance(child_id, str) and isinstance(original_step, str)
+            and original_step.endswith(":" + original_id)
+            and next_step == original_step[:-len(original_id)] + child_id)
+        or (isinstance(child_id, str)
+            and original.get("_handoff_bound_copy_step_origin") is not None
+            and next_step == "direct-listing.content.copy:" + child_id))
     if (not isinstance(child_id, str) or not child_id.strip() or child_id != child_id.strip()
             or len(child_id) > 200 or child_id == original_id
             or not isinstance(target_identity, str) or not target_identity
