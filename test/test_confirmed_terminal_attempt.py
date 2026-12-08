@@ -130,6 +130,17 @@ def test_unknown_original_cannot_register_successor(listing):
         assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 1
 
 
+def test_original_hash_change_rejects_without_registering_child(listing):
+    text, completion, _clock, digest = listing
+    with pytest.raises(Exception) as error:
+        completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
+            expected_original_request_hash="0" * 64 if digest != "0" * 64 else "1" * 64,
+            max_extra_requests=2, ordinal=1)
+    assert getattr(error.value, "code", None) == "COMPLETION_CONFIRMED_IDENTITY_CHANGED"
+    with text.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 1
+
+
 def test_registered_child_uses_existing_send_guard(listing):
     text, completion, _clock, digest = listing
     result = completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
