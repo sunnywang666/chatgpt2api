@@ -494,6 +494,9 @@ class GenerationCompletionService:
                               else saved_image_terminal_kind(predecessor, now))
                 return {"protocol": "confirmed-terminal-attempt-v1", "kind": kind,
                         "original_request_id": request_id, "original_request_hash": root_hash,
+                        "original_result_ready": successful(kind, root),
+                        "original_submission_state": ("started" if root.get("_submission_started")
+                                                      else root.get("upstream_outcome") or "unknown"),
                         "product_work": {"protocol": "product-work-v1", **metadata},
                         "model": root.get("model"), "max_extra_requests": max_extra_requests,
                         "state": state, "proof_kind": proof_kind, "attempts": attempts}

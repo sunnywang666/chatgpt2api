@@ -2758,10 +2758,11 @@ class ProductWorkService:
         waived.update(self._codex_rejected_retry_waivers(db, parent, members))
         waived.update(self._advanced_session_waivers(db, parent, members))
         waived.update(_manual_followup_waivers(self.store, db, parent, members))
-        from services.confirmed_terminal_attempt import confirmed_chain_resolution
+        from services.confirmed_terminal_attempt import confirmed_chain_resolution, late_original_waivers
         confirmed_waived, confirmed_exhausted = confirmed_chain_resolution(
             self.store, db, parent, members, float(self.clock()))
         waived.update(confirmed_waived)
+        waived.update(late_original_waivers(self.store, db, parent, members, float(self.clock()))[0])
         # A strict quota terminal is retained for audit and old-session
         # archive, but its one proved fresh-account child resolves that exact
         # ProductWork step.  No generic error/UNKNOWN is waived here.
@@ -3112,6 +3113,8 @@ class ProductWorkService:
                 special_targets[canonical] = target
             chains.update(advanced_chains)
             chains.update(invalid_image_chains)
+            from services.confirmed_terminal_attempt import late_original_waivers
+            _, late_unsent = late_original_waivers(self.store, db, parent, members, float(self.clock()))
             for member, receipt in members:
                 identity = member["kind"], member["request_id"]
                 session_chain = advanced_session_members.get(identity)
@@ -3138,6 +3141,8 @@ class ProductWorkService:
                         member, receipt = members_by_identity[(chain["archive_member"]["kind"],
                                                                chain["archive_member"]["request_id"])]
                 if _cancelled_unsent_step(self.store, db, parent, member, receipt):
+                    continue
+                if member["request_id"] in late_unsent:
                     continue
                 if _unsent(receipt) and outcome == "cancelled":
                     receipt.update(status="cancelled", error_code="PRODUCT_WORK_CANCELLED")

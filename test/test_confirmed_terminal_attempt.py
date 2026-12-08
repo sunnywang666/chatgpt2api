@@ -156,6 +156,7 @@ def test_pure_get_does_not_recover_or_advance(listing):
     after = completion.read_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original")
     assert before == after
     assert before["state"] == "eligible" and before["original_request_hash"] == digest
+    assert before["original_result_ready"] is False and before["original_submission_state"] == "started"
     with text.store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 1
 
@@ -434,4 +435,81 @@ def test_two_exact_no_image_attempts_can_fail_and_archive(image_listing):
         archive = store.runtime(db, parent["archive_keys"][0])
         receipts = [r for _, _, _, r in store.receipts(db)
                     if r.get("_product_work_key") == parent["key"]]
+        assert work.archive_turns_ready(db, archive, receipts)
+
+
+def test_late_text_original_retires_only_proven_unsent_child(listing):
+    from services.product_work import ProductWorkService
+    text, completion, clock, digest = listing
+    identity = {"id": "admin", "role": "admin", "_trusted_source": "internal:listing"}
+    first = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    work = ProductWorkService(text, Mock(), clock=clock)
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(status="succeeded", content="late original answer", upstream_outcome="completed",
+                    error_code=None, recovery_reason=None)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+        child = text.store.read_receipt(db, "text", "admin", first["request_id"])
+        child.update(status="failed", upstream_outcome="not_sent", _submission_started=False,
+                     upstream_submission_started=False, _executing=False, _turn_reserved=False,
+                     _claim_id=None, _claim_until=0)
+        text.store.write_receipt(db, "text", "admin", first["request_id"], child)
+    from services.confirmed_terminal_attempt import late_original_waivers
+    with text.store.connect() as db:
+        parent = text.store.runtime(db, child["_product_work_key"])
+        assert first["request_id"] in late_original_waivers(
+            text.store, db, parent, work._members(db, parent), clock())[0]
+    closed = work.close(identity, "product", outcome="completed")
+    with text.store.connect() as db:
+        parent = text.store.runtime(db, child["_product_work_key"])
+        archive = text.store.runtime(db, parent["archive_keys"][0])
+        receipts = [r for _, _, _, r in text.store.receipts(db)
+                    if r.get("_product_work_key") == parent["key"]]
+        assert closed["state"] == "closing"
+        assert archive["last_request_id"] == "original"
+        assert work.archive_turns_ready(db, archive, receipts)
+
+
+def test_live_child_after_late_text_original_still_blocks_close(listing):
+    from services.product_work import ProductWorkService
+    text, completion, clock, digest = listing
+    identity = {"id": "admin", "role": "admin", "_trusted_source": "internal:listing"}
+    first = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(status="succeeded", content="late original answer", upstream_outcome="completed")
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    work = ProductWorkService(text, Mock(), clock=clock)
+    with pytest.raises(Exception):
+        work.close(identity, "product", outcome="completed")
+    with text.store.connect() as db:
+        assert text.store.read_receipt(db, "text", "admin", first["request_id"])["status"] == "queued"
+
+
+def test_late_image_original_retires_only_proven_unsent_child(image_listing):
+    from services.product_work import ProductWorkService
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    first = completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                    upstream_outcome="generated", upstream_unfinished=False)
+        store.write_receipt(db, "image", "admin", "original-image", root)
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        child.update(status="error", upstream_outcome="not_sent", _submission_started=False,
+                     upstream_submission_started=False, _executing=False, _turn_reserved=False,
+                     _claim_id=None, _claim_until=0)
+        store.write_receipt(db, "image", "admin", first["request_id"], child)
+    work = ProductWorkService(Mock(store=store), images)
+    closed = work.close(identity, "product", outcome="completed")
+    with store.connect() as db:
+        parent = store.runtime(db, child["_product_work_key"])
+        archive = store.runtime(db, parent["archive_keys"][0])
+        receipts = [r for _, _, _, r in store.receipts(db)
+                    if r.get("_product_work_key") == parent["key"]]
+        assert closed["state"] == "closing"
+        assert archive["last_request_id"] == "original-image"
         assert work.archive_turns_ready(db, archive, receipts)
