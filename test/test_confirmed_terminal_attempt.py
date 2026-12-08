@@ -141,6 +141,16 @@ def test_original_hash_change_rejects_without_registering_child(listing):
         assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 1
 
 
+def test_bound_original_retained_input_independently_matches_completion_hash(listing):
+    text, completion, _clock, digest = listing
+    saved = text.read_retained_input("admin", "original", source="internal:listing")
+    view = completion.read_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original")
+    assert saved["request_id"] == view["original_request_id"] == "original"
+    assert saved["input_hash"] == view["original_request_hash"] == digest
+    assert saved["input"]["messages"] == [{"role": "user", "content": "frozen prompt"}]
+    assert saved["input"]["product_work"] == {"product_ref": "product", "step_ref": "copy"}
+
+
 def test_registered_child_uses_existing_send_guard(listing):
     text, completion, _clock, digest = listing
     result = completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
