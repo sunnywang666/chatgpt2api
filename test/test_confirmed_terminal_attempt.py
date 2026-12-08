@@ -324,7 +324,7 @@ def test_first_cap_one_cannot_be_upgraded_to_second(listing):
 
 
 @pytest.fixture
-def image_listing(tmp_path):
+def image_listing(tmp_path, request):
     from services.image_task_service import ImageTaskService
     from datetime import datetime, timezone
     (tmp_path / "accounts.json").write_text(json.dumps([{
@@ -344,6 +344,8 @@ def image_listing(tmp_path):
                "conversation_id": "conversation", "parent_message_id": "prior",
                "retain_conversation": True,
                "_product_work": {"product_ref": "product", "step_ref": "image"}}
+    if getattr(request, "param", None):
+        payload["upstream_model"] = request.param
     images._submit(identity, client_task_id="original-image", mode="generate", payload=payload)
     with store.transaction() as db:
         root = store.read_receipt(db, "image", "admin", "original-image")
@@ -393,6 +395,64 @@ def test_image_registers_two_exact_children_and_checks_final_guard(image_listing
     with store.connect() as db:
         parent = store.runtime(db, child["_product_work_key"])
         assert len([m for m in parent["members"] if m["step_ref"] == "image"]) == 3
+
+
+@pytest.mark.parametrize("image_listing", ["gpt-5-6-instant"], indirect=True)
+def test_image_retains_original_upstream_model_at_registration_and_send(image_listing):
+    images, completion, store, admission, identity, digest, _proof = image_listing
+    with store.connect() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        frozen = store.load_input(root["_input_ref"])
+        parent = store.runtime(db, root["_product_work_key"])
+        assert "active_session" not in parent
+        assert parent.get("version", 1) == 1
+        assert [(m["kind"], m["request_id"]) for m in parent["members"]] == [
+            ("image", "original-image")]
+        assert root["upstream_model"] == frozen["payload"]["upstream_model"] == "gpt-5-6-instant"
+    first = completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.connect() as db:
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        child_input = store.load_input(child["_input_ref"])
+    assert child["upstream_model"] == child_input["payload"]["upstream_model"] == "gpt-5-6-instant"
+    assert child_input["payload"]["_confirmed_terminal_successor"]["root_input_hash"] == digest
+    context = admission.claim_next()
+    assert context and context.request_id == first["request_id"]
+    context.before_send()
+
+
+@pytest.mark.parametrize("image_listing", ["gpt-5-6-instant"], indirect=True)
+def test_image_upstream_model_drift_rejects_before_registration_or_send(image_listing):
+    images, completion, store, admission, identity, digest, _proof = image_listing
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root["upstream_model"] = "different-model"
+        store.write_receipt(db, "image", "admin", "original-image", root)
+    with pytest.raises(Exception) as rejected:
+        completion.start_confirmed_terminal("image", identity, "original-image",
+            expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert getattr(rejected.value, "code", None) == "COMPLETION_CONFIRMED_IMAGE_INVALID"
+    with store.connect() as db:
+        assert store.read_receipt(db, "image", "admin", attempt_id(
+            "admin", "image", "original-image", 1)) is None
+
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root["upstream_model"] = "gpt-5-6-instant"
+        store.write_receipt(db, "image", "admin", "original-image", root)
+    first = completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    context = admission.claim_next()
+    assert context and context.request_id == first["request_id"]
+    with store.transaction() as db:
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        child["upstream_model"] = "different-model"
+        store.write_receipt(db, "image", "admin", first["request_id"], child)
+    with pytest.raises(Exception):
+        context.before_send()
+    with store.connect() as db:
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        assert child.get("_submission_started") is not True
 
 
 def test_image_late_original_result_blocks_send(image_listing):

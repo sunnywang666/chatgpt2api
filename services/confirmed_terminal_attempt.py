@@ -283,7 +283,8 @@ def image_body(store, db, owner: str, root_id: str, root_hash: str,
                 or original["payload"].get("_product_work") != product
                 or original["mode"] not in ("generate", "edit")
                 or original["payload"].get("image_thread_id")
-                or original["payload"].get("upstream_model")
+                or not isinstance(original["payload"].get("upstream_model", ""), str)
+                or root.get("upstream_model", "") != original["payload"].get("upstream_model", "").strip()
                 or int(original["payload"].get("n") or 1) != 1):
             reject()
     except (KeyError, OSError, ValueError, TypeError):
@@ -306,6 +307,7 @@ def image_body(store, db, owner: str, root_id: str, root_hash: str,
              and _saved_late_original("image", root, now))
             or not (saved_image_terminal_kind(preceding, now) or allow_late_root_success
                     and preceding_id == root_id and _saved_late_original("image", root, now))
+            or preceding.get("upstream_model", "") != root.get("upstream_model", "")
             or any(not preceding.get(k) or preceding.get(k) != root.get(k) for k in (
                 "provider_binding_id", "provider_account_identity", "client_conversation_id",
                 "conversation_id", "model"))
@@ -351,6 +353,7 @@ def image_order_link(previous: dict, successor: dict) -> bool:
             marker.get("root_request_id"), marker.get("ordinal"))
         and successor.get("mode") == previous.get("mode")
         and successor.get("model") == previous.get("model")
+        and successor.get("upstream_model", "") == previous.get("upstream_model", "")
         and successor.get("request_hash")
         and successor.get("parent_message_id")
         and all(successor.get(k) == previous.get(k) and previous.get(k) for k in (
@@ -388,6 +391,7 @@ def validate_image_receipt(store, db, owner: str, receipt: dict, now: float) -> 
                 or receipt.get("request_hash") != _request_hash(body["mode"], body["payload"])
                 or receipt.get("mode") != body["mode"]
                 or receipt.get("model") != (body["payload"].get("model") or "gpt-image-2")
+                or receipt.get("upstream_model") != body["payload"].get("upstream_model", "").strip()
                 or receipt.get("_product_work") != expected["payload"].get("_product_work")
                 or receipt.get("_source") != "internal:listing"):
             reject()
@@ -493,7 +497,8 @@ def confirmed_chain_resolution(store, db, parent: dict, members: list, now: floa
                         max_extra_requests=max_count, fresh_proof=proof, require_active=False)
                     child_hash = child.get("request_hash")
                     valid = (body == expected
-                        and _request_hash(body["mode"], body["payload"]) == child_hash)
+                        and _request_hash(body["mode"], body["payload"]) == child_hash
+                        and child.get("upstream_model") == body["payload"].get("upstream_model", "").strip())
             except (ConversationBindingError, WorkLifecycleError, OSError,
                     KeyError, TypeError, ValueError, IndexError):
                 valid = False
