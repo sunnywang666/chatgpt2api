@@ -967,6 +967,16 @@ def _unsent(receipt):
             and not _claims(receipt))
 
 
+def _saved_current_session_result(receipt):
+    return bool(receipt and receipt.get("status") == "succeeded"
+        and receipt.get("upstream_outcome") == "completed"
+        and receipt.get("_upstream_terminal") is not False
+        and not receipt.get("upstream_unfinished")
+        and receipt.get("_submission_started") is True
+        and isinstance(receipt.get("content"), str) and receipt["content"].strip()
+        and not _claims(receipt))
+
+
 def _retired_session_waivers(store, db, parent, members):
     """Resolve only old UNKNOWN turns with a confirmed archive and saved tail."""
     retired = parent.get("retired_sessions", [])
@@ -978,9 +988,7 @@ def _retired_session_waivers(store, db, parent, members):
     if (not current or current.get("client_conversation_id") != active.get("client_conversation_id")
             or current.get("provider_binding_id") != active.get("provider_binding_id")
             or current.get("provider_account_identity") != active.get("provider_account_identity")
-            or current.get("status") != "succeeded" or current.get("upstream_outcome") != "completed"
-            or not isinstance(current.get("content"), str) or not current["content"].strip()
-            or _claims(current)):
+            or not _saved_current_session_result(current)):
         return set()
     waived = set()
     for row in retired:
@@ -2995,8 +3003,7 @@ class ProductWorkService:
                     or current.get("provider_binding_id") != active.get("provider_binding_id")
                     or current.get("provider_account_identity") != active.get("provider_account_identity")
                     or old.get("client_conversation_id") != row.get("client_conversation_id")
-                    or current.get("status") != "succeeded" or current.get("upstream_outcome") != "completed"
-                    or current.get("_submission_started") is not True or _claims(current) or _claims(old)):
+                    or not _saved_current_session_result(current) or _claims(old)):
                 raise WorkLifecycleError("PRODUCT_WORK_SESSION_NOT_READY")
             if not all(isinstance(old.get(key), str) and old[key] for key in (
                     "provider_binding_id", "provider_account_identity", "conversation_id",

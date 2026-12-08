@@ -5906,8 +5906,7 @@ class TextTaskService:
                     "eligibility": "eligible", "observed_at": eligibility["observed_at"]}] if same_ref else
                     account_service.text_successor_targets(original["model"],
                         original["provider_account_identity"]) if
-                        (unavailable and migration_allowed(eligibility, non_text=False)
-                         or not unavailable and (not _non_text_recognition(original)
+                        (not unavailable and (not _non_text_recognition(original)
                             or migration_allowed(eligibility, non_text=True))) else [])}
 
     def submit_account_handoff(self, owner, original_id, payload, *, source):
@@ -5964,8 +5963,7 @@ class TextTaskService:
         same_ref = original_account_target(old) if (_non_text_recognition(old) or unavailable) and eligibility["state"] == "eligible" else None
         targets = ([{"target_account_ref": same_ref}] if same_ref else
             account_service.text_successor_targets(old["model"], old["provider_account_identity"])
-            if (unavailable and migration_allowed(eligibility, non_text=False)
-                or not unavailable and (not _non_text_recognition(old)
+            if (not unavailable and (not _non_text_recognition(old)
                     or migration_allowed(eligibility, non_text=True))) else [])
         if target_ref not in {row["target_account_ref"] for row in targets}:
             raise ConversationBindingError("target account unavailable",

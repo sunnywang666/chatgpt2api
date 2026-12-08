@@ -414,14 +414,16 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     if registering:
         eligibility = original_bound_model_eligibility(old)
         same_account = child.get("provider_account_identity") == old["provider_account_identity"]
-        if (same_account and (not (non_text or unavailable) or eligibility["state"] != "eligible")
-                or not same_account and not migration_allowed(eligibility, non_text=non_text)):
+        if (unavailable and (not same_account or eligibility["state"] != "eligible")
+                or not unavailable and (same_account and (not non_text or eligibility["state"] != "eligible")
+                    or not same_account and not migration_allowed(eligibility, non_text=non_text))):
             reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_NOT_BLOCKED")
     elif (non_text or unavailable) and require_target_current and child.get("_submission_started") is not True:
         eligibility = original_bound_model_eligibility(old)
         same_account = child.get("provider_account_identity") == old["provider_account_identity"]
-        if (same_account and eligibility["state"] != "eligible"
-                or not same_account and not migration_allowed(eligibility, non_text=non_text)):
+        if (unavailable and (not same_account or eligibility["state"] != "eligible")
+                or not unavailable and (same_account and eligibility["state"] != "eligible"
+                    or not same_account and not migration_allowed(eligibility, non_text=non_text))):
             reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_CHANGED")
     if not order_link(old, child):
         reject()

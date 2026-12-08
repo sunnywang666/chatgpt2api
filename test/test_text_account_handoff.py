@@ -160,6 +160,80 @@ def test_unavailable_original_switches_one_product_session_without_rewriting_it(
     assert closed["state"] == "closing"
 
 
+def test_unavailable_session_does_not_move_to_another_account(h, monkeypatch):
+    service, store, target, digest, _context = h
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                        _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                        _attempt_finished_at=service._now())
+        store.write_receipt(db, "text", "owner", "first", original)
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert prepared["mode"] == "unavailable_new_session"
+    assert prepared["targets"] == []
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **_: pytest.fail("a different account must not be bound"))
+    with pytest.raises(ConversationBindingError, match="target account unavailable"):
+        service.submit_account_handoff("owner", "first", {
+            "client_request_id": "child", "original_input_hash": digest,
+            "target_account_ref": target, "context_refs": [],
+            "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+            "messages": [{"role": "user", "content": "frozen current step"}],
+            "mode": "unavailable_new_session", "expected_product_work_version": 1},
+            source="internal:listing")
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("invalid", ["empty_content", "unfinished_outcome", "nonterminal_marker"])
+def test_retired_session_archive_requires_saved_completed_child(h, monkeypatch, invalid):
+    service, store, _target, digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda *_: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **_: ("old-binding", "old-account"))
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                        _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                        _attempt_finished_at=service._now())
+        store.write_receipt(db, "text", "owner", "first", original)
+    service.submit_account_handoff("owner", "first", {
+        "client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "frozen current step"}],
+        "mode": "unavailable_new_session", "expected_product_work_version": 1},
+        source="internal:listing")
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert child["status"] == "succeeded"
+        if invalid == "empty_content":
+            child["content"] = "  "
+        elif invalid == "unfinished_outcome":
+            child["upstream_outcome"] = "unknown"
+        else:
+            child["_upstream_terminal"] = False
+        store.write_receipt(db, "text", "owner", "child", child)
+    product = ProductWorkService(service, None, clock=service.clock)
+    monkeypatch.setattr("services.conversation_binding_service.conversation_binding_service.set_archived",
+                        lambda *_: pytest.fail("incomplete child must not archive the old chat"))
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_SESSION_NOT_READY"):
+        product.archive_retired_session(
+            {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+            "one-product", "first", 1)
+    assert product.get({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+                       "one-product")["retired_sessions"][0]["archive_status"] == "pending"
+
+
 def test_new_session_cannot_send_after_original_answer_arrives(h, monkeypatch):
     service, store, _target, digest, _context = h
     old_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
