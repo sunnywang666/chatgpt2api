@@ -204,10 +204,13 @@ class AccountHandoffRequest(BaseModel):
     original_input_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     target_account_ref: str = Field(pattern=r"^car_[A-Za-z0-9_-]{43}$")
     messages: list[dict[str, object]] = Field(min_length=1)
-    context_refs: list[WorkbenchContextReference] = Field(min_length=1, max_length=8)
+    context_refs: list[WorkbenchContextReference] = Field(max_length=8)
     image_task_ids: list[str] = Field(default_factory=list, max_length=8)
     product_work: dict[str, object]
     thinking_effort: str | None = Field(default=None, min_length=1, max_length=100)
+    mode: Literal["unavailable_new_session"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    expected_product_work_version: int | None = Field(default=None, strict=True, ge=1,
+        exclude_if=lambda value: value is None)
 
     @field_validator("client_request_id")
     @classmethod
@@ -215,6 +218,12 @@ class AccountHandoffRequest(BaseModel):
         if value != value.strip() or any(ord(char) < 32 for char in value):
             raise ValueError("invalid child request identity")
         return value
+
+    @model_validator(mode="after")
+    def versioned_unavailable_session(self):
+        if (self.mode == "unavailable_new_session") != (self.expected_product_work_version is not None):
+            raise ValueError("new session requires the original product version")
+        return self
 
 
 class WorkbenchDerivedSuccessorRequest(BaseModel):

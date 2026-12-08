@@ -168,6 +168,20 @@ class CancelUnsentTextStep(BaseModel):
         return value
 
 
+class ArchiveRetiredSession(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    product_ref: str = Field(strict=True, min_length=1, max_length=200)
+    request_id: str = Field(strict=True, min_length=1, max_length=200)
+    expected_version: int = Field(strict=True, ge=1)
+
+    @field_validator("product_ref", "request_id")
+    @classmethod
+    def stable_ref(cls, value):
+        if value != value.strip() or any(ord(c) < 32 for c in value):
+            raise ValueError("invalid product reference")
+        return value
+
+
 class AdoptMember(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Literal["text", "image"]
@@ -225,6 +239,12 @@ def create_router():
                           authorization: str | None = Header(default=None)):
         return await invoke(request, authorization, response, "cancel_step", body.product_ref,
                             body.request_id, body.expected_version)
+
+    @router.post("/api/product-works/archive-retired-session")
+    async def archive_retired_session(body: ArchiveRetiredSession, request: Request, response: Response,
+                                      authorization: str | None = Header(default=None)):
+        return await invoke(request, authorization, response, "archive_retired_session",
+                            body.product_ref, body.request_id, body.expected_version)
 
     @router.post("/api/product-works/resume")
     async def resume(body: ResumeProductWork, request: Request, response: Response,

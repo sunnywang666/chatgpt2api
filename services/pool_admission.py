@@ -3359,6 +3359,9 @@ class PoolAdmission:
             if not replacement_send_allowed(self.store, db, context.kind, context.owner, context.request_id, r):
                 raise AdmissionLost("completion original changed before send")
             if context.kind == "image":
+                if r.get("_confirmed_terminal_successor") is not None:
+                    from services.confirmed_terminal_attempt import validate_image_receipt
+                    validate_image_receipt(self.store, db, context.owner, r, now)
                 from services.image_quota_successor import excluded_account
                 excluded = excluded_account(r)
                 if excluded and r.get("provider_account_identity") == excluded:

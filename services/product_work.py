@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import time
+import uuid
 from contextlib import ExitStack, contextmanager
 
 from services.work_lifecycle import WorkLifecycleError, _blocked, _same_conversation
@@ -348,6 +349,11 @@ def _attached(store, db, receipt):
 
 def before_send(store, db, receipt):
     parent = _attached(store, db, receipt)
+    if parent and isinstance(parent.get("active_session"), dict):
+        active = parent["active_session"]
+        if any(receipt.get(key) != active.get(key) for key in (
+                "client_conversation_id", "provider_binding_id", "provider_account_identity")):
+            raise WorkLifecycleError("PRODUCT_WORK_SESSION_RETIRED")
     if not parent and _has_physical(receipt):
         for _, _, _, other in store.product_work_conversation_receipts(db, receipt):
             if other.get("_product_work_key") and _same_conversation(receipt, other):
@@ -381,6 +387,10 @@ def before_send(store, db, receipt):
 
 def record_slot(store, db, receipt, held=True):
     parent = _attached(store, db, receipt)
+    if parent and held and isinstance(parent.get("active_session"), dict):
+        if any(receipt.get(key) != parent["active_session"].get(key) for key in (
+                "client_conversation_id", "provider_binding_id", "provider_account_identity")):
+            raise WorkLifecycleError("PRODUCT_WORK_SESSION_RETIRED")
     if parent and held and parent["state"] not in {"queued", "active"}:
         raise WorkLifecycleError("PRODUCT_WORK_NOT_ACTIVE")
     if parent and held:
@@ -595,6 +605,10 @@ def _successor(store, db, owner, previous, receipt):
     from services.generation_completion import same_session_retry
     if same_session_retry(previous, receipt):
         return True
+    if (receipt.get("_confirmed_terminal_successor") is not None
+            and previous.get("mode") in {"generate", "edit"}):
+        from services.confirmed_terminal_attempt import image_order_link
+        return image_order_link(previous, receipt)
     if _unsent_retry_successor(store, db, owner, previous, receipt, time.time(), registering=True):
         return True
     if previous.get("mode") in {"generate", "edit"} and receipt.get("mode") in {"generate", "edit"}:
@@ -766,6 +780,8 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
     _check_physical(store, db, receipt, key)
     parent = store.runtime(db, key)
     member = {"kind": kind, "owner": owner, "request_id": request_id, "step_ref": metadata["step_ref"]}
+    new_session = False
+    session_switch = False
     if parent:
         if parent["owner"] != owner or parent["source"] != source:
             raise WorkLifecycleError("PRODUCT_WORK_OWNER_CONFLICT")
@@ -777,6 +793,24 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                 raise WorkLifecycleError("PRODUCT_WORK_STEP_CONFLICT")
             receipt.update(_product_work_key=key, _product_work=metadata)
             return parent
+        active = parent.get("active_session")
+        handoff = receipt.get("_text_account_handoff")
+        new_session = isinstance(handoff, dict) and handoff.get("mode") == "unavailable_new_session"
+        session_switch = new_session or bool(active and isinstance(handoff, dict))
+        if active and not session_switch and any(receipt.get(field) != active.get(field) for field in (
+                "client_conversation_id", "provider_binding_id", "provider_account_identity")):
+            raise WorkLifecycleError("PRODUCT_WORK_SESSION_RETIRED")
+        if session_switch:
+            old_id = handoff.get("original_request_id")
+            old_receipt = store.read_receipt(db, "text", owner, old_id)
+            retired = parent.get("retired_sessions", [])
+            if (new_session and (type(handoff.get("expected_product_work_version")) is not int
+                    or handoff["expected_product_work_version"] != parent.get("version", 1))
+                    or not old_receipt or old_receipt.get("_product_work_key") != key
+                    or old_receipt.get("client_conversation_id") == receipt.get("client_conversation_id")
+                    or active and active.get("request_id") != old_id
+                    or not isinstance(retired, list) or len(retired) >= 2):
+                raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
         if parent["state"] not in {"queued", "active"}:
             raise WorkLifecycleError("PRODUCT_WORK_NOT_ACTIVE")
         same_step = [m for m in parent["members"] if m["step_ref"] == member["step_ref"]]
@@ -808,6 +842,17 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                   "admission_control": {"state": "active", "version": 0, "slot_held": False}}
         if metadata.get("fairness") is not None:
             parent["fairness"] = metadata["fairness"]
+    if parent and session_switch:
+        parent.setdefault("retired_sessions", []).append({
+            "request_id": old_id, "client_conversation_id": old_receipt["client_conversation_id"],
+            "archive_status": "pending" if old_receipt.get("conversation_id") else "cursor_unavailable",
+            "created_at": time.time()})
+        parent["active_session"] = {"request_id": request_id,
+            "client_conversation_id": receipt["client_conversation_id"],
+            "provider_binding_id": receipt["provider_binding_id"],
+            "provider_account_identity": receipt["provider_account_identity"],
+            "product_version": parent.get("version", 1),
+            "session_epoch": len(parent["retired_sessions"]) + 1}
     parent["members"].append(member)
     receipt.update(_product_work_key=key, _product_work=metadata)
     _save(store, db, parent)
@@ -920,6 +965,61 @@ def _unsent(receipt):
             and not receipt.get("upstream_unfinished")
             and receipt.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
             and not _claims(receipt))
+
+
+def _saved_current_session_result(receipt):
+    return bool(receipt and receipt.get("status") == "succeeded"
+        and receipt.get("upstream_outcome") == "completed"
+        and receipt.get("_upstream_terminal") is not False
+        and not receipt.get("upstream_unfinished")
+        and receipt.get("_submission_started") is True
+        and isinstance(receipt.get("content"), str) and receipt["content"].strip()
+        and not _claims(receipt))
+
+
+def _retired_session_waivers(store, db, parent, members):
+    """Resolve only old UNKNOWN turns with a confirmed archive and saved tail."""
+    retired = parent.get("retired_sessions", [])
+    active = parent.get("active_session")
+    if not isinstance(active, dict) or not isinstance(retired, list) or not retired:
+        return set()
+    by_id = {row.get("request_id"): row for member, row in members if member.get("kind") == "text"}
+    current = by_id.get(active.get("request_id"))
+    if (not current or current.get("client_conversation_id") != active.get("client_conversation_id")
+            or current.get("provider_binding_id") != active.get("provider_binding_id")
+            or current.get("provider_account_identity") != active.get("provider_account_identity")
+            or not _saved_current_session_result(current)):
+        return set()
+    waived = set()
+    for row in retired:
+        if not isinstance(row, dict) or row.get("archive_status") != "confirmed":
+            return set()
+        old_id = row.get("request_id")
+        old = by_id.get(old_id)
+        children = [child for child in by_id.values() if child.get("_supersedes_request_id") == old_id
+                    and isinstance(child.get("_text_account_handoff"), dict)]
+        if not old or len(children) != 1 or _claims(old) or old.get("_product_work_key") != parent["key"]:
+            return set()
+        child = children[0]
+        marker = child["_text_account_handoff"]
+        if marker.get("mode") not in (None, "terminal_non_text_recognition", "unavailable_new_session"):
+            return set()
+        saved = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                           (parent["owner"], old_id)).fetchone()
+        if (not saved or marker.get("original_input_hash") != saved[0]
+                or marker.get("original_request_id") != old_id
+                or marker.get("child_request_id") != child.get("request_id")
+                or marker.get("mode") == "unavailable_new_session"
+                   and marker.get("expected_product_work_version") != parent.get("version", 1)
+                or old.get("client_conversation_id") != row.get("client_conversation_id")
+                or child.get("client_conversation_id") != marker.get("child_client_conversation_id")
+                or child.get("_product_work_key") != parent["key"]
+                or child.get("_product_work", {}).get("product_ref") != parent.get("product_ref")
+                or child.get("_source") != parent.get("source")):
+            return set()
+        if marker.get("mode") == "unavailable_new_session":
+            waived.add(old_id)
+    return waived
 
 
 def _unresolved(receipt, members):
@@ -2725,6 +2825,9 @@ class ProductWorkService:
         waived.update(self._codex_rejected_retry_waivers(db, parent, owned))
         waived.update(self._advanced_session_waivers(db, parent, owned))
         waived.update(_manual_followup_waivers(self.store, db, parent, owned))
+        waived.update(_retired_session_waivers(self.store, db, parent, owned))
+        from services.confirmed_terminal_attempt import completed_chain_waivers
+        waived.update(completed_chain_waivers(self.store, db, parent, owned, float(self.clock())))
         for member, receipt in owned:
             if receipt.get(_CANCELLED_UNSENT_STEP) and not _cancelled_unsent_step(
                     self.store, db, parent, member, receipt):
@@ -2752,6 +2855,12 @@ class ProductWorkService:
         waived.update(self._codex_rejected_retry_waivers(db, parent, members))
         waived.update(self._advanced_session_waivers(db, parent, members))
         waived.update(_manual_followup_waivers(self.store, db, parent, members))
+        waived.update(_retired_session_waivers(self.store, db, parent, members))
+        from services.confirmed_terminal_attempt import confirmed_chain_resolution, late_original_waivers
+        confirmed_waived, confirmed_exhausted = confirmed_chain_resolution(
+            self.store, db, parent, members, float(self.clock()))
+        waived.update(confirmed_waived)
+        waived.update(late_original_waivers(self.store, db, parent, members, float(self.clock()))[0])
         # A strict quota terminal is retained for audit and old-session
         # archive, but its one proved fresh-account child resolves that exact
         # ProductWork step.  No generic error/UNKNOWN is waived here.
@@ -2791,9 +2900,11 @@ class ProductWorkService:
                         or status in {"unknown", "failed", "error"} and not _unresolved(receipt, receipts)
                         and (receipt.get("upstream_outcome") == "unknown" or receipt.get("upstream_unfinished"))):
                     reasons.add("PRODUCT_WORK_RESULT_REQUIRED")
-            if outcome in {"failed", "cancelled"} and status not in {"succeeded", "success", "failed", "error", "cancelled"}:
+            if (outcome in {"failed", "cancelled"} and receipt_id not in waived
+                    and status not in {"succeeded", "success", "failed", "error", "cancelled"}):
                 reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
-        if outcome == "failed" and not any(r.get("status") in {"failed", "error"} for r in receipts):
+        if outcome == "failed" and not confirmed_exhausted and not any(
+                r.get("status") in {"failed", "error"} for r in receipts):
             reasons.add("PRODUCT_WORK_FAILURE_REQUIRED")
         for kind, owner, rid, receipt in self.store.receipts(db):
             if any(_same_conversation(receipt, own) for own in receipts):
@@ -2830,6 +2941,14 @@ class ProductWorkService:
             projected_members.append(item)
         return {"protocol": "product-work-v1", "product_ref": parent["product_ref"], "state": parent["state"],
                 "version": parent.get("version", 1),
+                **({"active_session": {key: parent["active_session"][key]
+                    for key in ("request_id", "client_conversation_id", "product_version", "session_epoch")}}
+                   if isinstance(parent.get("active_session"), dict) else {}),
+                "retired_sessions": [{"request_id": row["request_id"],
+                    "archive_status": row["archive_status"],
+                    **({"archive_error_code": row["archive_error_code"]}
+                       if row.get("archive_error_code") else {})}
+                    for row in parent.get("retired_sessions", []) if isinstance(row, dict)],
                 "slot_held": bool(parent["slot_held"]), "results_saved": bool(parent.get("results_saved")),
                 "outcome": parent.get("outcome"), "cleanup_pending": bool(parent.get("cleanup_pending")),
                 "admission_control": control,
@@ -2852,6 +2971,96 @@ class ProductWorkService:
                 # both the normal and exceptional paths.
                 if db.in_transaction:
                     db.rollback()
+
+    def archive_retired_session(self, identity, product_ref, request_id, expected_version):
+        """Archive only a replaced physical chat after its saved successor succeeds.
+
+        The receipt and the ProductWork stay intact. A lost upstream answer
+        leaves a durable pending claim; retry reads the same chat's archive
+        state through the existing cursor-fenced archive operation.
+        """
+        if type(expected_version) is not int or expected_version < 1:
+            raise WorkLifecycleError("PRODUCT_WORK_VERSION_INVALID", 400)
+        _ref(request_id)
+        now = float(self.clock())
+        with self.store.transaction() as db:
+            parent = self._load(db, identity, product_ref)
+            if parent.get("version", 1) != expected_version or parent.get("state") not in {"queued", "active"}:
+                raise WorkLifecycleError("PRODUCT_WORK_VERSION_CONFLICT")
+            retired = [row for row in parent.get("retired_sessions", [])
+                       if isinstance(row, dict) and row.get("request_id") == request_id]
+            if len(retired) != 1 or not isinstance(parent.get("active_session"), dict):
+                raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
+            row = retired[0]
+            if row.get("archive_status") == "confirmed":
+                return self._projection(db, parent)
+            active = parent["active_session"]
+            current = self.store.read_receipt(db, "text", parent["owner"], active["request_id"])
+            old = self.store.read_receipt(db, "text", parent["owner"], request_id)
+            if (not current or not old or current.get("_product_work_key") != parent["key"]
+                    or old.get("_product_work_key") != parent["key"]
+                    or current.get("client_conversation_id") != active.get("client_conversation_id")
+                    or current.get("provider_binding_id") != active.get("provider_binding_id")
+                    or current.get("provider_account_identity") != active.get("provider_account_identity")
+                    or old.get("client_conversation_id") != row.get("client_conversation_id")
+                    or not _saved_current_session_result(current) or _claims(old)):
+                raise WorkLifecycleError("PRODUCT_WORK_SESSION_NOT_READY")
+            if not all(isinstance(old.get(key), str) and old[key] for key in (
+                    "provider_binding_id", "provider_account_identity", "conversation_id",
+                    "client_conversation_id", "parent_message_id")):
+                row["archive_status"] = "cursor_unavailable"
+                _save(self.store, db, parent)
+                return self._projection(db, parent)
+            if (old["provider_account_identity"] == current.get("provider_account_identity")
+                    and old["conversation_id"] == current.get("conversation_id")):
+                raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
+            claim = row.get("archive_claim")
+            if isinstance(claim, dict) and type(claim.get("until")) in (int, float) and claim["until"] > now:
+                raise WorkLifecycleError("PRODUCT_WORK_ARCHIVE_IN_FLIGHT")
+            nonce = str(uuid.uuid4())
+            row["archive_claim"] = {"nonce": nonce, "until": now + 600}
+            row["archive_status"] = "in_flight"
+            row["archive_requested_at"] = row.get("archive_requested_at") or now
+            _save(self.store, db, parent)
+        from services.conversation_binding_service import conversation_binding_service
+        success = False
+        failure_code = None
+        try:
+            with locking_product_conversations([old], budget_seconds=300):
+                with self.store.connect() as db:
+                    db.execute("PRAGMA query_only=ON")
+                    latest = self.store.read_receipt(db, "text", parent["owner"], request_id)
+                    latest_parent = self.store.runtime(db, parent["key"])
+                    if (not latest or any(latest.get(key) != old.get(key) for key in (
+                            "provider_binding_id", "provider_account_identity", "conversation_id",
+                            "client_conversation_id", "parent_message_id"))
+                            or not latest_parent or (next((entry for entry in
+                                latest_parent.get("retired_sessions", []) if entry.get("request_id") == request_id),
+                                {}).get("archive_claim") or {}).get("nonce") != nonce):
+                        raise WorkLifecycleError("PRODUCT_WORK_ARCHIVE_BINDING_CHANGED")
+                result = conversation_binding_service.set_archived(old, True)
+                success = result.get("archived") is True
+        except Exception as exc:
+            # The upstream PATCH may have succeeded even when its response was
+            # lost. Preserve pending and use a later exact-chat readback.
+            failure_code = getattr(exc, "code", None) or "PRODUCT_WORK_ARCHIVE_UNCONFIRMED"
+        with self.store.transaction() as db:
+            parent = self._load(db, identity, product_ref)
+            rows = [item for item in parent.get("retired_sessions", [])
+                    if isinstance(item, dict) and item.get("request_id") == request_id]
+            if len(rows) != 1 or (rows[0].get("archive_claim") or {}).get("nonce") != nonce:
+                raise WorkLifecycleError("PRODUCT_WORK_ARCHIVE_BINDING_CHANGED")
+            row = rows[0]
+            row.pop("archive_claim", None)
+            row["archive_status"] = "confirmed" if success else "pending"
+            if not success:
+                row["archive_error_code"] = failure_code or "PRODUCT_WORK_ARCHIVE_UNCONFIRMED"
+            else:
+                row.pop("archive_error_code", None)
+            if success:
+                row["archive_confirmed_at"] = float(self.clock())
+            _save(self.store, db, parent)
+            return self._projection(db, parent)
 
     def cancel_step(self, identity, product_ref, request_id, expected_version):
         if type(expected_version) is not int or expected_version < 1:
@@ -3100,6 +3309,8 @@ class ProductWorkService:
                 special_targets[canonical] = target
             chains.update(advanced_chains)
             chains.update(invalid_image_chains)
+            from services.confirmed_terminal_attempt import late_original_waivers
+            _, late_unsent = late_original_waivers(self.store, db, parent, members, float(self.clock()))
             for member, receipt in members:
                 identity = member["kind"], member["request_id"]
                 session_chain = advanced_session_members.get(identity)
@@ -3126,6 +3337,8 @@ class ProductWorkService:
                         member, receipt = members_by_identity[(chain["archive_member"]["kind"],
                                                                chain["archive_member"]["request_id"])]
                 if _cancelled_unsent_step(self.store, db, parent, member, receipt):
+                    continue
+                if member["request_id"] in late_unsent:
                     continue
                 if _unsent(receipt) and outcome == "cancelled":
                     receipt.update(status="cancelled", error_code="PRODUCT_WORK_CANCELLED")

@@ -15,6 +15,7 @@ from services.model_service import model_catalog_service
 from services.product_work import ProductWorkService
 from services.request_context import current_request
 from services.text_task_service import TextTaskService
+from services.work_lifecycle import WorkLifecycleError
 from test.test_pool_admission import Clock, build
 
 
@@ -72,6 +73,486 @@ def payload(target, digest, context, *, step="copy"):
             "target_account_ref": target, "context_refs": [context],
             "product_work": {"product_ref": "one-product", "step_ref": step},
             "messages": [{"role": "user", "content": "saved recognition\nproduce remaining copy"}]}
+
+
+def test_unavailable_original_switches_one_product_session_without_rewriting_it(h, monkeypatch):
+    service, store, _target, digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda binding, identity, model: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **kw: ("old-binding", "old-account") if kw == {
+                            "text_model": "fixture-model", "requested_account_identity": "old-account"} else None)
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+            upstream_outcome="unknown", _upstream_terminal=False,
+            _attempt_reason="ORIGINAL_RESULT_INCOMPLETE", _attempt_finished_at=service._now(),
+            recovery_next_at=None)
+        store.write_receipt(db, "text", "owner", "first", original)
+    before = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert before["mode"] == "unavailable_new_session"
+    assert before["targets"][0]["target_account_ref"] == original_ref
+    retained = service.read_retained_input("owner", "first", source="internal:listing")
+    assert retained["request_id"] == "first"
+    assert retained["input_hash"] == before["original_input_hash"] == digest
+    assert retained["input"]["product_work"] == {"product_ref": "one-product", "step_ref": "recognition"}
+    body = {"client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "frozen source and current recognition step"}],
+        "mode": "unavailable_new_session",
+        "expected_product_work_version": before["expected_product_work_version"]}
+    accepted = service.submit_account_handoff("owner", "first", body, source="internal:listing")
+    assert accepted["request_id"] == "child"
+    product = ProductWorkService(service, None, clock=service.clock)
+    view = product.get({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}, "one-product")
+    assert view["active_session"]["request_id"] == "child"
+    assert view["retired_sessions"] == [{"request_id": "first", "archive_status": "pending"}]
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "first")["status"] == "unknown"
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+        from services import product_work
+        with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_SESSION_RETIRED"):
+            product_work.before_send(store, db, store.read_receipt(db, "text", "owner", "first"))
+    existing = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert existing["existing"]["request_id"] == "child"
+    with pytest.raises(ConversationBindingError, match="product version changed"):
+        service.submit_account_handoff("owner", "first",
+            {**body, "expected_product_work_version": view["version"] + 1}, source="internal:listing")
+    with pytest.raises(ConversationBindingError, match="account handoff already exists"):
+        service.submit_account_handoff("owner", "first",
+            {**body, "client_request_id": "another"}, source="internal:listing")
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "child")["status"] == "succeeded"
+        assert store.read_receipt(db, "text", "owner", "first")["status"] == "unknown"
+    readback = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert readback["existing"]["request_id"] == "child"
+    assert product.get({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+                       "one-product")["active_session"]["request_id"] == "child"
+    from services.conversation_binding_service import conversation_binding_service
+    archives = []
+    def archive(receipt, archived):
+        archives.append((receipt["request_id"], archived))
+        if len(archives) == 1:
+            raise RuntimeError("archive response lost")
+        return {"archived": archived}
+    monkeypatch.setattr(conversation_binding_service, "set_archived", archive)
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_TURN_UNFINISHED"):
+        product.close({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+                      "one-product", expected_version=view["version"])
+    pending = product.archive_retired_session(
+        {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+        "one-product", "first", view["version"])
+    assert pending["retired_sessions"][0]["archive_status"] == "pending"
+    archived = product.archive_retired_session(
+        {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+        "one-product", "first", view["version"])
+    assert archives == [("first", True), ("first", True)]
+    assert archived["retired_sessions"] == [{"request_id": "first", "archive_status": "confirmed"}]
+    closed = product.close({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+                           "one-product", expected_version=view["version"])
+    assert closed["state"] == "closing"
+
+
+def test_unavailable_session_does_not_move_to_another_account(h, monkeypatch):
+    service, store, target, digest, _context = h
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                        _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                        _attempt_finished_at=service._now())
+        store.write_receipt(db, "text", "owner", "first", original)
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert prepared["mode"] == "unavailable_new_session"
+    assert prepared["targets"] == []
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **_: pytest.fail("a different account must not be bound"))
+    with pytest.raises(ConversationBindingError, match="target account unavailable"):
+        service.submit_account_handoff("owner", "first", {
+            "client_request_id": "child", "original_input_hash": digest,
+            "target_account_ref": target, "context_refs": [],
+            "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+            "messages": [{"role": "user", "content": "frozen current step"}],
+            "mode": "unavailable_new_session", "expected_product_work_version": 1},
+            source="internal:listing")
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+
+def test_unavailable_first_turn_exports_its_frozen_unbound_input(h):
+    service, store, _target, _digest, _context = h
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        frozen = store.load_input(original["_input_ref"])
+        for field in ("provider_binding_id", "provider_account_identity",
+                      "conversation_id", "parent_message_id"):
+            frozen.pop(field, None)
+        original["_input_ref"] = store.save_input(frozen)
+        original.pop("content", None)
+        original.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                        _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                        _attempt_finished_at=service._now())
+        store.write_receipt(db, "text", "owner", "first", original)
+        digest = service._submission_identity("owner", frozen)[1]
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (digest, "owner", "first"))
+    exported = service.read_retained_input("owner", "first", source="internal:listing")
+    assert exported == {"protocol": "task-input-v1", "kind": "text", "request_id": "first",
+                        "input_hash": digest, "input": frozen}
+    assert service.read_account_handoff("owner", "first", source="internal:listing")[
+        "original_input_hash"] == digest
+    with pytest.raises(ConversationBindingError) as foreign:
+        service.read_retained_input("foreign", "first", source="internal:listing")
+    assert foreign.value.code == "CHAT_WORKBENCH_DERIVED_INPUT_NOT_FOUND"
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("_attempt_finished_at", None)
+        store.write_receipt(db, "text", "owner", "first", original)
+    with pytest.raises(ConversationBindingError) as unavailable:
+        service.read_retained_input("owner", "first", source="internal:listing")
+    assert unavailable.value.code == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original["_attempt_finished_at"] = service._now()
+        original["_product_work"] = {"product_ref": "different", "step_ref": "recognition"}
+        store.write_receipt(db, "text", "owner", "first", original)
+    with pytest.raises(ConversationBindingError) as wrong_work:
+        service.read_retained_input("owner", "first", source="internal:listing")
+    assert wrong_work.value.code == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original["_product_work"] = frozen["product_work"]
+        wrong_binding = {**frozen, "provider_account_identity": "different-account"}
+        original["_input_ref"] = store.save_input(wrong_binding)
+        store.write_receipt(db, "text", "owner", "first", original)
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (service._submission_identity("owner", wrong_binding)[1], "owner", "first"))
+    with pytest.raises(ConversationBindingError) as wrong_binding_result:
+        service.read_retained_input("owner", "first", source="internal:listing")
+    assert wrong_binding_result.value.code == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original["_input_ref"] = store.save_input(frozen)
+        store.write_receipt(db, "text", "owner", "first", original)
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   ("0" * 64, "owner", "first"))
+    with pytest.raises(ConversationBindingError) as wrong_hash:
+        service.read_retained_input("owner", "first", source="internal:listing")
+    assert wrong_hash.value.code == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+
+def test_unavailable_handoff_accepts_derived_step_and_retains_exhausted_child_input(h, monkeypatch):
+    service, store, _target, _digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda *_: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **_: ("old-binding", "old-account"))
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        parent = store.runtime(db, original["_product_work_key"])
+        parent["members"][0]["step_ref"] = "direct-listing.gallery.review:first"
+        store.set_runtime(db, parent["key"], parent)
+        original["_product_work"]["step_ref"] = "direct-listing.gallery.review:first"
+        original.pop("content", None)
+        original.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                        _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                        _attempt_finished_at=service._now())
+        frozen = store.load_input(original["_input_ref"])
+        frozen["product_work"]["step_ref"] = "direct-listing.gallery.review:first"
+        original["_input_ref"] = store.save_input(frozen)
+        store.write_receipt(db, "text", "owner", "first", original)
+        digest = service._submission_identity("owner", frozen)[1]
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (digest, "owner", "first"))
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    body = {"client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "direct-listing.gallery.review:child"},
+        "messages": [{"role": "user", "content": "frozen candidate and current gallery"}],
+        "mode": "unavailable_new_session", "expected_product_work_version": prepared["expected_product_work_version"]}
+    with pytest.raises(ConversationBindingError):
+        service.submit_account_handoff("owner", "first",
+            {**body, "product_work": {"product_ref": "one-product", "step_ref": "arbitrary:child"}},
+            source="internal:listing")
+    assert service.submit_account_handoff("owner", "first", body, source="internal:listing")["request_id"] == "child"
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        child.pop("content", None)
+        child.pop("_claim_id", None)
+        child.pop("_claim_until", None)
+        child.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                     _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                     _attempt_finished_at=service._now(), recovery_next_at=None,
+                     _executing=False, _turn_reserved=False)
+        store.write_receipt(db, "text", "owner", "child", child)
+        child_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                ("owner", "child")).fetchone()[0]
+    retained = service.read_retained_input("owner", "child", source="internal:listing")
+    assert retained["request_id"] == "child" and retained["input_hash"] == child_hash
+    assert retained["input"]["supersedes_request_id"] == "first"
+    assert retained["input"]["product_work"]["step_ref"] == "direct-listing.gallery.review:child"
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        child.pop("_attempt_finished_at", None)
+        store.write_receipt(db, "text", "owner", "child", child)
+    with pytest.raises(ConversationBindingError) as blocked:
+        service.read_retained_input("owner", "child", source="internal:listing")
+    assert blocked.value.code == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("drift", [None, "wrong_origin_hash", "wrong_origin_work",
+    "wrong_frozen_work", "wrong_derived_body", "wrong_derived_audit",
+    "wrong_step", "wrong_sequence", "missing_proof"])
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_bound_compact_copy_handoff_uses_proven_old_step_only(h, monkeypatch, drift, incomplete):
+    from services.category_directory_derivation import derive_retained_input
+    from test.test_combined_copy_derivation import branch, legacy_prompt
+
+    service, store, _target, _digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda *_: ("listed", 1000.0, None))
+    bound_accounts = []
+    def create_binding(**kwargs):
+        bound_accounts.append(kwargs)
+        return "old-binding", "old-account"
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", create_binding)
+    old_write_id = "11111111-1111-4111-8111-111111111111"
+    old_step = "direct-listing.content.copy:" + old_write_id
+    assert old_write_id != "first"  # W write ID and Provider request ID differ.
+    with store.transaction() as db:
+        old = store.read_receipt(db, "text", "owner", "first")
+        old_body = store.load_input(old["_input_ref"])
+        old_body.update(model="gpt-5-6-thinking", thinking_effort="high",
+            product_work={"product_ref": "one-product", "step_ref": old_step},
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text": legacy_prompt([branch(0), branch(1)])},
+                {"type": "text", "text": '{"image_ref":"source-a"}'},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDRA=="}}]}])
+        old_hash = service._submission_identity("owner", old_body)[1]
+        old.update(_input_ref=store.save_input(old_body), model=old_body["model"],
+            _product_work=old_body["product_work"], _sequence=1)
+        store.write_receipt(db, "text", "owner", "first", old)
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (old_hash, "owner", "first"))
+        bound_body, audit = derive_retained_input(old_body, "bound", "first",
+            {"kind": "combined_copy_compact_v1"},
+            no_final=not incomplete, incomplete=incomplete)
+        bound_hash = service._submission_identity("owner", bound_body)[1]
+        bound = dict(old)
+        bound.pop("content", None)
+        bound.update(request_id="bound", _input_ref=store.save_input(bound_body),
+            _sequence=2, _supersedes_request_id="first", _supersedes_input_hash=old_hash,
+            _supersedes_no_final=not incomplete, _supersedes_incomplete=incomplete,
+            _derived_input={**audit, "original_input_hash": old_hash},
+            status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+            _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+            _attempt_finished_at=service._now(), _executing=False, _turn_reserved=False)
+        bound.pop("_claim_id", None)
+        bound.pop("_claim_until", None)
+        if drift == "wrong_origin_hash":
+            bound["_supersedes_input_hash"] = "0" * 64
+        elif drift == "wrong_frozen_work":
+            old_body["product_work"] = {"product_ref": "one-product", "step_ref": "other:first"}
+            old["_input_ref"] = store.save_input(old_body)
+            old_hash = service._submission_identity("owner", old_body)[1]
+            db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                       (old_hash, "owner", "first"))
+            bound["_supersedes_input_hash"] = old_hash
+            bound["_derived_input"]["original_input_hash"] = old_hash
+        elif drift == "wrong_derived_body":
+            tampered = {**bound_body, "messages": [{"role": "user", "content": "not the original copy"}]}
+            bound["_input_ref"] = store.save_input(tampered)
+            bound_hash = service._submission_identity("owner", tampered)[1]
+        elif drift == "wrong_derived_audit":
+            bound["_derived_input"] = {**bound["_derived_input"], "original_input_hash": "0" * 64}
+        elif drift == "wrong_step":
+            bound["_product_work"] = {"product_ref": "one-product", "step_ref": "other:first"}
+            bound_body["product_work"] = bound["_product_work"]
+            bound["_input_ref"] = store.save_input(bound_body)
+            bound_hash = service._submission_identity("owner", bound_body)[1]
+        elif drift == "wrong_sequence":
+            bound["_sequence"] = 1
+        elif drift == "missing_proof":
+            bound.pop("_supersedes_no_final", None)
+            bound.pop("_supersedes_incomplete", None)
+        db.execute("INSERT INTO requests VALUES(?,?,?,?)",
+                   ("owner", "bound", bound_hash, json.dumps(bound)))
+        store.set_runtime(db, "acceptance_sequence", 2)
+        parent = store.runtime(db, old["_product_work_key"])
+        parent["members"][0]["step_ref"] = old_step
+        parent["members"].append({"kind": "text", "owner": "owner", "request_id": "bound",
+                                  "step_ref": bound["_product_work"]["step_ref"]})
+        store.set_runtime(db, parent["key"], parent)
+        if drift == "wrong_origin_work":
+            old["_product_work"] = {"product_ref": "one-product", "step_ref": "other:first"}
+            store.write_receipt(db, "text", "owner", "first", old)
+    body = {"client_request_id": "child", "original_input_hash": bound_hash,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "direct-listing.content.copy:child"},
+        "messages": [{"role": "user", "content": "adopted data and remaining copy"}],
+        "mode": "unavailable_new_session", "expected_product_work_version": 1}
+    if drift is None:
+        assert service.submit_account_handoff("owner", "bound", body,
+            source="internal:listing")["request_id"] == "child"
+        claim = service.admission.claim_next()
+        assert claim is not None and claim.request_id == "child"
+        service.admission.execute(claim)
+        with store.connect() as db:
+            child = store.read_receipt(db, "text", "owner", "child")
+            assert child["_product_work"]["step_ref"] == "direct-listing.content.copy:child"
+            assert child["_text_account_handoff"]["original_request_id"] == "bound"
+            assert child["status"] == "succeeded", (child.get("error_code"), child.get("waiting"))
+            assert store.read_receipt(db, "text", "owner", "bound")["status"] == "unknown"
+    else:
+        with pytest.raises(ConversationBindingError) as blocked:
+            service.submit_account_handoff("owner", "bound", body, source="internal:listing")
+        assert blocked.value.code == "CHAT_ACCOUNT_HANDOFF_INVALID"
+        with store.connect() as db:
+            assert store.read_receipt(db, "text", "owner", "child") is None
+    assert len(bound_accounts) == (1 if drift is None else 0)
+
+
+@pytest.mark.parametrize("invalid", ["empty_content", "unfinished_outcome", "nonterminal_marker"])
+def test_retired_session_archive_requires_saved_completed_child(h, monkeypatch, invalid):
+    service, store, _target, digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda *_: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **_: ("old-binding", "old-account"))
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                        _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                        _attempt_finished_at=service._now())
+        store.write_receipt(db, "text", "owner", "first", original)
+    service.submit_account_handoff("owner", "first", {
+        "client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "frozen current step"}],
+        "mode": "unavailable_new_session", "expected_product_work_version": 1},
+        source="internal:listing")
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert child["status"] == "succeeded"
+        if invalid == "empty_content":
+            child["content"] = "  "
+        elif invalid == "unfinished_outcome":
+            child["upstream_outcome"] = "unknown"
+        else:
+            child["_upstream_terminal"] = False
+        store.write_receipt(db, "text", "owner", "child", child)
+    product = ProductWorkService(service, None, clock=service.clock)
+    monkeypatch.setattr("services.conversation_binding_service.conversation_binding_service.set_archived",
+                        lambda *_: pytest.fail("incomplete child must not archive the old chat"))
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_SESSION_NOT_READY"):
+        product.archive_retired_session(
+            {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+            "one-product", "first", 1)
+    assert product.get({"id": "owner", "role": "admin", "_trusted_source": "internal:listing"},
+                       "one-product")["retired_sessions"][0]["archive_status"] == "pending"
+
+
+def test_new_session_cannot_send_after_original_answer_arrives(h, monkeypatch):
+    service, store, _target, digest, _context = h
+    old_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda *_: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **kw: ("old-binding", "old-account"))
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                        _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                        _attempt_finished_at=service._now(), recovery_next_at=None)
+        store.write_receipt(db, "text", "owner", "first", original)
+    body = {"client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": old_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "frozen original current step"}],
+        "mode": "unavailable_new_session", "expected_product_work_version": 1}
+    service.submit_account_handoff("owner", "first", body, source="internal:listing")
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.update(status="succeeded", upstream_outcome="completed", content="late original answer",
+                        _upstream_terminal=True)
+        store.write_receipt(db, "text", "owner", "first", original)
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert child["_submission_started"] is False
+        assert store.read_receipt(db, "text", "owner", "first")["content"] == "late original answer"
+
+
+def test_sent_new_session_remains_readable_after_late_original_answer(h, monkeypatch):
+    service, store, _target, digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda *_: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **kw: ("old-binding", "old-account"))
+    with store.transaction() as db:
+        old = store.read_receipt(db, "text", "owner", "first")
+        old.pop("content", None)
+        old.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                   _attempt_reason="ORIGINAL_RESULT_INCOMPLETE", _attempt_finished_at=service._now())
+        store.write_receipt(db, "text", "owner", "first", old)
+    service.submit_account_handoff("owner", "first", {
+        "client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "frozen source and current recognition"}],
+        "mode": "unavailable_new_session", "expected_product_work_version": 1},
+        source="internal:listing")
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.transaction() as db:
+        old = store.read_receipt(db, "text", "owner", "first")
+        old.update(status="succeeded", upstream_outcome="completed", content="late historical answer",
+                   _upstream_terminal=True)
+        store.write_receipt(db, "text", "owner", "first", old)
+    readback = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert readback["existing"]["request_id"] == "child"
+    active = ProductWorkService(service, None, clock=service.clock).get(
+        {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}, "one-product")
+    assert active["active_session"]["request_id"] == "child"
 
 
 def saved_terminal_non_text(store):
@@ -507,6 +988,39 @@ def test_trusted_http_get_and_post(h, monkeypatch):
         assert client.get(url).json()["existing"]["request_id"] == "child"
         assert client.post(url, json={**payload(target, digest, context), "client_request_id": "fork"}).status_code == 409
         assert client.post(url, json={**payload(target, digest, context), "unused": True}).status_code == 422
+
+
+def test_trusted_http_unavailable_session_accepts_empty_saved_text_refs(h, monkeypatch):
+    service, store, _target, digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda *_: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **kw: ("old-binding", "old-account"))
+    with store.transaction() as db:
+        old = store.read_receipt(db, "text", "owner", "first")
+        old.pop("content", None)
+        old.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                   _attempt_reason="ORIGINAL_RESULT_INCOMPLETE", _attempt_finished_at=service._now())
+        store.write_receipt(db, "text", "owner", "first", old)
+    monkeypatch.setattr(ai, "text_task_service", service)
+    monkeypatch.setattr(ai, "require_identity", lambda *_a, **_k: {"role": "admin", "id": "owner"})
+    monkeypatch.setattr(ai, "trusted_source", lambda *_a: "internal:listing")
+    app = FastAPI(); app.include_router(ai.create_router())
+    with TestClient(app) as client:
+        url = "/api/conversation-bindings/text-requests/first/account-handoff"
+        observed = client.get(url)
+        assert observed.status_code == 200, observed.text
+        body = {"client_request_id": "child", "original_input_hash": digest,
+            "target_account_ref": original_ref, "context_refs": [],
+            "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+            "messages": [{"role": "user", "content": "frozen source and recognition"}],
+            "mode": "unavailable_new_session", "expected_product_work_version": 1}
+        response = client.post(url, json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["request_id"] == "child"
 
 
 def test_two_concurrent_child_ids_admit_only_one(h):

@@ -52,6 +52,34 @@ def assert_no_attempt(service):
     service.rework.assert_not_called()
 
 
+@pytest.mark.parametrize("path", ["/api/chat-requests/original/completion",
+                                  "/api/image-tasks/original/completion"])
+def test_confirmed_terminal_requires_trusted_admin_and_exact_hash(boundary, path):
+    client, identity, company, service = boundary
+    payload = {"action": "confirmed_terminal", "original_request_id": "original",
+               "expected_original_request_hash": "a" * 64,
+               "max_extra_requests": 2, "ordinal": 1}
+    identity.update(role="user", id="ordinary")
+    assert client.post(path, json=payload).status_code == 403
+    identity.update(role="admin", id="admin")
+    company["enabled"] = True
+    assert client.post(path, json=payload).status_code == 403
+    company["enabled"] = False
+    assert client.post(path, json={**payload, "messages": [{"role": "user", "content": "new"}]}).status_code == 422
+    assert client.post(path, json={**payload, "expected_original_request_hash": "wrong"}).status_code == 422
+    service.start_confirmed_terminal.return_value = {"protocol": "confirmed-terminal-attempt-v1", "created": True}
+    response = client.post(path, json=payload)
+    assert response.status_code == 200 and response.json()["created"] is True
+    service.start_confirmed_terminal.assert_called_once()
+    service.read_confirmed_terminal.return_value = {"protocol": "confirmed-terminal-attempt-v1", "state": "waiting"}
+    read = client.get(path + "?action=confirmed_terminal")
+    assert read.status_code == 200 and read.json()["state"] == "waiting"
+    assert read.headers["cache-control"] == "private, no-store"
+    company["enabled"] = True
+    assert client.get(path + "?action=confirmed_terminal").status_code == 403
+    service.read_confirmed_terminal.assert_called_once()
+
+
 def admin_bound_completion(h):
     """Move this isolated stored fixture to the trusted internal owner."""
     from services.generation_completion import GenerationCompletionService

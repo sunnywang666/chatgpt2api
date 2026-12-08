@@ -13,6 +13,7 @@ from services.conversation_binding_service import ConversationBindingError
 PROTOCOL = "text-account-handoff-v1"
 FIELD = "_text_account_handoff"
 NON_TEXT_MODE = "terminal_non_text_recognition"
+UNAVAILABLE_SESSION_MODE = "unavailable_new_session"
 _MIGRATION_REASONS = frozenset({"model_not_listed", "model_quota_exhausted"})
 
 
@@ -54,6 +55,46 @@ def _non_text_recognition(original):
         and original["result"].get("type") == "non_text"
         and original["result"].get("artifact_type") == "image"
         and original["result"].get("artifact_count") == len(artifacts))
+
+
+def _unavailable_session(original, now):
+    """A locally exhausted original, without asserting that the upstream stopped.
+
+    An incomplete scan is only a reason to leave the old physical conversation;
+    it is never a terminal result or permission to overwrite the old receipt.
+    """
+    from services.advanced_session_successor import _idle
+    from services.text_task_service import TextTaskService
+
+    ended = original.get("_attempt_finished_at")
+    bounded_incomplete = (original.get("status") == "unknown"
+        and original.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
+        and type(ended) in (int, float) and 0 < ended <= now)
+    scan_unrecoverable = (original.get("status") == "failed"
+        and original.get("error_code") == "RESULT_UNRECOVERABLE"
+        and original.get("recovery_reason") == "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
+        and type(original.get("recovery_attempt")) is int
+        and original["recovery_attempt"] > 0
+        and type(original.get("recovery_no_result_reads")) is int
+        and original["recovery_no_result_reads"] >= TextTaskService.UNRECOVERABLE_QUALIFIED_READS)
+    return bool((bounded_incomplete or scan_unrecoverable) and _idle(original, now)
+        and original.get("upstream_outcome") == "unknown"
+        and original.get("_submission_started") is True
+        and original.get("_upstream_terminal") is not True
+        and original.get("_source") == "internal:listing"
+        and original.get("_route", "chat") == "chat"
+        and original.get("_operation", "text") == "text"
+        and not any(original.get(key) for key in (
+            "content", "result", "data", "_completion", "_completion_of", "_recovery_suppressed")))
+
+
+def late_child_observed(child):
+    """A pre-transport send intent cannot excuse a late original answer."""
+    timeline = child.get("_execution_timeline")
+    return bool(child.get("status") == "succeeded" or isinstance(timeline, list) and any(
+        isinstance(item, dict) and item.get("stage") in {
+            "response_headers_received", "first_output", "stream_finished", "artifact_saved", "upstream_terminal"}
+        for item in timeline))
 
 
 def original_account_target(original):
@@ -124,7 +165,66 @@ def _later_members_safe(store, db, parent, original_id):
     return True
 
 
-def source(store, db, owner, original_id, now, *, input_hash=None):
+def _bound_copy_step_proven(store, db, owner, original_id, original, parent, retained):
+    """Prove the saved copy step kept by the closed combined-copy derivation."""
+    from services.category_directory_derivation import derive_retained_input
+    from services.text_task_service import TextTaskService
+
+    old_id = original.get("_supersedes_request_id")
+    step = original.get("_product_work", {}).get("step_ref")
+    copy_step_prefix = "direct-listing.content.copy:"
+    if (not isinstance(old_id, str) or not old_id or old_id == original_id
+            or not isinstance(step, str) or not step.startswith(copy_step_prefix)
+            or not step[len(copy_step_prefix):]
+            or original.get("_supersedes_input_hash") is None
+            or original.get("_supersedes_no_final") is not True
+                and original.get("_supersedes_incomplete") is not True
+            or original.get("_supersedes_no_final") is True
+                and original.get("_supersedes_incomplete") is True
+            or not isinstance(original.get("_derived_input"), dict)
+            or original["_derived_input"].get("kind") != "combined_copy_compact_v1"):
+        return False
+    row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                     (owner, old_id)).fetchone()
+    if not row or original["_supersedes_input_hash"] != row[0]:
+        return False
+    old = json.loads(row[1])
+    if (old.get("_source") != parent["source"]
+            or old.get("_product_work_key") != parent["key"]
+            or old.get("_product_work") != original.get("_product_work")
+            or old.get("_supersedes_request_id")
+            or any(not old.get(k) or old.get(k) != original.get(k) for k in (
+                "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                "conversation_id", "model"))
+            or type(old.get("_sequence")) is not int
+            or type(original.get("_sequence")) is not int
+            or old["_sequence"] >= original["_sequence"]):
+        return False
+    try:
+        old_body = store.load_input(old["_input_ref"])
+        if TextTaskService._submission_identity(owner, old_body) != (old_id, row[0]):
+            return False
+        fields = ("provider_binding_id", "provider_account_identity",
+                  "client_conversation_id", "model", "product_work")
+        if (any(old_body.get(key) != old.get(
+                "_product_work" if key == "product_work" else key) for key in fields)
+                or any(retained.get(key) != original.get(
+                    "_product_work" if key == "product_work" else key) for key in fields)):
+            return False
+        expected, audit = derive_retained_input(
+            old_body, original_id, old_id, {"kind": "combined_copy_compact_v1"},
+            no_final=original.get("_supersedes_no_final") is True,
+            incomplete=original.get("_supersedes_incomplete") is True)
+    except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
+        return False
+    if (retained != expected
+            or original["_derived_input"] != {**audit, "original_input_hash": row[0]}):
+        return False
+    return True
+
+
+def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
+           allow_late_original=False):
     from services.advanced_session_successor import _idle
     from services.product_work import admission_control
     from services.text_task_service import TextTaskService
@@ -135,19 +235,27 @@ def source(store, db, owner, original_id, now, *, input_hash=None):
         reject()
     original = json.loads(row[1])
     non_text = _non_text_recognition(original)
-    if (original.get("_source") != "internal:listing"
+    unavailable = mode == UNAVAILABLE_SESSION_MODE and (
+        _unavailable_session(original, now) or allow_late_original)
+    if (mode == UNAVAILABLE_SESSION_MODE and not unavailable
+            or original.get("_source") != "internal:listing"
             or original.get("_route", "chat") != "chat"
             or original.get("_operation", "text") != "text"
             or original.get("_forward_protocol") or original.get("_public_session_ref")
-            or original.get("status") not in {"succeeded", "failed"}
-            or not _idle(original, now)
-            or original.get("upstream_unfinished")
-            or original.get("upstream_outcome") == "unknown"
+            or original.get("status") not in ({"unknown", "failed", "succeeded"}
+                if unavailable and allow_late_original else {"unknown", "failed"}
+                if unavailable else {"succeeded", "failed"})
+            or not _idle(original, now) and not allow_late_original
+            or original.get("upstream_unfinished") and not allow_late_original
+            or original.get("upstream_outcome") == "unknown" and not unavailable
             or any(not isinstance(original.get(key), str) or not original[key] for key in (
                 "request_id", "client_conversation_id", "provider_binding_id",
-                "provider_account_identity", "conversation_id", "_product_work_key", "_input_ref", "model"))):
+                "provider_account_identity", "_product_work_key", "_input_ref", "model"))
+            or not unavailable and not original.get("conversation_id")):
         reject()
-    if original["status"] == "succeeded":
+    if unavailable:
+        pass
+    elif original["status"] == "succeeded":
         if (original.get("_upstream_terminal") is False
                 or not isinstance(original.get("content"), str) or not original["content"].strip()):
             reject()
@@ -170,6 +278,15 @@ def source(store, db, owner, original_id, now, *, input_hash=None):
             or {"kind": "text", "owner": owner, "request_id": original_id,
                 "step_ref": original["_product_work"].get("step_ref")} not in parent["members"]):
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+    if mode == UNAVAILABLE_SESSION_MODE:
+        active = parent.get("active_session")
+        prior = db.execute("SELECT id FROM requests WHERE owner=? AND "
+            "json_extract(receipt,'$._supersedes_request_id')=?",
+            (owner, original_id)).fetchall()
+        if (len(prior) > 1 or active and active.get("request_id") != original_id
+                and prior != [(active.get("request_id"),)]
+                or not prior and len(parent.get("retired_sessions", [])) >= 2):
+            reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     if not _later_members_safe(store, db, parent, original_id):
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     try:
@@ -178,10 +295,51 @@ def source(store, db, owner, original_id, now, *, input_hash=None):
             reject()
     except (OSError, ValueError, TypeError, KeyError):
         reject()
+    if mode == UNAVAILABLE_SESSION_MODE:
+        # Local, request-scoped proof only; this field is never persisted.
+        original["_handoff_bound_copy_step_proven"] = _bound_copy_step_proven(
+            store, db, owner, original_id, original, parent, retained)
     return row[0], original, parent
 
 
-def _context(store, db, owner, parent, references):
+def _codex_fallback_context(store, db, owner, parent, receipt, body):
+    """Accept only a saved native fallback with its server-owned origin chain."""
+    from services.codex_text_fallback import validate_prepared
+
+    original_id = receipt.get("_codex_fallback_of")
+    if (not isinstance(original_id, str) or not original_id
+            or receipt.get("_codex_origin_request_id") != original_id
+            or receipt.get("_codex_fallback_protocol") != "codex-responses-v1"
+            or receipt.get("_route") != "codex"
+            or receipt.get("_operation") != "text"
+            or receipt.get("_forward_protocol") != "codex"
+            or receipt.get("upstream_outcome") != "completed"
+            or receipt.get("_upstream_terminal") is not True
+            or not isinstance(receipt.get("_codex_response_id"), str)
+            or not receipt["_codex_response_id"]
+            or body.get("_codex_fallback_of") != original_id
+            or body.get("_codex_origin_request_id") != original_id
+            or body.get("_codex_fallback_protocol") != "codex-responses-v1"
+            or body.get("product_work") != receipt.get("_product_work")):
+        return False
+    row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                     (owner, original_id)).fetchone()
+    if not row:
+        return False
+    original = json.loads(row[1])
+    if (original.get("_product_work_key") != parent["key"]
+            or original.get("_product_work") != receipt.get("_product_work")
+            or original.get("_source") != parent["source"]
+            or receipt.get("_codex_fallback_input_hash") != row[0]):
+        return False
+    try:
+        validate_prepared(store, db, owner, body)
+    except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+        return False
+    return True
+
+
+def _context(store, db, owner, parent, references, *, allow_codex_fallback=False):
     from services.advanced_session_successor import retained_context_input
     from services.product_work import _claims
     from services.text_task_service import TextTaskService
@@ -212,7 +370,9 @@ def _context(store, db, owner, parent, references):
         except (OSError, ValueError, TypeError, KeyError):
             reject()
         if (TextTaskService._submission_identity(owner, body) != (ref["request_id"], row[0])
-                or not retained_context_input(owner, ref["request_id"], row[0], receipt, body)):
+                or not (retained_context_input(owner, ref["request_id"], row[0], receipt, body)
+                        or allow_codex_fallback and _codex_fallback_context(
+                            store, db, owner, parent, receipt, body))):
             reject()
 
 
@@ -239,21 +399,31 @@ def body_from_source(original_id, digest, original, parent, payload,
     child_id = payload.get("client_request_id")
     metadata = normalize_product_work(payload.get("product_work"))
     non_text = _non_text_recognition(original)
+    unavailable = payload.get("mode") == UNAVAILABLE_SESSION_MODE
     refs = payload.get("context_refs")
+    original_step = original["_product_work"].get("step_ref")
+    next_step = metadata.get("step_ref") if metadata else None
+    unavailable_step = (next_step == original_step
+        or (isinstance(child_id, str) and isinstance(original_step, str)
+            and original_step.endswith(":" + original_id)
+            and next_step == original_step[:-len(original_id)] + child_id)
+        or (isinstance(child_id, str)
+            and original.get("_handoff_bound_copy_step_proven") is True
+            and next_step == "direct-listing.content.copy:" + child_id))
     if (not isinstance(child_id, str) or not child_id.strip() or child_id != child_id.strip()
             or len(child_id) > 200 or child_id == original_id
             or not isinstance(target_identity, str) or not target_identity
-            or target_identity == original["provider_account_identity"] and not non_text
+            or target_identity == original["provider_account_identity"] and not (non_text or unavailable)
             or not isinstance(binding_id, str) or not binding_id
             or metadata is None or metadata["product_ref"] != parent["product_ref"]
             or metadata.get("fairness") != parent.get("fairness")
-            or (metadata["step_ref"] == original["_product_work"].get("step_ref"))
-               != (original["status"] == "failed")
-            or original["status"] == "succeeded" and original_id not in {
+            or unavailable and not unavailable_step
+            or not unavailable and (next_step == original_step) != (original["status"] == "failed")
+            or original["status"] == "succeeded" and not unavailable and original_id not in {
                 ref.get("request_id") for ref in payload.get("context_refs", []) if isinstance(ref, dict)}
             or not isinstance(payload.get("messages"), list) or not payload["messages"]
             or not isinstance(refs, list) or len(refs) > 8
-            or not non_text and not refs
+            or not (non_text or unavailable) and not refs
             or not TextTaskService._json_exportable(payload["messages"])):
         reject()
     marker = {"protocol": PROTOCOL, "original_request_id": original_id,
@@ -264,7 +434,9 @@ def body_from_source(original_id, digest, original, parent, payload,
               "context_refs": deepcopy(payload["context_refs"]),
               "image_task_ids": deepcopy(payload.get("image_task_ids", [])),
               "product_work": metadata,
-              **({"mode": NON_TEXT_MODE} if non_text else {})}
+              **({"mode": UNAVAILABLE_SESSION_MODE,
+                  "expected_product_work_version": payload["expected_product_work_version"]}
+                 if unavailable else {"mode": NON_TEXT_MODE} if non_text else {})}
     body = {"client_request_id": child_id,
             "client_conversation_id": marker["child_client_conversation_id"],
             "model": original["model"], "messages": deepcopy(payload["messages"]),
@@ -292,7 +464,8 @@ def order_link(previous, child):
         and child.get("_requested_account_ref") == marker.get("target_account_ref")
         and child.get("_requested_account_identity") == marker.get("target_account_identity")
         and (child.get("provider_account_identity") != previous.get("provider_account_identity")
-             or marker.get("mode") == NON_TEXT_MODE and _non_text_recognition(previous))
+             or marker.get("mode") == NON_TEXT_MODE and _non_text_recognition(previous)
+             or marker.get("mode") == UNAVAILABLE_SESSION_MODE)
         and child.get("model") == previous.get("model")
         and child.get("_source") == previous.get("_source") == "internal:listing"
         and child.get("_product_work_key") == previous.get("_product_work_key")
@@ -306,34 +479,61 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     from services.text_task_service import TextTaskService
 
     marker = child.get(FIELD)
-    if (not isinstance(marker, dict) or set(marker) not in ({
+    marker_shapes = ({
             "protocol", "original_request_id", "original_input_hash", "child_request_id",
             "target_account_ref", "target_account_identity", "child_client_conversation_id",
             "context_refs", "image_task_ids", "product_work"}, {
             "protocol", "original_request_id", "original_input_hash", "child_request_id",
             "target_account_ref", "target_account_identity", "child_client_conversation_id",
-            "context_refs", "image_task_ids", "product_work", "mode"})
+            "context_refs", "image_task_ids", "product_work", "mode"},
+            {"protocol", "original_request_id", "original_input_hash", "child_request_id",
+               "target_account_ref", "target_account_identity", "child_client_conversation_id",
+               "context_refs", "image_task_ids", "product_work", "mode",
+               "expected_product_work_version"})
+    if (not isinstance(marker, dict) or set(marker) not in marker_shapes
             or any(not isinstance(marker[key], str) or not marker[key] for key in (
                 "protocol", "original_request_id", "original_input_hash", "child_request_id",
                 "target_account_ref", "target_account_identity", "child_client_conversation_id"))):
         reject()
     original_id = marker.get("original_request_id")
+    unavailable = marker.get("mode") == UNAVAILABLE_SESSION_MODE
     digest, old, parent = source(store, db, owner, original_id, now,
-                                  input_hash=marker.get("original_input_hash"))
+        input_hash=marker.get("original_input_hash"), mode=marker.get("mode"),
+        allow_late_original=unavailable and late_child_observed(child))
     non_text = _non_text_recognition(old)
-    if (marker.get("mode") == NON_TEXT_MODE) != non_text:
+    if ((marker.get("mode") == NON_TEXT_MODE) != non_text
+            or unavailable != ("expected_product_work_version" in marker)
+            or unavailable and (type(marker.get("expected_product_work_version")) is not int
+                                or marker["expected_product_work_version"] < 1)):
         reject()
+    if unavailable:
+        active = parent.get("active_session")
+        expected = marker["expected_product_work_version"]
+        if parent.get("version", 1) != expected:
+            reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+        if registering:
+            if active and active.get("request_id") != original_id:
+                reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+        elif (not isinstance(active, dict)
+                or active.get("request_id") != child.get("request_id")
+                or active.get("client_conversation_id") != child.get("client_conversation_id")
+                or active.get("provider_binding_id") != child.get("provider_binding_id")
+                or active.get("provider_account_identity") != child.get("provider_account_identity")
+                or active.get("product_version") != expected):
+            reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     if registering:
         eligibility = original_bound_model_eligibility(old)
         same_account = child.get("provider_account_identity") == old["provider_account_identity"]
-        if (same_account and (not non_text or eligibility["state"] != "eligible")
-                or not same_account and not migration_allowed(eligibility, non_text=non_text)):
+        if (unavailable and (not same_account or eligibility["state"] != "eligible")
+                or not unavailable and (same_account and (not non_text or eligibility["state"] != "eligible")
+                    or not same_account and not migration_allowed(eligibility, non_text=non_text))):
             reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_NOT_BLOCKED")
-    elif non_text and require_target_current and child.get("_submission_started") is not True:
+    elif (non_text or unavailable) and require_target_current and child.get("_submission_started") is not True:
         eligibility = original_bound_model_eligibility(old)
         same_account = child.get("provider_account_identity") == old["provider_account_identity"]
-        if (same_account and eligibility["state"] != "eligible"
-                or not same_account and not migration_allowed(eligibility, non_text=True)):
+        if (unavailable and (not same_account or eligibility["state"] != "eligible")
+                or not unavailable and (same_account and eligibility["state"] != "eligible"
+                    or not same_account and not migration_allowed(eligibility, non_text=non_text))):
             reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_CHANGED")
     if not order_link(old, child):
         reject()
@@ -355,9 +555,12 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
                "image_task_ids": marker["image_task_ids"],
                "product_work": marker["product_work"],
                "messages": body.get("messages"),
-               "thinking_effort": body.get("thinking_effort")}
-    if payload["context_refs"] or not non_text:
-        _context(store, db, owner, parent, payload["context_refs"])
+               "thinking_effort": body.get("thinking_effort"),
+               **({"mode": UNAVAILABLE_SESSION_MODE,
+                   "expected_product_work_version": marker["expected_product_work_version"]}
+                  if unavailable else {})}
+    if payload["context_refs"] or not (non_text or unavailable):
+        _context(store, db, owner, parent, payload["context_refs"], allow_codex_fallback=unavailable)
     _image_context(store, db, owner, parent, payload["image_task_ids"])
     expected = body_from_source(original_id, digest, old, parent, payload,
                                 marker["target_account_identity"], child["provider_binding_id"])

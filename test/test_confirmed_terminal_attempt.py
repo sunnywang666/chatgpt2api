@@ -1,0 +1,658 @@
+from services.confirmed_terminal_attempt import attempt_id, saved_text_terminal_kind
+from services.generation_completion import GenerationCompletionService
+from services.text_task_service import TextTaskService
+from services.request_context import current_request
+from test.test_pool_admission import Clock, build
+from unittest.mock import Mock
+import json
+import pytest
+
+
+def receipt():
+    return {
+        "status": "unknown", "error_code": "CONVERSATION_OUTCOME_UNKNOWN",
+        "recovery_reason": "REQUEST_RESULT_TERMINAL_EMPTY",
+        "_route": "chat", "_operation": "text", "_submission_started": True,
+        "_upstream_terminal": True, "upstream_unfinished": False,
+        "_executing": False, "_turn_reserved": False,
+        "conversation_id": "conversation", "request_message_id": "request",
+        "_turn_end_evidence": {"conversation_id": "conversation",
+                               "request_message_id": "request",
+                               "final_message_id": "final", "observed_at": 100.0},
+    }
+
+
+def test_positive_exact_turn_proof_and_stable_two_ids():
+    saved = receipt()
+    assert saved_text_terminal_kind(saved, 101.0) == "terminal_empty"
+    first = attempt_id("owner", "text", "request", 1)
+    assert first == attempt_id("owner", "text", "request", 1)
+    assert first != attempt_id("owner", "text", "request", 2)
+    assert first != attempt_id("other", "text", "request", 1)
+
+
+def test_unknown_and_stale_proof_do_not_authorize_successor():
+    saved = receipt()
+    for change in (
+        {"_upstream_terminal": None}, {"_turn_end_evidence": None},
+        {"_turn_end_evidence": {**saved["_turn_end_evidence"], "request_message_id": "other"}},
+        {"_turn_reserved": True}, {"_claim_id": "live", "_claim_until": 200.0},
+        {"content": "late answer"}, {"recovery_reason": "REQUEST_RESULT_NOT_FOUND"},
+        {"status": "running"}, {"upstream_unfinished": True},
+    ):
+        assert saved_text_terminal_kind({**saved, **change}, 101.0) is None
+
+
+def test_model_rejection_and_saved_non_text_result_do_not_spend_empty_reply_budget():
+    saved = receipt()
+    model_rejected = {**saved, "status": "failed", "error_code": "MODEL_NOT_FOUND",
+                      "upstream_outcome": "rejected", "recovery_reason": None,
+                      "_turn_end_evidence": None}
+    non_text = {**saved, "status": "failed", "error_code": "CHAT_RESPONSE_NOT_TEXT",
+                "upstream_outcome": "completed", "recovery_reason": "REQUEST_RESULT_NON_TEXT",
+                "result": {"type": "non_text", "artifact_type": "image", "artifact_count": 1}}
+    assert saved_text_terminal_kind(model_rejected, 101.0) is None
+    assert saved_text_terminal_kind(non_text, 101.0) is None
+
+
+@pytest.fixture
+def listing(tmp_path):
+    (tmp_path / "accounts.json").write_text(json.dumps([{
+        "access_token": "fixture", "account_id": "physical", "provider_account_identity": "account",
+        "conversation_binding_ids": ["binding"], "type": "Plus", "status": "正常",
+        "quota": 99, "source_type": "web",
+    }]))
+    clock = Clock()
+    _, store, admission = build(tmp_path, clock)
+    def runner(_body, _on_cursor):
+        current_request.get().before_send()
+        return {"content": "local answer", "parent_message_id": "answer"}
+    text = TextTaskService(store.path, runner=runner, clock=clock, admission=admission)
+    admission.register("text", lambda context, body: text._run(context.owner, context.request_id, body))
+    body = {"client_request_id": "original", "client_conversation_id": "session",
+            "provider_binding_id": "binding", "provider_account_identity": "account",
+            "conversation_id": "conversation", "parent_message_id": "prior",
+            "model": "fixture-text", "messages": [{"role": "user", "content": "frozen prompt"}],
+            "product_work": {"product_ref": "product", "step_ref": "copy"}}
+    text.submit("admin", body, source="internal:listing")
+    with store.transaction() as db:
+        root = store.read_receipt(db, "text", "admin", "original")
+        root.update(receipt(), _source="internal:listing", _claim_id=None, _claim_until=0)
+        store.write_receipt(db, "text", "admin", "original", root)
+        parent = store.runtime(db, root["_product_work_key"])
+        parent["state"] = "active"
+        parent["slot_held"] = True
+        parent["admission_control"]["slot_held"] = True
+        store.set_runtime(db, parent["key"], parent)
+        root_hash = db.execute("SELECT request_hash FROM requests WHERE owner='admin' AND id='original'").fetchone()[0]
+    completion = GenerationCompletionService(text, Mock(), Mock(), clock=clock)
+    return text, completion, clock, root_hash
+
+
+def test_register_exact_first_and_second_without_replaying_original(listing):
+    text, completion, clock, digest = listing
+    identity = {"role": "admin", "id": "admin"}
+    first = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert first["request_id"] == attempt_id("admin", "text", "original", 1)
+    assert first["created"] is True and first["status"] == "queued"
+    again = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert again["request_id"] == first["request_id"] and again["existing"] is True
+    with text.store.transaction() as db:
+        child = text.store.read_receipt(db, "text", "admin", first["request_id"])
+        child.update(receipt(), request_id=first["request_id"], request_message_id=child["request_message_id"],
+                     _turn_end_evidence={"conversation_id": "conversation",
+                         "request_message_id": child["request_message_id"],
+                         "final_message_id": "second-final", "observed_at": 100.0})
+        text.store.write_receipt(db, "text", "admin", first["request_id"], child)
+    second = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=2)
+    assert second["request_id"] == attempt_id("admin", "text", "original", 2)
+    assert second["created"] is True and second["status"] == "queued"
+    context = text.admission.claim_next()
+    assert context and context.request_id == second["request_id"]
+    context.before_send()
+    with text.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 3
+
+
+def test_unknown_original_cannot_register_successor(listing):
+    text, completion, _clock, digest = listing
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.pop("_turn_end_evidence")
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    with pytest.raises(Exception):
+        completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
+            expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with text.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 1
+
+
+def test_original_hash_change_rejects_without_registering_child(listing):
+    text, completion, _clock, digest = listing
+    with pytest.raises(Exception) as error:
+        completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
+            expected_original_request_hash="0" * 64 if digest != "0" * 64 else "1" * 64,
+            max_extra_requests=2, ordinal=1)
+    assert getattr(error.value, "code", None) == "COMPLETION_CONFIRMED_IDENTITY_CHANGED"
+    with text.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 1
+
+
+def test_bound_original_retained_input_independently_matches_completion_hash(listing):
+    text, completion, _clock, digest = listing
+    saved = text.read_retained_input("admin", "original", source="internal:listing")
+    view = completion.read_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original")
+    assert saved["request_id"] == view["original_request_id"] == "original"
+    assert saved["input_hash"] == view["original_request_hash"] == digest
+    assert saved["input"]["messages"] == [{"role": "user", "content": "frozen prompt"}]
+    assert saved["input"]["product_work"] == {"product_ref": "product", "step_ref": "copy"}
+
+
+def first_turn_without_cursor(text):
+    """Keep the submitted bytes unbound while the original receipt binds later."""
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        frozen = text.store.load_input(root["_input_ref"])
+        for field in ("provider_binding_id", "provider_account_identity",
+                      "conversation_id", "parent_message_id"):
+            frozen.pop(field)
+        root["_input_ref"] = text.store.save_input(frozen)
+        root.pop("_submission_parent_message_id", None)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+        digest = text._submission_identity("admin", frozen)[1]
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (digest, "admin", "original"))
+    return frozen, digest
+
+
+def test_real_initial_unbound_submission_keeps_original_input_for_terminal_empty(listing):
+    text, _completion, _clock, _digest = listing
+    body = {"client_request_id": "new-first-turn", "client_conversation_id": "new-session",
+            "model": "fixture-text", "messages": [{"role": "user", "content": "new frozen prompt"}],
+            "product_work": {"product_ref": "new-product", "step_ref": "gallery"}}
+    text.submit("admin", body, source="internal:listing")
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "new-first-turn")
+        assert text.store.load_input(root["_input_ref"]) == body
+        root.update(receipt(), request_id="new-first-turn", client_conversation_id="new-session",
+                    provider_binding_id="binding", provider_account_identity="account",
+                    binding_status="bound")
+        text.store.write_receipt(db, "text", "admin", "new-first-turn", root)
+        digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                            ("admin", "new-first-turn")).fetchone()[0]
+    saved = text.read_retained_input("admin", "new-first-turn", source="internal:listing")
+    assert saved["input"] == body and saved["input_hash"] == digest
+
+
+def test_terminal_empty_first_turn_exports_original_unbound_input_without_changing_receipt(listing):
+    text, completion, _clock, _digest = listing
+    frozen, digest = first_turn_without_cursor(text)
+    with text.store.connect() as db:
+        before = text.store.read_receipt(db, "text", "admin", "original")
+    saved = text.read_retained_input("admin", "original", source="internal:listing")
+    view = completion.read_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original")
+    assert saved == {"protocol": "task-input-v1", "kind": "text", "request_id": "original",
+                     "input_hash": digest, "input": frozen}
+    assert all(key not in saved["input"] for key in (
+        "provider_binding_id", "provider_account_identity", "conversation_id", "parent_message_id"))
+    assert view["proof_kind"] == "terminal_empty" and view["original_request_hash"] == digest
+    with text.store.connect() as db:
+        assert text.store.read_receipt(db, "text", "admin", "original") == before
+
+
+@pytest.mark.parametrize("change", [
+    {"_turn_end_evidence": None},
+    {"_source": "other"},
+    {"provider_binding_id": ""},
+    {"_requested_account_identity": "other-account"},
+    {"client_conversation_id": "other"},
+    {"_product_work": {"product_ref": "other", "step_ref": "copy"}},
+    {"_executing": True},
+])
+def test_first_turn_retained_input_rejects_changed_proof_or_identity(listing, change):
+    text, _completion, _clock, _digest = listing
+    first_turn_without_cursor(text)
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(change)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    with pytest.raises(Exception) as error:
+        text.read_retained_input("admin", "original", source="internal:listing")
+    assert getattr(error.value, "code", None) == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+
+
+def test_first_turn_retained_input_rejects_live_claim(listing):
+    text, _completion, clock, _digest = listing
+    first_turn_without_cursor(text)
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(_claim_id="live", _claim_until=clock() + 100.0)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    with pytest.raises(Exception) as error:
+        text.read_retained_input("admin", "original", source="internal:listing")
+    assert getattr(error.value, "code", None) == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+
+
+def test_first_turn_retained_input_preserves_existing_successful_read(listing):
+    text, _completion, _clock, _digest = listing
+    frozen, digest = first_turn_without_cursor(text)
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(status="succeeded", content="later answer", upstream_outcome="completed")
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    saved = text.read_retained_input("admin", "original", source="internal:listing")
+    assert saved["input"] == frozen and saved["input_hash"] == digest
+
+
+def test_first_turn_retained_input_rejects_wrong_hash_and_foreign_owner(listing):
+    text, _completion, _clock, _digest = listing
+    first_turn_without_cursor(text)
+    with text.store.transaction() as db:
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   ("0" * 64, "admin", "original"))
+    with pytest.raises(Exception) as error:
+        text.read_retained_input("admin", "original", source="internal:listing")
+    assert getattr(error.value, "code", None) == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+    with pytest.raises(Exception) as error:
+        text.read_retained_input("foreign", "original", source="internal:listing")
+    assert getattr(error.value, "code", None) == "CHAT_WORKBENCH_DERIVED_INPUT_NOT_FOUND"
+
+
+def test_registered_child_uses_existing_send_guard(listing):
+    text, completion, _clock, digest = listing
+    result = completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
+        expected_original_request_hash=digest, max_extra_requests=1, ordinal=1)
+    context = text.admission.claim_next()
+    assert context and context.request_id == result["request_id"]
+    context.before_send()
+    with text.store.connect() as db:
+        child = text.store.read_receipt(db, "text", "admin", result["request_id"])
+    assert child["status"] == "running"
+
+
+def test_late_original_answer_closes_child_send_edge(listing):
+    text, completion, _clock, digest = listing
+    result = completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    context = text.admission.claim_next()
+    assert context and context.request_id == result["request_id"]
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(status="succeeded", content="late original answer", upstream_outcome="completed")
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    from services.conversation_binding_service import ConversationBindingError
+    with pytest.raises(ConversationBindingError) as error:
+        context.before_send()
+    assert error.value.code == "CHAT_CONFIRMED_TERMINAL_INVALID"
+    with text.store.connect() as db:
+        child = text.store.read_receipt(db, "text", "admin", result["request_id"])
+    assert child.get("_submission_started") is not True
+
+
+def test_pure_get_does_not_recover_or_advance(listing):
+    text, completion, _clock, digest = listing
+    text.read = Mock(side_effect=AssertionError("pure GET must not read upstream"))
+    before = completion.read_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original")
+    after = completion.read_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original")
+    assert before == after
+    assert before["state"] == "eligible" and before["original_request_hash"] == digest
+    assert before["original_result_ready"] is False and before["original_submission_state"] == "started"
+    with text.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 1
+
+
+def test_first_cap_one_cannot_be_upgraded_to_second(listing):
+    text, completion, _clock, digest = listing
+    identity = {"role": "admin", "id": "admin"}
+    first = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=1, ordinal=1)
+    with text.store.transaction() as db:
+        child = text.store.read_receipt(db, "text", "admin", first["request_id"])
+        child.update(receipt(), request_id=first["request_id"], request_message_id=child["request_message_id"],
+                     _turn_end_evidence={"conversation_id": "conversation",
+                         "request_message_id": child["request_message_id"],
+                         "final_message_id": "second-final", "observed_at": 100.0})
+        text.store.write_receipt(db, "text", "admin", first["request_id"], child)
+    with pytest.raises(Exception):
+        completion.start_confirmed_terminal("text", identity, "original",
+            expected_original_request_hash=digest, max_extra_requests=2, ordinal=2)
+    with text.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 2
+
+
+@pytest.fixture
+def image_listing(tmp_path):
+    from services.image_task_service import ImageTaskService
+    from datetime import datetime, timezone
+    (tmp_path / "accounts.json").write_text(json.dumps([{
+        "access_token": "fixture", "account_id": "physical", "provider_account_identity": "account",
+        "conversation_binding_ids": ["binding"], "type": "Plus", "status": "正常",
+        "quota": 99, "source_type": "web",
+        "limits_progress": [{"feature_name": "image_gen", "remaining": 99}],
+        "capacity_observed_at": datetime.now(timezone.utc).isoformat(),
+    }]))
+    clock = Clock()
+    _, store, admission = build(tmp_path, clock)
+    images = ImageTaskService(tmp_path / "images.json", admission=admission, store=store)
+    identity = {"id": "admin", "role": "admin", "_trusted_source": "internal:listing"}
+    payload = {"prompt": "frozen image prompt", "model": "gpt-image-2", "size": "1024x1024",
+               "quality": "auto", "provider_binding_id": "binding",
+               "provider_account_identity": "account", "client_conversation_id": "client",
+               "conversation_id": "conversation", "parent_message_id": "prior",
+               "retain_conversation": True,
+               "_product_work": {"product_ref": "product", "step_ref": "image"}}
+    images._submit(identity, client_task_id="original-image", mode="generate", payload=payload)
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root.update(status="error", error_code="NO_IMAGE_GENERATED", upstream_outcome="unknown",
+                    upstream_unfinished=False, _submission_started=True, _executing=False,
+                    _turn_reserved=False, _claim_id=None, _claim_until=0,
+                    binding_status="bound", request_message_id="old-user")
+        store.write_receipt(db, "image", "admin", "original-image", root)
+        parent = store.runtime(db, root["_product_work_key"])
+        parent["state"] = "active"
+        parent["slot_held"] = True
+        parent["admission_control"]["slot_held"] = True
+        store.set_runtime(db, parent["key"], parent)
+        digest = root["request_hash"]
+    proof = lambda task_id: {
+        "source_task_id": task_id, "source_request_message_id": "old-user" if task_id == "original-image" else "child-user",
+        "provider_binding_id": "binding", "provider_account_identity": "account",
+        "client_conversation_id": "client", "conversation_id": "conversation",
+        "parent_message_id": "old-final" if task_id == "original-image" else "child-final",
+    }
+    images.failure_continuation = Mock(side_effect=lambda _identity, task_id: proof(task_id))
+    completion = GenerationCompletionService(Mock(store=store), images, Mock(), clock=clock)
+    return images, completion, store, admission, identity, digest, proof
+
+
+def test_image_registers_two_exact_children_and_checks_final_guard(image_listing):
+    images, completion, store, admission, identity, digest, _proof = image_listing
+    first = completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert first["created"] and first["request_id"] == attempt_id("admin", "image", "original-image", 1)
+    assert completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)["existing"]
+    context = admission.claim_next()
+    with store.connect() as db:
+        diagnostic = store.read_receipt(db, "image", "admin", first["request_id"]).get("waiting")
+    assert context and context.request_id == first["request_id"], diagnostic
+    context.before_send()
+    with store.transaction() as db:
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        child.update(status="error", error_code="NO_IMAGE_GENERATED", upstream_outcome="unknown",
+                     upstream_unfinished=False, _submission_started=True, _executing=False,
+                     _turn_reserved=False, _claim_id=None, _claim_until=0, request_message_id="child-user")
+        store.write_receipt(db, "image", "admin", first["request_id"], child)
+    second = completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=2)
+    assert second["created"] and second["request_id"] == attempt_id("admin", "image", "original-image", 2)
+    with store.connect() as db:
+        parent = store.runtime(db, child["_product_work_key"])
+        assert len([m for m in parent["members"] if m["step_ref"] == "image"]) == 3
+
+
+def test_image_late_original_result_blocks_send(image_listing):
+    _images, completion, store, admission, identity, digest, _proof = image_listing
+    first = completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    context = admission.claim_next()
+    with store.connect() as db:
+        diagnostic = store.read_receipt(db, "image", "admin", first["request_id"]).get("waiting")
+    assert context and context.request_id == first["request_id"], diagnostic
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root.update(status="success", data=[{"b64_json": "YQ=="}], upstream_outcome="generated")
+        store.write_receipt(db, "image", "admin", "original-image", root)
+    with pytest.raises(Exception):
+        context.before_send()
+    with store.connect() as db:
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        assert child.get("_submission_started") is not True
+
+
+def test_image_pure_get_and_lost_ack_do_not_repeat_upstream_read(image_listing):
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    before = completion.read_confirmed_terminal("image", identity, "original-image")
+    assert before["state"] == "verification_required"
+    images.failure_continuation.assert_not_called()
+    first = completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert images.failure_continuation.call_count == 1
+    again = completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert again["existing"] and again["request_id"] == first["request_id"]
+    assert images.failure_continuation.call_count == 1
+    with store.connect() as db:
+        assert store.read_receipt(db, "image", "admin", first["request_id"])["_submission_started"] is False
+
+
+def test_image_fresh_proof_disappearing_before_execution_never_sends(image_listing):
+    images, completion, store, admission, identity, digest, _proof = image_listing
+    first = completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    images.failure_continuation = Mock(return_value=None)
+    generation = Mock(side_effect=AssertionError("generation must not start"))
+    images.generation_handler = generation
+    admission.register("image", lambda context, body: images._run_task(
+        context.owner + ":" + context.request_id, body["mode"], body["payload"],
+        body["identity"], "gpt-image-2"))
+    context = admission.claim_next()
+    assert context and context.request_id == first["request_id"]
+    admission.execute(context)
+    generation.assert_not_called()
+    with store.connect() as db:
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        assert child["_submission_started"] is False
+
+
+def test_image_caller_cannot_supply_its_own_terminal_marker(image_listing):
+    images, _completion, store, _admission, identity, digest, _proof = image_listing
+    with store.connect() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        body = store.load_input(root["_input_ref"])
+    payload = {**body["payload"], "parent_message_id": "claimed-final",
+               "_confirmed_terminal_successor": {
+                   "root_request_id": "original-image", "root_input_hash": digest,
+                   "previous_request_id": "original-image", "previous_input_hash": digest,
+                   "previous_request_message_id": "old-user",
+                   "ordinal": 1, "max_extra_requests": 2,
+               }}
+    with pytest.raises(Exception):
+        images._submit(identity, client_task_id="caller-forged", mode="generate", payload=payload)
+    with store.connect() as db:
+        assert store.read_receipt(db, "image", "admin", "caller-forged") is None
+
+
+def test_saved_text_child_resolves_only_its_original_product_step(listing):
+    from services.product_work import ProductWorkService
+    text, completion, clock, digest = listing
+    first = completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with text.store.transaction() as db:
+        child = text.store.read_receipt(db, "text", "admin", first["request_id"])
+        child.update(status="succeeded", content="accepted copy", upstream_outcome="completed",
+                     _submission_started=True, upstream_unfinished=False,
+                     _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0)
+        text.store.write_receipt(db, "text", "admin", first["request_id"], child)
+    work = ProductWorkService(text, Mock(), clock=clock)
+    with text.store.connect() as db:
+        parent = text.store.runtime(db, child["_product_work_key"])
+        reasons = work._reasons(db, parent, work._members(db, parent), outcome="completed")
+    assert "PRODUCT_WORK_TURN_UNFINISHED" not in reasons
+    assert "PRODUCT_WORK_RESULT_REQUIRED" not in reasons
+    closed = work.close({"id": "admin", "role": "admin", "_trusted_source": "internal:listing"},
+                        "product", outcome="completed")
+    assert closed["state"] == "closing"
+    with text.store.connect() as db:
+        parent = text.store.runtime(db, child["_product_work_key"])
+        archive = text.store.runtime(db, parent["archive_keys"][0])
+        receipts = [r for _, _, _, r in text.store.receipts(db)
+                    if r.get("_product_work_key") == parent["key"]]
+        assert work.archive_turns_ready(db, archive, receipts)
+
+
+def test_saved_image_child_resolves_only_its_original_product_step(image_listing):
+    from services.product_work import ProductWorkService
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    first = completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.transaction() as db:
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        child.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                     upstream_outcome="generated", upstream_unfinished=False,
+                     _submission_started=True,
+                     _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0)
+        store.write_receipt(db, "image", "admin", first["request_id"], child)
+    work = ProductWorkService(Mock(store=store), images)
+    with store.connect() as db:
+        parent = store.runtime(db, child["_product_work_key"])
+        reasons = work._reasons(db, parent, work._members(db, parent), outcome="completed")
+    assert "PRODUCT_WORK_TURN_UNFINISHED" not in reasons
+    assert "PRODUCT_WORK_RESULT_REQUIRED" not in reasons
+    closed = work.close(identity, "product", outcome="completed")
+    assert closed["state"] == "closing"
+    with store.connect() as db:
+        parent = store.runtime(db, child["_product_work_key"])
+        archive = store.runtime(db, parent["archive_keys"][0])
+        receipts = [r for _, _, _, r in store.receipts(db)
+                    if r.get("_product_work_key") == parent["key"]]
+        assert work.archive_turns_ready(db, archive, receipts)
+
+
+def test_two_exact_terminal_empty_text_attempts_can_fail_and_archive(listing):
+    from services.product_work import ProductWorkService
+    text, completion, clock, digest = listing
+    identity = {"id": "admin", "role": "admin", "_trusted_source": "internal:listing"}
+    for ordinal, request_message, final_message in ((1, "first-user", "first-final"),
+                                                    (2, "second-user", "second-final")):
+        child = completion.start_confirmed_terminal("text", identity, "original",
+            expected_original_request_hash=digest, max_extra_requests=2, ordinal=ordinal)
+        with text.store.transaction() as db:
+            row = text.store.read_receipt(db, "text", "admin", child["request_id"])
+            row.update(receipt(), request_id=child["request_id"],
+                request_message_id=request_message,
+                _turn_end_evidence={"conversation_id": "conversation",
+                    "request_message_id": request_message, "final_message_id": final_message,
+                    "observed_at": 100.0})
+            text.store.write_receipt(db, "text", "admin", child["request_id"], row)
+    assert completion.read_confirmed_terminal("text", identity, "original")["state"] == "exhausted"
+    work = ProductWorkService(text, Mock(), clock=clock)
+    from services.confirmed_terminal_attempt import confirmed_chain_resolution
+    with text.store.connect() as db:
+        parent = text.store.runtime(db, row["_product_work_key"])
+        resolution = confirmed_chain_resolution(text.store, db, parent, work._members(db, parent), clock())
+    assert resolution[1], resolution
+    closed = work.close(identity, "product", outcome="failed")
+    assert closed["state"] == "closing" and closed["outcome"] == "failed"
+    with text.store.connect() as db:
+        parent = text.store.runtime(db, row["_product_work_key"])
+        archive = text.store.runtime(db, parent["archive_keys"][0])
+        receipts = [r for _, _, _, r in text.store.receipts(db)
+                    if r.get("_product_work_key") == parent["key"]]
+        assert work.archive_turns_ready(db, archive, receipts)
+
+
+def test_two_exact_no_image_attempts_can_fail_and_archive(image_listing):
+    from services.product_work import ProductWorkService
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    for ordinal, request_message in ((1, "child-user"), (2, "second-user")):
+        child = completion.start_confirmed_terminal("image", identity, "original-image",
+            expected_original_request_hash=digest, max_extra_requests=2, ordinal=ordinal)
+        with store.transaction() as db:
+            row = store.read_receipt(db, "image", "admin", child["request_id"])
+            row.update(status="error", error_code="NO_IMAGE_GENERATED",
+                upstream_outcome="unknown", upstream_unfinished=False,
+                _submission_started=True, _executing=False, _turn_reserved=False,
+                _claim_id=None, _claim_until=0, request_message_id=request_message)
+            store.write_receipt(db, "image", "admin", child["request_id"], row)
+    assert completion.read_confirmed_terminal("image", identity, "original-image")["state"] == "exhausted"
+    work = ProductWorkService(Mock(store=store), images)
+    closed = work.close(identity, "product", outcome="failed")
+    assert closed["state"] == "closing" and closed["outcome"] == "failed"
+    with store.connect() as db:
+        parent = store.runtime(db, row["_product_work_key"])
+        archive = store.runtime(db, parent["archive_keys"][0])
+        receipts = [r for _, _, _, r in store.receipts(db)
+                    if r.get("_product_work_key") == parent["key"]]
+        assert work.archive_turns_ready(db, archive, receipts)
+
+
+def test_late_text_original_retires_only_proven_unsent_child(listing):
+    from services.product_work import ProductWorkService
+    text, completion, clock, digest = listing
+    identity = {"id": "admin", "role": "admin", "_trusted_source": "internal:listing"}
+    first = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    work = ProductWorkService(text, Mock(), clock=clock)
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(status="succeeded", content="late original answer", upstream_outcome="completed",
+                    error_code=None, recovery_reason=None)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+        child = text.store.read_receipt(db, "text", "admin", first["request_id"])
+        child.update(status="failed", upstream_outcome="not_sent", _submission_started=False,
+                     upstream_submission_started=False, _executing=False, _turn_reserved=False,
+                     _claim_id=None, _claim_until=0)
+        text.store.write_receipt(db, "text", "admin", first["request_id"], child)
+    from services.confirmed_terminal_attempt import late_original_waivers
+    with text.store.connect() as db:
+        parent = text.store.runtime(db, child["_product_work_key"])
+        assert first["request_id"] in late_original_waivers(
+            text.store, db, parent, work._members(db, parent), clock())[0]
+    closed = work.close(identity, "product", outcome="completed")
+    with text.store.connect() as db:
+        parent = text.store.runtime(db, child["_product_work_key"])
+        archive = text.store.runtime(db, parent["archive_keys"][0])
+        receipts = [r for _, _, _, r in text.store.receipts(db)
+                    if r.get("_product_work_key") == parent["key"]]
+        assert closed["state"] == "closing"
+        assert archive["last_request_id"] == "original"
+        assert work.archive_turns_ready(db, archive, receipts)
+
+
+def test_live_child_after_late_text_original_still_blocks_close(listing):
+    from services.product_work import ProductWorkService
+    text, completion, clock, digest = listing
+    identity = {"id": "admin", "role": "admin", "_trusted_source": "internal:listing"}
+    first = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(status="succeeded", content="late original answer", upstream_outcome="completed")
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    work = ProductWorkService(text, Mock(), clock=clock)
+    with pytest.raises(Exception):
+        work.close(identity, "product", outcome="completed")
+    with text.store.connect() as db:
+        assert text.store.read_receipt(db, "text", "admin", first["request_id"])["status"] == "queued"
+
+
+def test_late_image_original_retires_only_proven_unsent_child(image_listing):
+    from services.product_work import ProductWorkService
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    first = completion.start_confirmed_terminal("image", identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                    upstream_outcome="generated", upstream_unfinished=False)
+        store.write_receipt(db, "image", "admin", "original-image", root)
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        child.update(status="error", upstream_outcome="not_sent", _submission_started=False,
+                     upstream_submission_started=False, _executing=False, _turn_reserved=False,
+                     _claim_id=None, _claim_until=0)
+        store.write_receipt(db, "image", "admin", first["request_id"], child)
+    work = ProductWorkService(Mock(store=store), images)
+    closed = work.close(identity, "product", outcome="completed")
+    with store.connect() as db:
+        parent = store.runtime(db, child["_product_work_key"])
+        archive = store.runtime(db, parent["archive_keys"][0])
+        receipts = [r for _, _, _, r in store.receipts(db)
+                    if r.get("_product_work_key") == parent["key"]]
+        assert closed["state"] == "closing"
+        assert archive["last_request_id"] == "original-image"
+        assert work.archive_turns_ready(db, archive, receipts)

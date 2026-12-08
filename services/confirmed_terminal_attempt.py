@@ -1,0 +1,626 @@
+"""Strict local evidence for a bounded, explicitly authorized successor.
+
+This module only classifies saved receipts.  It neither reads the upstream
+conversation nor grants a send.  A caller must repeat the check under the
+registration and final send transactions.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import copy
+
+
+MAX_EXTRA_REQUESTS = 2
+FIELD = "_confirmed_terminal_successor"
+
+
+def attempt_id(owner: str, kind: str, original_id: str, ordinal: int) -> str:
+    if kind not in {"text", "image"} or ordinal not in {1, 2}:
+        raise ValueError("invalid confirmed-terminal attempt")
+    digest = hashlib.sha256(
+        (owner + "\0" + kind + "\0" + original_id + "\0" + str(ordinal)).encode()
+    ).hexdigest()
+    return "completion-confirmed-" + digest
+
+
+def _no_live_owner(receipt: dict, now: float) -> bool:
+    if receipt.get("_executing") is not False or receipt.get("_turn_reserved") is not False:
+        return False
+    if any(receipt.get(field) for field in (
+        "_recovery_paused", "_recovery_suppressed", "_send_hold", "waiting",
+        "recovery_claim_id", "_recovery_claim_id",
+    )):
+        return False
+    for claim, lease in (("_claim_id", "_claim_until"),
+                         ("recovery_claim_id", "recovery_lease_until"),
+                         ("_recovery_claim_id", "_recovery_claim_until")):
+        until = receipt.get(lease)
+        if receipt.get(claim) and (type(until) not in (int, float) or until > now):
+            return False
+        if until is not None and (type(until) not in (int, float) or not math.isfinite(until) or until > now):
+            return False
+    return True
+
+
+def saved_text_terminal_kind(receipt: dict, now: float) -> str | None:
+    """Positive exact-turn terminal without usable text; never infer from age."""
+    if (not isinstance(receipt, dict) or not _no_live_owner(receipt, now)
+            or receipt.get("_route", "chat") != "chat"
+            or receipt.get("_operation", "text") != "text"
+            or receipt.get("_forward_protocol") or receipt.get("_submission_started") is not True
+            or receipt.get("upstream_unfinished") is not False
+            or receipt.get("_upstream_terminal") is not True
+            or receipt.get("content") or receipt.get("result")
+            or receipt.get("upstream_outcome") == "completed"):
+        return None
+    evidence = receipt.get("_turn_end_evidence")
+    if (not isinstance(evidence, dict)
+            or set(evidence) != {"conversation_id", "request_message_id", "final_message_id", "observed_at"}
+            or any(not isinstance(evidence.get(key), str) or not evidence[key]
+                   for key in ("conversation_id", "request_message_id", "final_message_id"))
+            or evidence["conversation_id"] != receipt.get("conversation_id")
+            or evidence["request_message_id"] != receipt.get("request_message_id")
+            or evidence["final_message_id"] == evidence["request_message_id"]
+            or type(evidence["observed_at"]) not in (int, float)
+            or not math.isfinite(evidence["observed_at"])
+            or not 0 < evidence["observed_at"] <= now):
+        return None
+    if (receipt.get("status") == "unknown"
+            and receipt.get("recovery_reason") == "REQUEST_RESULT_TERMINAL_EMPTY"):
+        return "terminal_empty"
+    return None
+
+
+def _saved_late_original(kind: str, receipt: dict, now: float) -> bool:
+    if (not _no_live_owner(receipt, now) or receipt.get("_submission_started") is not True
+            or receipt.get("upstream_unfinished") is not False):
+        return False
+    if kind == "text":
+        return bool(receipt.get("status") == "succeeded"
+                    and receipt.get("upstream_outcome") == "completed"
+                    and isinstance(receipt.get("content"), str)
+                    and receipt["content"].strip())
+    return bool(kind == "image" and receipt.get("status") == "success"
+                and receipt.get("upstream_outcome") == "generated"
+                and receipt.get("data")
+                and (receipt.get("result_file_ids") or receipt.get("result_sediment_ids")))
+
+
+def text_body(store, db, owner: str, root_id: str, root_hash: str,
+              ordinal: int, now: float, *, max_extra_requests: int,
+              require_active: bool = True, allow_late_root_success: bool = False) -> dict:
+    """Rebuild the same frozen listing input under the current parent turn."""
+    from services.conversation_binding_service import ConversationBindingError
+    from services.product_work import admission_control
+    from services.text_task_service import TextTaskService
+
+    def reject():
+        raise ConversationBindingError("confirmed terminal stage changed",
+                                       code="CHAT_CONFIRMED_TERMINAL_INVALID")
+
+    if type(max_extra_requests) is not int or max_extra_requests not in (1, 2) or not 1 <= ordinal <= max_extra_requests:
+        reject()
+    root_row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                          (owner, root_id)).fetchone()
+    if not root_row or root_row[0] != root_hash:
+        reject()
+    root = json.loads(root_row[1])
+    product = root.get("_product_work")
+    parent = store.runtime(db, root.get("_product_work_key", ""))
+    parent_state_allowed = bool(isinstance(parent, dict) and (
+        parent.get("state") == "active" and admission_control(parent).get("state") == "active"
+        if require_active else parent.get("state") in {"active", "closing", "closed"}))
+    if (root.get("request_id") != root_id or root.get("_source") != "internal:listing"
+            or root.get("_route", "chat") != "chat" or root.get("_operation", "text") != "text"
+            or root.get("_forward_protocol") or root.get("_public_session_ref")
+            or root.get("_completion") or root.get("_completion_of")
+            or root.get("_supersedes_request_id")
+            or not (saved_text_terminal_kind(root, now) or allow_late_root_success
+                    and _saved_late_original("text", root, now))
+            or not isinstance(product, dict) or not isinstance(parent, dict)
+            or parent.get("owner") != owner or parent.get("source") != root["_source"]
+            or not parent_state_allowed
+            or parent.get("product_ref") != product.get("product_ref")
+            or not any(member.get("kind") == "text" and member.get("owner") == owner
+                       and member.get("request_id") == root_id
+                       and member.get("step_ref") == product.get("step_ref")
+                       for member in parent.get("members", []))):
+        reject()
+    try:
+        retained = store.load_input(root["_input_ref"])
+        if (TextTaskService._submission_identity(owner, retained) != (root_id, root_hash)
+                or retained.get("product_work") != product
+                or any(retained.get(key) for key in (
+                    "supersedes_request_id", FIELD, "_public_session_ref", "_forward"))):
+            reject()
+    except (OSError, ValueError, TypeError, KeyError):
+        reject()
+    preceding = root
+    preceding_id, preceding_hash = root_id, root_hash
+    for index in range(1, ordinal):
+        child_id = attempt_id(owner, "text", root_id, index)
+        row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                         (owner, child_id)).fetchone()
+        if not row:
+            reject()
+        child = json.loads(row[1])
+        marker = child.get(FIELD)
+        if (not isinstance(marker, dict) or marker != {
+                "root_request_id": root_id, "root_input_hash": root_hash,
+                "previous_request_id": preceding_id, "previous_input_hash": preceding_hash,
+                "ordinal": index, "max_extra_requests": max_extra_requests}
+                or child.get("_supersedes_request_id") != preceding_id
+                or child.get("_product_work_key") != root["_product_work_key"]
+                or child.get("_product_work") != product
+                or child.get("_source") != root["_source"]):
+            reject()
+        preceding, preceding_id, preceding_hash = child, child_id, row[0]
+    if (not (saved_text_terminal_kind(preceding, now) or allow_late_root_success
+             and preceding_id == root_id and _saved_late_original("text", root, now))
+            or any(not preceding.get(key) or preceding.get(key) != root.get(key)
+                   for key in ("provider_binding_id", "provider_account_identity",
+                               "client_conversation_id", "conversation_id", "model"))):
+        reject()
+    child_id = attempt_id(owner, "text", root_id, ordinal)
+    existing = db.execute("SELECT id FROM requests WHERE owner=? AND "
+                          "json_extract(receipt,'$._supersedes_request_id')=?",
+                          (owner, preceding_id)).fetchall()
+    if existing and existing != [(child_id,)]:
+        reject()
+    marker = {"root_request_id": root_id, "root_input_hash": root_hash,
+              "previous_request_id": preceding_id, "previous_input_hash": preceding_hash,
+              "ordinal": ordinal, "max_extra_requests": max_extra_requests}
+    return {**retained, "client_request_id": child_id,
+            "parent_message_id": preceding["_turn_end_evidence"]["final_message_id"],
+            "supersedes_request_id": preceding_id, FIELD: marker}
+
+
+def validate_text_receipt(store, db, owner: str, receipt: dict, now: float) -> dict:
+    """Validate the frozen child at registration and again at the send edge."""
+    from services.conversation_binding_service import ConversationBindingError
+    from services.text_task_service import TextTaskService
+
+    def reject():
+        raise ConversationBindingError("confirmed terminal chain changed",
+                                       code="CHAT_CONFIRMED_TERMINAL_INVALID")
+
+    marker = receipt.get(FIELD)
+    if (not isinstance(marker, dict) or set(marker) != {
+            "root_request_id", "root_input_hash", "previous_request_id",
+            "previous_input_hash", "ordinal", "max_extra_requests"}):
+        reject()
+    expected = text_body(store, db, owner, marker["root_request_id"],
+                         marker["root_input_hash"], marker["ordinal"], now,
+                         max_extra_requests=marker["max_extra_requests"])
+    if (expected.get(FIELD) != marker
+            or receipt.get("request_id") != expected["client_request_id"]
+            or receipt.get("_supersedes_request_id") != marker["previous_request_id"]
+            or receipt.get("_supersedes_input_hash") != marker["previous_input_hash"]
+            or receipt.get("_submission_parent_message_id") != expected["parent_message_id"]
+            or receipt.get("_source") not in (None, "internal:listing")):
+        reject()
+    body = receipt.get("_confirmed_terminal_body")
+    if body is None:
+        try:
+            body = store.load_input(receipt["_input_ref"])
+        except (OSError, ValueError, TypeError, KeyError):
+            reject()
+    if (body != expected
+            or TextTaskService._submission_identity(owner, body)[0] != receipt["request_id"]):
+        reject()
+    predecessor = store.read_receipt(db, "text", owner, marker["previous_request_id"])
+    if (not predecessor or any(receipt.get(key) != predecessor.get(key)
+                               for key in ("provider_binding_id", "provider_account_identity",
+                                           "client_conversation_id", "conversation_id", "model"))
+            or receipt.get("parent_message_id") not in (None, expected["parent_message_id"])
+            or receipt.get("_product_work_key") not in (None, predecessor.get("_product_work_key"))
+            or receipt.get("_product_work") not in (None, predecessor.get("_product_work"))):
+        reject()
+    return predecessor
+
+
+def saved_image_terminal_kind(receipt: dict, now: float) -> str | None:
+    """The local half of the image proof; a fresh exact-chat read is also required."""
+    from services.generation_completion import read_only_original_completion
+
+    if (not isinstance(receipt, dict) or not _no_live_owner(receipt, now)
+            or receipt.get("status") != "error"
+            or str(receipt.get("error_code") or "").lower() not in {
+                "content_policy_violation", "no_image_generated"}
+            or receipt.get("_submission_started") is not True
+            or receipt.get("upstream_unfinished") is not False
+            or receipt.get("upstream_outcome") == "generated"
+            or receipt.get("binding_status") != "bound"
+            or receipt.get("recovery_phase") == "download_image_result"
+            or any(receipt.get(key) for key in (
+                "data", "result_file_ids", "result_sediment_ids",
+                "_pending_image_result_ids", "_pending_image_output",
+                "adopted_source_request_message_id", "adopted_source_image_message_id",
+            )) or receipt.get("_completion") and not read_only_original_completion(receipt["_completion"])):
+        return None
+    return "terminal_no_image"
+
+
+def image_body(store, db, owner: str, root_id: str, root_hash: str,
+               ordinal: int, now: float, *, max_extra_requests: int,
+               fresh_proof: dict, require_active: bool = True,
+               allow_late_root_success: bool = False) -> dict:
+    """Rebuild a fixed image child from the original input and a fresh chat tail."""
+    from services.image_task_service import _request_hash
+    from services.product_work import admission_control
+    from services.work_lifecycle import WorkLifecycleError
+
+    def reject():
+        raise WorkLifecycleError("COMPLETION_CONFIRMED_IMAGE_INVALID", 409)
+
+    if (type(max_extra_requests) is not int or max_extra_requests not in (1, 2)
+            or type(ordinal) is not int or not 1 <= ordinal <= max_extra_requests
+            or not isinstance(fresh_proof, dict)):
+        reject()
+    root = store.read_receipt(db, "image", owner, root_id)
+    if (not root or root.get("id") != root_id or root.get("request_hash") != root_hash
+            or root.get("_source") != "internal:listing" or root.get("_completion_of")
+            or root.get("_image_thread") or root.get("model") != "gpt-image-2"
+            or not isinstance(root.get("_product_work"), dict)):
+        reject()
+    parent = store.runtime(db, root.get("_product_work_key", ""))
+    product = root["_product_work"]
+    if (not isinstance(parent, dict)
+            or ((parent.get("state") != "active" or admission_control(parent).get("state") != "active")
+                if require_active else parent.get("state") not in {"active", "closing", "closed"})
+            or parent.get("owner") != owner or parent.get("source") != root["_source"]
+            or parent.get("product_ref") != product.get("product_ref")
+            or not any(m.get("kind") == "image" and m.get("owner") == owner
+                       and m.get("request_id") == root_id and m.get("step_ref") == product.get("step_ref")
+                       for m in parent.get("members", []))):
+        reject()
+    try:
+        original = store.load_input(root["_input_ref"])
+        if (_request_hash(original["mode"], original["payload"]) != root_hash
+                or original["payload"].get("_product_work") != product
+                or original["mode"] not in ("generate", "edit")
+                or original["payload"].get("image_thread_id")
+                or original["payload"].get("upstream_model")
+                or int(original["payload"].get("n") or 1) != 1):
+            reject()
+    except (KeyError, OSError, ValueError, TypeError):
+        reject()
+    preceding, preceding_hash, preceding_id = root, root_hash, root_id
+    for index in range(1, ordinal):
+        child_id = attempt_id(owner, "image", root_id, index)
+        child = store.read_receipt(db, "image", owner, child_id)
+        marker = (child or {}).get(FIELD)
+        if (not child or marker != {
+                "root_request_id": root_id, "root_input_hash": root_hash,
+                "previous_request_id": preceding_id, "previous_input_hash": preceding_hash,
+                "previous_request_message_id": preceding.get("request_message_id"),
+                "ordinal": index, "max_extra_requests": max_extra_requests}
+                or child.get("_product_work_key") != root["_product_work_key"]
+                or child.get("_product_work") != product or child.get("_source") != root["_source"]):
+            reject()
+        preceding, preceding_hash, preceding_id = child, child.get("request_hash"), child_id
+    if (not (saved_image_terminal_kind(root, now) or allow_late_root_success
+             and _saved_late_original("image", root, now))
+            or not (saved_image_terminal_kind(preceding, now) or allow_late_root_success
+                    and preceding_id == root_id and _saved_late_original("image", root, now))
+            or any(not preceding.get(k) or preceding.get(k) != root.get(k) for k in (
+                "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                "conversation_id", "model"))
+            or fresh_proof.get("source_task_id") != preceding_id
+            or any(fresh_proof.get(k) != preceding.get(k) for k in (
+                "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                "conversation_id"))
+            or fresh_proof.get("source_request_message_id") != preceding.get("request_message_id")
+            or not isinstance(fresh_proof.get("parent_message_id"), str)
+            or not fresh_proof["parent_message_id"]):
+        reject()
+    child_id = attempt_id(owner, "image", root_id, ordinal)
+    existing = [m for m in parent.get("members", []) if m.get("kind") == "image"
+                and m.get("owner") == owner and m.get("step_ref") == product.get("step_ref")]
+    permitted = {root_id} | {attempt_id(owner, "image", root_id, i)
+                             for i in range(1, (max_extra_requests if not require_active else ordinal) + 1)}
+    if any(m.get("request_id") not in permitted for m in existing):
+        reject()
+    marker = {"root_request_id": root_id, "root_input_hash": root_hash,
+              "previous_request_id": preceding_id, "previous_input_hash": preceding_hash,
+              "previous_request_message_id": preceding.get("request_message_id"),
+              "ordinal": ordinal, "max_extra_requests": max_extra_requests}
+    payload = copy.deepcopy(original["payload"])
+    payload.update({k: preceding[k] for k in (
+        "provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id")})
+    payload["parent_message_id"] = fresh_proof["parent_message_id"]
+    payload[FIELD] = marker
+    return {**original, "payload": payload}
+
+
+def image_order_link(previous: dict, successor: dict) -> bool:
+    marker = successor.get(FIELD)
+    if (not isinstance(marker, dict) or type(marker.get("ordinal")) is not int
+            or marker["ordinal"] not in (1, 2)
+            or not isinstance(marker.get("root_request_id"), str)
+            or not isinstance(previous.get("owner_id"), str)):
+        return False
+    return bool(saved_image_terminal_kind(previous, __import__("time").time())
+        and marker.get("previous_request_id") == previous.get("id")
+        and marker.get("previous_input_hash") == previous.get("request_hash")
+        and marker.get("previous_request_message_id") == previous.get("request_message_id")
+        and successor.get("id") == attempt_id(previous.get("owner_id"), "image",
+            marker.get("root_request_id"), marker.get("ordinal"))
+        and successor.get("mode") == previous.get("mode")
+        and successor.get("model") == previous.get("model")
+        and successor.get("request_hash")
+        and successor.get("parent_message_id")
+        and all(successor.get(k) == previous.get(k) and previous.get(k) for k in (
+            "provider_binding_id", "provider_account_identity", "client_conversation_id",
+            "conversation_id", "model", "_product_work_key", "_source")))
+
+
+def validate_image_receipt(store, db, owner: str, receipt: dict, now: float) -> None:
+    """Final persisted predecessor, body and ProductWork check before image send."""
+    from services.image_task_service import _request_hash
+    from services.work_lifecycle import WorkLifecycleError
+
+    def reject():
+        raise WorkLifecycleError("COMPLETION_CONFIRMED_IMAGE_INVALID", 409)
+
+    marker = receipt.get(FIELD)
+    if not isinstance(marker, dict) or set(marker) != {
+            "root_request_id", "root_input_hash", "previous_request_id",
+            "previous_input_hash", "previous_request_message_id", "ordinal", "max_extra_requests"}:
+        reject()
+    try:
+        body = store.load_input(receipt["_input_ref"])
+        proof = {"source_task_id": marker["previous_request_id"],
+                 "source_request_message_id": marker["previous_request_message_id"],
+                 "provider_binding_id": receipt["provider_binding_id"],
+                 "provider_account_identity": receipt["provider_account_identity"],
+                 "client_conversation_id": receipt["client_conversation_id"],
+                 "conversation_id": receipt["conversation_id"],
+                 "parent_message_id": receipt["parent_message_id"]}
+        expected = image_body(store, db, owner, marker["root_request_id"],
+            marker["root_input_hash"], marker["ordinal"], now,
+            max_extra_requests=marker["max_extra_requests"], fresh_proof=proof)
+        if (body != expected or receipt.get("id") != attempt_id(owner, "image",
+                marker["root_request_id"], marker["ordinal"])
+                or receipt.get("request_hash") != _request_hash(body["mode"], body["payload"])
+                or receipt.get("mode") != body["mode"]
+                or receipt.get("model") != (body["payload"].get("model") or "gpt-image-2")
+                or receipt.get("_product_work") != expected["payload"].get("_product_work")
+                or receipt.get("_source") != "internal:listing"):
+            reject()
+    except (KeyError, OSError, ValueError, TypeError):
+        reject()
+
+
+def confirmed_chain_resolution(store, db, parent: dict, members: list, now: float) -> tuple[set[str], bool]:
+    """Waive proven empty predecessors of a saved or exhausted bounded chain.
+
+    ProductWork keeps every request as an archive member.  The predecessor's
+    historical UNKNOWN/error is not rewritten; this narrowly proves why its
+    result is no longer required when the exact same-step child was saved.
+    """
+    from services.conversation_binding_service import ConversationBindingError
+    from services.image_task_service import _request_hash
+    from services.text_task_service import TextTaskService
+    from services.work_lifecycle import WorkLifecycleError
+
+    by_id = {(r.get("request_id") or r.get("id")): (m, r) for m, r in members}
+    waived: set[str] = set()
+    exhausted = False
+    for final_member, final in members:
+        marker = final.get(FIELD)
+        if (not isinstance(marker, dict) or type(marker.get("ordinal")) is not int
+                or marker["ordinal"] not in (1, 2)
+                or not isinstance(marker.get("root_request_id"), str)):
+            continue
+        kind, owner = final_member.get("kind"), final_member.get("owner")
+        if kind not in {"text", "image"} or owner != parent.get("owner"):
+            continue
+        final_saved = (final.get("status") == "succeeded" and final.get("upstream_outcome") == "completed"
+                       and isinstance(final.get("content"), str) and bool(final["content"].strip())
+                       if kind == "text" else final.get("status") == "success"
+                       and final.get("upstream_outcome") == "generated"
+                       and bool(final.get("data"))
+                       and bool(final.get("result_file_ids") or final.get("result_sediment_ids")))
+        max_count = marker.get("max_extra_requests")
+        if type(max_count) is not int or max_count not in (1, 2) or marker["ordinal"] > max_count:
+            continue
+        final_exhausted = (marker["ordinal"] == max_count and (
+            saved_text_terminal_kind(final, now) if kind == "text"
+            else saved_image_terminal_kind(final, now)))
+        if (final_saved and (final.get("_submission_started") is not True
+                or final.get("upstream_unfinished") is not False
+                or kind == "image" and final.get("binding_status") != "bound")):
+            continue
+        if not (final_saved or final_exhausted) or not _no_live_owner(final, now):
+            continue
+        root_id = marker["root_request_id"]
+        root_member, root = by_id.get(root_id, (None, None))
+        if (not root or root_member.get("kind") != kind
+                or root_member.get("step_ref") != final_member.get("step_ref")
+                or root.get("_product_work_key") != parent.get("key")
+                or final.get("_product_work_key") != parent.get("key")
+                or root.get("_source") != parent.get("source")):
+            continue
+        root_row = (db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                               (owner, root_id)).fetchone() if kind == "text" else None)
+        root_hash = root_row[0] if root_row else root.get("request_hash") if kind == "image" else None
+        if not isinstance(root_hash, str) or root_hash != marker.get("root_input_hash"):
+            continue
+        preceding, preceding_hash, preceding_id = root, root_hash, root_id
+        chain = [root_id]
+        valid = True
+        for ordinal in range(1, marker["ordinal"] + 1):
+            child_id = attempt_id(owner, kind, root_id, ordinal)
+            child_member, child = by_id.get(child_id, (None, None))
+            if (not child or child_member.get("kind") != kind
+                    or child_member.get("step_ref") != final_member.get("step_ref")
+                    or child.get("_product_work_key") != parent.get("key")
+                    or child.get("_product_work") != root.get("_product_work")
+                    or child.get("_source") != parent.get("source")):
+                valid = False
+                break
+            child_marker = {"root_request_id": root_id, "root_input_hash": root_hash,
+                            "previous_request_id": preceding_id,
+                            "previous_input_hash": preceding_hash,
+                            "ordinal": ordinal, "max_extra_requests": max_count}
+            if kind == "image":
+                child_marker["previous_request_message_id"] = preceding.get("request_message_id")
+            if child.get(FIELD) != child_marker:
+                valid = False
+                break
+            try:
+                body = store.load_input(child["_input_ref"])
+                if kind == "text":
+                    expected = text_body(store, db, owner, root_id, root_hash, ordinal, now,
+                        max_extra_requests=max_count, require_active=False)
+                    child_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                        (owner, child_id)).fetchone()[0]
+                    valid = (body == expected
+                        and TextTaskService._submission_identity(owner, body) == (child_id, child_hash))
+                else:
+                    proof = {"source_task_id": preceding_id,
+                             "source_request_message_id": preceding.get("request_message_id"),
+                             "provider_binding_id": child.get("provider_binding_id"),
+                             "provider_account_identity": child.get("provider_account_identity"),
+                             "client_conversation_id": child.get("client_conversation_id"),
+                             "conversation_id": child.get("conversation_id"),
+                             "parent_message_id": child.get("parent_message_id")}
+                    expected = image_body(store, db, owner, root_id, root_hash, ordinal, now,
+                        max_extra_requests=max_count, fresh_proof=proof, require_active=False)
+                    child_hash = child.get("request_hash")
+                    valid = (body == expected
+                        and _request_hash(body["mode"], body["payload"]) == child_hash)
+            except (ConversationBindingError, WorkLifecycleError, OSError,
+                    KeyError, TypeError, ValueError, IndexError):
+                valid = False
+            if not valid:
+                break
+            preceding, preceding_hash, preceding_id = child, child_hash, child_id
+            chain.append(child_id)
+        if valid and chain[-1] == (final.get("request_id") or final.get("id")):
+            waived.update(chain if final_exhausted else chain[:-1])
+            exhausted = exhausted or bool(final_exhausted)
+    return waived, exhausted
+
+
+def completed_chain_waivers(store, db, parent: dict, members: list, now: float) -> set[str]:
+    return confirmed_chain_resolution(store, db, parent, members, now)[0] | late_original_waivers(
+        store, db, parent, members, now)[0]
+
+
+def _retired_unsent_child(receipt: dict, now: float) -> bool:
+    return bool(_no_live_owner(receipt, now)
+        and receipt.get("status") in {"failed", "error", "cancelled"}
+        and receipt.get("upstream_outcome") in {"not_sent", "not_submitted"}
+        and receipt.get("upstream_unfinished") in {None, False}
+        and receipt.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
+        and receipt.get("_submission_started") is False
+        and receipt.get("upstream_submission_started") in {None, False}
+        and receipt.get("_last_sent_sequence") is None
+        and receipt.get("send_count", 0) == 0
+        and not receipt.get("content") and not receipt.get("result")
+        and not receipt.get("data") and not receipt.get("result_file_ids"))
+
+
+def late_original_waivers(store, db, parent: dict, members: list, now: float) -> tuple[set[str], set[str]]:
+    """Retire only verified children after the original saved a late result.
+
+    The second set identifies unsent children that must not become the archive
+    target merely because their registration sequence is newer.
+    """
+    from services.conversation_binding_service import ConversationBindingError
+    from services.image_task_service import _request_hash
+    from services.text_task_service import TextTaskService
+    from services.work_lifecycle import WorkLifecycleError
+
+    by_id = {(r.get("request_id") or r.get("id")): (m, r) for m, r in members}
+    waived, unsent = set(), set()
+    for root_member, root in members:
+        kind, owner = root_member.get("kind"), root_member.get("owner")
+        if (kind not in {"text", "image"} or owner != parent.get("owner")
+                or root.get(FIELD) or not _saved_late_original(kind, root, now)
+                or root.get("_product_work_key") != parent.get("key")
+                or root.get("_source") != parent.get("source")):
+            continue
+        root_id = root.get("request_id") or root.get("id")
+        root_row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                              (owner, root_id)).fetchone() if kind == "text" else None
+        root_hash = root_row[0] if root_row else root.get("request_hash") if kind == "image" else None
+        if not isinstance(root_hash, str):
+            continue
+        first_id = attempt_id(owner, kind, root_id, 1)
+        first = by_id.get(first_id)
+        if not first:
+            continue
+        first_marker = first[1].get(FIELD)
+        max_count = first_marker.get("max_extra_requests") if isinstance(first_marker, dict) else None
+        if max_count not in (1, 2) or type(max_count) is not int:
+            continue
+        chain_waived, chain_unsent = set(), set()
+        previous_id, previous_hash, previous = root_id, root_hash, root
+        for ordinal in range(1, max_count + 1):
+            child_id = attempt_id(owner, kind, root_id, ordinal)
+            child_pair = by_id.get(child_id)
+            if not child_pair:
+                break
+            child_member, child = child_pair
+            expected_marker = {"root_request_id": root_id, "root_input_hash": root_hash,
+                               "previous_request_id": previous_id,
+                               "previous_input_hash": previous_hash,
+                               "ordinal": ordinal, "max_extra_requests": max_count}
+            if kind == "image":
+                expected_marker["previous_request_message_id"] = previous.get("request_message_id")
+            if (child_member.get("kind") != kind
+                    or child_member.get("owner") != owner
+                    or child_member.get("step_ref") != root_member.get("step_ref")
+                    or child.get(FIELD) != expected_marker
+                    or child.get("_product_work_key") != parent.get("key")
+                    or child.get("_product_work") != root.get("_product_work")
+                    or child.get("_source") != root.get("_source")):
+                break
+            try:
+                body = store.load_input(child["_input_ref"])
+                if kind == "text":
+                    expected = text_body(store, db, owner, root_id, root_hash, ordinal, now,
+                        max_extra_requests=max_count, require_active=False,
+                        allow_late_root_success=True)
+                    row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                     (owner, child_id)).fetchone()
+                    valid = bool(row and body == expected and
+                        TextTaskService._submission_identity(owner, body) == (child_id, row[0]))
+                    child_hash = row[0] if row else None
+                else:
+                    marker = child[FIELD]
+                    proof = {"source_task_id": marker["previous_request_id"],
+                             "source_request_message_id": marker["previous_request_message_id"],
+                             "provider_binding_id": child["provider_binding_id"],
+                             "provider_account_identity": child["provider_account_identity"],
+                             "client_conversation_id": child["client_conversation_id"],
+                             "conversation_id": child["conversation_id"],
+                             "parent_message_id": child["parent_message_id"]}
+                    expected = image_body(store, db, owner, root_id, root_hash, ordinal, now,
+                        max_extra_requests=max_count, fresh_proof=proof,
+                        require_active=False, allow_late_root_success=True)
+                    valid = body == expected and _request_hash(body["mode"], body["payload"]) == child.get("request_hash")
+                    child_hash = child.get("request_hash")
+            except (ConversationBindingError, WorkLifecycleError, KeyError, OSError,
+                    TypeError, ValueError, IndexError):
+                valid = False
+            if not valid:
+                break
+            if _retired_unsent_child(child, now):
+                chain_waived.add(child_id)
+                chain_unsent.add(child_id)
+            elif (saved_text_terminal_kind(child, now) if kind == "text"
+                  else saved_image_terminal_kind(child, now)):
+                chain_waived.add(child_id)
+            else:
+                break
+            previous_id, previous_hash, previous = child_id, child_hash, child
+        waived.update(chain_waived)
+        unsent.update(chain_unsent)
+    return waived, unsent

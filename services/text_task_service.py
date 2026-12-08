@@ -3104,6 +3104,121 @@ class TextTaskService:
         )
 
     @classmethod
+    def _first_turn_terminal_retained_input(cls, owner, request_id, request_hash, receipt, body, now):
+        """Export an originally unbound first turn only after its exact empty final.
+
+        The later physical binding lives in the receipt.  It must never be
+        copied into the frozen input or used to recompute its original hash.
+        """
+        from services.confirmed_terminal_attempt import saved_text_terminal_kind
+        from services.product_work import _key
+
+        if not isinstance(body, dict) or not isinstance(receipt, dict):
+            return False
+        work = receipt.get("_product_work")
+        physical = ("provider_binding_id", "provider_account_identity",
+                    "conversation_id", "parent_message_id")
+        return bool(
+            receipt.get("request_id") == request_id
+            and receipt.get("_source") == cls._WORKBENCH_DERIVED_SOURCE
+            and receipt.get("_route", "chat") == body.get("_route", "chat") == "chat"
+            and receipt.get("_operation", "text") == body.get("_operation", "text") == "text"
+            and not any(key in body for key in physical)
+            and not any(receipt.get(key) for key in (
+                "_forward", "_forward_protocol", "_public_session_ref", "_public_route",
+                "_editable", "_codex_origin_request_id", "_codex_fallback_of",
+                "_codex_continue_of", "_codex_rejected_retry_of", "_completion_of",
+                "_supersedes_request_id"))
+            and not any(body.get(key) for key in (
+                "_forward", "_forward_protocol", "_public_session_ref", "_public_route",
+                "_editable", "supersedes_request_id", "retry_unsent_request_id"))
+            and not any(str(key).startswith("_codex") for key in body)
+            and isinstance(work, dict)
+            and all(isinstance(work.get(key), str) and work[key]
+                    for key in ("product_ref", "step_ref"))
+            and receipt.get("_product_work_key") == _key(
+                cls._WORKBENCH_DERIVED_SOURCE, owner, work["product_ref"])
+            and body.get("product_work") == work
+            and body.get("client_request_id") == request_id
+            and isinstance(request_id, str) and 0 < len(request_id) <= 200
+            and isinstance(body.get("client_conversation_id"), str)
+            and bool(body["client_conversation_id"])
+            and receipt.get("client_conversation_id") == body["client_conversation_id"]
+            and isinstance(body.get("model"), str) and bool(body["model"])
+            and receipt.get("model") == body["model"]
+            and isinstance(body.get("messages"), list) and bool(body["messages"])
+            and all(isinstance(receipt.get(key), str) and receipt[key]
+                    for key in ("provider_binding_id", "provider_account_identity",
+                                "conversation_id", "request_message_id"))
+            and (not receipt.get("_requested_account_identity")
+                 or receipt["_requested_account_identity"] == receipt["provider_account_identity"])
+            and isinstance(receipt.get("_input_ref"), str) and bool(receipt["_input_ref"])
+            and cls._json_exportable(body)
+            and cls._submission_identity(owner, body) == (request_id, request_hash)
+            and saved_text_terminal_kind(receipt, now) == "terminal_empty"
+        )
+
+    @classmethod
+    def _first_turn_unavailable_retained_input(cls, store, db, owner, request_id,
+                                                request_hash, receipt, body, now):
+        """Expose a frozen first-turn input only for the bounded session switch.
+
+        The submitted input had no physical cursor. Keep the later receipt's
+        binding separate, and recheck the exact original/PW/read exhaustion.
+        """
+        from services.text_account_handoff import source as handoff_source, UNAVAILABLE_SESSION_MODE
+
+        if (not isinstance(body, dict) or not isinstance(receipt, dict)
+                or any(key in body for key in ("conversation_id", "parent_message_id"))
+                or any(key in body and body[key] != receipt.get(key) for key in (
+                    "provider_binding_id", "provider_account_identity"))
+                or any(body.get(key) for key in ("supersedes_request_id", "retry_unsent_request_id",
+                                                 "_forward", "_forward_protocol", "_public_session_ref"))
+                or any(receipt.get(key) for key in ("_supersedes_request_id", "_completion_of",
+                                                    "_forward_protocol", "_public_session_ref"))
+                or body.get("client_request_id") != request_id
+                or body.get("client_conversation_id") != receipt.get("client_conversation_id")
+                or body.get("product_work") != receipt.get("_product_work")
+                or body.get("model") != receipt.get("model")
+                or not isinstance(body.get("messages"), list) or not body["messages"]
+                or not cls._json_exportable(body)
+                or cls._submission_identity(owner, body) != (request_id, request_hash)):
+            return False
+        try:
+            handoff_source(store, db, owner, request_id, now,
+                           input_hash=request_hash, mode=UNAVAILABLE_SESSION_MODE)
+        except ConversationBindingError:
+            return False
+        return True
+
+    @classmethod
+    def _unavailable_child_retained_input(cls, store, db, owner, request_id,
+                                           request_hash, receipt, body, now):
+        """Read an exhausted registered handoff child for its one next session."""
+        from services.text_account_handoff import (
+            FIELD, UNAVAILABLE_SESSION_MODE, _unavailable_session, validate)
+
+        marker = receipt.get(FIELD) if isinstance(receipt, dict) else None
+        if (not isinstance(body, dict) or not isinstance(marker, dict)
+                or marker.get("mode") != UNAVAILABLE_SESSION_MODE
+                or body.get(FIELD) != marker
+                or body.get("client_request_id") != request_id
+                or body.get("client_conversation_id") != receipt.get("client_conversation_id")
+                or body.get("product_work") != receipt.get("_product_work")
+                or body.get("model") != receipt.get("model")
+                or body.get("supersedes_request_id") != marker.get("original_request_id")
+                or not isinstance(body.get("messages"), list) or not body["messages"]
+                or not _unavailable_session(receipt, now)
+                or not cls._json_exportable(body)
+                or cls._submission_identity(owner, body) != (request_id, request_hash)):
+            return False
+        try:
+            validate(store, db, owner, receipt, now, require_target_current=False)
+        except ConversationBindingError:
+            return False
+        return True
+
+    @classmethod
     def _workbench_derived_mode_eligible(cls, original, mode, now):
         # A paused/suppressed recovery branch is not an authority to derive or
         # send a child, including the otherwise terminal 413 path.
@@ -3377,7 +3492,13 @@ class TextTaskService:
                 body = self.store.load_input(receipt["_input_ref"])
                 from services.advanced_session_successor import retained_context_input
                 if (not self._bound_workbench_retained_input(owner, request_id, row[0], receipt, body)
-                        and not retained_context_input(owner, request_id, row[0], receipt, body)):
+                        and not retained_context_input(owner, request_id, row[0], receipt, body)
+                        and not self._first_turn_terminal_retained_input(
+                            owner, request_id, row[0], receipt, body, self._now())
+                        and not self._first_turn_unavailable_retained_input(
+                            self.store, db, owner, request_id, row[0], receipt, body, self._now())
+                        and not self._unavailable_child_retained_input(
+                            self.store, db, owner, request_id, row[0], receipt, body, self._now())):
                     raise ValueError
             except (OSError, ValueError, TypeError, KeyError):
                 self._workbench_derived_error("CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE")
@@ -4620,6 +4741,18 @@ class TextTaskService:
 
     @staticmethod
     def _supersede_order_link(previous, successor, *, rejected_model=None):
+        if successor.get("_confirmed_terminal_successor") is not None:
+            from services.confirmed_terminal_attempt import FIELD, saved_text_terminal_kind
+            marker = successor[FIELD]
+            proof = saved_text_terminal_kind(previous or {}, time.time())
+            evidence = (previous or {}).get("_turn_end_evidence") or {}
+            return bool(isinstance(marker, dict) and proof
+                and marker.get("previous_request_id") == previous.get("request_id")
+                and successor.get("_supersedes_request_id") == previous.get("request_id")
+                and successor.get("_submission_parent_message_id") == evidence.get("final_message_id")
+                and all(successor.get(k) == previous.get(k) and previous.get(k) for k in (
+                    "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                    "conversation_id", "model")))
         """A server-registered successor releases only its own predecessor's order head."""
         if successor.get("_text_account_successor") is not None:
             from services.text_account_successor import order_link
@@ -4676,6 +4809,9 @@ class TextTaskService:
     @staticmethod
     def _validate_supersede(store, db, owner, successor, now):
         """Recheck the immutable original and live claims in the existing transaction."""
+        if successor.get("_confirmed_terminal_successor") is not None:
+            from services.confirmed_terminal_attempt import validate_text_receipt
+            return validate_text_receipt(store, db, owner, successor, now)
         if successor.get("_text_account_successor") is not None:
             from services.text_account_successor import validate
             return validate(store, db, owner, successor, now,
@@ -5166,6 +5302,28 @@ class TextTaskService:
 
     def _prepare_supersede(self, db, owner, body, receipt):
         if "supersedes_request_id" not in body:
+            return
+        if body.get("_confirmed_terminal_successor") is not None:
+            from services.confirmed_terminal_attempt import FIELD, text_body, validate_text_receipt
+            marker = body[FIELD]
+            if not isinstance(marker, dict):
+                raise ConversationBindingError("confirmed terminal marker invalid",
+                                               code="CHAT_CONFIRMED_TERMINAL_INVALID")
+            expected = text_body(self.store, db, owner, marker.get("root_request_id"),
+                                 marker.get("root_input_hash"), marker.get("ordinal"), self._now(),
+                                 max_extra_requests=marker.get("max_extra_requests"))
+            if body != expected:
+                raise ConversationBindingError("confirmed terminal input changed",
+                                               code="CHAT_CONFIRMED_TERMINAL_INVALID")
+            receipt.update({"_supersedes_request_id": marker["previous_request_id"],
+                            "_supersedes_input_hash": marker["previous_input_hash"],
+                            "_submission_parent_message_id": body["parent_message_id"],
+                            FIELD: marker})
+            receipt.update({key: body[key] for key in (
+                "provider_binding_id", "provider_account_identity", "conversation_id",
+                "parent_message_id")})
+            validate_text_receipt(self.store, db, owner,
+                                  {**receipt, "_confirmed_terminal_body": body}, self._now())
             return
         if body.get("_text_account_handoff") is not None:
             from services.text_account_handoff import FIELD, validate
@@ -5755,7 +5913,7 @@ class TextTaskService:
         """Read a known old turn and its one fresh-account next-step child."""
         from services.text_account_handoff import (source as handoff_source, FIELD, validate,
             original_bound_model_eligibility, _non_text_recognition, original_account_target,
-            migration_allowed)
+            migration_allowed, UNAVAILABLE_SESSION_MODE, late_child_observed)
         from services.account_service import account_service
         if source != "internal:listing":
             raise ConversationBindingError("listing owner required", code="CHAT_ACCOUNT_HANDOFF_INVALID")
@@ -5763,7 +5921,6 @@ class TextTaskService:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN DEFERRED")
             try:
-                digest, original, _parent = handoff_source(self.store, db, owner, original_id, self._now())
                 rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
                                   "json_extract(receipt,'$._supersedes_request_id')=?",
                                   (owner, original_id)).fetchall()
@@ -5772,19 +5929,37 @@ class TextTaskService:
                 child = json.loads(rows[0][0]) if rows else None
                 if child and not isinstance(child.get(FIELD), dict):
                     raise ConversationBindingError("another successor exists", code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
+                child_mode = (child or {}).get(FIELD, {}).get("mode")
+                if child_mode == UNAVAILABLE_SESSION_MODE:
+                    digest, original, _parent = handoff_source(self.store, db, owner, original_id,
+                        self._now(), mode=UNAVAILABLE_SESSION_MODE,
+                        allow_late_original=late_child_observed(child))
+                    unavailable = True
+                else:
+                    try:
+                        digest, original, _parent = handoff_source(self.store, db, owner, original_id, self._now())
+                        unavailable = False
+                    except ConversationBindingError:
+                        digest, original, _parent = handoff_source(self.store, db, owner, original_id,
+                            self._now(), mode=UNAVAILABLE_SESSION_MODE)
+                        unavailable = True
                 if child:
                     validate(self.store, db, owner, child, self._now(), require_target_current=False)
             finally:
                 if db.in_transaction:
                     db.rollback()
         eligibility = original_bound_model_eligibility(original)
-        same_ref = original_account_target(original) if _non_text_recognition(original) and eligibility["state"] == "eligible" else None
+        same_ref = original_account_target(original) if (_non_text_recognition(original) or unavailable) and eligibility["state"] == "eligible" else None
         return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
                 "original_input_hash": digest, "original_status": original["status"],
                 "model": original["model"], "product_work": original["_product_work"],
                 "original_bound_model_eligibility": eligibility,
                 "eligibility_watch": self.eligibility_watch.read(owner, original_id, source=source),
                 **({"restart_mode": "terminal_non_text_recognition"} if _non_text_recognition(original) else {}),
+                **({"mode": UNAVAILABLE_SESSION_MODE,
+                    "expected_product_work_version": _parent.get("version", 1),
+                    "active_session": _parent.get("active_session")}
+                   if unavailable else {}),
                 "existing": {"request_id": child["request_id"], "status": child["status"],
                              "client_conversation_id": child["client_conversation_id"],
                              "target_account_ref": child[FIELD]["target_account_ref"],
@@ -5794,27 +5969,37 @@ class TextTaskService:
                 "targets": [] if child else ([{"target_account_ref": same_ref,
                     "eligibility": "eligible", "observed_at": eligibility["observed_at"]}] if same_ref else
                     account_service.text_successor_targets(original["model"],
-                        original["provider_account_identity"]) if not _non_text_recognition(original)
-                        or migration_allowed(eligibility, non_text=True) else [])}
+                        original["provider_account_identity"]) if
+                        (not unavailable and (not _non_text_recognition(original)
+                            or migration_allowed(eligibility, non_text=True))) else [])}
 
     def submit_account_handoff(self, owner, original_id, payload, *, source):
         """Register one new physical session for the next workbench message."""
         from services.text_account_handoff import (source as handoff_source, _context, _image_context,
             body_from_source, FIELD, validate, _non_text_recognition, original_bound_model_eligibility,
-            original_account_target, migration_allowed)
+            original_account_target, migration_allowed, UNAVAILABLE_SESSION_MODE)
         from services.account_service import account_service
         from services.product_work import locking_product_conversations
         required = {"client_request_id", "original_input_hash", "target_account_ref",
                     "messages", "context_refs", "product_work"}
         if (source != "internal:listing" or not isinstance(payload, dict)
                 or not required <= set(payload)
-                or set(payload) - required - {"thinking_effort", "image_task_ids"}):
+                or set(payload) - required - {"thinking_effort", "image_task_ids", "mode",
+                                            "expected_product_work_version"}
+                or (payload.get("mode") == UNAVAILABLE_SESSION_MODE) !=
+                    (type(payload.get("expected_product_work_version")) is int)
+                or payload.get("mode") not in {None, UNAVAILABLE_SESSION_MODE}):
             raise ConversationBindingError("listing handoff input invalid", code="CHAT_ACCOUNT_HANDOFF_INVALID")
         with self._db() as db:
+            unavailable = payload.get("mode") == UNAVAILABLE_SESSION_MODE
             digest, old, parent = handoff_source(self.store, db, owner, original_id, self._now(),
-                                                  input_hash=payload["original_input_hash"])
-            if payload["context_refs"] or not _non_text_recognition(old):
-                _context(self.store, db, owner, parent, payload["context_refs"])
+                input_hash=payload["original_input_hash"], mode=payload.get("mode"))
+            if unavailable and parent.get("version", 1) != payload["expected_product_work_version"]:
+                raise ConversationBindingError("product version changed",
+                    code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+            if payload["context_refs"] or not (_non_text_recognition(old) or unavailable):
+                _context(self.store, db, owner, parent, payload["context_refs"],
+                         allow_codex_fallback=unavailable)
             _image_context(self.store, db, owner, parent, payload.get("image_task_ids", []))
             rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
                               "json_extract(receipt,'$._supersedes_request_id')=?",
@@ -5840,15 +6025,24 @@ class TextTaskService:
                                                code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
         target_ref = payload["target_account_ref"]
         eligibility = original_bound_model_eligibility(old)
-        same_ref = original_account_target(old) if _non_text_recognition(old) and eligibility["state"] == "eligible" else None
+        same_ref = original_account_target(old) if (_non_text_recognition(old) or unavailable) and eligibility["state"] == "eligible" else None
         targets = ([{"target_account_ref": same_ref}] if same_ref else
             account_service.text_successor_targets(old["model"], old["provider_account_identity"])
-            if not _non_text_recognition(old) or migration_allowed(eligibility, non_text=True) else [])
+            if (not unavailable and (not _non_text_recognition(old)
+                    or migration_allowed(eligibility, non_text=True))) else [])
         if target_ref not in {row["target_account_ref"] for row in targets}:
             raise ConversationBindingError("target account unavailable",
                                            code="CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
         try:
             target_identity = account_service.resolve_public_chat_account(target_ref)
+        except (RuntimeError, ValueError):
+            raise ConversationBindingError("target account unavailable",
+                                           code="CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE") from None
+        # Check the exact step lineage before creating even a new binding.
+        # The final prepared body is rebuilt with the real binding below.
+        body_from_source(original_id, digest, old, parent, payload,
+                         target_identity, "prebinding-validation")
+        try:
             binding_id, bound_identity = account_service.create_text_conversation_binding(
                 text_model=old["model"], requested_account_identity=target_identity)
         except (RuntimeError, ValueError):

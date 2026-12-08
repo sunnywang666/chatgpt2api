@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import threading
 from datetime import datetime, timezone
@@ -470,6 +471,23 @@ def test_admin_codex_fallback_reuses_rejected_gallery_input_and_projects_final_t
     }
     raw = durable_forward.raw_receipt(runtime.service, "admin-owner", "codex-fallback-1")
     saved = runtime.store.load_input(raw["_input_ref"])
+    from services.text_account_handoff import _context as handoff_context, _codex_fallback_context
+    from services.conversation_binding_service import ConversationBindingError
+    with runtime.store.connect() as db:
+        parent = runtime.store.runtime(db, raw["_product_work_key"])
+        digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                            ("admin-owner", "codex-fallback-1")).fetchone()[0]
+        reference = {"request_id": "codex-fallback-1", "input_hash": digest,
+                     "result_sha256": hashlib.sha256("最终商品文案".encode()).hexdigest()}
+        handoff_context(runtime.store, db, "admin-owner", parent, [reference],
+                        allow_codex_fallback=True)
+        with pytest.raises(ConversationBindingError):
+            handoff_context(runtime.store, db, "admin-owner", parent, [reference])
+        assert not _codex_fallback_context(runtime.store, db, "admin-owner", parent,
+                                           {**raw, "_codex_origin_request_id": "wrong"}, saved)
+        with pytest.raises(ConversationBindingError):
+            handoff_context(runtime.store, db, "admin-owner", parent,
+                [{**reference, "result_sha256": "0" * 64}], allow_codex_fallback=True)
     assert raw["client_conversation_id"] == native._affinity_key(
         saved["_forward"]["identity"], saved["_forward"]["headers"], forwarded)
     assert readback.status_code == 200
