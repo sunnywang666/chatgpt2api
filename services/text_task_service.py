@@ -3159,6 +3159,39 @@ class TextTaskService:
         )
 
     @classmethod
+    def _first_turn_unavailable_retained_input(cls, store, db, owner, request_id,
+                                                request_hash, receipt, body, now):
+        """Expose a frozen first-turn input only for the bounded session switch.
+
+        The submitted input had no physical cursor. Keep the later receipt's
+        binding separate, and recheck the exact original/PW/read exhaustion.
+        """
+        from services.text_account_handoff import source as handoff_source, UNAVAILABLE_SESSION_MODE
+
+        if (not isinstance(body, dict) or not isinstance(receipt, dict)
+                or any(key in body for key in ("conversation_id", "parent_message_id"))
+                or any(key in body and body[key] != receipt.get(key) for key in (
+                    "provider_binding_id", "provider_account_identity"))
+                or any(body.get(key) for key in ("supersedes_request_id", "retry_unsent_request_id",
+                                                 "_forward", "_forward_protocol", "_public_session_ref"))
+                or any(receipt.get(key) for key in ("_supersedes_request_id", "_completion_of",
+                                                    "_forward_protocol", "_public_session_ref"))
+                or body.get("client_request_id") != request_id
+                or body.get("client_conversation_id") != receipt.get("client_conversation_id")
+                or body.get("product_work") != receipt.get("_product_work")
+                or body.get("model") != receipt.get("model")
+                or not isinstance(body.get("messages"), list) or not body["messages"]
+                or not cls._json_exportable(body)
+                or cls._submission_identity(owner, body) != (request_id, request_hash)):
+            return False
+        try:
+            handoff_source(store, db, owner, request_id, now,
+                           input_hash=request_hash, mode=UNAVAILABLE_SESSION_MODE)
+        except ConversationBindingError:
+            return False
+        return True
+
+    @classmethod
     def _workbench_derived_mode_eligible(cls, original, mode, now):
         # A paused/suppressed recovery branch is not an authority to derive or
         # send a child, including the otherwise terminal 413 path.
@@ -3434,7 +3467,9 @@ class TextTaskService:
                 if (not self._bound_workbench_retained_input(owner, request_id, row[0], receipt, body)
                         and not retained_context_input(owner, request_id, row[0], receipt, body)
                         and not self._first_turn_terminal_retained_input(
-                            owner, request_id, row[0], receipt, body, self._now())):
+                            owner, request_id, row[0], receipt, body, self._now())
+                        and not self._first_turn_unavailable_retained_input(
+                            self.store, db, owner, request_id, row[0], receipt, body, self._now())):
                     raise ValueError
             except (OSError, ValueError, TypeError, KeyError):
                 self._workbench_derived_error("CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE")
