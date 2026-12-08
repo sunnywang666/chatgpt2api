@@ -5849,7 +5849,7 @@ class TextTaskService:
         """Read a known old turn and its one fresh-account next-step child."""
         from services.text_account_handoff import (source as handoff_source, FIELD, validate,
             original_bound_model_eligibility, _non_text_recognition, original_account_target,
-            migration_allowed)
+            migration_allowed, UNAVAILABLE_SESSION_MODE, late_child_observed)
         from services.account_service import account_service
         if source != "internal:listing":
             raise ConversationBindingError("listing owner required", code="CHAT_ACCOUNT_HANDOFF_INVALID")
@@ -5857,7 +5857,6 @@ class TextTaskService:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN DEFERRED")
             try:
-                digest, original, _parent = handoff_source(self.store, db, owner, original_id, self._now())
                 rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
                                   "json_extract(receipt,'$._supersedes_request_id')=?",
                                   (owner, original_id)).fetchall()
@@ -5866,19 +5865,37 @@ class TextTaskService:
                 child = json.loads(rows[0][0]) if rows else None
                 if child and not isinstance(child.get(FIELD), dict):
                     raise ConversationBindingError("another successor exists", code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
+                child_mode = (child or {}).get(FIELD, {}).get("mode")
+                if child_mode == UNAVAILABLE_SESSION_MODE:
+                    digest, original, _parent = handoff_source(self.store, db, owner, original_id,
+                        self._now(), mode=UNAVAILABLE_SESSION_MODE,
+                        allow_late_original=late_child_observed(child))
+                    unavailable = True
+                else:
+                    try:
+                        digest, original, _parent = handoff_source(self.store, db, owner, original_id, self._now())
+                        unavailable = False
+                    except ConversationBindingError:
+                        digest, original, _parent = handoff_source(self.store, db, owner, original_id,
+                            self._now(), mode=UNAVAILABLE_SESSION_MODE)
+                        unavailable = True
                 if child:
                     validate(self.store, db, owner, child, self._now(), require_target_current=False)
             finally:
                 if db.in_transaction:
                     db.rollback()
         eligibility = original_bound_model_eligibility(original)
-        same_ref = original_account_target(original) if _non_text_recognition(original) and eligibility["state"] == "eligible" else None
+        same_ref = original_account_target(original) if (_non_text_recognition(original) or unavailable) and eligibility["state"] == "eligible" else None
         return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
                 "original_input_hash": digest, "original_status": original["status"],
                 "model": original["model"], "product_work": original["_product_work"],
                 "original_bound_model_eligibility": eligibility,
                 "eligibility_watch": self.eligibility_watch.read(owner, original_id, source=source),
                 **({"restart_mode": "terminal_non_text_recognition"} if _non_text_recognition(original) else {}),
+                **({"mode": UNAVAILABLE_SESSION_MODE,
+                    "expected_product_work_version": _parent.get("version", 1),
+                    "active_session": _parent.get("active_session")}
+                   if unavailable else {}),
                 "existing": {"request_id": child["request_id"], "status": child["status"],
                              "client_conversation_id": child["client_conversation_id"],
                              "target_account_ref": child[FIELD]["target_account_ref"],
@@ -5888,26 +5905,36 @@ class TextTaskService:
                 "targets": [] if child else ([{"target_account_ref": same_ref,
                     "eligibility": "eligible", "observed_at": eligibility["observed_at"]}] if same_ref else
                     account_service.text_successor_targets(original["model"],
-                        original["provider_account_identity"]) if not _non_text_recognition(original)
-                        or migration_allowed(eligibility, non_text=True) else [])}
+                        original["provider_account_identity"]) if
+                        (unavailable and migration_allowed(eligibility, non_text=False)
+                         or not unavailable and (not _non_text_recognition(original)
+                            or migration_allowed(eligibility, non_text=True))) else [])}
 
     def submit_account_handoff(self, owner, original_id, payload, *, source):
         """Register one new physical session for the next workbench message."""
         from services.text_account_handoff import (source as handoff_source, _context, _image_context,
             body_from_source, FIELD, validate, _non_text_recognition, original_bound_model_eligibility,
-            original_account_target, migration_allowed)
+            original_account_target, migration_allowed, UNAVAILABLE_SESSION_MODE)
         from services.account_service import account_service
         from services.product_work import locking_product_conversations
         required = {"client_request_id", "original_input_hash", "target_account_ref",
                     "messages", "context_refs", "product_work"}
         if (source != "internal:listing" or not isinstance(payload, dict)
                 or not required <= set(payload)
-                or set(payload) - required - {"thinking_effort", "image_task_ids"}):
+                or set(payload) - required - {"thinking_effort", "image_task_ids", "mode",
+                                            "expected_product_work_version"}
+                or (payload.get("mode") == UNAVAILABLE_SESSION_MODE) !=
+                    (type(payload.get("expected_product_work_version")) is int)
+                or payload.get("mode") not in {None, UNAVAILABLE_SESSION_MODE}):
             raise ConversationBindingError("listing handoff input invalid", code="CHAT_ACCOUNT_HANDOFF_INVALID")
         with self._db() as db:
+            unavailable = payload.get("mode") == UNAVAILABLE_SESSION_MODE
             digest, old, parent = handoff_source(self.store, db, owner, original_id, self._now(),
-                                                  input_hash=payload["original_input_hash"])
-            if payload["context_refs"] or not _non_text_recognition(old):
+                input_hash=payload["original_input_hash"], mode=payload.get("mode"))
+            if unavailable and parent.get("version", 1) != payload["expected_product_work_version"]:
+                raise ConversationBindingError("product version changed",
+                    code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+            if payload["context_refs"] or not (_non_text_recognition(old) or unavailable):
                 _context(self.store, db, owner, parent, payload["context_refs"])
             _image_context(self.store, db, owner, parent, payload.get("image_task_ids", []))
             rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
@@ -5934,10 +5961,12 @@ class TextTaskService:
                                                code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
         target_ref = payload["target_account_ref"]
         eligibility = original_bound_model_eligibility(old)
-        same_ref = original_account_target(old) if _non_text_recognition(old) and eligibility["state"] == "eligible" else None
+        same_ref = original_account_target(old) if (_non_text_recognition(old) or unavailable) and eligibility["state"] == "eligible" else None
         targets = ([{"target_account_ref": same_ref}] if same_ref else
             account_service.text_successor_targets(old["model"], old["provider_account_identity"])
-            if not _non_text_recognition(old) or migration_allowed(eligibility, non_text=True) else [])
+            if (unavailable and migration_allowed(eligibility, non_text=False)
+                or not unavailable and (not _non_text_recognition(old)
+                    or migration_allowed(eligibility, non_text=True))) else [])
         if target_ref not in {row["target_account_ref"] for row in targets}:
             raise ConversationBindingError("target account unavailable",
                                            code="CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
