@@ -138,6 +138,27 @@ def text_body(store, db, owner: str, root_id: str, root_hash: str,
             reject()
     except (OSError, ValueError, TypeError, KeyError):
         reject()
+    physical = ("provider_binding_id", "provider_account_identity",
+                "conversation_id", "parent_message_id")
+    if all(key not in retained for key in physical):
+        # A first turn freezes its business input before a physical Chat
+        # binding exists.  Only its exact, later-bound receipt can supply the
+        # three stable physical fields; the child parent comes from the
+        # positively ended original turn below.
+        if (root.get("binding_status") != "bound"
+                or any(not isinstance(root.get(key), str) or not root[key] for key in (
+                    "provider_binding_id", "provider_account_identity",
+                    "conversation_id", "request_message_id"))
+                or root.get("client_conversation_id") != retained.get("client_conversation_id")
+                or root.get("model") != retained.get("model")
+                or root.get("_requested_account_identity") not in (
+                    None, root.get("provider_account_identity"))):
+            reject()
+        bound_fields = {key: root[key] for key in physical[:3]}
+    elif all(key in retained for key in physical):
+        bound_fields = {}
+    else:
+        reject()
     preceding = root
     preceding_id, preceding_hash = root_id, root_hash
     for index in range(1, ordinal):
@@ -173,7 +194,7 @@ def text_body(store, db, owner: str, root_id: str, root_hash: str,
     marker = {"root_request_id": root_id, "root_input_hash": root_hash,
               "previous_request_id": preceding_id, "previous_input_hash": preceding_hash,
               "ordinal": ordinal, "max_extra_requests": max_extra_requests}
-    return {**retained, "client_request_id": child_id,
+    return {**retained, **bound_fields, "client_request_id": child_id,
             "parent_message_id": preceding["_turn_end_evidence"]["final_message_id"],
             "supersedes_request_id": preceding_id, FIELD: marker}
 
