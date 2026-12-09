@@ -5,6 +5,7 @@ from api.product_works import ProductWorkInput, product_identity
 from api.recovery_control import RecoveryControlRequest, update_recovery_control
 
 from typing import Literal
+import re
 
 from services.request_context import trusted_source
 from services.image_thread import ImageThreadError
@@ -183,6 +184,22 @@ def create_router() -> APIRouter:
                 # parent rather than this fresh continuation parent.
                 response["items"][0]["failure_continuation"] = continuation
         return response
+
+    @router.get("/api/image-tasks/{task_id}/retained-summary")
+    async def read_image_retained_summary(task_id: str, request: Request, response: Response,
+                                          authorization: str | None = Header(default=None)):
+        identity = require_identity(authorization, request=request)
+        source = trusted_source(identity, request)
+        if (identity.get("role") != "admin" or source != "internal:listing"
+                or getattr(request.state, "company_identity", None) or is_external(request)
+                or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", task_id)):
+            raise HTTPException(404, detail={"code": "IMAGE_RETAINED_INPUT_NOT_FOUND"})
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return await run_in_threadpool(image_task_service.read_retained_summary,
+                                           identity, task_id, source=source)
+        except ImageThreadError as exc:
+            raise HTTPException(exc.status, detail={"code": exc.code}) from None
 
     @router.get("/api/image-tasks/{task_id}/continuation-cursor")
     async def read_image_continuation_cursor(

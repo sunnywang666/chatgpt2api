@@ -3,6 +3,7 @@ from __future__ import annotations
 from services.image_thread import (PROTOCOL as IMAGE_THREAD_PROTOCOL, ImageThreadError, input_fields, accept_thread, public_thread, finished_parent, saved_image_bytes, source_fingerprint)
 
 import json
+import base64
 import math
 import hashlib
 import os
@@ -13,6 +14,9 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from fastapi import HTTPException
 
 from services.config import DATA_DIR, config
 from services.task_store import TaskStore, recovery_control, pending_image_result_ids
@@ -449,6 +453,47 @@ def _request_hash(mode: str, payload: dict[str, Any]) -> str:
     contract.update(input_fields(payload))
     encoded = json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _retained_media_sha256(task: dict[str, Any]) -> list[str]:
+    """Hash only saved local output bytes; never fetch a receipt URL."""
+    from services.image_storage_service import _local_image_path, image_storage_service
+
+    data = task.get("data")
+    if task.get("status") != TASK_STATUS_SUCCESS or not isinstance(data, list) or not data:
+        raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
+    hashes = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
+        if item.get("b64_json"):
+            try:
+                raw = base64.b64decode(item["b64_json"], validate=True)
+            except (ValueError, TypeError):
+                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE") from None
+        else:
+            url = item.get("url")
+            if not isinstance(url, str) or not url:
+                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
+            public_base = str(image_storage_service.settings().get("public_base_url") or "").rstrip("/")
+            path = urlsplit(url).path
+            if public_base and url.startswith(public_base + "/"):
+                relative = unquote(urlsplit(url[len(public_base) + 1:]).path)
+            elif "/images/" in path:
+                relative = unquote(path.split("/images/", 1)[1])
+            else:
+                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
+            try:
+                local = _local_image_path(relative)
+                if not local.is_file():
+                    raise OSError("saved image is not local")
+                raw = local.read_bytes()
+            except (OSError, ValueError, HTTPException):
+                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE") from None
+        if not raw:
+            raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
+        hashes.append(hashlib.sha256(raw).hexdigest())
+    return hashes
 
 
 class AuthoritativeImageTaskFailure(RuntimeError):
@@ -1046,6 +1091,62 @@ class ImageTaskService:
         # must not turn an old terminal request into a missing request or wait
         # for a writer merely because its timestamp is old.
         return self._public_list_snapshot(requested_ids, snapshot)
+
+    def read_retained_summary(self, identity: dict[str, object], task_id: str, *, source: str) -> dict[str, Any]:
+        """One exact trusted listing input digest; no recovery or upstream operation."""
+        owner = _owner_id(identity)
+        if identity.get("role") != "admin" or source != "internal:listing":
+            raise ImageThreadError("IMAGE_RETAINED_INPUT_NOT_FOUND", status=404)
+        with self.store.connect() as db:
+            receipt = self.store.read_receipt(db, "image", owner, task_id)
+            if receipt is None:
+                raise ImageThreadError("IMAGE_RETAINED_INPUT_NOT_FOUND", status=404)
+            try:
+                retained = self.store.load_input(receipt["_input_ref"])
+                payload = retained["payload"]
+                submitted_identity = retained["identity"]
+                mode = retained["mode"]
+                work = payload["_product_work"]
+                if (not isinstance(payload, dict) or not isinstance(submitted_identity, dict)
+                        or mode not in {"generate", "edit"}
+                        or receipt.get("id") != task_id or receipt.get("owner_id", owner) != owner
+                        or receipt.get("mode") != mode or receipt.get("_source") != source
+                        or submitted_identity.get("id") != owner
+                        or submitted_identity.get("role") != "admin"
+                        or submitted_identity.get("_trusted_source") != source
+                        or receipt.get("_product_work") != work or not isinstance(work, dict)
+                        or not all(isinstance(work.get(k), str) and work[k]
+                                   for k in ("product_ref", "step_ref"))
+                        or not isinstance(payload.get("prompt"), str) or not payload["prompt"]
+                        or any(not isinstance(part, tuple) or not part or not isinstance(part[0], bytes)
+                               for key in ("images", "mask") for part in payload.get(key) or [])
+                        or receipt.get("request_hash") != _request_hash(mode, payload)
+                        or any(receipt.get(key) != _clean(payload.get(key)) for key in (
+                            "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                            "conversation_id"))):
+                    raise ValueError("retained image identity mismatch")
+                image_sha = [hashlib.sha256(part[0]).hexdigest() for part in payload.get("images") or []]
+                mask_sha = [hashlib.sha256(part[0]).hexdigest() for part in payload.get("mask") or []]
+                media_sha = _retained_media_sha256(receipt)
+            except ImageThreadError:
+                raise
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                raise ImageThreadError("IMAGE_RETAINED_INPUT_UNAVAILABLE") from None
+        return {
+            "protocol": "image-retained-summary-v1", "request_id": task_id,
+            "request_hash": receipt["request_hash"], "mode": mode,
+            "prompt_utf8_sha256": hashlib.sha256(payload["prompt"].encode("utf-8")).hexdigest(),
+            "model": payload.get("model"), "upstream_model": payload.get("upstream_model"),
+            "size": payload.get("size"), "quality": payload.get("quality"),
+            "source_image_sha256": image_sha, "mask_sha256": mask_sha,
+            "submitted_cursor": {key: payload.get(key) for key in (
+                "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                "conversation_id", "parent_message_id")},
+            "product_work": work, "owner_id": owner, "source": source,
+            "status": receipt["status"], "created_at": receipt.get("created_at"),
+            "upstream_submission_started": receipt.get("upstream_submission_started"),
+            "original_media_sha256": media_sha,
+        }
 
     def _list_snapshot(self, owner: str, requested_ids: list[str]) -> list[dict[str, Any] | None]:
         """Read the requested owner receipts without acquiring SQLite's writer lock."""
