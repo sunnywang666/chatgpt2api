@@ -21,6 +21,7 @@ from services.conversation_binding_service import (
     RECOVERY_CONVERSATION_SCAN_FIELD,
     TextRecoveryReason,
     _VERIFIED_SENDER_READ,
+    safe_recovery_read_error,
 )
 from utils.helper import UpstreamHTTPError
 from services.protocol.conversation import (
@@ -2451,6 +2452,52 @@ class TextResultRecoveryTests(unittest.TestCase):
                     backend, receipt, document=altered,
                 )
             self.assertEqual(mismatch.exception.recovery_reason, TextRecoveryReason.REQUEST_PARENT_MISMATCH.value)
+
+    def test_request_parent_mismatch_retains_only_bounded_node_evidence(self):
+        receipt = self.request_receipt(
+            request_parent_message_id="saved-parent-secret",
+            _submission_parent_message_id="submission-parent-secret",
+        )
+        document = self.request_document()
+        document["mapping"]["request-user"]["parent"] = "different-parent-secret"
+        document["mapping"]["saved-parent-secret"] = {"parent": None, "message": None}
+        with self.assertRaises(ConversationBindingError) as mismatch:
+            ConversationBindingService._read_text_request_result(
+                mock.Mock(), receipt, document=document,
+            )
+        error = mismatch.exception
+        self.assertEqual(error.recovery_reason, TextRecoveryReason.REQUEST_PARENT_MISMATCH.value)
+        evidence = error.recovery_read_error
+        self.assertEqual(evidence["observed_parent_ref"],
+                         hashlib.sha256(b"different-parent-secret").hexdigest()[:16])
+        self.assertTrue(evidence["expected_parent_present"])
+        self.assertFalse(evidence["submission_parent_present"])
+        self.assertEqual(safe_recovery_read_error(evidence), evidence)
+        self.assertNotIn("different-parent-secret", str(evidence))
+        self.assertNotIn("saved-parent-secret", str(evidence))
+
+    def test_matching_request_parent_keeps_completed_result_without_diagnostic(self):
+        document = self.request_document()
+        receipt = self.request_receipt(request_parent_message_id="prior-answer")
+        result = ConversationBindingService._read_text_request_result(
+            mock.Mock(), receipt, document=document,
+        )
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["content"], "original answer")
+        self.assertNotIn("recovery_last_read_error", result)
+
+    def test_parent_evidence_rejects_raw_ids_or_partial_fields(self):
+        evidence = {
+            "phase": "conversation_detail", "category": "other",
+            "http_status": None, "retry_after_seconds": None, "candidate_ref": None,
+            "observed_parent_ref": "different-parent-secret",
+            "expected_parent_present": True,
+            "submission_parent_present": False,
+        }
+        self.assertIsNone(safe_recovery_read_error(evidence))
+        evidence["observed_parent_ref"] = "a" * 16
+        evidence.pop("submission_parent_present")
+        self.assertIsNone(safe_recovery_read_error(evidence))
 
     def test_request_recovery_keeps_divergent_sibling_finals_unknown(self):
         document = self.request_document()

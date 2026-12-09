@@ -198,6 +198,54 @@ def test_window_rollover_retains_failed_candidates_and_matches(clock):
     assert backend.pages == [0, 0, 20, 0, 20, 40, 20, 40, 60, 40, 60, 80, 60, 80, 100, 80]
 
 
+def test_due_failed_details_do_not_starve_the_next_page(clock):
+    row = receipt()
+    backend = Backend([(f'bad-{i}', TimeoutError('DO_NOT_STORE_TIMEOUT')) for i in range(20)]
+                      + [(f'other-{i}', document(f'other-{i}')) for i in range(20)])
+    scan_error(backend, row)
+    assert row[SCAN]['next_offset'] == 20
+    assert len(row[SCAN]['failed_reads']) == 20
+    clock.advance(31)  # Every failed detail is due again.
+    error = scan_error(backend, row)
+    assert error.recovery_reason == TextRecoveryReason.REQUEST_CONVERSATION_SCAN_INCOMPLETE.value
+    assert row[SCAN]['next_offset'] == 40
+    assert len(row[SCAN]['failed_reads']) == 20
+    assert all(entry['attempts'] == 2 for entry in row[SCAN]['failed_reads'].values())
+    assert backend.pages == [0, 0, 20, 0]
+    assert row[SCAN]['coverage_complete'] is False
+
+
+def test_due_failed_details_still_require_unchanged_page_anchor(clock):
+    row = receipt()
+    original = [(f'bad-{i}', TimeoutError('DO_NOT_STORE_TIMEOUT')) for i in range(20)]
+    backend = Backend(original)
+    scan_error(backend, row)
+    clock.advance(31)
+    backend.rows = dict([('new-head', document('new-head')), *original])
+    reads_before = len(backend.calls)
+    error = scan_error(backend, row)
+    assert error.recovery_reason == TextRecoveryReason.REQUEST_CONVERSATION_SCAN_INCOMPLETE.value
+    assert row[SCAN]['next_offset'] == 0
+    assert row[SCAN]['restart_from_head'] is True
+    assert len(backend.calls) == reads_before
+
+
+def test_scan_failure_retains_only_safe_account_read_stage(clock):
+    row = receipt()
+    cause = TimeoutError('DO_NOT_STORE_TOKEN')
+    cause._account_read_diagnostic = {
+        'read_stage': 'account_wait', 'local_wait_secs': 2.5,
+        'transport_elapsed_secs': 0.0, 'elapsed_secs': 2.5,
+    }
+    backend = Backend([('bad', cause)])
+    scan_error(backend, row)
+    error = row[SCAN]['failed_reads']['bad']['error']
+    assert error['read_stage'] == 'account_wait'
+    assert error['local_wait_secs'] == 2.5
+    assert error['transport_elapsed_secs'] == 0.0
+    assert 'DO_NOT_STORE' not in json.dumps(row[SCAN])
+
+
 def test_all_failed_windows_stay_bounded_and_never_report_no_match(clock):
     row = receipt()
     backend = Backend([(f'bad-{i}', http_error(404)) for i in range(121)])
@@ -465,6 +513,35 @@ def test_sqlite_restart_retains_provisional_match_errors_and_original_input_iden
         assert db.execute('SELECT request_hash FROM requests').fetchone()[0] == original_hash
         assert db.execute('SELECT count(*) FROM requests').fetchone()[0] == 1
     assert len(queue.calls) == 1  # the original queued placeholder, never executed or resubmitted
+
+
+def test_exact_parent_mismatch_persists_bounded_evidence_without_resending(tmp_path, clock):
+    backend = Backend([])
+    service, queue, _ = stored_service(tmp_path, clock, backend)
+    service._update('owner', 'original', conversation_id='match',
+                    _submission_parent_message_id='original-parent')
+    doc = document('match', True)
+    doc['mapping']['original-user']['parent'] = 'unexpected-parent-secret'
+    doc['mapping']['original-parent'] = {'parent': None, 'message': None}
+    service.recovery_reader = lambda row: Binding._read_text_request_result(
+        backend, row, document=doc,
+    )
+    result = service.recover('owner', 'original', True)
+    assert result['status'] == 'unknown'
+    assert result['recovery_reason'] == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value
+    evidence = result['recovery_last_read_error']
+    assert evidence['observed_parent_ref'] == hashlib.sha256(
+        b'unexpected-parent-secret',
+    ).hexdigest()[:16]
+    assert evidence['expected_parent_present'] is True
+    assert evidence['submission_parent_present'] is True
+    with service._db() as db:
+        saved = json.loads(db.execute('SELECT receipt FROM requests WHERE id=?',
+                                      ('original',)).fetchone()[0])
+    assert saved['recovery_last_read_error'] == evidence
+    assert 'unexpected-parent-secret' not in json.dumps(saved['recovery_last_read_error'])
+    assert len(queue.calls) == 1
+    assert backend.calls == []
 
 
 def test_wrapped_429_persists_rate_limit_and_original_id_without_more_gets(tmp_path, clock):
