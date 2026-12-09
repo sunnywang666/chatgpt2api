@@ -254,6 +254,49 @@ def test_unavailable_first_turn_exports_its_frozen_unbound_input(h):
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
 
 
+def test_unavailable_first_turn_accepts_frozen_null_cursor_without_rebinding(h):
+    service, store, _target, _digest, _context = h
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        frozen = store.load_input(original["_input_ref"])
+        for field in ("provider_binding_id", "provider_account_identity",
+                      "conversation_id", "parent_message_id"):
+            frozen[field] = None
+        original["_input_ref"] = store.save_input(frozen)
+        for field in ("content", "result", "data", "conversation_id", "parent_message_id"):
+            original.pop(field, None)
+        original.update(status="failed", error_code="RESULT_UNRECOVERABLE",
+                        upstream_outcome="unknown", _upstream_terminal=False,
+                        _submission_started=True, _executing=False, _turn_reserved=False,
+                        recovery_reason="REQUEST_CONVERSATION_SCAN_INCOMPLETE",
+                        recovery_attempt=1, recovery_no_result_reads=3)
+        store.write_receipt(db, "text", "owner", "first", original)
+        digest = service._submission_identity("owner", frozen)[1]
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (digest, "owner", "first"))
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert prepared["mode"] == "unavailable_new_session"
+    assert prepared["original_input_hash"] == digest
+    exported = service.read_retained_input("owner", "first", source="internal:listing")
+    assert exported["input"] == frozen
+    assert exported["input_hash"] == digest
+    assert all(exported["input"][field] is None for field in (
+        "provider_binding_id", "provider_account_identity", "conversation_id", "parent_message_id"))
+
+    for field, value in (("conversation_id", "not-a-null-cursor"),
+                         ("provider_binding_id", "different-binding")):
+        changed = {**frozen, field: value}
+        with store.transaction() as db:
+            original = store.read_receipt(db, "text", "owner", "first")
+            original["_input_ref"] = store.save_input(changed)
+            store.write_receipt(db, "text", "owner", "first", original)
+            db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                       (service._submission_identity("owner", changed)[1], "owner", "first"))
+        with pytest.raises(ConversationBindingError) as denied:
+            service.read_retained_input("owner", "first", source="internal:listing")
+        assert denied.value.code == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
+
+
 def test_unavailable_handoff_accepts_derived_step_and_retains_exhausted_child_input(h, monkeypatch):
     service, store, _target, _digest, _context = h
     original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()

@@ -3169,8 +3169,13 @@ class TextTaskService:
         from services.text_account_handoff import source as handoff_source, UNAVAILABLE_SESSION_MODE
 
         if (not isinstance(body, dict) or not isinstance(receipt, dict)
-                or any(key in body for key in ("conversation_id", "parent_message_id"))
-                or any(key in body and body[key] != receipt.get(key) for key in (
+                # Historical first turns may freeze explicit JSON nulls for
+                # the four physical fields. Null is still unbound; preserve
+                # that exact body/hash instead of inventing a cursor for it.
+                or any(body.get(key) is not None for key in (
+                    "conversation_id", "parent_message_id"))
+                or any(key in body and body[key] is not None
+                       and body[key] != receipt.get(key) for key in (
                     "provider_binding_id", "provider_account_identity"))
                 or any(body.get(key) for key in ("supersedes_request_id", "retry_unsent_request_id",
                                                  "_forward", "_forward_protocol", "_public_session_ref"))
