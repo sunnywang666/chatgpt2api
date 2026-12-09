@@ -1356,9 +1356,8 @@ class ConversationBindingService:
         # makes ``offset`` skip an unknown part of the original range.
         pending = scan["conversation_ids"][scan["next_index"]:]
         failed_reads = scan.get("failed_reads", {})
-        pending_has_readable_entry = any(
+        pending_has_uninspected_entry = any(
             conversation_id not in failed_reads
-            or time.time() >= failed_reads[conversation_id]["next_at"]
             for conversation_id in pending
         )
         if scan["next_offset"] and not scan.get("restart_from_head", False) and scan.get("page_anchor") is None:
@@ -1373,7 +1372,7 @@ class ConversationBindingService:
         if (
             not scan["coverage_complete"]
             and scan["next_offset"]
-            and not pending_has_readable_entry
+            and not pending_has_uninspected_entry
             and not scan.get("restart_from_head", False)
         ):
             anchor = scan.get("page_anchor")
@@ -1413,11 +1412,13 @@ class ConversationBindingService:
             # starve the rest of the bounded range.
             pending = scan["conversation_ids"][scan["next_index"]:]
             failed_reads = scan.get("failed_reads", {})
-            if pending and any(
-                conversation_id not in failed_reads
-                or time.time() >= failed_reads[conversation_id]["next_at"]
-                for conversation_id in pending
-            ):
+            # A failed detail read remains unresolved even when its retry is
+            # due. It must not indefinitely preempt the next list page: with
+            # staggered retry times, one of many failures can always be due.
+            # Keep the failed ids for uniqueness, validate the page anchor,
+            # and inspect both due failures and newly listed ids below.
+            if pending and any(conversation_id not in failed_reads
+                               for conversation_id in pending):
                 break
             # Bound each persisted candidate window, then inspect it before
             # continuing from the accumulated upstream offset in another
@@ -1855,13 +1856,25 @@ class ConversationBindingService:
         if isinstance(cause, ConversationBindingError):
             category = "parse"
         code = getattr(cause, "code", "RECOVERY_READ_FAILED")
+        evidence = {"phase": phase, "category": category,
+                    "http_status": status, "retry_after_seconds": delay,
+                    "candidate_ref": hashlib.sha256(candidate.encode()).hexdigest()[:16] if candidate else None}
+        diagnostic = getattr(cause, "_account_read_diagnostic", None)
+        if isinstance(diagnostic, dict):
+            for key in ("read_stage", "local_wait_secs", "transport_elapsed_secs", "elapsed_secs"):
+                if key in diagnostic:
+                    evidence[key] = diagnostic[key]
+        elif getattr(cause, "_original_result_get_attempted", False) is True:
+            evidence["read_stage"] = "transport_started"
+        safe_evidence = safe_recovery_read_error(evidence)
+        if safe_evidence is None:
+            safe_evidence = {key: evidence[key] for key in (
+                "phase", "category", "http_status", "retry_after_seconds", "candidate_ref")}
         return ConversationBindingError(
             "bounded recent conversation read failed",
             code=code if code in _READ_CODES else "RECOVERY_READ_FAILED",
             recovery_scan=scan,
-            recovery_read_error={"phase": phase, "category": category,
-                "http_status": status, "retry_after_seconds": delay,
-                "candidate_ref": hashlib.sha256(candidate.encode()).hexdigest()[:16] if candidate else None},
+            recovery_read_error=safe_evidence,
         )
 
     @staticmethod

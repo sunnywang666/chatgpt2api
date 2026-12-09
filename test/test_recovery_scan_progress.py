@@ -198,6 +198,54 @@ def test_window_rollover_retains_failed_candidates_and_matches(clock):
     assert backend.pages == [0, 0, 20, 0, 20, 40, 20, 40, 60, 40, 60, 80, 60, 80, 100, 80]
 
 
+def test_due_failed_details_do_not_starve_the_next_page(clock):
+    row = receipt()
+    backend = Backend([(f'bad-{i}', TimeoutError('DO_NOT_STORE_TIMEOUT')) for i in range(20)]
+                      + [(f'other-{i}', document(f'other-{i}')) for i in range(20)])
+    scan_error(backend, row)
+    assert row[SCAN]['next_offset'] == 20
+    assert len(row[SCAN]['failed_reads']) == 20
+    clock.advance(31)  # Every failed detail is due again.
+    error = scan_error(backend, row)
+    assert error.recovery_reason == TextRecoveryReason.REQUEST_CONVERSATION_SCAN_INCOMPLETE.value
+    assert row[SCAN]['next_offset'] == 40
+    assert len(row[SCAN]['failed_reads']) == 20
+    assert all(entry['attempts'] == 2 for entry in row[SCAN]['failed_reads'].values())
+    assert backend.pages == [0, 0, 20, 0]
+    assert row[SCAN]['coverage_complete'] is False
+
+
+def test_due_failed_details_still_require_unchanged_page_anchor(clock):
+    row = receipt()
+    original = [(f'bad-{i}', TimeoutError('DO_NOT_STORE_TIMEOUT')) for i in range(20)]
+    backend = Backend(original)
+    scan_error(backend, row)
+    clock.advance(31)
+    backend.rows = dict([('new-head', document('new-head')), *original])
+    reads_before = len(backend.calls)
+    error = scan_error(backend, row)
+    assert error.recovery_reason == TextRecoveryReason.REQUEST_CONVERSATION_SCAN_INCOMPLETE.value
+    assert row[SCAN]['next_offset'] == 0
+    assert row[SCAN]['restart_from_head'] is True
+    assert len(backend.calls) == reads_before
+
+
+def test_scan_failure_retains_only_safe_account_read_stage(clock):
+    row = receipt()
+    cause = TimeoutError('DO_NOT_STORE_TOKEN')
+    cause._account_read_diagnostic = {
+        'read_stage': 'account_wait', 'local_wait_secs': 2.5,
+        'transport_elapsed_secs': 0.0, 'elapsed_secs': 2.5,
+    }
+    backend = Backend([('bad', cause)])
+    scan_error(backend, row)
+    error = row[SCAN]['failed_reads']['bad']['error']
+    assert error['read_stage'] == 'account_wait'
+    assert error['local_wait_secs'] == 2.5
+    assert error['transport_elapsed_secs'] == 0.0
+    assert 'DO_NOT_STORE' not in json.dumps(row[SCAN])
+
+
 def test_all_failed_windows_stay_bounded_and_never_report_no_match(clock):
     row = receipt()
     backend = Backend([(f'bad-{i}', http_error(404)) for i in range(121)])
