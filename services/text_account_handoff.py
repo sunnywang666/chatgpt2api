@@ -80,8 +80,11 @@ def _unavailable_session(original, now):
         and original["recovery_attempt"] > 0
         and type(original.get("recovery_no_result_reads")) is int
         and original["recovery_no_result_reads"] >= TextTaskService.UNRECOVERABLE_QUALIFIED_READS)
-    return bool((bounded_incomplete or scan_unrecoverable) and _idle(original, now)
-        and original.get("upstream_outcome") == "unknown"
+    review_parent_mismatch = _unusable_review_parent_mismatch(original, safe_recovery_read_error)
+    return bool((bounded_incomplete or scan_unrecoverable or review_parent_mismatch)
+        and _idle(original, now)
+        and (original.get("upstream_outcome") == "unknown"
+             or review_parent_mismatch and original.get("upstream_outcome") is None)
         and original.get("_submission_started") is True
         and original.get("_upstream_terminal") is not True
         and original.get("_source") == "internal:listing"
@@ -112,6 +115,43 @@ def _unavailable_scan_anchor_timeout(original, binding_service, safe_read_error)
     return bool(scan and scan["coverage_complete"] is False
                 and scan.get("page_anchor")
                 and scan.get("failed_reads"))
+
+
+def _unusable_review_parent_mismatch(original, safe_read_error):
+    """A saved review request is present, but neither frozen parent is readable.
+
+    This permits leaving the old physical session while keeping its result
+    unknown. It never changes the old cursor or claims upstream termination.
+    """
+    work = original.get("_product_work")
+    step = work.get("step_ref") if isinstance(work, dict) else None
+    error = original.get("recovery_last_read_error")
+    if (not isinstance(step, str)
+            or step != "direct-listing.content.main-image-review:" + str(original.get("request_id") or "")
+            or original.get("status") != "unknown"
+            or original.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
+            or original.get("recovery_reason") != "REQUEST_PARENT_MISMATCH"
+            or original.get("recovery_error_code") != "CONVERSATION_BINDING_MISMATCH"
+            or original.get("recovery_phase") != "conversation_detail"
+            or type(original.get("recovery_attempt")) is not int
+            or original["recovery_attempt"] < 1
+            or original.get("_submission_started") is not True
+            or safe_read_error(error) is None
+            or error.get("phase") != "conversation_detail"
+            or error.get("category") != "other"
+            or error.get("expected_parent_present") is not False
+            or error.get("submission_parent_present") is not False):
+        return False
+    expected = str(original.get("request_parent_message_id")
+                   or original.get("parent_message_id") or "").strip()
+    submitted = str(original.get("_submission_parent_message_id") or "").strip()
+    observed_ref = error.get("observed_parent_ref")
+    return bool(original.get("conversation_id") and original.get("request_message_id")
+                and expected and submitted and observed_ref
+                and observed_ref not in {
+                    hashlib.sha256(expected.encode()).hexdigest()[:16],
+                    hashlib.sha256(submitted.encode()).hexdigest()[:16],
+                })
 
 
 def late_child_observed(child):

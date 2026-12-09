@@ -360,6 +360,79 @@ def test_incomplete_scan_remains_handoff_eligible_after_anchor_timeout(h):
             store.write_receipt(db, "text", "owner", "first", original)
 
 
+def test_unreadable_review_parent_allows_only_exact_same_request_handoff(h):
+    service, store, _target, _digest, _context = h
+    step = "direct-listing.content.main-image-review:first"
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        parent = store.runtime(db, original["_product_work_key"])
+        parent["members"][0]["step_ref"] = step
+        store.set_runtime(db, parent["key"], parent)
+        original.pop("content", None)
+        original["_product_work"]["step_ref"] = step
+        original.update(
+            status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+            upstream_outcome=None, _upstream_terminal=None,
+            _submission_started=True, _executing=False, _turn_reserved=False,
+            conversation_id="old-chat", parent_message_id="old-parent",
+            request_parent_message_id="old-parent", _submission_parent_message_id="old-parent",
+            request_message_id="old-request", recovery_reason="REQUEST_PARENT_MISMATCH",
+            recovery_error_code="CONVERSATION_BINDING_MISMATCH",
+            recovery_phase="conversation_detail", recovery_attempt=4,
+            recovery_last_read_error={"phase": "conversation_detail", "category": "other",
+                "http_status": None, "retry_after_seconds": None, "candidate_ref": None,
+                "observed_parent_ref": hashlib.sha256(b"different-parent").hexdigest()[:16],
+                "expected_parent_present": False, "submission_parent_present": False},
+        )
+        body = store.load_input(original["_input_ref"])
+        body["product_work"]["step_ref"] = step
+        body["conversation_id"] = "old-chat"
+        body["parent_message_id"] = "old-parent"
+        original["_input_ref"] = store.save_input(body)
+        store.write_receipt(db, "text", "owner", "first", original)
+        digest = service._submission_identity("owner", body)[1]
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (digest, "owner", "first"))
+
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert prepared["mode"] == "unavailable_new_session"
+    assert prepared["original_input_hash"] == digest
+    assert service.read_retained_input("owner", "first", source="internal:listing")["input"] == body
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+    for change in ("wrong_step", "expected_parent_exists", "submission_parent_exists",
+                   "observed_is_original", "bad_diagnostic", "wrong_reason",
+                   "active_claim", "late_content"):
+        with store.transaction() as db:
+            changed = store.read_receipt(db, "text", "owner", "first")
+            if change == "wrong_step":
+                changed["_product_work"]["step_ref"] = "direct-listing.content.copy:first"
+            elif change == "expected_parent_exists":
+                changed["recovery_last_read_error"]["expected_parent_present"] = True
+            elif change == "submission_parent_exists":
+                changed["recovery_last_read_error"]["submission_parent_present"] = True
+            elif change == "observed_is_original":
+                changed["recovery_last_read_error"]["observed_parent_ref"] = hashlib.sha256(
+                    b"old-parent").hexdigest()[:16]
+            elif change == "bad_diagnostic":
+                changed["recovery_last_read_error"]["observed_parent_ref"] = "wrong-shape"
+            elif change == "wrong_reason":
+                changed["recovery_reason"] = "CONVERSATION_REQUEST_NOT_FOUND"
+            elif change == "active_claim":
+                changed["recovery_claim_id"] = "live-claim"
+                changed["recovery_lease_until"] = service._now() + 30
+            else:
+                changed["content"] = "late original answer"
+            store.write_receipt(db, "text", "owner", "first", changed)
+        with pytest.raises(ConversationBindingError) as denied:
+            service.read_account_handoff("owner", "first", source="internal:listing")
+        assert denied.value.code in {"CHAT_ACCOUNT_HANDOFF_INVALID",
+                                     "CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT"}
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "owner", "first", original)
+
+
 def test_unavailable_handoff_accepts_derived_step_and_retains_exhausted_child_input(h, monkeypatch):
     service, store, _target, _digest, _context = h
     original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
