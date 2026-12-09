@@ -297,6 +297,69 @@ def test_unavailable_first_turn_accepts_frozen_null_cursor_without_rebinding(h):
         assert denied.value.code == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
 
 
+def test_incomplete_scan_remains_handoff_eligible_after_anchor_timeout(h):
+    service, store, _target, digest, _context = h
+    from services.conversation_binding_service import ConversationBindingService
+
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        candidate = "synthetic-conversation"
+        original.update(
+            status="failed", error_code="RESULT_UNRECOVERABLE",
+            upstream_outcome="unknown", _upstream_terminal=False,
+            _submission_started=True, _executing=False, _turn_reserved=False,
+            recovery_reason=None, recovery_error_code="RECOVERY_READ_FAILED",
+            recovery_phase="conversation_anchor", recovery_attempt=4,
+            recovery_no_result_reads=3, _execution_wait_ended_at=service._now(),
+            recovery_last_read_error={"phase": "conversation_anchor", "category": "timeout",
+                "http_status": None, "retry_after_seconds": None, "candidate_ref": None},
+        )
+        original["_recovery_conversation_scan"] = {
+            "identity": ConversationBindingService._recovery_scan_identity(original),
+            "conversation_ids": [candidate], "next_offset": 1, "coverage_complete": False,
+            "time_order_valid": False, "last_update_time": None, "next_index": 0,
+            "matches": [], "page_anchor": {"offset": 0, "ids": [candidate]},
+            "failed_reads": {candidate: {"code": "RECOVERY_READ_FAILED", "attempts": 1,
+                "next_at": 0, "error": {"phase": "conversation_detail", "category": "timeout",
+                    "http_status": None, "retry_after_seconds": None,
+                    "candidate_ref": hashlib.sha256(candidate.encode()).hexdigest()[:16]}}},
+        }
+        store.write_receipt(db, "text", "owner", "first", original)
+
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert prepared["mode"] == "unavailable_new_session"
+    assert prepared["original_input_hash"] == digest
+    retained = service.read_retained_input("owner", "first", source="internal:listing")
+    assert retained["input_hash"] == digest
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+    for change in ("different_identity", "no_anchor", "no_failed_reads", "complete",
+                   "different_error", "active_claim"):
+        with store.transaction() as db:
+            changed = store.read_receipt(db, "text", "owner", "first")
+            if change == "different_identity":
+                changed["_recovery_conversation_scan"]["identity"]["request_message_id"] = "other"
+            elif change == "no_anchor":
+                changed["_recovery_conversation_scan"].pop("page_anchor")
+            elif change == "no_failed_reads":
+                changed["_recovery_conversation_scan"].pop("failed_reads")
+            elif change == "complete":
+                changed["_recovery_conversation_scan"]["coverage_complete"] = True
+            elif change == "different_error":
+                changed["recovery_last_read_error"]["category"] = "http"
+            else:
+                changed["recovery_claim_id"] = "live-claim"
+                changed["recovery_lease_until"] = service._now() + 30
+            store.write_receipt(db, "text", "owner", "first", changed)
+        with pytest.raises(ConversationBindingError) as denied:
+            service.read_account_handoff("owner", "first", source="internal:listing")
+        assert denied.value.code == "CHAT_ACCOUNT_HANDOFF_INVALID"
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "owner", "first", original)
+
+
 def test_unavailable_handoff_accepts_derived_step_and_retains_exhausted_child_input(h, monkeypatch):
     service, store, _target, _digest, _context = h
     original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()

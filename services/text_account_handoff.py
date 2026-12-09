@@ -64,6 +64,7 @@ def _unavailable_session(original, now):
     it is never a terminal result or permission to overwrite the old receipt.
     """
     from services.advanced_session_successor import _idle
+    from services.conversation_binding_service import ConversationBindingService, safe_recovery_read_error
     from services.text_task_service import TextTaskService
 
     ended = original.get("_attempt_finished_at")
@@ -72,7 +73,9 @@ def _unavailable_session(original, now):
         and type(ended) in (int, float) and 0 < ended <= now)
     scan_unrecoverable = (original.get("status") == "failed"
         and original.get("error_code") == "RESULT_UNRECOVERABLE"
-        and original.get("recovery_reason") == "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
+        and (original.get("recovery_reason") == "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
+             or _unavailable_scan_anchor_timeout(original, ConversationBindingService,
+                                                 safe_recovery_read_error))
         and type(original.get("recovery_attempt")) is int
         and original["recovery_attempt"] > 0
         and type(original.get("recovery_no_result_reads")) is int
@@ -86,6 +89,29 @@ def _unavailable_session(original, now):
         and original.get("_operation", "text") == "text"
         and not any(original.get(key) for key in (
             "content", "result", "data", "_completion", "_completion_of", "_recovery_suppressed")))
+
+
+def _unavailable_scan_anchor_timeout(original, binding_service, safe_read_error):
+    """Keep a qualified incomplete scan usable through a later anchor timeout.
+
+    The latest read error remains a timeout.  Only the saved scan's exact
+    binding/request identity and unresolved detail failures justify leaving
+    this old physical session; neither the timeout nor age proves termination.
+    """
+    error = original.get("recovery_last_read_error")
+    if (original.get("recovery_reason") is not None
+            or original.get("recovery_error_code") != "RECOVERY_READ_FAILED"
+            or original.get("recovery_phase") != "conversation_anchor"
+            or safe_read_error(error) is None
+            or error.get("phase") != "conversation_anchor"
+            or error.get("category") != "timeout"
+            or original.get("_execution_wait_ended_at") is None):
+        return False
+    scan = binding_service._validated_recovery_scan(
+        original, binding_service._recovery_scan_identity(original))
+    return bool(scan and scan["coverage_complete"] is False
+                and scan.get("page_anchor")
+                and scan.get("failed_reads"))
 
 
 def late_child_observed(child):
