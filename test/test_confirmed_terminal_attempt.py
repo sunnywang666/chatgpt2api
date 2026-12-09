@@ -161,6 +161,7 @@ def first_turn_without_cursor(text):
             frozen.pop(field)
         root["_input_ref"] = text.store.save_input(frozen)
         root.pop("_submission_parent_message_id", None)
+        root["binding_status"] = "bound"
         text.store.write_receipt(db, "text", "admin", "original", root)
         digest = text._submission_identity("admin", frozen)[1]
         db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
@@ -201,6 +202,121 @@ def test_terminal_empty_first_turn_exports_original_unbound_input_without_changi
     assert view["proof_kind"] == "terminal_empty" and view["original_request_hash"] == digest
     with text.store.connect() as db:
         assert text.store.read_receipt(db, "text", "admin", "original") == before
+
+
+def test_cursorless_first_turn_uses_saved_binding_for_two_children_and_failed_close(listing):
+    from services.product_work import ProductWorkService
+    text, completion, clock, _digest = listing
+    frozen, digest = first_turn_without_cursor(text)
+    identity = {"id": "admin", "role": "admin", "_trusted_source": "internal:listing"}
+    assert all(key not in frozen for key in (
+        "provider_binding_id", "provider_account_identity", "conversation_id", "parent_message_id"))
+    for ordinal in (1, 2):
+        child = completion.start_confirmed_terminal("text", identity, "original",
+            expected_original_request_hash=digest, max_extra_requests=2, ordinal=ordinal)
+        context = text.admission.claim_next()
+        assert context and context.request_id == child["request_id"]
+        context.before_send()
+        with text.store.transaction() as db:
+            saved = text.store.read_receipt(db, "text", "admin", child["request_id"])
+            root = text.store.read_receipt(db, "text", "admin", "original")
+            assert all(saved[key] == root[key] for key in (
+                "provider_binding_id", "provider_account_identity", "conversation_id"))
+            child_body = text.store.load_input(saved["_input_ref"])
+            assert all(child_body[key] == root[key] for key in (
+                "provider_binding_id", "provider_account_identity", "conversation_id"))
+            request_message = saved["request_message_id"]
+            saved.update(receipt(), request_id=child["request_id"],
+                request_message_id=request_message,
+                _claim_id=None, _claim_until=0,
+                _turn_end_evidence={"conversation_id": "conversation",
+                    "request_message_id": request_message,
+                    "final_message_id": "child-final-" + str(ordinal),
+                    "observed_at": clock()})
+            text.store.write_receipt(db, "text", "admin", child["request_id"], saved)
+    assert completion.read_confirmed_terminal("text", identity, "original")["state"] == "exhausted"
+    assert text.read_retained_input("admin", "original", source="internal:listing")["input"] == frozen
+    work = ProductWorkService(text, Mock(), clock=clock)
+    assert work.close(identity, "product", outcome="failed")["state"] == "closing"
+
+
+@pytest.mark.parametrize("change", [
+    {"provider_binding_id": None},
+    {"binding_status": "unbound"},
+    {"_requested_account_identity": "different-account"},
+    {"client_conversation_id": "different-client"},
+    {"model": "different-model"},
+    {"_product_work": {"product_ref": "different-product", "step_ref": "copy"}},
+    {"status": "succeeded", "content": "late successful answer",
+     "upstream_outcome": "completed"},
+])
+def test_cursorless_first_turn_rejects_changed_receipt_without_child(listing, change):
+    text, completion, _clock, _digest = listing
+    _frozen, digest = first_turn_without_cursor(text)
+    with text.store.transaction() as db:
+        original = text.store.read_receipt(db, "text", "admin", "original")
+        original.update(change)
+        text.store.write_receipt(db, "text", "admin", "original", original)
+    with pytest.raises(Exception):
+        completion.start_confirmed_terminal("text", {"id": "admin", "role": "admin"},
+            "original", expected_original_request_hash=digest,
+            max_extra_requests=2, ordinal=1)
+    with text.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 1
+
+
+def test_cursorless_first_turn_binding_change_after_registration_blocks_send(listing):
+    text, completion, _clock, _digest = listing
+    _frozen, digest = first_turn_without_cursor(text)
+    child = completion.start_confirmed_terminal("text", {"id": "admin", "role": "admin"},
+        "original", expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    context = text.admission.claim_next()
+    assert context and context.request_id == child["request_id"]
+    with text.store.transaction() as db:
+        original = text.store.read_receipt(db, "text", "admin", "original")
+        original["provider_binding_id"] = "different-binding"
+        text.store.write_receipt(db, "text", "admin", "original", original)
+    with pytest.raises(Exception):
+        context.before_send()
+    with text.store.connect() as db:
+        saved = text.store.read_receipt(db, "text", "admin", child["request_id"])
+        assert saved.get("_submission_started") is not True
+
+
+def test_cursorless_first_turn_changed_frozen_input_rejects_without_child(listing):
+    text, completion, _clock, _digest = listing
+    frozen, digest = first_turn_without_cursor(text)
+    with text.store.transaction() as db:
+        original = text.store.read_receipt(db, "text", "admin", "original")
+        original["_input_ref"] = text.store.save_input({
+            **frozen, "messages": [{"role": "user", "content": "changed frozen input"}]})
+        text.store.write_receipt(db, "text", "admin", "original", original)
+    with pytest.raises(Exception) as error:
+        completion.start_confirmed_terminal("text", {"id": "admin", "role": "admin"},
+            "original", expected_original_request_hash=digest,
+            max_extra_requests=2, ordinal=1)
+    assert getattr(error.value, "code", None) == "CHAT_CONFIRMED_TERMINAL_INVALID"
+    with text.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 1
+
+
+def test_cursorless_first_turn_late_success_before_send_blocks_child(listing):
+    text, completion, _clock, _digest = listing
+    _frozen, digest = first_turn_without_cursor(text)
+    child = completion.start_confirmed_terminal("text", {"id": "admin", "role": "admin"},
+        "original", expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    context = text.admission.claim_next()
+    assert context and context.request_id == child["request_id"]
+    with text.store.transaction() as db:
+        original = text.store.read_receipt(db, "text", "admin", "original")
+        original.update(status="succeeded", content="late saved answer",
+                        upstream_outcome="completed")
+        text.store.write_receipt(db, "text", "admin", "original", original)
+    with pytest.raises(Exception):
+        context.before_send()
+    with text.store.connect() as db:
+        saved = text.store.read_receipt(db, "text", "admin", child["request_id"])
+        assert saved.get("_submission_started") is not True
 
 
 @pytest.mark.parametrize("change", [
