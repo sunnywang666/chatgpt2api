@@ -500,9 +500,7 @@ def _adopted_recognition_waivers(store, db, parent, members):
                 or _claims(first) or _claims(rejected) or _claims(accepted)
                 or first.get("client_conversation_id") != rejected.get("client_conversation_id")
                 or not first.get("client_conversation_id")
-                or accepted.get("status") != "succeeded"
-                or accepted.get("upstream_outcome") != "completed"
-                or not isinstance(accepted.get("content"), str) or not accepted["content"].strip()
+                or not _saved_current_session_result(accepted)
                 or hashlib.sha256(accepted["content"].encode()).hexdigest() != entry["accepted_content_sha256"]
                 or not _codex_bridge_successor(store, db, parent["owner"], rejected, accepted)):
             return set()

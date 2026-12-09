@@ -132,3 +132,20 @@ def test_first_rejection_changed_or_active_cannot_be_waived(runtime, field, valu
     with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_RECOGNITION_PROOF_INVALID"):
         service.close(IDENTITY, "P", adopted_recognition_rejections=[proof])
     assert service.get(IDENTITY, "P")["state"] == "active"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("_upstream_terminal", False), ("_submission_started", False),
+])
+def test_accepted_child_without_saved_terminal_send_cannot_waive_first(runtime, field, value):
+    service, store, first, rejected, proof = _setup(runtime)
+    with store.transaction() as db:
+        receipt = store.read_receipt(db, "text", "owner", "accepted")
+        receipt[field] = value
+        store.write_receipt(db, "text", "owner", "accepted", receipt)
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_RECOGNITION_PROOF_INVALID"):
+        service.close(IDENTITY, "P", adopted_recognition_rejections=[proof])
+    assert service.get(IDENTITY, "P")["state"] == "active"
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "first") == first
+        assert store.read_receipt(db, "text", "owner", "rejected") == rejected
