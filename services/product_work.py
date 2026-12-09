@@ -466,6 +466,102 @@ def _codex_bridge_successor(store, db, owner, previous, receipt):
     )
 
 
+def _adopted_recognition_waivers(store, db, parent, members):
+    """Honor an internal listing's saved adoption of an earlier rejected attempt.
+
+    The later successful Codex child already resolves its direct Chat parent.
+    This handles only the separate first recognition step whose accepted
+    replacement the listing worker explicitly names at product close.
+    """
+    entries = parent.get("adopted_recognition_rejections") or []
+    if parent.get("source") != "internal:listing":
+        return set()
+    by_id = {m["request_id"]: (m, r) for m, r in members if m["kind"] == "text"}
+    waived = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {
+                "first_request_id", "rejected_request_id", "accepted_request_id", "accepted_content_sha256"}:
+            return set()
+        first_id, rejected_id, accepted_id = (entry[k] for k in (
+            "first_request_id", "rejected_request_id", "accepted_request_id"))
+        if len({first_id, rejected_id, accepted_id}) != 3 or any(
+                rid not in by_id for rid in (first_id, rejected_id, accepted_id)):
+            return set()
+        first_member, first = by_id[first_id]
+        rejected_member, rejected = by_id[rejected_id]
+        accepted_member, accepted = by_id[accepted_id]
+        prefix = "direct-listing.accessory.recognition:"
+        if (not first_member["step_ref"].startswith(prefix)
+                or not rejected_member["step_ref"].startswith(prefix)
+                or first_member["step_ref"] == rejected_member["step_ref"]
+                or accepted_member["step_ref"] != rejected_member["step_ref"]
+                or not _rejected_without_conversation("text", first)
+                or not _rejected_without_conversation("text", rejected)
+                or _claims(first) or _claims(rejected) or _claims(accepted)
+                or first.get("client_conversation_id") != rejected.get("client_conversation_id")
+                or not first.get("client_conversation_id")
+                or not _saved_current_session_result(accepted)
+                or hashlib.sha256(accepted["content"].encode()).hexdigest() != entry["accepted_content_sha256"]
+                or not _codex_bridge_successor(store, db, parent["owner"], rejected, accepted)):
+            return set()
+        from services.conversation_binding_service import ConversationBindingError
+        try:
+            from services.text_task_service import TextTaskService
+            first_input = store.load_input(first["_input_ref"])
+            rejected_input = store.load_input(rejected["_input_ref"])
+            first_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                    (parent["owner"], first_id)).fetchone()
+            rejected_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                       (parent["owner"], rejected_id)).fetchone()
+            if (not first_hash or not rejected_hash
+                    or TextTaskService._submission_identity(parent["owner"], first_input) != (first_id, first_hash[0])
+                    or TextTaskService._submission_identity(parent["owner"], rejected_input) != (rejected_id, rejected_hash[0])):
+                return set()
+        except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+            return set()
+        if (not isinstance(first_input, dict) or not isinstance(rejected_input, dict)
+                or first_input.get("client_request_id") != first_id
+                or rejected_input.get("client_request_id") != rejected_id
+                or first_input.get("model") != rejected_input.get("model")
+                or not isinstance(first_input.get("model"), str)
+                or first_input.get("client_conversation_id") != rejected_input.get("client_conversation_id")
+                or any(body.get(field) not in (None, receipt.get(field))
+                       for body, receipt in ((first_input, first), (rejected_input, rejected))
+                       for field in ("provider_binding_id", "provider_account_identity"))
+                or first_input.get("product_work") != _metadata(parent, first_member["step_ref"])
+                or rejected_input.get("product_work") != _metadata(parent, rejected_member["step_ref"])):
+            return set()
+        waived.add(first_id)
+    return waived
+
+
+def _adopted_recognition_input(value):
+    if value is None:
+        return None
+    if not isinstance(value, list) or not 1 <= len(value) <= 8:
+        raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID", 400)
+    rows = []
+    seen = set()
+    keys = {"first_request_id", "rejected_request_id", "accepted_request_id", "accepted_content_sha256"}
+    for row in value:
+        if not isinstance(row, dict) or set(row) != keys:
+            raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID", 400)
+        try:
+            first, rejected, accepted = (_ref(row[k]) for k in (
+                "first_request_id", "rejected_request_id", "accepted_request_id"))
+        except WorkLifecycleError as exc:
+            raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID", 400) from exc
+        digest = row["accepted_content_sha256"]
+        if (len({first, rejected, accepted}) != 3 or first in seen
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)):
+            raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID", 400)
+        seen.add(first)
+        rows.append({"first_request_id": first, "rejected_request_id": rejected,
+                     "accepted_request_id": accepted, "accepted_content_sha256": digest})
+    return rows
+
+
 def _rejected_chat_replaced(store, db, owner, receipt, members):
     rid = receipt.get("request_id") or receipt.get("id")
     if rid and receipt.get("status") == "failed":
@@ -2823,6 +2919,7 @@ class ProductWorkService:
         waived.update(self._unsent_retry_waivers(db, parent, owned))
         waived.update(self._invalid_image_input_waivers(db, parent, owned))
         waived.update(self._codex_rejected_retry_waivers(db, parent, owned))
+        waived.update(_adopted_recognition_waivers(self.store, db, parent, owned))
         waived.update(self._advanced_session_waivers(db, parent, owned))
         waived.update(_manual_followup_waivers(self.store, db, parent, owned))
         waived.update(_retired_session_waivers(self.store, db, parent, owned))
@@ -2853,6 +2950,7 @@ class ProductWorkService:
         waived.update(self._unsent_retry_waivers(db, parent, members))
         waived.update(self._invalid_image_input_waivers(db, parent, members))
         waived.update(self._codex_rejected_retry_waivers(db, parent, members))
+        waived.update(_adopted_recognition_waivers(self.store, db, parent, members))
         waived.update(self._advanced_session_waivers(db, parent, members))
         waived.update(_manual_followup_waivers(self.store, db, parent, members))
         waived.update(_retired_session_waivers(self.store, db, parent, members))
@@ -3233,13 +3331,17 @@ class ProductWorkService:
                     self.store.write_receipt(db, member["kind"], owner, rid, receipt)
                 return self._projection(db, parent)
 
-    def close(self, identity, product_ref, results_saved=True, outcome="completed", expected_version=None):
+    def close(self, identity, product_ref, results_saved=True, outcome="completed", expected_version=None,
+              adopted_recognition_rejections=None):
         if outcome not in {"completed", "failed", "cancelled"}:
             raise WorkLifecycleError("PRODUCT_WORK_OUTCOME_INVALID", 400)
         if results_saved is not True:
             raise WorkLifecycleError("PRODUCT_WORK_RESULTS_SAVE_REQUIRED", 400)
         if expected_version is not None and (type(expected_version) is not int or expected_version < 1):
             raise WorkLifecycleError("PRODUCT_WORK_VERSION_INVALID", 400)
+        adopted = _adopted_recognition_input(adopted_recognition_rejections)
+        if adopted is not None and outcome != "completed":
+            raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID", 400)
         with self.store.transaction() as db:
             parent = self._load(db, identity, product_ref)
             version = parent.get("version", 1)
@@ -3247,11 +3349,20 @@ class ProductWorkService:
                 raise WorkLifecycleError("PRODUCT_WORK_VERSION_REQUIRED")
             if expected_version is not None and expected_version != version:
                 raise WorkLifecycleError("PRODUCT_WORK_VERSION_CONFLICT")
+            existing = parent.get("adopted_recognition_rejections")
+            if adopted is not None and existing is not None and adopted != existing:
+                raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_CONFLICT")
             if parent.get("outcome"):
+                if adopted is not None and existing is None:
+                    raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_CONFLICT")
                 if parent["outcome"] != outcome or parent["results_saved"] != results_saved:
                     raise WorkLifecycleError("PRODUCT_WORK_CLOSE_CONFLICT")
                 return self._projection(db, parent)
+            if adopted is not None:
+                parent["adopted_recognition_rejections"] = adopted
             members = self._members(db, parent)
+            if adopted is not None and len(_adopted_recognition_waivers(self.store, db, parent, members)) != len(adopted):
+                raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID")
             reasons = self._reasons(db, parent, members, outcome)
             if reasons:
                 raise WorkLifecycleError(reasons[0])
@@ -3311,8 +3422,11 @@ class ProductWorkService:
             chains.update(invalid_image_chains)
             from services.confirmed_terminal_attempt import late_original_waivers
             _, late_unsent = late_original_waivers(self.store, db, parent, members, float(self.clock()))
+            adopted_waived = _adopted_recognition_waivers(self.store, db, parent, members)
             for member, receipt in members:
                 identity = member["kind"], member["request_id"]
+                if member["request_id"] in adopted_waived:
+                    continue
                 session_chain = advanced_session_members.get(identity)
                 if session_chain:
                     member, receipt = members_by_identity[(session_chain["archive_member"]["kind"],
