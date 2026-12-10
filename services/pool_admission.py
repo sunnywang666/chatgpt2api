@@ -1927,6 +1927,15 @@ class PoolAdmission:
             if original and same_session_retry(original, receipt):
                 released.add((owner, original_id))
                 transferred.add((owner, original_id))
+            if kind == "image":
+                marker = receipt.get("_confirmed_terminal_successor")
+                if isinstance(marker, dict) and marker.get("proof_kind") == "bounded_no_image":
+                    previous_id = marker.get("previous_request_id")
+                    previous = all_receipts.get(("image", owner, previous_id))
+                    from services.confirmed_terminal_attempt import image_order_link
+                    if previous and image_order_link(previous, receipt):
+                        released.add((owner, previous_id))
+                        transferred.add((owner, previous_id))
         corrections = {}
         for kind, owner, request_id, receipt in receipts:
             previous_id = receipt.get("_terminal_empty_correction_of")
@@ -3020,6 +3029,21 @@ class PoolAdmission:
             from services.text_task_service import bind_waiting_public_sessions
             bind_waiting_public_sessions(self.store, db, receipts)
             product_work.release_rejected_product_slots(self.store, db, receipts)
+            from services.confirmed_terminal_attempt import _saved_late_original
+            def bounded_original_saved(kind, owner, receipt):
+                marker = receipt.get("_confirmed_terminal_successor") if kind == "image" else None
+                if not isinstance(marker, dict) or marker.get("proof_kind") != "bounded_no_image":
+                    return False
+                original = self.store.read_receipt(db, "image", owner, marker.get("root_request_id"))
+                return bool(original and original.get("request_hash") == marker.get("root_input_hash")
+                    and original.get("_source") == receipt.get("_source")
+                    and original.get("_product_work_key") == receipt.get("_product_work_key")
+                    and _saved_late_original("image", original, now))
+            # Remove only already-obsolete queued children from this planning
+            # snapshot so they cannot repeatedly outrank a fresh product.
+            late_saved_children = {(kind, owner, request_id)
+                for kind, owner, request_id, receipt in receipts
+                if receipt.get("status") == "queued" and bounded_original_saved(kind, owner, receipt)}
             # Keep the existing writer/settings transaction across selection
             # and commit, but release account authority during the expensive
             # receipt/history planner.  Account rows are deep-copied while
@@ -3036,6 +3060,7 @@ class PoolAdmission:
                  if receipt.get("_route") == "codex" and receipt.get("status") == "queued"
                  else receipt)
                 for kind, owner, request_id, receipt in receipts
+                if (kind, owner, request_id) not in late_saved_children
             ]
             if self.codex is not None:
                 self._reconcile_queued_codex_bindings(planning_rows, planning_receipts)
@@ -3107,6 +3132,10 @@ class PoolAdmission:
             ref = pick.ref
             r = self.store.read_receipt(db, ref.kind, ref.owner, ref.request_id)
             if r.get("status") != "queued" or not r.get("_input_ref"):
+                return None
+            if bounded_original_saved(ref.kind, ref.owner, r):
+                # The root may have succeeded after planning. Leave its child
+                # unclaimed for exact-root retirement, never send it.
                 return None
             if r.get("_send_hold") is True:
                 return None

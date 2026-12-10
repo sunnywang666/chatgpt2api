@@ -580,6 +580,275 @@ class GenerationCompletionService:
                 "status": item["status"], "result_ready": item["result_ready"],
                 "existing": not created, "created": created}
 
+    def read_bounded_no_image(self, identity, request_id):
+        """Pure persisted listing-image view; result bodies stay at their own IDs."""
+        from services.confirmed_terminal_attempt import attempt_id, saved_image_bounded_kind, _saved_late_original
+        from services.product_work import admission_control
+
+        if identity.get("role") != "admin":
+            raise CompletionError("COMPLETION_CONFIRMED_OWNER_REQUIRED", 403)
+        owner, now = str(identity["id"]), float(self.clock())
+        with self.store.connect() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN DEFERRED")
+            try:
+                root = self._root(db, "image", owner, request_id, trusted_confirmed_terminal=True)
+                product = root.get("_product_work")
+                if (root.get("_source") != "internal:listing" or not isinstance(product, dict)
+                        or not root.get("_product_work_key") or root.get("_completion_of")
+                        or not isinstance(root.get("request_hash"), str)):
+                    raise CompletionError("COMPLETION_CONFIRMED_SCOPE_INVALID", 409)
+                parent = self.store.runtime(db, root["_product_work_key"])
+                active = bool(parent and parent.get("state") == "active"
+                              and admission_control(parent)["state"] == "active"
+                              and parent.get("owner") == owner
+                              and parent.get("source") == "internal:listing"
+                              and parent.get("product_ref") == product.get("product_ref"))
+                max_extra = 2
+                predecessor, preceding_hash, preceding_id = root, root["request_hash"], request_id
+                attempts = []
+                original_result_ready = bool(_saved_late_original("image", root, now))
+                any_result = original_result_ready
+                for ordinal in (1, 2):
+                    child_id = attempt_id(owner, "image", request_id, ordinal)
+                    child = self.store.read_receipt(db, "image", owner, child_id)
+                    if child:
+                        marker = child.get("_confirmed_terminal_successor")
+                        expected = {"root_request_id": request_id, "root_input_hash": root["request_hash"],
+                                    "previous_request_id": preceding_id, "previous_input_hash": preceding_hash,
+                                    "previous_request_message_id": predecessor.get("request_message_id"),
+                                    "ordinal": ordinal, "max_extra_requests": max_extra,
+                                    "proof_kind": "bounded_no_image",
+                                    "conversation_mode": marker.get("conversation_mode") if isinstance(marker, dict) else None}
+                        if ordinal == 1 and isinstance(marker, dict):
+                            max_extra = marker.get("max_extra_requests")
+                            expected["max_extra_requests"] = max_extra
+                        if (marker != expected or expected["conversation_mode"] not in {"same_session", "new_session"}
+                                or max_extra not in (1, 2)
+                                or child.get("_product_work_key") != root["_product_work_key"]
+                                or child.get("_product_work") != product
+                                or child.get("_source") != root["_source"]):
+                            raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                        predecessor, preceding_hash, preceding_id = child, child.get("request_hash"), child_id
+                        any_result = any_result or bool(successful("image", child))
+                    elif ordinal == 1 and self.store.read_receipt(db, "image", owner,
+                           attempt_id(owner, "image", request_id, 2)):
+                        raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                    attempts.append({"ordinal": ordinal, "request_id": child_id,
+                                     "status": child.get("status") if child else "not_found",
+                                     "submission_state": ("started" if child.get("_submission_started")
+                                                          else child.get("upstream_outcome") or "unknown")
+                                     if child else "not_created"})
+                retired_unsent = []
+                if any_result:
+                    from services.confirmed_terminal_attempt import late_original_waivers
+                    members = [(member, self.store.read_receipt(db, member["kind"],
+                                                                 member["owner"], member["request_id"]))
+                               for member in parent.get("members", [])]
+                    if all(receipt is not None for _member, receipt in members):
+                        _waived, proven_unsent = late_original_waivers(
+                            self.store, db, parent, members, now)
+                        retired_unsent = [attempt["request_id"] for attempt in attempts
+                                          if attempt["request_id"] in proven_unsent]
+                kind = saved_image_bounded_kind(predecessor, now)
+                if any_result or not active:
+                    state, reason = "waiting", "RESULT_OR_WORK_STATE_CHANGED"
+                elif kind == "same_session":
+                    state = "exhausted" if all(row["status"] != "not_found" for row in attempts[:max_extra]) else "eligible"
+                    reason = "REQUEST_LIMIT_REACHED" if state == "exhausted" else None
+                elif kind in {"new_session", "unavailable"}:
+                    state = "exhausted" if all(row["status"] != "not_found" for row in attempts[:max_extra]) else "eligible"
+                    reason = "REQUEST_LIMIT_REACHED" if state == "exhausted" else None
+                else:
+                    state, reason = "waiting", "ORIGINAL_READ_OR_RESULT_PENDING"
+                return {"protocol": "bounded-no-image-attempt-v1", "kind": "image",
+                        "original_request_id": request_id, "original_request_hash": root["request_hash"],
+                        "product_work": {"protocol": "product-work-v1", **product},
+                        "model": root.get("model"), "max_extra_requests": max_extra,
+                        "state": state, "conversation_mode": (
+                            "new_session" if kind in {"new_session", "unavailable"} else "same_session")
+                            if state == "eligible" else None,
+                        "reason": reason, "attempts": attempts,
+                        "original_result_ready": original_result_ready,
+                        "retired_unsent_attempt_ids": retired_unsent}
+            finally:
+                if db.in_transaction:
+                    db.rollback()
+
+    def start_bounded_no_image(self, identity, request_id, *, expected_original_request_hash,
+                               max_extra_requests, ordinal):
+        """Idempotently register one same-session image child after an actual no-result read."""
+        from services.confirmed_terminal_attempt import attempt_id, image_body
+        if (identity.get("role") != "admin" or type(max_extra_requests) is not int
+                or max_extra_requests not in (1, 2) or type(ordinal) is not int
+                or not 1 <= ordinal <= max_extra_requests):
+            raise CompletionError("COMPLETION_CONFIRMED_POLICY_INVALID", 400)
+        owner = str(identity["id"])
+        child_id = attempt_id(owner, "image", request_id, ordinal)
+        with self.store.connect() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN DEFERRED")
+            try:
+                root = self._root(db, "image", owner, request_id, trusted_confirmed_terminal=True)
+                if (root.get("request_hash") != expected_original_request_hash
+                        or root.get("_source") != "internal:listing"):
+                    raise CompletionError("COMPLETION_CONFIRMED_IDENTITY_CHANGED", 409)
+                existing = self.store.read_receipt(db, "image", owner, child_id)
+                if existing:
+                    marker = existing.get("_confirmed_terminal_successor") or {}
+                    if (marker.get("proof_kind") != "bounded_no_image"
+                            or marker.get("root_request_id") != request_id
+                            or marker.get("root_input_hash") != expected_original_request_hash
+                            or marker.get("ordinal") != ordinal
+                            or marker.get("max_extra_requests") != max_extra_requests):
+                        raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                    created, body, proof = False, None, None
+                else:
+                    predecessor_id = request_id if ordinal == 1 else attempt_id(owner, "image", request_id, ordinal - 1)
+                    predecessor = self.store.read_receipt(db, "image", owner, predecessor_id)
+                    from services.confirmed_terminal_attempt import saved_image_bounded_kind
+                    bounded_kind = saved_image_bounded_kind(predecessor or {}, float(self.clock()))
+                    cursor = retry_evidence(predecessor or {}) if bounded_kind == "same_session" else None
+                    if not bounded_kind or bounded_kind == "same_session" and not cursor:
+                        raise CompletionError("COMPLETION_ORIGINAL_CURSOR_UNCONFIRMED", 409)
+                    proof = {"source_task_id": predecessor_id}
+                    if cursor:
+                        proof.update(source_request_message_id=predecessor.get("request_message_id"),
+                                     provider_binding_id=predecessor.get("provider_binding_id"),
+                                     provider_account_identity=predecessor.get("provider_account_identity"),
+                                     client_conversation_id=predecessor.get("client_conversation_id"),
+                                     conversation_id=predecessor.get("conversation_id"),
+                                     parent_message_id=cursor["retry_parent_message_id"])
+                    body = image_body(self.store, db, owner, request_id, expected_original_request_hash,
+                        ordinal, float(self.clock()), max_extra_requests=max_extra_requests,
+                        fresh_proof=proof, proof_kind="bounded_no_image")
+                    created = True
+            finally:
+                if db.in_transaction:
+                    db.rollback()
+        if created:
+            self.images._submit(body["identity"], client_task_id=child_id,
+                                mode=body["mode"], payload=body["payload"],
+                                confirmed_terminal_proof=proof)
+        current = self.read_bounded_no_image(identity, request_id)
+        return {**current, "ordinal": ordinal, "request_id": child_id,
+                "existing": not created, "created": created}
+
+    def retire_bounded_no_image(self, identity, request_id, *, expected_original_request_hash,
+                                max_extra_requests, ordinal):
+        """Settle an unsent bounded child when its exact original succeeds late."""
+        from services.confirmed_terminal_attempt import (
+            attempt_id, late_original_waivers, _retired_unsent_child, _saved_late_original,
+        )
+        if (identity.get("role") != "admin" or type(max_extra_requests) is not int
+                or max_extra_requests not in (1, 2) or type(ordinal) is not int
+                or not 1 <= ordinal <= max_extra_requests):
+            raise CompletionError("COMPLETION_CONFIRMED_POLICY_INVALID", 400)
+        owner, now = str(identity["id"]), float(self.clock())
+        child_id = attempt_id(owner, "image", request_id, ordinal)
+        with self.store.transaction() as db:
+            root = self._root(db, "image", owner, request_id, trusted_confirmed_terminal=True)
+            child = self.store.read_receipt(db, "image", owner, child_id)
+            if (root.get("request_hash") != expected_original_request_hash
+                    or root.get("_source") != "internal:listing"
+                    or not _saved_late_original("image", root, now) or root.get("error_code")
+                    or not child or child.get("_product_work_key") != root.get("_product_work_key")):
+                raise CompletionError("COMPLETION_CONFIRMED_ORIGINAL_NOT_READY", 409)
+            parent = self.store.runtime(db, root["_product_work_key"])
+            if not parent or parent.get("owner") != owner or parent.get("source") != root["_source"]:
+                raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+            if not _retired_unsent_child(child, now):
+                if (child.get("status") != "queued" or child.get("_submission_started") is not False
+                        or child.get("upstream_submission_started") is True
+                        or child.get("upstream_outcome") not in (None, "not_sent", "not_submitted")
+                        or child.get("upstream_unfinished") not in (None, False)
+                        or child.get("request_message_id") or child.get("error_code")
+                        or child.get("_executing") not in (None, False)
+                        or child.get("_turn_reserved") is not False
+                        or any(child.get(key) for key in (
+                            "_claim_id", "recovery_claim_id", "_recovery_claim_id", "_send_hold",
+                            "data", "result_file_ids", "result_sediment_ids"))
+                        or child.get("_last_sent_sequence") is not None
+                        or child.get("send_count", 0) != 0
+                        or child.get("_send_sequence") not in (None, 0)
+                        or any(type(child.get(lease)) not in (int, float)
+                               or not math.isfinite(child[lease]) or child[lease] > now
+                               for lease in ("_claim_until", "recovery_lease_until",
+                                                                  "_recovery_claim_until") if child.get(lease) is not None)
+                        or any(item.get("stage") == "send_call_started"
+                               for item in child.get("_execution_timeline", []) if isinstance(item, dict))):
+                    raise CompletionError("COMPLETION_CONFIRMED_ATTEMPT_ACTIVE", 409)
+                settled = copy.deepcopy(child)
+                settled.update(status="error", error_code="COMPLETION_ORIGINAL_RECOVERED",
+                               upstream_outcome="not_sent", upstream_unfinished=False,
+                               upstream_submission_started=False, _submission_started=False,
+                               _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0,
+                               waiting=None)
+            else:
+                settled = child
+            members = [(member, settled if member.get("kind") == "image"
+                        and member.get("request_id") == child_id else
+                        self.store.read_receipt(db, member["kind"], member["owner"], member["request_id"]))
+                       for member in parent.get("members", [])]
+            if any(receipt is None for _member, receipt in members):
+                raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+            _waived, unsent = late_original_waivers(self.store, db, parent, members, now)
+            if child_id not in unsent:
+                raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+            marker = child.get("_confirmed_terminal_successor") or {}
+            restored_parent = None
+            if marker.get("conversation_mode") == "new_session":
+                from services.product_work import _claims
+                active = parent.get("active_session")
+                retired = parent.get("retired_sessions")
+                root_identity = ("client_conversation_id", "provider_binding_id",
+                                 "provider_account_identity")
+                if (not isinstance(active, dict) or not isinstance(retired, list)
+                        or any(not isinstance(root.get(field), str) or not root[field]
+                               for field in (*root_identity, "conversation_id", "parent_message_id"))
+                        or root.get("binding_status") != "bound"):
+                    raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                if active.get("request_id") == request_id:
+                    # A replay after the same atomic retirement and session
+                    # restoration must not advance the epoch again.
+                    if (any(active.get(field) != root.get(field) for field in root_identity)
+                            or any(row.get("request_id") == request_id for row in retired)):
+                        raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                else:
+                    old = retired[-1] if retired else None
+                    if (ordinal != 1 or marker.get("previous_request_id") != request_id
+                            or parent.get("state") not in {"queued", "active"}
+                            or parent.get("results_saved") or parent.get("cleanup_pending")
+                            or active.get("request_id") != child_id
+                            or any(active.get(field) != child.get(field) or not active.get(field)
+                                   for field in root_identity)
+                            or type(active.get("session_epoch")) is not int
+                            or not old or old.get("request_id") != request_id
+                            or old.get("client_conversation_id") != root["client_conversation_id"]
+                            or old.get("archive_status") not in {"pending", "cursor_unavailable"}
+                            or any(old.get(field) for field in (
+                                "archive_claim", "archive_requested_at", "archive_confirmed_at",
+                                "archive_error_code"))
+                            or any(row.get("request_id") == request_id for row in retired[:-1])
+                            or not parent.get("members")
+                            or any(parent["members"][-1].get(field) != expected for field, expected in (
+                                ("kind", "image"), ("owner", owner), ("request_id", child_id)))
+                            or any(_claims(receipt) for _member, receipt in members)):
+                        raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                    restored_parent = copy.deepcopy(parent)
+                    restored_parent["retired_sessions"].pop()
+                    restored_parent["active_session"] = {
+                        "request_id": request_id,
+                        **{field: root[field] for field in root_identity},
+                        "product_version": parent.get("version", 1),
+                        "session_epoch": active["session_epoch"] + 1,
+                    }
+            if settled is not child:
+                self.store.write_receipt(db, "image", owner, child_id, settled)
+            if restored_parent is not None:
+                self.store.set_runtime(db, restored_parent["key"], restored_parent)
+        return self.read_bounded_no_image(identity, request_id)
+
     @staticmethod
     def _bound_text_attempt(root, root_hash, request_id, child_id, child, *, retained_parent=None):
         """Validate one already-persisted bound retry without selecting it.

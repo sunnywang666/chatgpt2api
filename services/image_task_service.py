@@ -1648,7 +1648,8 @@ class ImageTaskService:
                     marker.get("root_request_id"), marker.get("root_input_hash"),
                     marker.get("ordinal"), time.time(),
                     max_extra_requests=marker.get("max_extra_requests"),
-                    fresh_proof=confirmed_terminal_proof)
+                    fresh_proof=confirmed_terminal_proof,
+                    proof_kind=marker.get("proof_kind", "terminal_no_image"))
                 if expected["mode"] != mode or expected["payload"] != payload:
                     raise ImageThreadError("COMPLETION_CONFIRMED_IMAGE_INVALID")
                 task["_confirmed_terminal_successor"] = marker
@@ -1755,7 +1756,7 @@ class ImageTaskService:
                 payload = {**payload, **{k: original[k] for k in (
                     "provider_binding_id", "provider_account_identity", "client_conversation_id") if original.get(k)}}
         marker = original.get("_confirmed_terminal_successor")
-        if marker:
+        if marker and marker.get("proof_kind") != "bounded_no_image":
             # This fresh exact-chat read only checks a terminated image attempt.
             # It never creates a request or changes the old receipt.  A claim
             # restart repeats it before reaching the image generation handler.
@@ -3366,6 +3367,13 @@ class ImageTaskService:
                 else "RESULT_UNRECOVERABLE" if unrecoverable
                 else "CONVERSATION_OUTCOME_UNKNOWN"
             )
+            bounded_listing_read = bool(
+                isinstance(exc, UnrecoverableRead)
+                and (allow_unrecoverable_retry or deadline_expired)
+                and current.get("_source") == "internal:listing"
+                and current.get("_product_work_key")
+                and not result_captured
+            )
             if final_error_code == "CONVERSATION_OUTCOME_UNKNOWN":
                 error_message = _safe_recovery_error(recovery_error_code, recovery_phase)
             self._update_task(
@@ -3384,6 +3392,9 @@ class ImageTaskService:
                 poll_failures=failures,
                 recovery_no_result_reads=qualified_reads,
                 recovery_requires_new_conversation=requires_new_conversation,
+                **({"_attempt_finished_at": time.time(),
+                    "_attempt_reason": "ORIGINAL_IMAGE_NO_FINAL",
+                    "_turn_reserved": False} if bounded_listing_read else {}),
                 recovery_error_code=(
                     recovery_error_code
                     if final_error_code == "CONVERSATION_OUTCOME_UNKNOWN" else ""
