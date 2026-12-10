@@ -2367,7 +2367,7 @@ class TextTaskService:
         return self.set_public_session_archived(owner, request_id, False)
 
     def read_snapshot(self, owner: str, request_id: str, *, _deferred_original_read=False,
-                      include_manual_result=False):
+                      _deferred_diagnostic=None, include_manual_result=False):
         """Return the persisted original without joining its recovery work.
 
         PoolAdmission owns automatic original-result recovery independently of
@@ -2395,6 +2395,21 @@ class TextTaskService:
                     and not receipt.get("_recovery_paused") and not receipt.get("_recovery_suppressed")
                     and self._recovery_due(receipt, now)):
                 result["recovery_deferred"] = True
+                # This describes only the admission decision for this GET.
+                # Never persist it or infer an upstream outcome from it.
+                observed = _deferred_diagnostic if isinstance(_deferred_diagnostic, dict) else {}
+                reason = observed.get("reason")
+                if reason in {
+                    "stopped", "account_unavailable", "physical_read_inflight",
+                    "ticket_invalid", "clock_invalid", "clock_unavailable",
+                    "clock_lock_busy", "fifo_other", "scan_blocked",
+                    "fifo_not_head", "clock_not_due", "local_slot_busy",
+                }:
+                    result["recovery_deferred_reason"] = reason
+                due_ms = observed.get("read_due_in_ms")
+                if (type(due_ms) is int and 0 <= due_ms <= 300000
+                        and reason in {"fifo_not_head", "clock_not_due"}):
+                    result["recovery_read_due_in_ms"] = due_ms
             return result
 
     def recover_manual_followup(
@@ -2776,9 +2791,11 @@ class TextTaskService:
                     and all(isinstance(receipt.get(field), str) and receipt[field].strip()
                             for field in ("provider_binding_id", "provider_account_identity",
                                           "client_conversation_id", "conversation_id", "request_message_id"))):
-                result = admit(owner, request_id, read, receipt)
+                diagnostic = {}
+                result = admit(owner, request_id, read, receipt, diagnostic=diagnostic)
                 if result is False:
-                    return self.read_snapshot(owner, request_id, _deferred_original_read=True)
+                    return self.read_snapshot(owner, request_id, _deferred_original_read=True,
+                                              _deferred_diagnostic=diagnostic)
                 if result is not NotImplemented:
                     return result
         return read(owner, request_id)

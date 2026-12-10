@@ -750,10 +750,15 @@ def test_explicit_recover_defers_without_claim_and_background_adopts_same_fifo_t
     for _ in range(3):
         result = r.text.recover("owner", "waiting-original", explicit_ended_recheck=True)
         assert result["recovery_deferred"] is True
+        assert result["recovery_deferred_reason"] == "clock_not_due"
+        assert result["recovery_read_due_in_ms"] == 45000
         assert project_public_chat_receipt(result)["recovery"]["deferred"] is True
     ticket = list(clock.ordinary_read_queue)
     assert len(ticket) == 1
-    assert r.text.recover("owner", "same-account")["recovery_deferred"] is True
+    same = r.text.recover("owner", "same-account")
+    assert same["recovery_deferred"] is True
+    assert same["recovery_deferred_reason"] == "fifo_other"
+    assert "recovery_read_due_in_ms" not in same
     assert clock.ordinary_read_queue == ticket  # No second dormant ticket or queue jump.
     with r.store.connect() as db:
         assert db.execute("SELECT request_hash,receipt FROM requests WHERE id=?", ("waiting-original",)).fetchone() == before
@@ -769,6 +774,7 @@ def test_explicit_recover_defers_without_claim_and_background_adopts_same_fifo_t
     result = r.text.read_snapshot("owner", "waiting-original")
     assert result["status"] == "succeeded" and result["content"] == "original final"
     assert "recovery_deferred" not in result
+    assert "recovery_deferred_reason" not in result
     assert calls == [("GET", "other-account"), ("GET", "waiting-original")]
     assert not r.admission._original_reads
 
@@ -840,6 +846,8 @@ def test_bound_http_get_defers_paced_original_then_background_saves_same_answer(
             response = client.get(path, headers={"Authorization": "owner"})
             assert response.status_code == 200
             assert response.json().get("recovery_deferred") is True
+            assert response.json().get("recovery_deferred_reason") == "clock_not_due"
+            assert response.json().get("recovery_read_due_in_ms") == 45000
             assert response.json()["status"] == "unknown"
         reader.assert_not_called()
         with r.store.connect() as db:
@@ -860,6 +868,7 @@ def test_bound_http_get_defers_paced_original_then_background_saves_same_answer(
         assert finished.wait(2)
         saved = client.get(path, headers={"Authorization": "owner"}).json()
         assert saved["status"] == "succeeded" and saved["content"] == "original final"
+        assert "recovery_deferred_reason" not in saved
         assert saved["request_id"] == "http-original"
         assert saved["request_message_id"] == "message-http-original"
         assert calls == [("GET", "http-other-account"), ("GET", "http-original")]
@@ -879,7 +888,10 @@ def test_explicit_and_background_recovery_share_physical_read_exclusion(recovery
     monkeypatch.setattr(r.admission, "wake", finished.set)
     assert r.admission._dispatch_original_read("text", "owner", "shared-original", background, receipt)
     assert acquired.wait(1)
-    assert r.text.recover("owner", "shared-original")["recovery_deferred"] is True
+    deferred = r.text.recover("owner", "shared-original")
+    assert deferred["recovery_deferred"] is True
+    assert deferred["recovery_deferred_reason"] == "physical_read_inflight"
+    assert "recovery_read_due_in_ms" not in deferred
     assert calls == []
     r.release.set()
     assert finished.wait(2)
@@ -975,7 +987,8 @@ def test_deferred_projection_rechecks_latest_state_without_writing(recovery, mon
     explicit_original(r, "deferred-race")
     _, calls = prepare_explicit_recovery(r, monkeypatch)
     changed = []
-    def defer(*_args):
+    def defer(*_args, **kwargs):
+        kwargs["diagnostic"].update(reason="clock_not_due", read_due_in_ms=45000)
         r.text._update("owner", "deferred-race", **change)
         with r.store.connect() as db:
             changed.append(db.execute("SELECT receipt FROM requests WHERE id='deferred-race'").fetchone())
@@ -983,6 +996,7 @@ def test_deferred_projection_rechecks_latest_state_without_writing(recovery, mon
     monkeypatch.setattr(r.admission, "read_original_if_ready", defer)
     result = r.text.recover("owner", "deferred-race")
     assert "recovery_deferred" not in result
+    assert "recovery_deferred_reason" not in result
     with r.store.connect() as db:
         assert db.execute("SELECT receipt FROM requests WHERE id='deferred-race'").fetchone() == changed[0]
     assert calls == []
