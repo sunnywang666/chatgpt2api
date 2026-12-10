@@ -406,6 +406,69 @@ def test_incomplete_scan_remains_handoff_eligible_after_later_read_failure(h):
         "_upstream_terminal": True}, service._now())
 
 
+def test_incomplete_scan_head_restart_keeps_bounded_handoff_qualification(h):
+    service, store, _target, digest, _context = h
+    from services.conversation_binding_service import ConversationBindingService
+
+    candidates = [f"synthetic-conversation-{index}" for index in range(22)]
+    failed_reads = {candidate: {
+        "code": "RECOVERY_READ_FAILED", "attempts": 1, "next_at": 0,
+        "error": {"phase": "conversation_detail", "category": "timeout",
+                  "http_status": None, "retry_after_seconds": None,
+                  "candidate_ref": hashlib.sha256(candidate.encode()).hexdigest()[:16]},
+    } for candidate in candidates}
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(status="failed", error_code="RESULT_UNRECOVERABLE",
+                        upstream_outcome="unknown", _upstream_terminal=False,
+                        _submission_started=True, _executing=False, _turn_reserved=False,
+                        recovery_reason=None, recovery_error_code="RECOVERY_READ_FAILED",
+                        recovery_phase="conversation_list", recovery_attempt=3440,
+                        recovery_no_result_reads=12, _execution_wait_ended_at=service._now())
+        original["_recovery_conversation_scan"] = {
+            "identity": ConversationBindingService._recovery_scan_identity(original),
+            "conversation_ids": candidates, "next_offset": 0,
+            "coverage_complete": False, "time_order_valid": False,
+            "last_update_time": None, "next_index": 0, "matches": [],
+            "restart_from_head": True, "failed_reads": failed_reads,
+        }
+        store.write_receipt(db, "text", "owner", "first", original)
+    assert ConversationBindingService._validated_recovery_scan(
+        original, original["_recovery_conversation_scan"]["identity"])["failed_reads"] == failed_reads
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert prepared["mode"] == "unavailable_new_session"
+    assert prepared["original_input_hash"] == digest
+    assert service.read_retained_input("owner", "first", source="internal:listing")[
+        "input_hash"] == digest
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+    for change in ("wrong_identity", "complete_scan", "no_failed_reads",
+                   "no_restart_or_anchor", "active_claim", "late_answer"):
+        with store.transaction() as db:
+            changed = store.read_receipt(db, "text", "owner", "first")
+            if change == "wrong_identity":
+                changed["_recovery_conversation_scan"]["identity"]["request_message_id"] = "other"
+            elif change == "complete_scan":
+                changed["_recovery_conversation_scan"]["coverage_complete"] = True
+            elif change == "no_failed_reads":
+                changed["_recovery_conversation_scan"].pop("failed_reads")
+            elif change == "no_restart_or_anchor":
+                changed["_recovery_conversation_scan"].pop("restart_from_head")
+            elif change == "active_claim":
+                changed["recovery_claim_id"] = "reader"
+                changed["recovery_lease_until"] = service._now() + 30
+            else:
+                changed["content"] = "late original answer"
+            store.write_receipt(db, "text", "owner", "first", changed)
+        with pytest.raises(ConversationBindingError) as denied:
+            service.read_account_handoff("owner", "first", source="internal:listing")
+        assert denied.value.code == "CHAT_ACCOUNT_HANDOFF_INVALID"
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "owner", "first", original)
+
+
 def test_later_failed_read_keeps_scan_reason_without_terminalizing_original(h):
     service, store, _target, _digest, _context = h
     with store.transaction() as db:
