@@ -851,6 +851,77 @@ def original_turn_ended(kind, receipt):
             and type(receipt.get("original_http_status")) is int and receipt["original_http_status"] == 422)
 
 
+def rejected_listing_successor_releases_order(store, db, owner, original, child, now):
+    """A sent, terminal model rejection can retire its exact missing-node predecessor."""
+    from services.text_task_service import TextTaskService as Text
+
+    if (original.get("_source") != "internal:listing"
+            or child.get("_source") != original["_source"]
+            or not original.get("_product_work_key")
+            or child.get("_product_work_key") != original.get("_product_work_key")
+            or child.get("_product_work") != original.get("_product_work")
+            or original.get("status") != "failed"
+            or original.get("error_code") != "RESULT_UNRECOVERABLE"
+            or original.get("upstream_outcome") != "unknown"
+            or original.get("recovery_reason") != "REQUEST_MESSAGE_NOT_FOUND"
+            or original.get("_attempt_reason") != "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
+            or original.get("_upstream_terminal")
+            or original.get("_upstream_unfinished") is True
+            or original.get("_submission_started") is not True
+            or original.get("_executing") is not False
+            or original.get("_turn_reserved") is not False
+            or any(original.get(key) for key in (
+                "_recovery_paused", "_recovery_suppressed", "_work_key"))
+            or any(key in original for key in ("content", "result", "data"))
+            or not Text._rejected_chat_successor_source(child, allow_no_final_successor=True)
+            or child.get("_supersedes_no_final") is True
+            or child.get("_supersedes_incomplete") is True
+            or child.get("_supersedes_request_id") != original.get("request_id")
+            or not original_turn_ended("text", child)
+            or not Text._supersede_order_link(original, child)):
+        return False
+    for claim_key, until_key in (("_claim_id", "_claim_until"),
+                                 ("recovery_claim_id", "recovery_lease_until"),
+                                 ("_recovery_claim_id", "_recovery_claim_until")):
+        until = original.get(until_key)
+        if original.get(claim_key) and (type(until) not in (int, float)
+                                        or not math.isfinite(until) or until > now):
+            return False
+    root_id, child_id = original.get("request_id"), child.get("request_id")
+    sequence = (original.get("_sequence"), child.get("_sequence"))
+    if (not root_id or not child_id or root_id == child_id
+            or any(type(value) is not int or value <= 0 for value in sequence)
+            or sequence[0] >= sequence[1]):
+        return False
+    root_row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                          (owner, root_id)).fetchone()
+    child_row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                           (owner, child_id)).fetchone()
+    if not root_row or not child_row or child.get("_supersedes_input_hash") != root_row[0]:
+        return False
+    try:
+        root_body = store.load_input(original["_input_ref"])
+        child_body = store.load_input(child["_input_ref"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    return (Text._submission_identity(owner, root_body) == (root_id, root_row[0])
+            and Text._submission_identity(owner, child_body) == (child_id, child_row[0])
+            and child_body == {**root_body, "client_request_id": child_id,
+                               "supersedes_request_id": root_id})
+
+
+def rejected_listing_root_released(store, db, owner, original, now):
+    row = store.sole_text_successor(db, owner, original.get("request_id"))
+    if not row or store.sole_text_successor(db, owner, row[0]) is not None:
+        return None
+    try:
+        child = json.loads(row[2])
+    except (TypeError, ValueError):
+        return None
+    return child if rejected_listing_successor_releases_order(
+        store, db, owner, original, child, now) else None
+
+
 def image_capacity(account, settings, model="gpt-image-2"):
     from services.owned_accounts import image_dispatch_capacity
     return min(max(0, int(settings["image_account_concurrency"])), image_dispatch_capacity(account, model))
@@ -1986,6 +2057,11 @@ class PoolAdmission:
                 # submitted/unknown successor remains the new blocking head.
                 advances = (successor.get("status") in {"queued", "running", "unknown", "succeeded"}
                             or unknown_text_result(successor))
+                if (not advances and db is not None
+                        and len(children_by_parent.get(key, ())) == 1
+                        and not children_by_parent.get((key[0], request_id))):
+                    advances = rejected_listing_successor_releases_order(
+                        self.store, db, key[0], previous or {}, successor, now)
                 # A registered model-rejection retry is the sole exception:
                 # its parent is a terminal, typed rejection of the one
                 # validated no-final successor. Its one registered child is
@@ -3138,6 +3214,21 @@ class PoolAdmission:
             self.store.set_runtime(db, "fairness", {"source": pick.source, "account": pick.account,
                                                       "owners": owners, "groups": groups, "subgroups": subgroups})
             context = ExecutionContext(self, ref.kind, ref.owner, ref.request_id, claim, claimed_at=now)
+            if ref.kind == "image" and physical_conversation_key(r):
+                # Keep the exact proof used for this claim. A late original
+                # success disappears from occupancy, so occupancy alone cannot
+                # detect that the proof changed before the transport send.
+                context.expected_rejected_listing_roots = tuple(
+                    (other_id, child["request_id"])
+                    for kind, owner, other_id, other in receipts
+                    if kind == "text" and owner == ref.owner
+                    and other.get("error_code") == "RESULT_UNRECOVERABLE"
+                    and physical_conversation_key(other) == physical_conversation_key(r)
+                    and other.get("_product_work_key") == r.get("_product_work_key")
+                    and (child := rejected_listing_root_released(
+                        self.store, db, ref.owner, other, now)) is not None
+                    and type(r.get("_sequence")) is int
+                    and r["_sequence"] > child.get("_sequence", 0))
             context.native_text_turn = (ref.kind == "text" and r.get("_operation", "text") == "text"
                                         and r.get("_route", "chat") == "chat" and not r.get("_forward_protocol"))
             if ref.kind == "text" and r.get("_product_work_key"):
@@ -3515,6 +3606,14 @@ class PoolAdmission:
                         or any(r.get(key) != previous.get(key) for key in ("provider_binding_id", "provider_account_identity", "conversation_id"))
                         or r.get("_submission_parent_message_id") != previous.get("parent_message_id")):
                     raise AdmissionLost("original Chat predecessor is not confirmed before send")
+            for root_id, child_id in getattr(context, "expected_rejected_listing_roots", ()):
+                root = self.store.read_receipt(db, "text", context.owner, root_id)
+                child = (rejected_listing_root_released(
+                    self.store, db, context.owner, root, now) if root else None)
+                if (child is None or child.get("request_id") != child_id
+                        or physical_conversation_key(root) != physical_conversation_key(r)
+                        or r.get("_product_work_key") != root.get("_product_work_key")):
+                    raise AdmissionLost("original listing successor changed before send")
             physical = physical_conversation_key(r)
             needs_image_capacity = (r.get("_route") != "codex"
                                     and (context.kind == "image" or r.get("_operation") == "image"))
@@ -3553,7 +3652,13 @@ class PoolAdmission:
                                          self.store, db, context.owner, r, other, now)
                                      and ((other.get("_submission_parent_message_id") or other.get("parent_message_id")),
                                           other.get("request_message_id")) in getattr(
-                                              context, "legacy_missing_message_anchors", ()))):
+                                              context, "legacy_missing_message_anchors", ())
+                                     or (rejected := rejected_listing_root_released(
+                                         self.store, db, context.owner, other, now)) is not None
+                                     and r.get("_product_work_key") == other.get("_product_work_key")
+                                     and r.get("_source") == other.get("_source")
+                                     and type(r.get("_sequence")) is int
+                                     and r["_sequence"] > rejected.get("_sequence", 0))):
                             continue
                         raise AdmissionLost("original physical conversation is occupied before send")
             sequence = int(r.get("_send_sequence") or 0)
