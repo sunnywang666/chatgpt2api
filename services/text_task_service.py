@@ -2021,9 +2021,11 @@ class TextTaskService:
                 # narrow reason so the strict planner boundary can continue to
                 # protect the original while releasing its idle local slot.
                 if (recovery_reason is None
-                        and current.get("recovery_reason")
-                        == TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value):
-                    recovery_reason = TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value
+                        and current.get("recovery_reason") in {
+                            TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value,
+                            TextRecoveryReason.REQUEST_CONVERSATION_SCAN_INCOMPLETE.value,
+                        }):
+                    recovery_reason = current["recovery_reason"]
                 attempt = max(1, int(current.get("recovery_attempt", 1)))
                 qualified_reads = int(current.get("recovery_no_result_reads") or 0)
                 coverage_version = (recovered or {}).get(

@@ -64,27 +64,37 @@ def _unavailable_session(original, now):
     it is never a terminal result or permission to overwrite the old receipt.
     """
     from services.advanced_session_successor import _idle
-    from services.conversation_binding_service import ConversationBindingService, safe_recovery_read_error
+    from services.conversation_binding_service import (
+        ConversationBindingService, RECOVERY_CONVERSATION_SCAN_FIELD,
+        safe_recovery_read_error,
+    )
     from services.text_task_service import TextTaskService
 
     ended = original.get("_attempt_finished_at")
     bounded_incomplete = (original.get("status") == "unknown"
         and original.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
         and type(ended) in (int, float) and 0 < ended <= now)
+    saved_scan = original.get(RECOVERY_CONVERSATION_SCAN_FIELD)
+    scan = (ConversationBindingService._validated_recovery_scan(
+        original, ConversationBindingService._recovery_scan_identity(original))
+        if saved_scan is not None else None)
+    incomplete_scan = bool(scan and scan["coverage_complete"] is False)
+    reason = original.get("recovery_reason")
     scan_unrecoverable = (original.get("status") == "failed"
         and original.get("error_code") == "RESULT_UNRECOVERABLE"
-        and (original.get("recovery_reason") == "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
-             or _unavailable_scan_anchor_timeout(original, ConversationBindingService,
-                                                 safe_recovery_read_error))
+        and ((reason == "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
+              and (saved_scan is None or incomplete_scan))
+             or (reason is None and incomplete_scan
+                 and scan.get("page_anchor") and scan.get("failed_reads")))
         and type(original.get("recovery_attempt")) is int
         and original["recovery_attempt"] > 0
         and type(original.get("recovery_no_result_reads")) is int
         and original["recovery_no_result_reads"] >= TextTaskService.UNRECOVERABLE_QUALIFIED_READS)
-    review_parent_mismatch = _unusable_review_parent_mismatch(original, safe_recovery_read_error)
-    return bool((bounded_incomplete or scan_unrecoverable or review_parent_mismatch)
+    parent_mismatch = _unusable_parent_mismatch(original, safe_recovery_read_error)
+    return bool((bounded_incomplete or scan_unrecoverable or parent_mismatch)
         and _idle(original, now)
         and (original.get("upstream_outcome") == "unknown"
-             or review_parent_mismatch and original.get("upstream_outcome") is None)
+             or parent_mismatch and original.get("upstream_outcome") is None)
         and original.get("_submission_started") is True
         and original.get("_upstream_terminal") is not True
         and original.get("_source") == "internal:listing"
@@ -94,41 +104,14 @@ def _unavailable_session(original, now):
             "content", "result", "data", "_completion", "_completion_of", "_recovery_suppressed")))
 
 
-def _unavailable_scan_anchor_timeout(original, binding_service, safe_read_error):
-    """Keep a qualified incomplete scan usable through a later anchor timeout.
-
-    The latest read error remains a timeout.  Only the saved scan's exact
-    binding/request identity and unresolved detail failures justify leaving
-    this old physical session; neither the timeout nor age proves termination.
-    """
-    error = original.get("recovery_last_read_error")
-    if (original.get("recovery_reason") is not None
-            or original.get("recovery_error_code") != "RECOVERY_READ_FAILED"
-            or original.get("recovery_phase") != "conversation_anchor"
-            or safe_read_error(error) is None
-            or error.get("phase") != "conversation_anchor"
-            or error.get("category") != "timeout"
-            or original.get("_execution_wait_ended_at") is None):
-        return False
-    scan = binding_service._validated_recovery_scan(
-        original, binding_service._recovery_scan_identity(original))
-    return bool(scan and scan["coverage_complete"] is False
-                and scan.get("page_anchor")
-                and scan.get("failed_reads"))
-
-
-def _unusable_review_parent_mismatch(original, safe_read_error):
-    """A saved review request is present, but neither frozen parent is readable.
+def _unusable_parent_mismatch(original, safe_read_error):
+    """The submitted request is present, but neither frozen parent is readable.
 
     This permits leaving the old physical session while keeping its result
     unknown. It never changes the old cursor or claims upstream termination.
     """
-    work = original.get("_product_work")
-    step = work.get("step_ref") if isinstance(work, dict) else None
     error = original.get("recovery_last_read_error")
-    if (not isinstance(step, str)
-            or step != "direct-listing.content.main-image-review:" + str(original.get("request_id") or "")
-            or original.get("status") != "unknown"
+    if (original.get("status") != "unknown"
             or original.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
             or original.get("recovery_reason") != "REQUEST_PARENT_MISMATCH"
             or original.get("recovery_error_code") != "CONVERSATION_BINDING_MISMATCH"
@@ -137,21 +120,14 @@ def _unusable_review_parent_mismatch(original, safe_read_error):
             or original["recovery_attempt"] < 1
             or original.get("_submission_started") is not True
             or safe_read_error(error) is None
-            or error.get("phase") != "conversation_detail"
-            or error.get("category") != "other"
             or error.get("expected_parent_present") is not False
             or error.get("submission_parent_present") is not False):
         return False
     expected = str(original.get("request_parent_message_id")
                    or original.get("parent_message_id") or "").strip()
     submitted = str(original.get("_submission_parent_message_id") or "").strip()
-    observed_ref = error.get("observed_parent_ref")
     return bool(original.get("conversation_id") and original.get("request_message_id")
-                and expected and submitted and observed_ref
-                and observed_ref not in {
-                    hashlib.sha256(expected.encode()).hexdigest()[:16],
-                    hashlib.sha256(submitted.encode()).hexdigest()[:16],
-                })
+                and expected and submitted and error.get("observed_parent_ref"))
 
 
 def late_child_observed(child):
