@@ -288,6 +288,9 @@ def saved_image_bounded_kind(receipt: dict, now: float) -> str | None:
             or failure.get("type") != "UnrecoverableRead"
             or type(failure.get("at")) not in (int, float)
             or not 0 < failure["at"] <= now
+            or receipt.get("_attempt_reason") != "ORIGINAL_IMAGE_NO_FINAL"
+            or type(receipt.get("_attempt_finished_at")) not in (int, float)
+            or receipt["_attempt_finished_at"] < failure["at"]
             or any(receipt.get(key) for key in (
                 "data", "result_file_ids", "result_sediment_ids",
                 "_pending_image_result_ids", "_pending_image_output"))
@@ -361,28 +364,36 @@ def image_body(store, db, owner: str, root_id: str, root_hash: str,
                 "ordinal": index, "max_extra_requests": max_extra_requests}
         if bounded:
             expected_marker["proof_kind"] = proof_kind
-            expected_marker["conversation_mode"] = "same_session"
+            expected_marker["conversation_mode"] = marker.get("conversation_mode") if isinstance(marker, dict) else None
+            if expected_marker["conversation_mode"] not in {"same_session", "new_session"}:
+                reject()
         if (not child or marker != expected_marker
                 or child.get("_product_work_key") != root["_product_work_key"]
                 or child.get("_product_work") != product or child.get("_source") != root["_source"]):
             reject()
         preceding, preceding_hash, preceding_id = child, child.get("request_hash"), child_id
     image_kind = (saved_image_bounded_kind if bounded else saved_image_terminal_kind)
-    if (not (image_kind(root, now) == ("same_session" if bounded else "terminal_no_image") or allow_late_root_success
+    conversation_mode = ("new_session" if bounded and image_kind(preceding, now) in {"new_session", "unavailable"}
+                         else "same_session" if bounded else None)
+    if (not (image_kind(root, now) is not None if bounded else image_kind(root, now) == "terminal_no_image" or allow_late_root_success
              and _saved_late_original("image", root, now))
-            or not (image_kind(preceding, now) == ("same_session" if bounded else "terminal_no_image") or allow_late_root_success
+            or not (image_kind(preceding, now) in ({"new_session", "unavailable"} if conversation_mode == "new_session" else {"same_session"})
+                    if bounded else image_kind(preceding, now) == "terminal_no_image" or allow_late_root_success
                     and preceding_id == root_id and _saved_late_original("image", root, now))
             or preceding.get("upstream_model", "") != root.get("upstream_model", "")
             or any(not preceding.get(k) or preceding.get(k) != root.get(k) for k in (
-                "provider_binding_id", "provider_account_identity", "client_conversation_id",
-                "conversation_id", "model"))
+                "provider_binding_id", "provider_account_identity", "model"))
+            or (not bounded or conversation_mode == "same_session") and any(
+                not preceding.get(k) or preceding.get(k) != root.get(k)
+                for k in ("client_conversation_id", "conversation_id"))
             or fresh_proof.get("source_task_id") != preceding_id
-            or any(fresh_proof.get(k) != preceding.get(k) for k in (
-                "provider_binding_id", "provider_account_identity", "client_conversation_id",
-                "conversation_id"))
-            or fresh_proof.get("source_request_message_id") != preceding.get("request_message_id")
-            or not isinstance(fresh_proof.get("parent_message_id"), str)
-            or not fresh_proof["parent_message_id"]):
+            or conversation_mode != "new_session" and (
+                any(fresh_proof.get(k) != preceding.get(k) for k in (
+                    "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                    "conversation_id"))
+                or fresh_proof.get("source_request_message_id") != preceding.get("request_message_id")
+                or not isinstance(fresh_proof.get("parent_message_id"), str)
+                or not fresh_proof["parent_message_id"])):
         reject()
     child_id = attempt_id(owner, "image", root_id, ordinal)
     existing = [m for m in parent.get("members", []) if m.get("kind") == "image"
@@ -396,11 +407,28 @@ def image_body(store, db, owner: str, root_id: str, root_hash: str,
               "previous_request_message_id": preceding.get("request_message_id"),
               "ordinal": ordinal, "max_extra_requests": max_extra_requests}
     if bounded:
-        marker.update(proof_kind=proof_kind, conversation_mode="same_session")
+        marker.update(proof_kind=proof_kind, conversation_mode=conversation_mode)
     payload = copy.deepcopy(original["payload"])
-    payload.update({k: preceding[k] for k in (
-        "provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id")})
-    payload["parent_message_id"] = fresh_proof["parent_message_id"]
+    if conversation_mode == "new_session":
+        if original["mode"] not in {"edit", "generate"} or any(payload.get(k) for k in (
+                "image_thread_id", "edit_source_task_id", "edit_source_index")):
+            reject()
+        images = payload.get("images")
+        if original["mode"] == "edit" and (not isinstance(images, list) or not images or any(
+                not isinstance(item, tuple) or len(item) != 3 or not isinstance(item[0], bytes)
+                or not item[0] for item in images)):
+            reject()
+        import uuid
+        payload["provider_binding_id"] = root["provider_binding_id"]
+        payload["provider_account_identity"] = root["provider_account_identity"]
+        payload["client_conversation_id"] = str(uuid.uuid5(uuid.NAMESPACE_URL,
+            owner + "\0bounded-image\0" + root_id + "\0" + str(ordinal)))
+        payload.pop("conversation_id", None)
+        payload.pop("parent_message_id", None)
+    else:
+        payload.update({k: preceding[k] for k in (
+            "provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id")})
+        payload["parent_message_id"] = fresh_proof["parent_message_id"]
     payload[FIELD] = marker
     return {**original, "payload": payload}
 
@@ -412,10 +440,17 @@ def image_order_link(previous: dict, successor: dict) -> bool:
             or not isinstance(marker.get("root_request_id"), str)
             or not isinstance(previous.get("owner_id"), str)):
         return False
-    valid_predecessor = (saved_image_bounded_kind(previous, __import__("time").time()) == "same_session"
-                         if marker.get("proof_kind") == "bounded_no_image"
-                         and marker.get("conversation_mode") == "same_session"
+    mode = marker.get("conversation_mode") if marker.get("proof_kind") == "bounded_no_image" else None
+    bounded_kind = saved_image_bounded_kind(previous, __import__("time").time()) if mode else None
+    valid_predecessor = (bounded_kind == "same_session" if mode == "same_session"
+                         else bounded_kind in {"new_session", "unavailable"} if mode == "new_session"
                          else saved_image_terminal_kind(previous, __import__("time").time()) == "terminal_no_image")
+    physical_link = (successor.get("client_conversation_id") != previous.get("client_conversation_id")
+                     and not successor.get("conversation_id") and not successor.get("parent_message_id")
+                     if mode == "new_session" else
+                     bool(successor.get("parent_message_id") and all(
+                         successor.get(k) == previous.get(k) and previous.get(k)
+                         for k in ("client_conversation_id", "conversation_id"))))
     return bool(valid_predecessor
         and marker.get("previous_request_id") == previous.get("id")
         and marker.get("previous_input_hash") == previous.get("request_hash")
@@ -426,10 +461,9 @@ def image_order_link(previous: dict, successor: dict) -> bool:
         and successor.get("model") == previous.get("model")
         and successor.get("upstream_model", "") == previous.get("upstream_model", "")
         and successor.get("request_hash")
-        and successor.get("parent_message_id")
+        and physical_link
         and all(successor.get(k) == previous.get(k) and previous.get(k) for k in (
-            "provider_binding_id", "provider_account_identity", "client_conversation_id",
-            "conversation_id", "model", "_product_work_key", "_source")))
+            "provider_binding_id", "provider_account_identity", "model", "_product_work_key", "_source")))
 
 
 def validate_image_receipt(store, db, owner: str, receipt: dict, now: float) -> None:
@@ -467,7 +501,9 @@ def validate_image_receipt(store, db, owner: str, receipt: dict, now: float) -> 
                 or receipt.get("model") != (body["payload"].get("model") or "gpt-image-2")
                 or receipt.get("upstream_model") != body["payload"].get("upstream_model", "").strip()
                 or receipt.get("_product_work") != expected["payload"].get("_product_work")
-                or receipt.get("_source") != "internal:listing"):
+                or receipt.get("_source") != "internal:listing"
+                or any(receipt.get(k) != expected["payload"].get(k) for k in (
+                    "provider_binding_id", "provider_account_identity", "client_conversation_id"))):
             reject()
     except (KeyError, OSError, ValueError, TypeError):
         reject()
@@ -506,7 +542,10 @@ def confirmed_chain_resolution(store, db, parent: dict, members: list, now: floa
         max_count = marker.get("max_extra_requests")
         if type(max_count) is not int or max_count not in (1, 2) or marker["ordinal"] > max_count:
             continue
-        final_exhausted = (marker["ordinal"] == max_count and (
+        bounded_image = kind == "image" and marker.get("proof_kind") == "bounded_no_image"
+        if kind == "image" and marker.get("proof_kind") not in (None, "bounded_no_image"):
+            continue
+        final_exhausted = (not bounded_image and marker["ordinal"] == max_count and (
             saved_text_terminal_kind(final, now) if kind == "text"
             else saved_image_terminal_kind(final, now)))
         if (final_saved and (final.get("_submission_started") is not True
@@ -547,6 +586,9 @@ def confirmed_chain_resolution(store, db, parent: dict, members: list, now: floa
                             "ordinal": ordinal, "max_extra_requests": max_count}
             if kind == "image":
                 child_marker["previous_request_message_id"] = preceding.get("request_message_id")
+                if bounded_image:
+                    child_marker.update(proof_kind="bounded_no_image",
+                                        conversation_mode=(child.get(FIELD) or {}).get("conversation_mode"))
             if child.get(FIELD) != child_marker:
                 valid = False
                 break
@@ -560,15 +602,17 @@ def confirmed_chain_resolution(store, db, parent: dict, members: list, now: floa
                     valid = (body == expected
                         and TextTaskService._submission_identity(owner, body) == (child_id, child_hash))
                 else:
-                    proof = {"source_task_id": preceding_id,
-                             "source_request_message_id": preceding.get("request_message_id"),
-                             "provider_binding_id": child.get("provider_binding_id"),
-                             "provider_account_identity": child.get("provider_account_identity"),
-                             "client_conversation_id": child.get("client_conversation_id"),
-                             "conversation_id": child.get("conversation_id"),
-                             "parent_message_id": child.get("parent_message_id")}
+                    proof = {"source_task_id": preceding_id}
+                    if child_marker.get("conversation_mode") != "new_session":
+                        proof.update(source_request_message_id=preceding.get("request_message_id"),
+                                     provider_binding_id=child.get("provider_binding_id"),
+                                     provider_account_identity=child.get("provider_account_identity"),
+                                     client_conversation_id=child.get("client_conversation_id"),
+                                     conversation_id=child.get("conversation_id"),
+                                     parent_message_id=body["payload"].get("parent_message_id"))
                     expected = image_body(store, db, owner, root_id, root_hash, ordinal, now,
-                        max_extra_requests=max_count, fresh_proof=proof, require_active=False)
+                        max_extra_requests=max_count, fresh_proof=proof, require_active=False,
+                        proof_kind="bounded_no_image" if bounded_image else "terminal_no_image")
                     child_hash = child.get("request_hash")
                     valid = (body == expected
                         and _request_hash(body["mode"], body["payload"]) == child_hash

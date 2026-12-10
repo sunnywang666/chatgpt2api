@@ -617,11 +617,13 @@ class GenerationCompletionService:
                                     "previous_request_id": preceding_id, "previous_input_hash": preceding_hash,
                                     "previous_request_message_id": predecessor.get("request_message_id"),
                                     "ordinal": ordinal, "max_extra_requests": max_extra,
-                                    "proof_kind": "bounded_no_image", "conversation_mode": "same_session"}
+                                    "proof_kind": "bounded_no_image",
+                                    "conversation_mode": marker.get("conversation_mode") if isinstance(marker, dict) else None}
                         if ordinal == 1 and isinstance(marker, dict):
                             max_extra = marker.get("max_extra_requests")
                             expected["max_extra_requests"] = max_extra
-                        if (marker != expected or max_extra not in (1, 2)
+                        if (marker != expected or expected["conversation_mode"] not in {"same_session", "new_session"}
+                                or max_extra not in (1, 2)
                                 or child.get("_product_work_key") != root["_product_work_key"]
                                 or child.get("_product_work") != product
                                 or child.get("_source") != root["_source"]):
@@ -643,14 +645,17 @@ class GenerationCompletionService:
                     state = "exhausted" if all(row["status"] != "not_found" for row in attempts[:max_extra]) else "eligible"
                     reason = "REQUEST_LIMIT_REACHED" if state == "exhausted" else None
                 elif kind in {"new_session", "unavailable"}:
-                    state, reason = "exhausted", "NEW_SESSION_REQUIRED"
+                    state = "exhausted" if all(row["status"] != "not_found" for row in attempts[:max_extra]) else "eligible"
+                    reason = "REQUEST_LIMIT_REACHED" if state == "exhausted" else None
                 else:
                     state, reason = "waiting", "ORIGINAL_READ_OR_RESULT_PENDING"
                 return {"protocol": "bounded-no-image-attempt-v1", "kind": "image",
                         "original_request_id": request_id, "original_request_hash": root["request_hash"],
                         "product_work": {"protocol": "product-work-v1", **product},
                         "model": root.get("model"), "max_extra_requests": max_extra,
-                        "state": state, "conversation_mode": "same_session" if state == "eligible" else None,
+                        "state": state, "conversation_mode": (
+                            "new_session" if kind in {"new_session", "unavailable"} else "same_session")
+                            if state == "eligible" else None,
                         "reason": reason, "attempts": attempts}
             finally:
                 if db.in_transaction:
@@ -687,16 +692,19 @@ class GenerationCompletionService:
                 else:
                     predecessor_id = request_id if ordinal == 1 else attempt_id(owner, "image", request_id, ordinal - 1)
                     predecessor = self.store.read_receipt(db, "image", owner, predecessor_id)
-                    cursor = retry_evidence(predecessor or {})
-                    if not cursor:
+                    from services.confirmed_terminal_attempt import saved_image_bounded_kind
+                    bounded_kind = saved_image_bounded_kind(predecessor or {}, float(self.clock()))
+                    cursor = retry_evidence(predecessor or {}) if bounded_kind == "same_session" else None
+                    if not bounded_kind or bounded_kind == "same_session" and not cursor:
                         raise CompletionError("COMPLETION_ORIGINAL_CURSOR_UNCONFIRMED", 409)
-                    proof = {"source_task_id": predecessor_id,
-                             "source_request_message_id": predecessor.get("request_message_id"),
-                             "provider_binding_id": predecessor.get("provider_binding_id"),
-                             "provider_account_identity": predecessor.get("provider_account_identity"),
-                             "client_conversation_id": predecessor.get("client_conversation_id"),
-                             "conversation_id": predecessor.get("conversation_id"),
-                             "parent_message_id": cursor["retry_parent_message_id"]}
+                    proof = {"source_task_id": predecessor_id}
+                    if cursor:
+                        proof.update(source_request_message_id=predecessor.get("request_message_id"),
+                                     provider_binding_id=predecessor.get("provider_binding_id"),
+                                     provider_account_identity=predecessor.get("provider_account_identity"),
+                                     client_conversation_id=predecessor.get("client_conversation_id"),
+                                     conversation_id=predecessor.get("conversation_id"),
+                                     parent_message_id=cursor["retry_parent_message_id"])
                     body = image_body(self.store, db, owner, request_id, expected_original_request_hash,
                         ordinal, float(self.clock()), max_extra_requests=max_extra_requests,
                         fresh_proof=proof, proof_kind="bounded_no_image")

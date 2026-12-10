@@ -520,6 +520,7 @@ def _bounded_image_root(store, *, requires_new=False, cursor=True):
                     upstream_outcome="unknown", upstream_unfinished=True,
                     recovery_phase="read_image_request",
                     recovery_requires_new_conversation=requires_new,
+                    _attempt_finished_at=100.0, _attempt_reason="ORIGINAL_IMAGE_NO_FINAL",
                     last_recovery_failure={"phase": "read_image_request",
                                            "type": "UnrecoverableRead", "at": 100.0,
                                            "status_code": None},
@@ -554,6 +555,7 @@ def test_bounded_image_same_session_registers_once_and_stops_after_limit(image_l
                      upstream_outcome="unknown", upstream_unfinished=True,
                      _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0,
                      request_message_id="child-user", recovery_phase="read_image_request",
+                     _attempt_finished_at=100.0, _attempt_reason="ORIGINAL_IMAGE_NO_FINAL",
                      recovery_requires_new_conversation=False,
                      last_recovery_failure={"phase": "read_image_request",
                                             "type": "UnrecoverableRead", "at": 100.0,
@@ -574,6 +576,7 @@ def test_bounded_image_same_session_registers_once_and_stops_after_limit(image_l
                      upstream_outcome="unknown", upstream_unfinished=True,
                      _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0,
                      request_message_id="last-user", recovery_phase="read_image_request",
+                     _attempt_finished_at=100.0, _attempt_reason="ORIGINAL_IMAGE_NO_FINAL",
                      recovery_requires_new_conversation=False,
                      last_recovery_failure={"phase": "read_image_request",
                                             "type": "UnrecoverableRead", "at": 100.0,
@@ -589,10 +592,7 @@ def test_bounded_image_missing_cursor_stops_and_late_original_blocks_send(image_
     _images, completion, store, admission, identity, digest, _proof = image_listing
     _bounded_image_root(store, cursor=False)
     view = completion.read_bounded_no_image(identity, "original-image")
-    assert (view["state"], view["reason"]) == ("exhausted", "NEW_SESSION_REQUIRED")
-    with pytest.raises(Exception):
-        completion.start_bounded_no_image(identity, "original-image",
-            expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert (view["state"], view["conversation_mode"]) == ("eligible", "new_session")
     _bounded_image_root(store)
     first = completion.start_bounded_no_image(identity, "original-image",
         expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
@@ -609,6 +609,127 @@ def test_bounded_image_missing_cursor_stops_and_late_original_blocks_send(image_
         context.before_send()
     with store.connect() as db:
         assert store.read_receipt(db, "image", "admin", first["request_id"]).get("_submission_started") is not True
+
+
+def test_bounded_image_stale_read_does_not_register_child(image_listing):
+    _images, completion, store, _admission, identity, digest, _proof = image_listing
+    _bounded_image_root(store, requires_new=True, cursor=False)
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root["last_recovery_failure"]["at"] = 101.0
+        store.write_receipt(db, "image", "admin", "original-image", root)
+    assert completion.read_bounded_no_image(identity, "original-image")["state"] == "waiting"
+    with pytest.raises(Exception):
+        completion.start_bounded_no_image(identity, "original-image",
+            expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.connect() as db:
+        assert len(store.runtime(db, root["_product_work_key"])["members"]) == 1
+
+
+def test_bounded_image_new_session_switches_product_and_preserves_old_unknown(image_listing, monkeypatch):
+    _images, completion, store, admission, identity, digest, _proof = image_listing
+    _bounded_image_root(store, requires_new=True, cursor=False)
+    view = completion.read_bounded_no_image(identity, "original-image")
+    assert (view["state"], view["conversation_mode"]) == ("eligible", "new_session")
+    first = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.connect() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        parent = store.runtime(db, root["_product_work_key"])
+        frozen = store.load_input(child["_input_ref"])["payload"]
+        assert parent["active_session"]["request_id"] == first["request_id"]
+        assert parent["retired_sessions"][0]["request_id"] == "original-image"
+        assert child["client_conversation_id"] != root["client_conversation_id"]
+        assert not frozen.get("conversation_id") and not frozen.get("parent_message_id")
+        assert root["upstream_outcome"] == "unknown" and root["upstream_unfinished"] is True
+    context = admission.claim_next()
+    with store.connect() as db:
+        diagnostic = store.read_receipt(db, "image", "admin", first["request_id"]).get("waiting")
+    assert context and context.request_id == first["request_id"], diagnostic
+    context.before_send()
+    with store.transaction() as db:
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        child.update(status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                     upstream_outcome="unknown", upstream_unfinished=True,
+                     _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0,
+                     _attempt_finished_at=100.0, _attempt_reason="ORIGINAL_IMAGE_NO_FINAL",
+                     conversation_id="new-conversation-1", parent_message_id="new-parent-1",
+                     request_message_id="new-user-1", binding_status="bound",
+                     recovery_phase="read_image_request", recovery_requires_new_conversation=True,
+                     last_recovery_failure={"phase": "read_image_request",
+                                            "type": "UnrecoverableRead", "at": 100.0,
+                                            "status_code": None})
+        store.write_receipt(db, "image", "admin", first["request_id"], child)
+    second = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=2)
+    with store.connect() as db:
+        parent = store.runtime(db, child["_product_work_key"])
+        assert [item["request_id"] for item in parent["retired_sessions"]] == [
+            "original-image", first["request_id"]]
+        assert parent["active_session"]["request_id"] == second["request_id"]
+        second_child = store.read_receipt(db, "image", "admin", second["request_id"])
+        assert second_child["client_conversation_id"] not in {
+            "client", child["client_conversation_id"]}
+    context = admission.claim_next()
+    with store.connect() as db:
+        diagnostic = store.read_receipt(db, "image", "admin", second["request_id"]).get("waiting")
+    assert context and context.request_id == second["request_id"], diagnostic
+    context.before_send()
+    with store.transaction() as db:
+        saved = store.read_receipt(db, "image", "admin", second["request_id"])
+        saved.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                     upstream_outcome="generated", upstream_unfinished=False,
+                     _submission_started=True, _executing=False, _turn_reserved=False,
+                     _claim_id=None, _claim_until=0, binding_status="bound",
+                     conversation_id="new-conversation-2", parent_message_id="new-parent-2")
+        store.write_receipt(db, "image", "admin", second["request_id"], saved)
+    from services.product_work import ProductWorkService
+    work = ProductWorkService(Mock(store=store), _images)
+    with store.connect() as db:
+        parent = store.runtime(db, saved["_product_work_key"])
+        reasons = work._reasons(db, parent, work._members(db, parent), outcome="completed")
+    assert "PRODUCT_WORK_TURN_UNFINISHED" not in reasons
+    assert "PRODUCT_WORK_RESULT_REQUIRED" not in reasons
+    from services.conversation_binding_service import conversation_binding_service
+    archived_ids = []
+    monkeypatch.setattr(conversation_binding_service, "set_archived",
+        lambda receipt, archived: archived_ids.append(receipt["id"]) or {"archived": archived})
+    for old_id in ("original-image", first["request_id"]):
+        view = work.get(identity, "product")
+        result = work.archive_retired_session(identity, "product", old_id, view["version"])
+        assert any(row["request_id"] == old_id and row["archive_status"] == "confirmed"
+                   for row in result["retired_sessions"])
+    assert archived_ids == ["original-image", first["request_id"]]
+    closed = work.close(identity, "product", outcome="completed")
+    assert closed["state"] == "closing" and closed["admission_control"]["slot_held"] is False
+
+
+def test_bounded_image_new_session_runs_without_old_chat_continuation(image_listing):
+    images, completion, store, admission, identity, digest, _proof = image_listing
+    _bounded_image_root(store, requires_new=True, cursor=False)
+    images.failure_continuation = Mock(side_effect=AssertionError("old chat cannot be continued"))
+    def generate(payload):
+        current_request.get().before_send()
+        payload["progress_callback"].record_submission_started()
+        payload["progress_callback"].record_result_ids(["file"], [])
+        return {"data": [{"b64_json": "YQ=="}], "_provider_binding_id": "binding",
+                "_provider_account_identity": "account", "_conversation_id": "new-chat",
+                "_parent_message_id": "new-answer"}
+    images.generation_handler = generate
+    admission.register("image", lambda context, body: images._run_task(
+        context.owner + ":" + context.request_id, body["mode"], body["payload"],
+        body["identity"], body["payload"].get("model") or "gpt-image-2"))
+    first = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    context = admission.claim_next()
+    assert context and context.request_id == first["request_id"]
+    admission.execute(context)
+    images.failure_continuation.assert_not_called()
+    with store.connect() as db:
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        assert child["status"] == "success"
+        assert child["conversation_id"] == "new-chat"
 
 
 @pytest.mark.parametrize("image_listing", ["gpt-5-6-instant"], indirect=True)

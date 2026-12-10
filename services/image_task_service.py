@@ -1756,7 +1756,7 @@ class ImageTaskService:
                 payload = {**payload, **{k: original[k] for k in (
                     "provider_binding_id", "provider_account_identity", "client_conversation_id") if original.get(k)}}
         marker = original.get("_confirmed_terminal_successor")
-        if marker:
+        if marker and marker.get("conversation_mode") != "new_session":
             # This fresh exact-chat read only checks a terminated image attempt.
             # It never creates a request or changes the old receipt.  A claim
             # restart repeats it before reaching the image generation handler.

@@ -891,20 +891,27 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
             return parent
         active = parent.get("active_session")
         handoff = receipt.get("_text_account_handoff")
-        new_session = isinstance(handoff, dict) and handoff.get("mode") == "unavailable_new_session"
+        image_marker = receipt.get("_confirmed_terminal_successor") if kind == "image" else None
+        image_switch = (isinstance(image_marker, dict)
+                        and image_marker.get("proof_kind") == "bounded_no_image"
+                        and image_marker.get("conversation_mode") == "new_session")
+        new_session = (isinstance(handoff, dict) and handoff.get("mode") == "unavailable_new_session") or image_switch
         session_switch = new_session or bool(active and isinstance(handoff, dict))
         if active and not session_switch and any(receipt.get(field) != active.get(field) for field in (
                 "client_conversation_id", "provider_binding_id", "provider_account_identity")):
             raise WorkLifecycleError("PRODUCT_WORK_SESSION_RETIRED")
         if session_switch:
-            old_id = handoff.get("original_request_id")
-            old_receipt = store.read_receipt(db, "text", owner, old_id)
+            old_id = (image_marker.get("previous_request_id") if image_switch
+                      else handoff.get("original_request_id"))
+            old_receipt = store.read_receipt(db, "image" if image_switch else "text", owner, old_id)
             retired = parent.get("retired_sessions", [])
-            if (new_session and (type(handoff.get("expected_product_work_version")) is not int
+            if (new_session and not image_switch and (type(handoff.get("expected_product_work_version")) is not int
                     or handoff["expected_product_work_version"] != parent.get("version", 1))
                     or not old_receipt or old_receipt.get("_product_work_key") != key
                     or old_receipt.get("client_conversation_id") == receipt.get("client_conversation_id")
-                    or active and active.get("request_id") != old_id
+                    or active and (any(active.get(field) != old_receipt.get(field) for field in (
+                        "client_conversation_id", "provider_binding_id", "provider_account_identity"))
+                        if image_switch else active.get("request_id") != old_id)
                     or not isinstance(retired, list) or len(retired) >= 2):
                 raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
         if parent["state"] not in {"queued", "active"}:
@@ -1070,6 +1077,17 @@ def _saved_current_session_result(receipt):
         and not receipt.get("upstream_unfinished")
         and receipt.get("_submission_started") is True
         and isinstance(receipt.get("content"), str) and receipt["content"].strip()
+        and not _claims(receipt))
+
+
+def _saved_current_image_result(receipt):
+    return bool(receipt and receipt.get("status") == "success"
+        and receipt.get("upstream_outcome") == "generated"
+        and receipt.get("upstream_unfinished") is False
+        and receipt.get("_submission_started") is True
+        and receipt.get("binding_status") == "bound"
+        and receipt.get("data")
+        and (receipt.get("result_file_ids") or receipt.get("result_sediment_ids"))
         and not _claims(receipt))
 
 
@@ -3093,15 +3111,27 @@ class ProductWorkService:
             if row.get("archive_status") == "confirmed":
                 return self._projection(db, parent)
             active = parent["active_session"]
-            current = self.store.read_receipt(db, "text", parent["owner"], active["request_id"])
-            old = self.store.read_receipt(db, "text", parent["owner"], request_id)
+            owned = self._members(db, parent)
+            by_id = {member["request_id"]: member["kind"] for member, _receipt in owned}
+            kind = by_id.get(active["request_id"])
+            if kind not in {"text", "image"} or by_id.get(request_id) != kind:
+                raise WorkLifecycleError("PRODUCT_WORK_SESSION_NOT_READY")
+            current = self.store.read_receipt(db, kind, parent["owner"], active["request_id"])
+            old = self.store.read_receipt(db, kind, parent["owner"], request_id)
+            if kind == "image":
+                from services.confirmed_terminal_attempt import confirmed_chain_resolution
+                resolved, _exhausted = confirmed_chain_resolution(
+                    self.store, db, parent, owned, now)
+                result_saved = _saved_current_image_result(current) and request_id in resolved
+            else:
+                result_saved = _saved_current_session_result(current)
             if (not current or not old or current.get("_product_work_key") != parent["key"]
                     or old.get("_product_work_key") != parent["key"]
                     or current.get("client_conversation_id") != active.get("client_conversation_id")
                     or current.get("provider_binding_id") != active.get("provider_binding_id")
                     or current.get("provider_account_identity") != active.get("provider_account_identity")
                     or old.get("client_conversation_id") != row.get("client_conversation_id")
-                    or not _saved_current_session_result(current) or _claims(old)):
+                    or not result_saved or _claims(old)):
                 raise WorkLifecycleError("PRODUCT_WORK_SESSION_NOT_READY")
             if not all(isinstance(old.get(key), str) and old[key] for key in (
                     "provider_binding_id", "provider_account_identity", "conversation_id",
@@ -3127,7 +3157,7 @@ class ProductWorkService:
             with locking_product_conversations([old], budget_seconds=300):
                 with self.store.connect() as db:
                     db.execute("PRAGMA query_only=ON")
-                    latest = self.store.read_receipt(db, "text", parent["owner"], request_id)
+                    latest = self.store.read_receipt(db, kind, parent["owner"], request_id)
                     latest_parent = self.store.runtime(db, parent["key"])
                     if (not latest or any(latest.get(key) != old.get(key) for key in (
                             "provider_binding_id", "provider_account_identity", "conversation_id",
