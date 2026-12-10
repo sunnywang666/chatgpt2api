@@ -1316,6 +1316,38 @@ def test_late_bounded_image_retire_deferred_child_after_cursor_cleared(image_lis
     assert closed["state"] == "closing"
 
 
+def test_late_bounded_image_child_does_not_starve_other_product(image_listing):
+    images, completion, store, admission, identity, digest, _proof = image_listing
+    accounts = store.path.parent / "accounts.json"
+    rows = json.loads(accounts.read_text())
+    rows.append({**rows[0], "access_token": "fixture2", "account_id": "physical2",
+                 "provider_account_identity": "account2", "conversation_binding_ids": ["binding2"]})
+    accounts.write_text(json.dumps(rows))
+    assert admission.product_capacity_limit() == 2
+    _bounded_image_root(store)
+    child = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        frozen = store.load_input(root["_input_ref"])
+        root.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                    upstream_outcome="generated", upstream_unfinished=False,
+                    error_code=None, recovery_reason=None)
+        store.write_receipt(db, "image", "admin", "original-image", root)
+    other = {**frozen["payload"], "provider_binding_id": "binding2",
+             "provider_account_identity": "account2", "client_conversation_id": "other-client",
+             "conversation_id": "other-conversation", "parent_message_id": "other-parent",
+             "_product_work": {"product_ref": "other-product", "step_ref": "image"}}
+    images._submit(identity, client_task_id="other-image", mode=frozen["mode"], payload=other)
+    claim = admission.claim_next()
+    assert claim is not None and claim.request_id == "other-image"
+    with store.connect() as db:
+        assert store.read_receipt(db, "image", "admin", child["request_id"])["status"] == "queued"
+    settled = completion.retire_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert settled["retired_unsent_attempt_ids"] == [child["request_id"]]
+
+
 def test_bounded_child_result_is_not_reported_as_original_result(image_listing):
     images, completion, store, _admission, identity, digest, _proof = image_listing
     _bounded_image_root(store)
