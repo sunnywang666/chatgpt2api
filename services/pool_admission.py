@@ -866,7 +866,7 @@ def rejected_listing_successor_releases_order(store, db, owner, original, child,
             or original.get("recovery_reason") != "REQUEST_MESSAGE_NOT_FOUND"
             or original.get("_attempt_reason") != "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
             or original.get("_upstream_terminal")
-            or original.get("_upstream_unfinished") is True
+            or original.get("upstream_unfinished") is True
             or original.get("_submission_started") is not True
             or original.get("_executing") is not False
             or original.get("_turn_reserved") is not False

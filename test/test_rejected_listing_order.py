@@ -82,7 +82,7 @@ def test_exact_terminal_child_releases_root_at_claim_and_send_edge(chain):
     ("root", "status", "succeeded"),
     ("root", "_claim_id", "live-claim"),
     ("root", "_submission_started", False),
-    ("root", "_upstream_unfinished", True),
+    ("root", "upstream_unfinished", True),
     ("root", "_recovery_paused", True),
     ("root", "_source", "internal:content"),
     ("child", "status", "unknown"),
@@ -112,6 +112,7 @@ def test_unproved_or_changed_chain_never_releases_root(chain, change):
 @pytest.mark.parametrize("change", [
     ("root", "status", "succeeded"),
     ("root", "_claim_id", "late-claim"),
+    ("root", "upstream_unfinished", True),
     ("child", "original_http_status", 500),
     ("child", "provider_account_identity", "changed-account"),
 ])
