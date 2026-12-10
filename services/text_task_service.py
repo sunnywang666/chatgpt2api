@@ -1277,9 +1277,7 @@ class TextTaskService:
                 result[RECOVERY_CONVERSATION_SCAN_FIELD] = scan
             return result, None, None, None
         if status in {"running", "unknown"}:
-            # Preserve the observed status only for local recovery decisions;
-            # _finish_recovery never copies it onto the original receipt.
-            anchor = {"status": status}
+            anchor = {}
             for key in ("conversation_id", "parent_message_id", "request_parent_message_id"):
                 value = recovered.get(key)
                 if value is not None:
@@ -1934,6 +1932,7 @@ class TextTaskService:
         self, owner, request_id, claim_id, recovered=None, error_code=None,
         phase=None, recovery_reason=None, retry_after_seconds=None, *, count_unrecoverable=False,
         read_error=None, original_result_get_attempted=False, original_result_get_waited=False,
+        observed_read_status=None,
     ):
         now = self._now()
         with self._db() as db:
@@ -2271,8 +2270,7 @@ class TextTaskService:
                 error_code == "UPSTREAM_OUTCOME_UNKNOWN"
                 and completed_read_reason == TextRecoveryReason.REQUEST_RESULT_NOT_FOUND.value
                 and original_result_get_attempted is True
-                and isinstance(recovered, dict)
-                and recovered.get("status") == "unknown"
+                and observed_read_status == "unknown"
                 and updated.get("status") == "unknown"
                 and updated.get("upstream_outcome") == "unknown"
                 and updated.get("_submission_started") is True
@@ -2737,6 +2735,7 @@ class TextTaskService:
                     owner, request_id, recovery_claim[0], safe_result, error_code, phase,
                     recovery_reason, count_unrecoverable=allow_unrecoverable_retry,
                     original_result_get_attempted=True,
+                    observed_read_status=recovered.get("status"),
                 )
             except ConversationBindingError as exc:
                 recovery_scan = self._safe_recovery_scan(getattr(exc, "recovery_scan", None))

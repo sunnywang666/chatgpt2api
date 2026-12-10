@@ -259,7 +259,8 @@ def test_one_read_handoff_rejects_cached_active_or_unfinished_transport(
                    "provider_binding_id": "old-binding", "provider_account_identity": "old-account",
                    "client_conversation_id": "old-client", "conversation_id": "old-chat"},
         error_code=error, phase="read_text_result",
-        recovery_reason=reason, original_result_get_attempted=read_attempted)
+        recovery_reason=reason, original_result_get_attempted=read_attempted,
+        observed_read_status=result["status"])
     with store.connect() as db:
         original = store.read_receipt(db, "text", "owner", "first")
         assert original.get("_attempt_finished_at") is None
