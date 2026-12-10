@@ -17,7 +17,7 @@ from services.work_lifecycle import WorkLifecycleError
 
 class CompletionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["recover", "retry", "complete", "rework", "quota_failover", "confirmed_terminal", "bounded_no_image"] = "recover"
+    action: Literal["recover", "retry", "complete", "rework", "quota_failover", "confirmed_terminal", "bounded_no_image", "bounded_no_image_retire"] = "recover"
     allow_unconfirmed_retry: bool = Field(default=False, strict=True)
     retry_not_sent_failure_at: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     selected_id: str | None = Field(default=None, min_length=1, max_length=200)
@@ -32,7 +32,7 @@ class CompletionRequest(BaseModel):
     def validate_action(self):
         confirmed_fields = {"original_request_id", "expected_original_request_hash",
                             "max_extra_requests", "ordinal"}
-        if self.action in {"confirmed_terminal", "bounded_no_image"}:
+        if self.action in {"confirmed_terminal", "bounded_no_image", "bounded_no_image_retire"}:
             if (not all(getattr(self, key) is not None for key in confirmed_fields)
                     or self.allow_unconfirmed_retry or self.retry_not_sent_failure_at is not None
                     or self.selected_id or self.results_saved or self.reviewed):
@@ -65,7 +65,7 @@ def create_router(kind):
                   admin_bound_action: str | None = None):
         identity = require_identity(authorization, request=request)
         if (identity.get("role") != "user"
-                and not (admin_bound_action in {"recover", "retry", "quota_failover", "confirmed_terminal", "bounded_no_image"}
+                and not (admin_bound_action in {"recover", "retry", "quota_failover", "confirmed_terminal", "bounded_no_image", "bounded_no_image_retire"}
                          and identity.get("role") == "admin")):
             raise HTTPException(403, detail={"code": "ORDINARY_KEY_REQUIRED"})
         service = get_generation_completion_service()
@@ -76,7 +76,7 @@ def create_router(kind):
                     read_only_original=(admin_bound_action == "recover" and identity.get("role") == "admin"),
                     trusted_bound_retry=(admin_bound_action == "retry" and identity.get("role") == "admin"),
                     trusted_quota_failover=(admin_bound_action == "quota_failover" and identity.get("role") == "admin"),
-                    trusted_confirmed_terminal=(admin_bound_action in {"confirmed_terminal", "bounded_no_image"}
+                    trusted_confirmed_terminal=(admin_bound_action in {"confirmed_terminal", "bounded_no_image", "bounded_no_image_retire"}
                                                 and identity.get("role") == "admin"),
                 )
             if enforce_policy and kind == "text":
@@ -163,17 +163,18 @@ def create_router(kind):
             raise HTTPException(403, detail={"code": "ORDINARY_KEY_REQUIRED"})
         if body.action == "quota_failover" and kind != "image":
             raise HTTPException(400, detail={"code": "COMPLETION_QUOTA_FAILOVER_IMAGE_REQUIRED"})
-        if body.action in {"confirmed_terminal", "bounded_no_image"} and (is_external(request)
+        if body.action in {"confirmed_terminal", "bounded_no_image", "bounded_no_image_retire"} and (is_external(request)
                 or getattr(request.state, "company_identity", None) is not None):
             raise HTTPException(403, detail={"code": "ORDINARY_KEY_REQUIRED"})
-        if body.action == "bounded_no_image" and kind != "image":
+        if body.action in {"bounded_no_image", "bounded_no_image_retire"} and kind != "image":
             raise HTTPException(400, detail={"code": "COMPLETION_IMAGE_REQUIRED"})
-        requested_admin_action = body.action if body.action in {"recover", "retry", "quota_failover", "confirmed_terminal", "bounded_no_image"} else None
-        identity, service, before = authorize(request, authorization, request_id, enforce_policy=True,
+        requested_admin_action = body.action if body.action in {"recover", "retry", "quota_failover", "confirmed_terminal", "bounded_no_image", "bounded_no_image_retire"} else None
+        identity, service, before = authorize(request, authorization, request_id,
+                                               enforce_policy=body.action != "bounded_no_image_retire",
                                                admin_bound_action=requested_admin_action)
         company_original_only = getattr(request.state, "company_identity", None) is not None
         admin_original_only = identity.get("role") == "admin"
-        if body.action in {"confirmed_terminal", "bounded_no_image"} and not admin_original_only:
+        if body.action in {"confirmed_terminal", "bounded_no_image", "bounded_no_image_retire"} and not admin_original_only:
             raise HTTPException(403, detail={"code": "ORDINARY_KEY_REQUIRED"})
         if body.action == "retry" and not admin_original_only:
             raise HTTPException(403, detail={"code": "ORDINARY_KEY_REQUIRED"})
@@ -185,7 +186,9 @@ def create_router(kind):
                        "confirmed_terminal": {"action", "original_request_id",
                                               "expected_original_request_hash", "max_extra_requests", "ordinal"},
                        "bounded_no_image": {"action", "original_request_id",
-                                            "expected_original_request_hash", "max_extra_requests", "ordinal"}}
+                                            "expected_original_request_hash", "max_extra_requests", "ordinal"},
+                       "bounded_no_image_retire": {"action", "original_request_id",
+                                                   "expected_original_request_hash", "max_extra_requests", "ordinal"}}
             if body.action not in allowed or body.allow_unconfirmed_retry or body.model_fields_set - allowed[body.action]:
                 # Recovery remains original-only. Retry is a named command
                 # with no caller-provided retry authority or input.
@@ -203,6 +206,14 @@ def create_router(kind):
             if kind != "image" or body.allow_unconfirmed_retry or body.model_fields_set - fields:
                 raise HTTPException(403, detail={"code": "COMPANY_ORIGINAL_RECOVERY_REQUIRED"})
         try:
+            if body.action == "bounded_no_image_retire":
+                if body.original_request_id != request_id:
+                    raise HTTPException(400, detail={"code": "COMPLETION_CONFIRMED_SCOPE_INVALID"})
+                result = await run_in_threadpool(
+                    service.retire_bounded_no_image, identity, request_id,
+                    expected_original_request_hash=body.expected_original_request_hash,
+                    max_extra_requests=body.max_extra_requests, ordinal=body.ordinal)
+                return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
             if body.action == "bounded_no_image":
                 if body.original_request_id != request_id:
                     raise HTTPException(400, detail={"code": "COMPLETION_CONFIRMED_SCOPE_INVALID"})

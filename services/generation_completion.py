@@ -582,7 +582,7 @@ class GenerationCompletionService:
 
     def read_bounded_no_image(self, identity, request_id):
         """Pure persisted listing-image view; result bodies stay at their own IDs."""
-        from services.confirmed_terminal_attempt import attempt_id, saved_image_bounded_kind
+        from services.confirmed_terminal_attempt import attempt_id, saved_image_bounded_kind, _saved_late_original
         from services.product_work import admission_control
 
         if identity.get("role") != "admin":
@@ -607,7 +607,8 @@ class GenerationCompletionService:
                 max_extra = 2
                 predecessor, preceding_hash, preceding_id = root, root["request_hash"], request_id
                 attempts = []
-                any_result = bool(successful("image", root))
+                original_result_ready = bool(_saved_late_original("image", root, now))
+                any_result = original_result_ready
                 for ordinal in (1, 2):
                     child_id = attempt_id(owner, "image", request_id, ordinal)
                     child = self.store.read_receipt(db, "image", owner, child_id)
@@ -638,6 +639,17 @@ class GenerationCompletionService:
                                      "submission_state": ("started" if child.get("_submission_started")
                                                           else child.get("upstream_outcome") or "unknown")
                                      if child else "not_created"})
+                retired_unsent = []
+                if any_result:
+                    from services.confirmed_terminal_attempt import late_original_waivers
+                    members = [(member, self.store.read_receipt(db, member["kind"],
+                                                                 member["owner"], member["request_id"]))
+                               for member in parent.get("members", [])]
+                    if all(receipt is not None for _member, receipt in members):
+                        _waived, proven_unsent = late_original_waivers(
+                            self.store, db, parent, members, now)
+                        retired_unsent = [attempt["request_id"] for attempt in attempts
+                                          if attempt["request_id"] in proven_unsent]
                 kind = saved_image_bounded_kind(predecessor, now)
                 if any_result or not active:
                     state, reason = "waiting", "RESULT_OR_WORK_STATE_CHANGED"
@@ -656,7 +668,9 @@ class GenerationCompletionService:
                         "state": state, "conversation_mode": (
                             "new_session" if kind in {"new_session", "unavailable"} else "same_session")
                             if state == "eligible" else None,
-                        "reason": reason, "attempts": attempts}
+                        "reason": reason, "attempts": attempts,
+                        "original_result_ready": original_result_ready,
+                        "retired_unsent_attempt_ids": retired_unsent}
             finally:
                 if db.in_transaction:
                     db.rollback()
@@ -719,6 +733,70 @@ class GenerationCompletionService:
         current = self.read_bounded_no_image(identity, request_id)
         return {**current, "ordinal": ordinal, "request_id": child_id,
                 "existing": not created, "created": created}
+
+    def retire_bounded_no_image(self, identity, request_id, *, expected_original_request_hash,
+                                max_extra_requests, ordinal):
+        """Settle an unsent bounded child when its exact original succeeds late."""
+        from services.confirmed_terminal_attempt import (
+            attempt_id, late_original_waivers, _retired_unsent_child, _saved_late_original,
+        )
+        if (identity.get("role") != "admin" or type(max_extra_requests) is not int
+                or max_extra_requests not in (1, 2) or type(ordinal) is not int
+                or not 1 <= ordinal <= max_extra_requests):
+            raise CompletionError("COMPLETION_CONFIRMED_POLICY_INVALID", 400)
+        owner, now = str(identity["id"]), float(self.clock())
+        child_id = attempt_id(owner, "image", request_id, ordinal)
+        with self.store.transaction() as db:
+            root = self._root(db, "image", owner, request_id, trusted_confirmed_terminal=True)
+            child = self.store.read_receipt(db, "image", owner, child_id)
+            if (root.get("request_hash") != expected_original_request_hash
+                    or root.get("_source") != "internal:listing"
+                    or not _saved_late_original("image", root, now) or root.get("error_code")
+                    or not child or child.get("_product_work_key") != root.get("_product_work_key")):
+                raise CompletionError("COMPLETION_CONFIRMED_ORIGINAL_NOT_READY", 409)
+            parent = self.store.runtime(db, root["_product_work_key"])
+            if not parent or parent.get("owner") != owner or parent.get("source") != root["_source"]:
+                raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+            if not _retired_unsent_child(child, now):
+                if (child.get("status") != "queued" or child.get("_submission_started") is not False
+                        or child.get("upstream_submission_started") is True
+                        or child.get("upstream_outcome") not in (None, "not_sent", "not_submitted")
+                        or child.get("upstream_unfinished") not in (None, False)
+                        or child.get("request_message_id") or child.get("error_code")
+                        or child.get("_executing") not in (None, False)
+                        or child.get("_turn_reserved") is not False
+                        or any(child.get(key) for key in (
+                            "_claim_id", "recovery_claim_id", "_recovery_claim_id", "_send_hold",
+                            "waiting", "data", "result_file_ids", "result_sediment_ids"))
+                        or child.get("_last_sent_sequence") is not None
+                        or child.get("send_count", 0) != 0
+                        or child.get("_send_sequence") not in (None, 0)
+                        or any(type(child.get(lease)) not in (int, float)
+                               or not math.isfinite(child[lease]) or child[lease] > now
+                               for lease in ("_claim_until", "recovery_lease_until",
+                                                                  "_recovery_claim_until") if child.get(lease) is not None)
+                        or any(item.get("stage") == "send_call_started"
+                               for item in child.get("_execution_timeline", []) if isinstance(item, dict))):
+                    raise CompletionError("COMPLETION_CONFIRMED_ATTEMPT_ACTIVE", 409)
+                settled = copy.deepcopy(child)
+                settled.update(status="error", error_code="COMPLETION_ORIGINAL_RECOVERED",
+                               upstream_outcome="not_sent", upstream_unfinished=False,
+                               upstream_submission_started=False, _submission_started=False,
+                               _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0)
+            else:
+                settled = child
+            members = [(member, settled if member.get("kind") == "image"
+                        and member.get("request_id") == child_id else
+                        self.store.read_receipt(db, member["kind"], member["owner"], member["request_id"]))
+                       for member in parent.get("members", [])]
+            if any(receipt is None for _member, receipt in members):
+                raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+            _waived, unsent = late_original_waivers(self.store, db, parent, members, now)
+            if child_id not in unsent:
+                raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+            if settled is not child:
+                self.store.write_receipt(db, "image", owner, child_id, settled)
+        return self.read_bounded_no_image(identity, request_id)
 
     @staticmethod
     def _bound_text_attempt(root, root_hash, request_id, child_id, child, *, retained_parent=None):

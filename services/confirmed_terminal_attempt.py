@@ -307,7 +307,8 @@ def image_body(store, db, owner: str, root_id: str, root_hash: str,
                ordinal: int, now: float, *, max_extra_requests: int,
                fresh_proof: dict, require_active: bool = True,
                allow_late_root_success: bool = False,
-               proof_kind: str = "terminal_no_image") -> dict:
+               proof_kind: str = "terminal_no_image",
+               late_conversation_mode: str | None = None) -> dict:
     """Rebuild a fixed image child from the original input and a fresh chat tail."""
     from services.image_task_service import _request_hash
     from services.product_work import admission_control
@@ -373,18 +374,26 @@ def image_body(store, db, owner: str, root_id: str, root_hash: str,
             reject()
         preceding, preceding_hash, preceding_id = child, child.get("request_hash"), child_id
     image_kind = (saved_image_bounded_kind if bounded else saved_image_terminal_kind)
-    conversation_mode = ("new_session" if bounded and image_kind(preceding, now) in {"new_session", "unavailable"}
+    root_kind = image_kind(root, now)
+    preceding_kind = image_kind(preceding, now)
+    root_late_success = allow_late_root_success and _saved_late_original("image", root, now)
+    preceding_late_success = root_late_success and preceding_id == root_id
+    conversation_mode = ("new_session" if bounded and preceding_kind in {"new_session", "unavailable"}
+                         else "same_session" if bounded and preceding_kind == "same_session"
+                         else late_conversation_mode if bounded and preceding_late_success
+                         and late_conversation_mode in {"same_session", "new_session"}
                          else "same_session" if bounded else None)
     if bounded and conversation_mode == "same_session":
         from services.generation_completion import retry_evidence
         cursor = retry_evidence(preceding)
         if not cursor or cursor["retry_parent_message_id"] != fresh_proof.get("parent_message_id"):
             reject()
-    if (not (image_kind(root, now) is not None if bounded else image_kind(root, now) == "terminal_no_image" or allow_late_root_success
-             and _saved_late_original("image", root, now))
-            or not (image_kind(preceding, now) in ({"new_session", "unavailable"} if conversation_mode == "new_session" else {"same_session"})
-                    if bounded else image_kind(preceding, now) == "terminal_no_image" or allow_late_root_success
-                    and preceding_id == root_id and _saved_late_original("image", root, now))
+    root_valid = (root_kind is not None or root_late_success) if bounded else (
+        root_kind == "terminal_no_image" or root_late_success)
+    preceding_valid = (preceding_kind in ({"new_session", "unavailable"}
+        if conversation_mode == "new_session" else {"same_session"}) or preceding_late_success) if bounded else (
+        preceding_kind == "terminal_no_image" or preceding_late_success)
+    if (not root_valid or not preceding_valid
             or preceding.get("upstream_model", "") != root.get("upstream_model", "")
             or any(not preceding.get(k) or preceding.get(k) != root.get(k) for k in (
                 "provider_binding_id", "provider_account_identity", "model"))
@@ -707,6 +716,12 @@ def late_original_waivers(store, db, parent: dict, members: list, now: float) ->
                                "ordinal": ordinal, "max_extra_requests": max_count}
             if kind == "image":
                 expected_marker["previous_request_message_id"] = previous.get("request_message_id")
+                marker = child.get(FIELD)
+                if isinstance(marker, dict) and marker.get("proof_kind") == "bounded_no_image":
+                    expected_marker["proof_kind"] = "bounded_no_image"
+                    expected_marker["conversation_mode"] = marker.get("conversation_mode")
+                    if expected_marker["conversation_mode"] not in {"same_session", "new_session"}:
+                        break
             if (child_member.get("kind") != kind
                     or child_member.get("owner") != owner
                     or child_member.get("step_ref") != root_member.get("step_ref")
@@ -737,7 +752,9 @@ def late_original_waivers(store, db, parent: dict, members: list, now: float) ->
                              "parent_message_id": child["parent_message_id"]}
                     expected = image_body(store, db, owner, root_id, root_hash, ordinal, now,
                         max_extra_requests=max_count, fresh_proof=proof,
-                        require_active=False, allow_late_root_success=True)
+                        require_active=False, allow_late_root_success=True,
+                        proof_kind=expected_marker.get("proof_kind", "terminal_no_image"),
+                        late_conversation_mode=expected_marker.get("conversation_mode"))
                     valid = body == expected and _request_hash(body["mode"], body["payload"]) == child.get("request_hash")
                     child_hash = child.get("request_hash")
             except (ConversationBindingError, WorkLifecycleError, KeyError, OSError,
@@ -749,6 +766,7 @@ def late_original_waivers(store, db, parent: dict, members: list, now: float) ->
                 chain_waived.add(child_id)
                 chain_unsent.add(child_id)
             elif (saved_text_terminal_kind(child, now) if kind == "text"
+                  else saved_image_bounded_kind(child, now) if expected_marker.get("proof_kind") == "bounded_no_image"
                   else saved_image_terminal_kind(child, now)):
                 chain_waived.add(child_id)
             else:

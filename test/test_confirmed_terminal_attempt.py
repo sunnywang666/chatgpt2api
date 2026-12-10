@@ -1230,7 +1230,8 @@ def test_late_image_original_retires_only_proven_unsent_child(image_listing):
     with store.transaction() as db:
         root = store.read_receipt(db, "image", "admin", "original-image")
         root.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
-                    upstream_outcome="generated", upstream_unfinished=False)
+                    upstream_outcome="generated", upstream_unfinished=False,
+                    error_code=None, recovery_reason=None)
         store.write_receipt(db, "image", "admin", "original-image", root)
         child = store.read_receipt(db, "image", "admin", first["request_id"])
         child.update(status="error", upstream_outcome="not_sent", _submission_started=False,
@@ -1247,3 +1248,173 @@ def test_late_image_original_retires_only_proven_unsent_child(image_listing):
         assert closed["state"] == "closing"
         assert archive["last_request_id"] == "original-image"
         assert work.archive_turns_ready(db, archive, receipts)
+
+
+@pytest.mark.parametrize("requires_new", [False, True])
+def test_late_bounded_image_original_proves_unsent_child(image_listing, requires_new):
+    from services.confirmed_terminal_attempt import late_original_waivers
+    from services.product_work import ProductWorkService
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    _bounded_image_root(store, requires_new=requires_new, cursor=not requires_new)
+    child = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                    upstream_outcome="generated", upstream_unfinished=False,
+                    error_code=None, recovery_reason=None)
+        store.write_receipt(db, "image", "admin", "original-image", root)
+        attempt = store.read_receipt(db, "image", "admin", child["request_id"])
+        attempt.update(status="error", upstream_outcome="not_sent", upstream_unfinished=False,
+                       error_code="IMAGE_PREPARATION_FAILED", _submission_started=False,
+                       upstream_submission_started=False, _executing=False, _turn_reserved=False,
+                       _claim_id=None, _claim_until=0)
+        store.write_receipt(db, "image", "admin", child["request_id"], attempt)
+    with store.connect() as db:
+        parent = store.runtime(db, root["_product_work_key"])
+        members = [(m, store.read_receipt(db, m["kind"], m["owner"], m["request_id"]))
+                   for m in parent["members"]]
+        waived, unsent = late_original_waivers(store, db, parent, members, 1000.0)
+        assert child["request_id"] in waived & unsent
+    view = completion.read_bounded_no_image(identity, "original-image")
+    assert view["original_result_ready"] is True
+    assert view["retired_unsent_attempt_ids"] == [child["request_id"]]
+    closed = ProductWorkService(Mock(store=store), images).close(
+        identity, "product", outcome="completed")
+    assert closed["state"] == "closing"
+
+
+def test_late_bounded_image_retire_queued_child_is_idempotent(image_listing):
+    from services.product_work import ProductWorkService
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    _bounded_image_root(store)
+    child = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                    upstream_outcome="generated", upstream_unfinished=False,
+                    error_code=None, recovery_reason=None)
+        store.write_receipt(db, "image", "admin", "original-image", root)
+    before = completion.read_bounded_no_image(identity, "original-image")
+    assert before["original_result_ready"] is True
+    assert before["retired_unsent_attempt_ids"] == []
+    for _ in range(2):
+        settled = completion.retire_bounded_no_image(identity, "original-image",
+            expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+        assert settled["retired_unsent_attempt_ids"] == [child["request_id"]]
+    with store.connect() as db:
+        saved = store.read_receipt(db, "image", "admin", child["request_id"])
+        assert saved["status"] == "error"
+        assert saved["error_code"] == "COMPLETION_ORIGINAL_RECOVERED"
+        assert saved["upstream_outcome"] == "not_sent"
+    closed = ProductWorkService(Mock(store=store), images).close(
+        identity, "product", outcome="completed")
+    assert closed["state"] == "closing"
+
+
+def test_bounded_child_result_is_not_reported_as_original_result(image_listing):
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    _bounded_image_root(store)
+    child = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.transaction() as db:
+        row = store.read_receipt(db, "image", "admin", child["request_id"])
+        row.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                   upstream_outcome="generated", upstream_unfinished=False)
+        store.write_receipt(db, "image", "admin", child["request_id"], row)
+    view = completion.read_bounded_no_image(identity, "original-image")
+    assert view["original_result_ready"] is False
+    assert view["retired_unsent_attempt_ids"] == []
+
+
+@pytest.mark.parametrize("active_field,active_value", [
+    ("_claim_id", "live-claim"), ("_submission_started", True),
+    ("upstream_submission_started", True), ("_executing", True),
+])
+def test_late_bounded_image_retire_rejects_active_child(image_listing, active_field, active_value):
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    _bounded_image_root(store)
+    child = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                    upstream_outcome="generated", upstream_unfinished=False,
+                    error_code=None, recovery_reason=None)
+        store.write_receipt(db, "image", "admin", "original-image", root)
+        attempt = store.read_receipt(db, "image", "admin", child["request_id"])
+        attempt[active_field] = active_value
+        store.write_receipt(db, "image", "admin", child["request_id"], attempt)
+    with pytest.raises(Exception) as rejected:
+        completion.retire_bounded_no_image(identity, "original-image",
+            expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert getattr(rejected.value, "code", None) == "COMPLETION_CONFIRMED_ATTEMPT_ACTIVE"
+    with store.connect() as db:
+        saved = store.read_receipt(db, "image", "admin", child["request_id"])
+    assert saved["status"] == "queued"
+
+
+def test_late_bounded_image_original_does_not_retire_sent_unknown_child(image_listing):
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    _bounded_image_root(store, requires_new=True, cursor=False)
+    child = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                    upstream_outcome="generated", upstream_unfinished=False,
+                    error_code=None, recovery_reason=None)
+        store.write_receipt(db, "image", "admin", "original-image", root)
+        attempt = store.read_receipt(db, "image", "admin", child["request_id"])
+        attempt.update(status="error", upstream_outcome="unknown", upstream_unfinished=True,
+                       error_code="CONVERSATION_OUTCOME_UNKNOWN", _submission_started=True,
+                       _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0)
+        store.write_receipt(db, "image", "admin", child["request_id"], attempt)
+    view = completion.read_bounded_no_image(identity, "original-image")
+    assert view["original_result_ready"] is True
+    assert view["retired_unsent_attempt_ids"] == []
+
+
+def test_late_bounded_image_original_retires_only_second_unsent_child(image_listing):
+    from services.confirmed_terminal_attempt import late_original_waivers
+    images, completion, store, admission, identity, digest, _proof = image_listing
+    _bounded_image_root(store)
+    first = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    context = admission.claim_next()
+    assert context and context.request_id == first["request_id"]
+    context.before_send()
+    with store.transaction() as db:
+        row = store.read_receipt(db, "image", "admin", first["request_id"])
+        row.update(status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                   upstream_outcome="unknown", upstream_unfinished=True,
+                   _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0,
+                   request_message_id="child-user", recovery_phase="read_image_request",
+                   _attempt_finished_at=100.0, _attempt_reason="ORIGINAL_IMAGE_NO_FINAL",
+                   recovery_requires_new_conversation=False,
+                   last_recovery_failure={"phase": "read_image_request", "type": "UnrecoverableRead",
+                                          "at": 100.0, "status_code": None},
+                   _retry_cursor={"conversation_id": "conversation", "request_message_id": "child-user",
+                                  "retry_parent_message_id": "child-final", "observed_at": 100.0})
+        store.write_receipt(db, "image", "admin", first["request_id"], row)
+    second = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=2)
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                    upstream_outcome="generated", upstream_unfinished=False,
+                    error_code=None, recovery_reason=None)
+        store.write_receipt(db, "image", "admin", "original-image", root)
+    settled = completion.retire_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=2)
+    assert settled["retired_unsent_attempt_ids"] == [second["request_id"]]
+    with store.connect() as db:
+        parent = store.runtime(db, root["_product_work_key"])
+        members = [(m, store.read_receipt(db, m["kind"], m["owner"], m["request_id"]))
+                   for m in parent["members"]]
+        waived, unsent = late_original_waivers(store, db, parent, members, 1000.0)
+    assert {first["request_id"], second["request_id"]} <= waived
+    assert unsent == {second["request_id"]}
+    view = completion.read_bounded_no_image(identity, "original-image")
+    assert view["retired_unsent_attempt_ids"] == [second["request_id"]]

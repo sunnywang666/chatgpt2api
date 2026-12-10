@@ -80,6 +80,33 @@ def test_confirmed_terminal_requires_trusted_admin_and_exact_hash(boundary, path
     service.read_confirmed_terminal.assert_called_once()
 
 
+def test_bounded_image_retire_is_exact_admin_post_without_send_policy(boundary, monkeypatch):
+    client, identity, company, service = boundary
+    path = "/api/image-tasks/original/completion"
+    payload = {"action": "bounded_no_image_retire", "original_request_id": "original",
+               "expected_original_request_hash": "a" * 64,
+               "max_extra_requests": 2, "ordinal": 1}
+    identity.update(role="user", id="ordinary")
+    assert client.post(path, json=payload).status_code == 403
+    identity.update(role="admin", id="admin")
+    company["enabled"] = True
+    assert client.post(path, json=payload).status_code == 403
+    company["enabled"] = False
+    assert client.post(path, json={**payload, "original_request_id": "other"}).status_code == 400
+    assert client.post(path, json={**payload, "messages": []}).status_code == 422
+    def no_send_policy(*_args, **_kwargs):
+        raise AssertionError("retiring a local unsent child must not require model send policy")
+    monkeypatch.setattr(api, "require_image_policy", no_send_policy)
+    service.retire_bounded_no_image.return_value = {
+        "protocol": "bounded-no-image-attempt-v1", "original_result_ready": True,
+        "retired_unsent_attempt_ids": ["child"]}
+    response = client.post(path, json=payload)
+    assert response.status_code == 200
+    assert response.json()["retired_unsent_attempt_ids"] == ["child"]
+    service.retire_bounded_no_image.assert_called_once()
+    service.start_bounded_no_image.assert_not_called()
+
+
 def admin_bound_completion(h):
     """Move this isolated stored fixture to the trusted internal owner."""
     from services.generation_completion import GenerationCompletionService
