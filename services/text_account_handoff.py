@@ -75,15 +75,20 @@ def _unavailable_session(original, now):
         and original.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
         and type(ended) in (int, float) and 0 < ended <= now)
     saved_scan = original.get(RECOVERY_CONVERSATION_SCAN_FIELD)
+    scan_identity = ConversationBindingService._recovery_scan_identity(original)
     scan = (ConversationBindingService._validated_recovery_scan(
-        original, ConversationBindingService._recovery_scan_identity(original))
+        original, scan_identity)
         if saved_scan is not None else None)
     incomplete_scan = bool(scan and scan["coverage_complete"] is False)
     reason = original.get("recovery_reason")
+    typed_scan_compatible = (saved_scan is None or
+        isinstance(saved_scan, dict)
+        and saved_scan.get("identity") == scan_identity
+        and saved_scan.get("coverage_complete") is not True)
     scan_unrecoverable = (original.get("status") == "failed"
         and original.get("error_code") == "RESULT_UNRECOVERABLE"
         and ((reason == "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
-              and (saved_scan is None or incomplete_scan))
+              and typed_scan_compatible)
              or (reason is None and incomplete_scan
                  and scan.get("page_anchor") and scan.get("failed_reads")))
         and type(original.get("recovery_attempt")) is int

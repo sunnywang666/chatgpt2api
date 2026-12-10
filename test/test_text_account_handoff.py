@@ -354,8 +354,23 @@ def test_incomplete_scan_remains_handoff_eligible_after_later_read_failure(h):
         with store.transaction() as db:
             store.write_receipt(db, "text", "owner", "first", original)
 
+    # The original persisted scan format predates coverage/page fields. Its
+    # typed reason remains valid when the frozen request identity still agrees.
+    with store.transaction() as db:
+        changed = store.read_receipt(db, "text", "owner", "first")
+        changed["recovery_reason"] = "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
+        changed["_recovery_conversation_scan"] = {
+            "identity": changed["_recovery_conversation_scan"]["identity"],
+            "conversation_ids": [candidate], "next_index": 0, "matches": [],
+        }
+        store.write_receipt(db, "text", "owner", "first", changed)
+    assert service.read_account_handoff("owner", "first", source="internal:listing")[
+        "mode"] == "unavailable_new_session"
+    with store.transaction() as db:
+        store.write_receipt(db, "text", "owner", "first", original)
+
     for change in ("different_identity", "typed_reason_wrong_identity",
-                   "no_anchor", "no_failed_reads", "complete",
+                   "no_anchor", "no_failed_reads", "complete", "typed_reason_complete",
                    "different_reason", "active_claim", "late_content"):
         with store.transaction() as db:
             changed = store.read_receipt(db, "text", "owner", "first")
@@ -369,6 +384,9 @@ def test_incomplete_scan_remains_handoff_eligible_after_later_read_failure(h):
                 changed["_recovery_conversation_scan"].pop("failed_reads")
             elif change == "complete":
                 changed["_recovery_conversation_scan"]["coverage_complete"] = True
+            elif change == "typed_reason_complete":
+                changed["_recovery_conversation_scan"]["coverage_complete"] = True
+                changed["recovery_reason"] = "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
             elif change == "different_reason":
                 changed["recovery_reason"] = "REQUEST_MESSAGE_NOT_FOUND"
             elif change == "active_claim":
