@@ -732,7 +732,7 @@ def test_bounded_image_new_session_switches_product_and_preserves_old_unknown(im
     assert closed["state"] == "closing" and closed["admission_control"]["slot_held"] is False
 
 
-def test_bounded_image_new_session_then_same_session_uses_direct_predecessor(image_listing):
+def test_bounded_image_new_session_then_same_session_uses_direct_predecessor(image_listing, monkeypatch):
     _images, completion, store, admission, identity, digest, _proof = image_listing
     _bounded_image_root(store, requires_new=True, cursor=False)
     first = completion.start_bounded_no_image(identity, "original-image",
@@ -761,6 +761,26 @@ def test_bounded_image_new_session_then_same_session_uses_direct_predecessor(ima
         assert body["payload"]["client_conversation_id"] == child["client_conversation_id"]
         assert body["payload"]["conversation_id"] == "synthetic-new-chat"
         assert body["payload"]["parent_message_id"] == "synthetic-tail"
+    context = admission.claim_next()
+    assert context and context.request_id == second["request_id"]
+    context.before_send()
+    with store.transaction() as db:
+        saved = store.read_receipt(db, "image", "admin", second["request_id"])
+        saved.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
+                     upstream_outcome="generated", upstream_unfinished=False,
+                     _submission_started=True, _executing=False, _turn_reserved=False,
+                     _claim_id=None, _claim_until=0, binding_status="bound")
+        store.write_receipt(db, "image", "admin", second["request_id"], saved)
+    from services.conversation_binding_service import conversation_binding_service
+    from services.product_work import ProductWorkService
+    archived = []
+    monkeypatch.setattr(conversation_binding_service, "set_archived",
+        lambda receipt, value: archived.append(receipt["id"]) or {"archived": value})
+    work = ProductWorkService(Mock(store=store), _images)
+    view = work.get(identity, "product")
+    result = work.archive_retired_session(identity, "product", "original-image", view["version"])
+    assert result["retired_sessions"][0]["archive_status"] == "confirmed"
+    assert archived == ["original-image"]
 
 
 @pytest.mark.parametrize("requires_new", [False, True])

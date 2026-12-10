@@ -3122,10 +3122,26 @@ class ProductWorkService:
             current = self.store.read_receipt(db, kind, parent["owner"], active["request_id"])
             old = self.store.read_receipt(db, kind, parent["owner"], request_id)
             if kind == "image":
-                from services.confirmed_terminal_attempt import confirmed_chain_resolution
+                from services.confirmed_terminal_attempt import confirmed_chain_resolution, FIELD
                 resolved, _exhausted = confirmed_chain_resolution(
                     self.store, db, parent, owned, now)
-                result_saved = _saved_current_image_result(current) and request_id in resolved
+                old_marker = (old or {}).get(FIELD) or {}
+                root_id = old_marker.get("root_request_id") or request_id
+                old_ordinal = old_marker.get("ordinal", 0)
+                if type(old_ordinal) is not int:
+                    raise WorkLifecycleError("PRODUCT_WORK_SESSION_NOT_READY")
+                candidates = [receipt for member, receipt in owned
+                    if member["kind"] == "image" and _saved_current_image_result(receipt)
+                    and (receipt.get(FIELD) or {}).get("root_request_id") == root_id
+                    and (receipt.get(FIELD) or {}).get("proof_kind") == "bounded_no_image"
+                    and type((receipt.get(FIELD) or {}).get("ordinal")) is int
+                    and (receipt.get(FIELD) or {})["ordinal"] > old_ordinal
+                    and current and all(receipt.get(field) == current.get(field) and current.get(field)
+                        for field in ("client_conversation_id", "provider_binding_id",
+                                      "provider_account_identity", "conversation_id"))]
+                if len(candidates) == 1:
+                    current = candidates[0]
+                result_saved = len(candidates) == 1 and request_id in resolved
             else:
                 result_saved = _saved_current_session_result(current)
             if (not current or not old or current.get("_product_work_key") != parent["key"]
