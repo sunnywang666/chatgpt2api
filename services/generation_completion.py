@@ -795,8 +795,58 @@ class GenerationCompletionService:
             _waived, unsent = late_original_waivers(self.store, db, parent, members, now)
             if child_id not in unsent:
                 raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+            marker = child.get("_confirmed_terminal_successor") or {}
+            restored_parent = None
+            if marker.get("conversation_mode") == "new_session":
+                from services.product_work import _claims
+                active = parent.get("active_session")
+                retired = parent.get("retired_sessions")
+                root_identity = ("client_conversation_id", "provider_binding_id",
+                                 "provider_account_identity")
+                if (not isinstance(active, dict) or not isinstance(retired, list)
+                        or any(not isinstance(root.get(field), str) or not root[field]
+                               for field in (*root_identity, "conversation_id", "parent_message_id"))
+                        or root.get("binding_status") != "bound"):
+                    raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                if active.get("request_id") == request_id:
+                    # A replay after the same atomic retirement and session
+                    # restoration must not advance the epoch again.
+                    if (any(active.get(field) != root.get(field) for field in root_identity)
+                            or any(row.get("request_id") == request_id for row in retired)):
+                        raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                else:
+                    old = retired[-1] if retired else None
+                    if (ordinal != 1 or marker.get("previous_request_id") != request_id
+                            or parent.get("state") not in {"queued", "active"}
+                            or parent.get("results_saved") or parent.get("cleanup_pending")
+                            or active.get("request_id") != child_id
+                            or any(active.get(field) != child.get(field) or not active.get(field)
+                                   for field in root_identity)
+                            or type(active.get("session_epoch")) is not int
+                            or not old or old.get("request_id") != request_id
+                            or old.get("client_conversation_id") != root["client_conversation_id"]
+                            or old.get("archive_status") not in {"pending", "cursor_unavailable"}
+                            or any(old.get(field) for field in (
+                                "archive_claim", "archive_requested_at", "archive_confirmed_at",
+                                "archive_error_code"))
+                            or any(row.get("request_id") == request_id for row in retired[:-1])
+                            or not parent.get("members")
+                            or any(parent["members"][-1].get(field) != expected for field, expected in (
+                                ("kind", "image"), ("owner", owner), ("request_id", child_id)))
+                            or any(_claims(receipt) for _member, receipt in members)):
+                        raise CompletionError("COMPLETION_CONFIRMED_CHAIN_CONFLICT", 409)
+                    restored_parent = copy.deepcopy(parent)
+                    restored_parent["retired_sessions"].pop()
+                    restored_parent["active_session"] = {
+                        "request_id": request_id,
+                        **{field: root[field] for field in root_identity},
+                        "product_version": parent.get("version", 1),
+                        "session_epoch": active["session_epoch"] + 1,
+                    }
             if settled is not child:
                 self.store.write_receipt(db, "image", owner, child_id, settled)
+            if restored_parent is not None:
+                self.store.set_runtime(db, restored_parent["key"], restored_parent)
         return self.read_bounded_no_image(identity, request_id)
 
     @staticmethod

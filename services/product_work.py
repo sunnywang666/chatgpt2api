@@ -1006,12 +1006,14 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
             "request_id": old_id, "client_conversation_id": old_receipt["client_conversation_id"],
             "archive_status": "pending" if old_receipt.get("conversation_id") else "cursor_unavailable",
             "created_at": time.time()})
+        prior_epoch = (active.get("session_epoch") if isinstance(active, dict)
+                       and type(active.get("session_epoch")) is int else 0)
         parent["active_session"] = {"request_id": request_id,
             "client_conversation_id": receipt["client_conversation_id"],
             "provider_binding_id": receipt["provider_binding_id"],
             "provider_account_identity": receipt["provider_account_identity"],
             "product_version": parent.get("version", 1),
-            "session_epoch": len(parent["retired_sessions"]) + 1}
+            "session_epoch": max(len(parent["retired_sessions"]) + 1, prior_epoch + 1)}
     parent["members"].append(member)
     receipt.update(_product_work_key=key, _product_work=metadata)
     _save(store, db, parent)
