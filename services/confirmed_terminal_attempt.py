@@ -265,10 +265,46 @@ def saved_image_terminal_kind(receipt: dict, now: float) -> str | None:
     return "terminal_no_image"
 
 
+def saved_image_bounded_kind(receipt: dict, now: float) -> str | None:
+    """One completed exact-result read with no image or active upstream task.
+
+    This is a local continuation decision. The original upstream outcome stays
+    UNKNOWN; neither an age threshold nor an HTTP 404 is a terminal result.
+    """
+    from services.generation_completion import read_only_original_completion, retry_evidence
+
+    if not isinstance(receipt, dict):
+        return None
+    failure = receipt.get("last_recovery_failure") or {}
+    if (not _no_live_owner(receipt, now)
+            or receipt.get("status") != "error"
+            or receipt.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
+            or receipt.get("upstream_outcome") != "unknown"
+            or receipt.get("upstream_unfinished") is not True
+            or receipt.get("_submission_started") is not True
+            or receipt.get("recovery_phase") != "read_image_request"
+            or not isinstance(failure, dict)
+            or failure.get("phase") != "read_image_request"
+            or failure.get("type") != "UnrecoverableRead"
+            or type(failure.get("at")) not in (int, float)
+            or not 0 < failure["at"] <= now
+            or any(receipt.get(key) for key in (
+                "data", "result_file_ids", "result_sediment_ids",
+                "_pending_image_result_ids", "_pending_image_output"))
+            or receipt.get("_completion") and not read_only_original_completion(receipt["_completion"])):
+        return None
+    if receipt.get("recovery_requires_new_conversation") is True:
+        return "new_session"
+    if receipt.get("recovery_requires_new_conversation") is False and retry_evidence(receipt):
+        return "same_session"
+    return "unavailable"
+
+
 def image_body(store, db, owner: str, root_id: str, root_hash: str,
                ordinal: int, now: float, *, max_extra_requests: int,
                fresh_proof: dict, require_active: bool = True,
-               allow_late_root_success: bool = False) -> dict:
+               allow_late_root_success: bool = False,
+               proof_kind: str = "terminal_no_image") -> dict:
     """Rebuild a fixed image child from the original input and a fresh chat tail."""
     from services.image_task_service import _request_hash
     from services.product_work import admission_control
@@ -310,23 +346,31 @@ def image_body(store, db, owner: str, root_id: str, root_hash: str,
             reject()
     except (KeyError, OSError, ValueError, TypeError):
         reject()
+    bounded = proof_kind == "bounded_no_image"
+    if proof_kind not in {"terminal_no_image", "bounded_no_image"}:
+        reject()
     preceding, preceding_hash, preceding_id = root, root_hash, root_id
     for index in range(1, ordinal):
         child_id = attempt_id(owner, "image", root_id, index)
         child = store.read_receipt(db, "image", owner, child_id)
         marker = (child or {}).get(FIELD)
-        if (not child or marker != {
+        expected_marker = {
                 "root_request_id": root_id, "root_input_hash": root_hash,
                 "previous_request_id": preceding_id, "previous_input_hash": preceding_hash,
                 "previous_request_message_id": preceding.get("request_message_id"),
                 "ordinal": index, "max_extra_requests": max_extra_requests}
+        if bounded:
+            expected_marker["proof_kind"] = proof_kind
+            expected_marker["conversation_mode"] = "same_session"
+        if (not child or marker != expected_marker
                 or child.get("_product_work_key") != root["_product_work_key"]
                 or child.get("_product_work") != product or child.get("_source") != root["_source"]):
             reject()
         preceding, preceding_hash, preceding_id = child, child.get("request_hash"), child_id
-    if (not (saved_image_terminal_kind(root, now) or allow_late_root_success
+    image_kind = (saved_image_bounded_kind if bounded else saved_image_terminal_kind)
+    if (not (image_kind(root, now) == ("same_session" if bounded else "terminal_no_image") or allow_late_root_success
              and _saved_late_original("image", root, now))
-            or not (saved_image_terminal_kind(preceding, now) or allow_late_root_success
+            or not (image_kind(preceding, now) == ("same_session" if bounded else "terminal_no_image") or allow_late_root_success
                     and preceding_id == root_id and _saved_late_original("image", root, now))
             or preceding.get("upstream_model", "") != root.get("upstream_model", "")
             or any(not preceding.get(k) or preceding.get(k) != root.get(k) for k in (
@@ -351,6 +395,8 @@ def image_body(store, db, owner: str, root_id: str, root_hash: str,
               "previous_request_id": preceding_id, "previous_input_hash": preceding_hash,
               "previous_request_message_id": preceding.get("request_message_id"),
               "ordinal": ordinal, "max_extra_requests": max_extra_requests}
+    if bounded:
+        marker.update(proof_kind=proof_kind, conversation_mode="same_session")
     payload = copy.deepcopy(original["payload"])
     payload.update({k: preceding[k] for k in (
         "provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id")})
@@ -366,7 +412,11 @@ def image_order_link(previous: dict, successor: dict) -> bool:
             or not isinstance(marker.get("root_request_id"), str)
             or not isinstance(previous.get("owner_id"), str)):
         return False
-    return bool(saved_image_terminal_kind(previous, __import__("time").time())
+    valid_predecessor = (saved_image_bounded_kind(previous, __import__("time").time()) == "same_session"
+                         if marker.get("proof_kind") == "bounded_no_image"
+                         and marker.get("conversation_mode") == "same_session"
+                         else saved_image_terminal_kind(previous, __import__("time").time()) == "terminal_no_image")
+    return bool(valid_predecessor
         and marker.get("previous_request_id") == previous.get("id")
         and marker.get("previous_input_hash") == previous.get("request_hash")
         and marker.get("previous_request_message_id") == previous.get("request_message_id")
@@ -391,9 +441,11 @@ def validate_image_receipt(store, db, owner: str, receipt: dict, now: float) -> 
         raise WorkLifecycleError("COMPLETION_CONFIRMED_IMAGE_INVALID", 409)
 
     marker = receipt.get(FIELD)
-    if not isinstance(marker, dict) or set(marker) != {
+    required = {
             "root_request_id", "root_input_hash", "previous_request_id",
-            "previous_input_hash", "previous_request_message_id", "ordinal", "max_extra_requests"}:
+            "previous_input_hash", "previous_request_message_id", "ordinal", "max_extra_requests"}
+    bounded = marker.get("proof_kind") == "bounded_no_image" if isinstance(marker, dict) else False
+    if not isinstance(marker, dict) or set(marker) != (required | ({"proof_kind", "conversation_mode"} if bounded else set())):
         reject()
     try:
         body = store.load_input(receipt["_input_ref"])
@@ -406,7 +458,8 @@ def validate_image_receipt(store, db, owner: str, receipt: dict, now: float) -> 
                  "parent_message_id": receipt["parent_message_id"]}
         expected = image_body(store, db, owner, marker["root_request_id"],
             marker["root_input_hash"], marker["ordinal"], now,
-            max_extra_requests=marker["max_extra_requests"], fresh_proof=proof)
+            max_extra_requests=marker["max_extra_requests"], fresh_proof=proof,
+            proof_kind="bounded_no_image" if bounded else "terminal_no_image")
         if (body != expected or receipt.get("id") != attempt_id(owner, "image",
                 marker["root_request_id"], marker["ordinal"])
                 or receipt.get("request_hash") != _request_hash(body["mode"], body["payload"])

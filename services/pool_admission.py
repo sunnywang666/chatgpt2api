@@ -1927,6 +1927,15 @@ class PoolAdmission:
             if original and same_session_retry(original, receipt):
                 released.add((owner, original_id))
                 transferred.add((owner, original_id))
+            if kind == "image":
+                marker = receipt.get("_confirmed_terminal_successor")
+                if isinstance(marker, dict) and marker.get("proof_kind") == "bounded_no_image":
+                    previous_id = marker.get("previous_request_id")
+                    previous = all_receipts.get(("image", owner, previous_id))
+                    from services.confirmed_terminal_attempt import image_order_link
+                    if previous and image_order_link(previous, receipt):
+                        released.add((owner, previous_id))
+                        transferred.add((owner, previous_id))
         corrections = {}
         for kind, owner, request_id, receipt in receipts:
             previous_id = receipt.get("_terminal_empty_correction_of")
