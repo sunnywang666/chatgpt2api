@@ -3122,13 +3122,16 @@ class ProductWorkService:
             current = self.store.read_receipt(db, kind, parent["owner"], active["request_id"])
             old = self.store.read_receipt(db, kind, parent["owner"], request_id)
             if kind == "image":
-                from services.confirmed_terminal_attempt import confirmed_chain_resolution, FIELD
+                from services.confirmed_terminal_attempt import confirmed_chain_resolution, attempt_id, FIELD
                 resolved, _exhausted = confirmed_chain_resolution(
                     self.store, db, parent, owned, now)
                 old_marker = (old or {}).get(FIELD) or {}
                 root_id = old_marker.get("root_request_id") or request_id
                 old_ordinal = old_marker.get("ordinal", 0)
                 if type(old_ordinal) is not int:
+                    raise WorkLifecycleError("PRODUCT_WORK_SESSION_NOT_READY")
+                if active["request_id"] not in {attempt_id(parent["owner"], "image", root_id, n)
+                                                     for n in (1, 2)}:
                     raise WorkLifecycleError("PRODUCT_WORK_SESSION_NOT_READY")
                 candidates = [receipt for member, receipt in owned
                     if member["kind"] == "image" and _saved_current_image_result(receipt)
