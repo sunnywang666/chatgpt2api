@@ -531,6 +531,70 @@ def _bounded_image_root(store, *, requires_new=False, cursor=True):
         store.write_receipt(db, "image", "admin", "original-image", root)
 
 
+def _legacy_image_sibling(images, identity, *, task_id="other-image", client="other-client",
+                          conversation="other-conversation"):
+    images._submit(identity, client_task_id=task_id, mode="generate", payload={
+        "prompt": "other frozen image prompt", "model": "gpt-image-2",
+        "size": "1024x1024", "quality": "auto",
+        "provider_binding_id": "binding", "provider_account_identity": "account",
+        "client_conversation_id": client, "conversation_id": conversation,
+        "parent_message_id": "other-parent", "retain_conversation": True,
+        "_product_work": {"product_ref": "product", "step_ref": "other-image"},
+    })
+
+
+def test_legacy_image_switch_rejects_another_unretired_physical_chat(image_listing):
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    _legacy_image_sibling(images, identity)
+    _bounded_image_root(store, requires_new=True, cursor=False)
+    with store.connect() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        parent = store.runtime(db, root["_product_work_key"])
+        assert "active_session" not in parent
+        assert len(parent["members"]) == 2
+    with pytest.raises(Exception) as error:
+        completion.start_bounded_no_image(identity, "original-image",
+            expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert getattr(error.value, "code", None) == "PRODUCT_WORK_SESSION_CONFLICT"
+    with store.connect() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        parent = store.runtime(db, root["_product_work_key"])
+        assert "active_session" not in parent
+        assert store.read_receipt(db, "image", "admin", attempt_id("admin", "image", "original-image", 1)) is None
+
+
+def test_legacy_image_switch_accepts_same_chat_member(image_listing):
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    _legacy_image_sibling(images, identity, client="client", conversation="conversation")
+    _bounded_image_root(store, requires_new=True, cursor=False)
+    child = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.connect() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        parent = store.runtime(db, root["_product_work_key"])
+        assert parent["active_session"]["request_id"] == child["request_id"]
+
+
+def test_legacy_image_switch_accepts_confirmed_archived_chat(image_listing):
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    _legacy_image_sibling(images, identity, task_id="archived-image")
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        parent = store.runtime(db, root["_product_work_key"])
+        parent["retired_sessions"] = [{"request_id": "archived-image",
+            "client_conversation_id": "other-client", "archive_status": "confirmed"}]
+        store.set_runtime(db, parent["key"], parent)
+    _bounded_image_root(store, requires_new=True, cursor=False)
+    child = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    with store.connect() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        parent = store.runtime(db, root["_product_work_key"])
+        assert parent["active_session"]["request_id"] == child["request_id"]
+        assert [entry["request_id"] for entry in parent["retired_sessions"]] == [
+            "archived-image", "original-image"]
+
+
 def test_bounded_image_same_session_registers_once_and_stops_after_limit(image_listing):
     _images, completion, store, admission, identity, digest, _proof = image_listing
     _bounded_image_root(store)

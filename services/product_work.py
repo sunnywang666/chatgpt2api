@@ -917,6 +917,47 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                                if isinstance(row, dict)) >= 2
                     or any(not isinstance(row, dict) for row in retired)):
                 raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
+            if image_switch and not active:
+                # Legacy ProductWork rows have no active_session.  The old
+                # image is the switch source only if no other unretired member
+                # can own a different physical Chat session.  A missing
+                # active_session is not proof of a unique current session.
+                def same_chat(left, right):
+                    return all(left.get(field) and left[field] == right.get(field)
+                               for field in ("provider_binding_id", "provider_account_identity",
+                                             "client_conversation_id", "conversation_id"))
+
+                old_members = [m for m in parent.get("members", [])
+                               if m.get("kind") == "image" and m.get("owner") == owner
+                               and m.get("request_id") == old_id]
+                if len(old_members) != 1:
+                    raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
+                archived = []
+                for row in retired:
+                    if row.get("archive_status") != "confirmed":
+                        continue
+                    archived_members = [m for m in parent["members"]
+                                        if m.get("request_id") == row.get("request_id")]
+                    if len(archived_members) != 1:
+                        continue
+                    previous = archived_members[0]
+                    saved = store.read_receipt(db, previous["kind"], previous["owner"], previous["request_id"])
+                    if (saved and saved.get("_product_work_key") == key
+                            and saved.get("client_conversation_id") == row.get("client_conversation_id")
+                            and _has_physical(saved)):
+                        archived.append(saved)
+                for prior in parent.get("members", []):
+                    if prior is old_members[0]:
+                        continue
+                    other = store.read_receipt(db, prior["kind"], prior["owner"], prior["request_id"])
+                    if not other or other.get("_product_work_key") != key:
+                        raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
+                    if not _has_physical(other):
+                        continue
+                    if (_live_product_claim(other, time.time())
+                            or not same_chat(other, old_receipt)
+                            and not any(same_chat(other, saved) for saved in archived)):
+                        raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
         if parent["state"] not in {"queued", "active"}:
             raise WorkLifecycleError("PRODUCT_WORK_NOT_ACTIVE")
         same_step = [m for m in parent["members"] if m["step_ref"] == member["step_ref"]]
