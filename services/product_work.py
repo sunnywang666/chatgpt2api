@@ -319,17 +319,30 @@ def reconcile_paused_admission_slots(store, db, receipts=None, *, now=None):
     """
     now = time.time() if now is None else float(now)
     rows = list(store.receipts(db)) if receipts is None else list(receipts)
-    by_parent = {}
-    for _kind, _owner, _request_id, receipt in rows:
-        if isinstance(receipt, dict) and isinstance(receipt.get("_product_work_key"), str):
-            by_parent.setdefault(receipt["_product_work_key"], []).append(receipt)
+    by_member = {(kind, owner, request_id): receipt
+                 for kind, owner, request_id, receipt in rows if isinstance(receipt, dict)}
     changed = 0
     for key, parent in state_snapshot(store, db).items():
         control = admission_control(parent)
         if ("admission_control" not in parent or control["state"] != "pausing"
                 or control["slot_held"] is not True):
             continue
-        if any(_live_product_claim(receipt, now) for receipt in by_parent.get(key, ())):
+        members = parent.get("members")
+        if not isinstance(members, list) or not members:
+            continue
+        receipts = []
+        for member in members:
+            if (not isinstance(member, dict) or member.get("kind") not in {"text", "image"}
+                    or member.get("owner") != parent.get("owner")
+                    or not isinstance(member.get("request_id"), str) or not member["request_id"]
+                    or not isinstance(member.get("step_ref"), str) or not member["step_ref"]):
+                break
+            receipt = by_member.get((member["kind"], member["owner"], member["request_id"]))
+            if (not receipt or receipt.get("_product_work_key") != key
+                    or _source(receipt) != parent.get("source")):
+                break
+            receipts.append(receipt)
+        if len(receipts) != len(members) or any(_live_product_claim(receipt, now) for receipt in receipts):
             continue
         parent["admission_control"] = {**control, "state": "paused", "slot_held": False}
         _save(store, db, parent)
