@@ -8,6 +8,7 @@ import pytest
 from services.image_task_service import ImageTaskService
 from services.product_work import ProductWorkService, record_slot
 from services.text_task_service import TextTaskService
+from services.work_lifecycle import WorkLifecycleError
 from test.test_pool_admission import Clock, build
 
 SOURCE_A = "internal:listing"
@@ -146,6 +147,65 @@ def test_admission_pause_is_cas_fenced_and_reacquires_only_via_claim(runtime):
     claimed = runtime[3].claim_next()
     assert claimed and claimed.request_id == "pause-me"
     assert parent(runtime, receipt(runtime, "text", "owner-a", "pause-me"))["admission_control"]["slot_held"]
+
+
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_missing_member_allows_only_unheld_admission_pause(runtime, kind):
+    (text_submit if kind == "text" else image_submit)(runtime, "missing", product="missing-product")
+    service = ProductWorkService(runtime[4], runtime[5], clock=runtime[0])
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    with runtime[2].transaction() as db:
+        if kind == "text":
+            db.execute("DELETE FROM requests WHERE owner=? AND id=?", ("owner-a", "missing"))
+        else:
+            db.execute("DELETE FROM image_requests WHERE task_key=?", ("owner-a:missing",))
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        service.get(identity, "missing-product")
+    before = service.get_admission(identity, "missing-product")
+    assert before == {"protocol": "product-work-admission-v1", "product_ref": "missing-product",
+                      "state": "queued", "version": 1, "admission_control": {
+                          "state": "active", "version": 0, "slot_held": False},
+                      "member_receipts_complete": False}
+    paused = service.admission_control(identity, "missing-product", True, before["admission_control"]["version"])
+    assert paused["member_receipts_complete"] is False
+    assert paused["admission_control"] == {"state": "paused", "version": 1, "slot_held": False}
+    assert service.get_admission(identity, "missing-product") == paused
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        service.admission_control(identity, "missing-product", False, 1)
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_ADMISSION_VERSION_CONFLICT"):
+        service.admission_control(identity, "missing-product", True, 0)
+    with runtime[2].connect() as db:
+        assert runtime[2].read_receipt(db, kind, "owner-a", "missing") is None
+
+
+def test_missing_member_with_held_slot_or_wrong_owner_never_releases(runtime):
+    text_submit(runtime, "claimed", product="claimed-product")
+    service = ProductWorkService(runtime[4], runtime[5], clock=runtime[0])
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    assert runtime[3].claim_next().request_id == "claimed"
+    with runtime[2].transaction() as db:
+        parent = runtime[2].runtime(db, receipt(runtime, "text", "owner-a", "claimed")["_product_work_key"])
+        db.execute("DELETE FROM requests WHERE owner=? AND id=?", ("owner-a", "claimed"))
+    assert parent["admission_control"]["slot_held"] is True
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        service.admission_control(identity, "claimed-product", True, 0)
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_OWNER_CONFLICT|PRODUCT_WORK_NOT_FOUND"):
+        service.get_admission({**identity, "id": "other"}, "claimed-product")
+    with runtime[2].connect() as db:
+        saved = runtime[2].runtime(db, parent["key"])
+    assert saved["admission_control"]["state"] == "active"
+    assert saved["admission_control"]["slot_held"] is True
+
+
+def test_admission_only_read_never_accepts_mismatched_existing_member(runtime):
+    text_submit(runtime, "mismatch", product="mismatch-product")
+    service = ProductWorkService(runtime[4], runtime[5], clock=runtime[0])
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    update_receipt(runtime, "text", "owner-a", "mismatch", _product_work_key="other-parent")
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        service.get_admission(identity, "mismatch-product")
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        service.admission_control(identity, "mismatch-product", True, 0)
 
 
 def test_pause_keeps_live_admission_until_lease_ends_then_releases(runtime):

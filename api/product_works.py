@@ -233,8 +233,10 @@ def create_router():
     @router.get("/api/product-works")
     async def status(request: Request, response: Response,
                      product_ref: str = Query(min_length=1, max_length=200),
+                     admission_only: bool = False,
                      authorization: str | None = Header(default=None)):
-        return await invoke(request, authorization, response, "get", product_ref)
+        return await invoke(request, authorization, response,
+                            "get_admission" if admission_only else "get", product_ref)
 
     @router.post("/api/product-works/close")
     async def close(body: CloseProductWork, request: Request, response: Response,

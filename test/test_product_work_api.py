@@ -633,6 +633,30 @@ def test_admission_control_route_uses_separate_zero_based_cas(services, monkeypa
     assert resumed.json()["admission_control"] == {"state": "active", "version": 2, "slot_held": False}
 
 
+def test_missing_member_has_admission_only_read_without_lifecycle_projection(services, monkeypatch):
+    text, _images, service = services
+    text.submit("owner", text_body(), source=IDENTITY["_trusted_source"])
+    with text.store.transaction() as db:
+        db.execute("DELETE FROM requests WHERE owner=? AND id=?", ("owner", "text-1"))
+    monkeypatch.setattr(product_works, "require_identity", lambda *_a, **_k: IDENTITY)
+    monkeypatch.setattr(product_works, "get_product_work_service", lambda: service)
+    app = FastAPI(); app.include_router(product_works.create_router())
+    client = TestClient(app)
+    headers = {"x-workbench-consumer": "wb-to-ozon"}
+    path = "/api/product-works?product_ref=org%2Fbatch%2Fproduct%2Frev1"
+    ordinary = client.get(path, headers=headers)
+    assert ordinary.status_code == 409
+    assert ordinary.json()["detail"]["code"] == "PRODUCT_WORK_BINDING_CONFLICT"
+    admission = client.get(path + "&admission_only=true", headers=headers)
+    assert admission.status_code == 200
+    assert admission.headers["cache-control"] == "private, no-store"
+    assert admission.json() == {"protocol": "product-work-admission-v1",
+                                "product_ref": META["product_ref"], "state": "queued", "version": 1,
+                                "admission_control": {"state": "active", "version": 0,
+                                                      "slot_held": False},
+                                "member_receipts_complete": False}
+
+
 def test_cancel_step_route_rejects_unauthorized_or_expanded_scope_without_mutation(services, monkeypatch):
     text, images, service = services
     text.submit("owner", text_body(), source=IDENTITY["_trusted_source"])
