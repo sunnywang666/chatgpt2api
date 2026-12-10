@@ -2399,12 +2399,9 @@ class TextTaskService:
                 # Never persist it or infer an upstream outcome from it.
                 observed = _deferred_diagnostic if isinstance(_deferred_diagnostic, dict) else {}
                 reason = observed.get("reason")
-                if reason in {
-                    "stopped", "account_unavailable", "physical_read_inflight",
-                    "ticket_invalid", "clock_invalid", "clock_unavailable",
-                    "clock_lock_busy", "fifo_other", "scan_blocked",
-                    "fifo_not_head", "clock_not_due", "local_slot_busy",
-                }:
+                # The private admission caller supplies only fixed local reason
+                # strings; a second list here would silently hide new reasons.
+                if isinstance(reason, str) and reason:
                     result["recovery_deferred_reason"] = reason
                 due_ms = observed.get("read_due_in_ms")
                 if (type(due_ms) is int and due_ms >= 0

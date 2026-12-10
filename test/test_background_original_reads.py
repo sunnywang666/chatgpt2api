@@ -914,6 +914,12 @@ def test_deferred_projection_does_not_add_a_wait_time_cap(recovery):
         _deferred_diagnostic={"reason": "clock_not_due", "read_due_in_ms": -1},
     )
     assert "recovery_read_due_in_ms" not in invalid
+    future_reason = r.text.read_snapshot(
+        "owner", "long-wait-original", _deferred_original_read=True,
+        _deferred_diagnostic={"reason": "new_internal_read_deferral"},
+    )
+    assert future_reason["recovery_deferred_reason"] == "new_internal_read_deferral"
+    assert "recovery_read_due_in_ms" not in future_reason
 
 
 @pytest.mark.parametrize("changes", [
