@@ -1932,6 +1932,7 @@ class TextTaskService:
         self, owner, request_id, claim_id, recovered=None, error_code=None,
         phase=None, recovery_reason=None, retry_after_seconds=None, *, count_unrecoverable=False,
         read_error=None, original_result_get_attempted=False, original_result_get_waited=False,
+        observed_read_status=None,
     ):
         now = self._now()
         with self._db() as db:
@@ -2235,6 +2236,18 @@ class TextTaskService:
                 # the stop, including their ordinary retry-after evidence.
                 updated.pop("_attempt_finished_at", None)
                 updated.pop("_attempt_reason", None)
+            if (current.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"
+                    and error_code == "UPSTREAM_OUTCOME_UNKNOWN"
+                    and original_result_get_attempted is True
+                    and observed_read_status == "running"
+                    and completed_read_reason == TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value):
+                # A later exact read sees the original turn still running.
+                # Revoke the old local no-result qualification before a
+                # registered child can reach its send edge. This read does not
+                # reoccupy a foreground slot or rewrite the original outcome.
+                updated.pop("_attempt_finished_at", None)
+                updated.pop("_attempt_reason", None)
+                updated["_result_last_checked_at"] = now
             if successor_evidence is None:
                 updated.pop(COMPLETED_SUCCESSOR_EVIDENCE_FIELD, None)
             if bounded_read_failure:
@@ -2265,7 +2278,23 @@ class TextTaskService:
                 and math.isfinite(old_claim_until)
                 and old_claim_until <= now
             )
-            if ((updated.get("status") == "succeeded" or observed)
+            exact_no_final_read = bool(
+                error_code == "UPSTREAM_OUTCOME_UNKNOWN"
+                and completed_read_reason == TextRecoveryReason.REQUEST_RESULT_NOT_FOUND.value
+                and original_result_get_attempted is True
+                and observed_read_status == "unknown"
+                and updated.get("status") == "unknown"
+                and updated.get("upstream_outcome") == "unknown"
+                and updated.get("_submission_started") is True
+                and updated.get("_source") == "internal:listing"
+                and isinstance(updated.get("_product_work_key"), str)
+                and bool(updated["_product_work_key"])
+                and not updated.get("_work_key")
+                and not any(updated.get(key) for key in (
+                    "content", "result", "data", "_completion", "_completion_of",
+                    "_recovery_paused", "_recovery_suppressed"))
+            )
+            if ((updated.get("status") == "succeeded" or observed or exact_no_final_read)
                     and expired_execution):
                 # The current recovery claim completed a fresh, validated
                 # original-result observation after the sender's lease expired.
@@ -2285,6 +2314,24 @@ class TextTaskService:
                 marker = self._recovered_final_sender_marker(updated, recovered)
                 if marker is not None:
                     updated["_recovered_final_sender"] = marker
+            if exact_no_final_read and updated.get("_executing") is False:
+                claim_until = updated.get("_claim_until")
+                claim_expired = (updated.get("_claim_id") is None and claim_until is None
+                    or isinstance(updated.get("_claim_id"), str)
+                    and type(claim_until) in (int, float) and math.isfinite(claim_until)
+                    and claim_until <= now)
+                if claim_expired:
+                    # End only the local wait after one completed exact branch
+                    # read. The old upstream outcome and original result stay
+                    # UNKNOWN and independently readable. A new physical
+                    # session still needs the listing handoff's PW/identity,
+                    # account, unique child, and send-edge checks.
+                    updated.update(_turn_reserved=False,
+                                   _attempt_finished_at=now,
+                                   _attempt_reason="ORIGINAL_RESULT_NO_FINAL",
+                                   recovery_next_at=None)
+                    updated.pop("_claim_id", None)
+                    updated.pop("_claim_until", None)
             self._end_execution_wait(updated, now, observed=observed)
             self._end_no_final_recovery(updated, now)
             self._end_stalled_incomplete_recovery(updated, now)
@@ -2699,6 +2746,8 @@ class TextTaskService:
                 result = self._finish_recovery(
                     owner, request_id, recovery_claim[0], safe_result, error_code, phase,
                     recovery_reason, count_unrecoverable=allow_unrecoverable_retry,
+                    original_result_get_attempted=True,
+                    observed_read_status=recovered.get("status"),
                 )
             except ConversationBindingError as exc:
                 recovery_scan = self._safe_recovery_scan(getattr(exc, "recovery_scan", None))
