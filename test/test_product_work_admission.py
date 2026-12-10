@@ -6,8 +6,9 @@ import json
 import pytest
 
 from services.image_task_service import ImageTaskService
-from services.product_work import ProductWorkService, record_slot
+from services.product_work import ProductWorkService, record_slot, reconcile_paused_admission_slots
 from services.text_task_service import TextTaskService
+from services.work_lifecycle import WorkLifecycleError
 from test.test_pool_admission import Clock, build
 
 SOURCE_A = "internal:listing"
@@ -148,6 +149,65 @@ def test_admission_pause_is_cas_fenced_and_reacquires_only_via_claim(runtime):
     assert parent(runtime, receipt(runtime, "text", "owner-a", "pause-me"))["admission_control"]["slot_held"]
 
 
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_missing_member_allows_only_unheld_admission_pause(runtime, kind):
+    (text_submit if kind == "text" else image_submit)(runtime, "missing", product="missing-product")
+    service = ProductWorkService(runtime[4], runtime[5], clock=runtime[0])
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    with runtime[2].transaction() as db:
+        if kind == "text":
+            db.execute("DELETE FROM requests WHERE owner=? AND id=?", ("owner-a", "missing"))
+        else:
+            db.execute("DELETE FROM image_requests WHERE task_key=?", ("owner-a:missing",))
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        service.get(identity, "missing-product")
+    before = service.get_admission(identity, "missing-product")
+    assert before == {"protocol": "product-work-admission-v1", "product_ref": "missing-product",
+                      "state": "queued", "version": 1, "admission_control": {
+                          "state": "active", "version": 0, "slot_held": False},
+                      "member_receipts_complete": False}
+    paused = service.admission_control(identity, "missing-product", True, before["admission_control"]["version"])
+    assert paused["member_receipts_complete"] is False
+    assert paused["admission_control"] == {"state": "paused", "version": 1, "slot_held": False}
+    assert service.get_admission(identity, "missing-product") == paused
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        service.admission_control(identity, "missing-product", False, 1)
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_ADMISSION_VERSION_CONFLICT"):
+        service.admission_control(identity, "missing-product", True, 0)
+    with runtime[2].connect() as db:
+        assert runtime[2].read_receipt(db, kind, "owner-a", "missing") is None
+
+
+def test_missing_member_with_held_slot_or_wrong_owner_never_releases(runtime):
+    text_submit(runtime, "claimed", product="claimed-product")
+    service = ProductWorkService(runtime[4], runtime[5], clock=runtime[0])
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    assert runtime[3].claim_next().request_id == "claimed"
+    with runtime[2].transaction() as db:
+        parent = runtime[2].runtime(db, receipt(runtime, "text", "owner-a", "claimed")["_product_work_key"])
+        db.execute("DELETE FROM requests WHERE owner=? AND id=?", ("owner-a", "claimed"))
+    assert parent["admission_control"]["slot_held"] is True
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        service.admission_control(identity, "claimed-product", True, 0)
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_OWNER_CONFLICT|PRODUCT_WORK_NOT_FOUND"):
+        service.get_admission({**identity, "id": "other"}, "claimed-product")
+    with runtime[2].connect() as db:
+        saved = runtime[2].runtime(db, parent["key"])
+    assert saved["admission_control"]["state"] == "active"
+    assert saved["admission_control"]["slot_held"] is True
+
+
+def test_admission_only_read_never_accepts_mismatched_existing_member(runtime):
+    text_submit(runtime, "mismatch", product="mismatch-product")
+    service = ProductWorkService(runtime[4], runtime[5], clock=runtime[0])
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    update_receipt(runtime, "text", "owner-a", "mismatch", _product_work_key="other-parent")
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        service.get_admission(identity, "mismatch-product")
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        service.admission_control(identity, "mismatch-product", True, 0)
+
+
 def test_pause_keeps_live_admission_until_lease_ends_then_releases(runtime):
     text_submit(runtime, "live", product="live-product")
     claimed = runtime[3].claim_next()
@@ -171,6 +231,59 @@ def test_pause_keeps_live_admission_until_lease_ends_then_releases(runtime):
     next_claim = runtime[3].claim_next()
     assert next_claim and next_claim.request_id == "other"
     assert parent(runtime, receipt(runtime, "text", "owner-a", "live"))["admission_control"] == {
+        "state": "paused", "version": 1, "slot_held": False}
+
+
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_pausing_held_parent_keeps_slot_if_claimed_member_receipt_disappears(runtime, kind):
+    (text_submit if kind == "text" else image_submit)(runtime, "vanishing", product="held-product")
+    claim = runtime[3].claim_next()
+    assert claim and claim.kind == kind and claim.request_id == "vanishing"
+    service = ProductWorkService(runtime[4], runtime[5], clock=runtime[0])
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    assert service.admission_control(identity, "held-product", True, 0)["admission_control"] == {
+        "state": "pausing", "version": 1, "slot_held": True}
+    with runtime[2].transaction() as db:
+        if kind == "text":
+            db.execute("DELETE FROM requests WHERE owner=? AND id=?", ("owner-a", "vanishing"))
+        else:
+            db.execute("DELETE FROM image_requests WHERE task_key=?", ("owner-a:vanishing",))
+        assert reconcile_paused_admission_slots(runtime[2], db, now=runtime[0].now) == 0
+    assert runtime[3].claim_next() is None
+    observed = service.get_admission(identity, "held-product")
+    assert observed["member_receipts_complete"] is False
+    assert observed["admission_control"] == {"state": "pausing", "version": 1, "slot_held": True}
+
+
+def test_pausing_held_parent_keeps_slot_if_existing_member_binding_drifts(runtime):
+    text_submit(runtime, "moved", product="drifting-product")
+    assert runtime[3].claim_next().request_id == "moved"
+    service = ProductWorkService(runtime[4], runtime[5], clock=runtime[0])
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    service.admission_control(identity, "drifting-product", True, 0)
+    parent_key = receipt(runtime, "text", "owner-a", "moved")["_product_work_key"]
+    update_receipt(runtime, "text", "owner-a", "moved", _product_work_key="other-parent",
+                   status="failed", _claim_id=None, _executing=False, _turn_reserved=False)
+    with runtime[2].transaction() as db:
+        assert reconcile_paused_admission_slots(runtime[2], db, now=runtime[0].now) == 0
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        service.get_admission(identity, "drifting-product")
+    with runtime[2].connect() as db:
+        parent = runtime[2].runtime(db, parent_key)
+    assert parent["admission_control"] == {"state": "pausing", "version": 1, "slot_held": True}
+
+
+def test_pausing_held_parent_releases_only_after_complete_member_receipts_end(runtime):
+    text_submit(runtime, "ended", product="ending-product")
+    claim = runtime[3].claim_next()
+    assert claim and claim.request_id == "ended"
+    service = ProductWorkService(runtime[4], runtime[5], clock=runtime[0])
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    service.admission_control(identity, "ending-product", True, 0)
+    finish(runtime, "text", "owner-a", "ended")
+    with runtime[2].transaction() as db:
+        assert reconcile_paused_admission_slots(runtime[2], db, now=runtime[0].now) == 1
+    assert service.get(identity, "ending-product")["admission_control"] == {
         "state": "paused", "version": 1, "slot_held": False}
 
 

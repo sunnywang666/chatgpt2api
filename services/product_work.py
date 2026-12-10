@@ -319,17 +319,30 @@ def reconcile_paused_admission_slots(store, db, receipts=None, *, now=None):
     """
     now = time.time() if now is None else float(now)
     rows = list(store.receipts(db)) if receipts is None else list(receipts)
-    by_parent = {}
-    for _kind, _owner, _request_id, receipt in rows:
-        if isinstance(receipt, dict) and isinstance(receipt.get("_product_work_key"), str):
-            by_parent.setdefault(receipt["_product_work_key"], []).append(receipt)
+    by_member = {(kind, owner, request_id): receipt
+                 for kind, owner, request_id, receipt in rows if isinstance(receipt, dict)}
     changed = 0
     for key, parent in state_snapshot(store, db).items():
         control = admission_control(parent)
         if ("admission_control" not in parent or control["state"] != "pausing"
                 or control["slot_held"] is not True):
             continue
-        if any(_live_product_claim(receipt, now) for receipt in by_parent.get(key, ())):
+        members = parent.get("members")
+        if not isinstance(members, list) or not members:
+            continue
+        receipts = []
+        for member in members:
+            if (not isinstance(member, dict) or member.get("kind") not in {"text", "image"}
+                    or member.get("owner") != parent.get("owner")
+                    or not isinstance(member.get("request_id"), str) or not member["request_id"]
+                    or not isinstance(member.get("step_ref"), str) or not member["step_ref"]):
+                break
+            receipt = by_member.get((member["kind"], member["owner"], member["request_id"]))
+            if (not receipt or receipt.get("_product_work_key") != key
+                    or _source(receipt) != parent.get("source")):
+                break
+            receipts.append(receipt)
+        if len(receipts) != len(members) or any(_live_product_claim(receipt, now) for receipt in receipts):
             continue
         parent["admission_control"] = {**control, "state": "paused", "slot_held": False}
         _save(store, db, parent)
@@ -2780,6 +2793,33 @@ class ProductWorkService:
             result.append((member, receipt))
         return result
 
+    def _admission_members(self, db, parent):
+        """Read exact members for admission control, preserving missing rows as missing."""
+        members, missing = [], False
+        if not isinstance(parent.get("members"), list):
+            raise WorkLifecycleError("PRODUCT_WORK_BINDING_CONFLICT")
+        for member in parent["members"]:
+            if (not isinstance(member, dict) or member.get("kind") not in {"text", "image"}
+                    or member.get("owner") != parent["owner"]
+                    or not isinstance(member.get("request_id"), str) or not member["request_id"]
+                    or not isinstance(member.get("step_ref"), str) or not member["step_ref"]):
+                raise WorkLifecycleError("PRODUCT_WORK_BINDING_CONFLICT")
+            receipt = self.store.read_receipt(db, member["kind"], member["owner"], member["request_id"])
+            if receipt is None:
+                missing = True
+                continue
+            if (receipt.get("_product_work_key") != parent["key"]
+                    or _source(receipt) != parent["source"]):
+                raise WorkLifecycleError("PRODUCT_WORK_BINDING_CONFLICT")
+            members.append((member, receipt))
+        return members, missing
+
+    def _admission_projection(self, parent, *, complete):
+        return {"protocol": "product-work-admission-v1", "product_ref": parent["product_ref"],
+                "state": parent["state"], "version": parent.get("version", 1),
+                "admission_control": admission_control(parent),
+                "member_receipts_complete": complete}
+
     def _missing_node_chains(self, db, parent, members):
         chains = {}
         now = float(self.clock())
@@ -3143,6 +3183,19 @@ class ProductWorkService:
             finally:
                 # End an explicit read transaction before connection teardown on
                 # both the normal and exceptional paths.
+                if db.in_transaction:
+                    db.rollback()
+
+    def get_admission(self, identity, product_ref):
+        """Read the real CAS version without treating a missing member as healthy work."""
+        with self.store.connect() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN DEFERRED")
+            try:
+                parent = self._load(db, identity, product_ref)
+                _members, missing = self._admission_members(db, parent)
+                return self._admission_projection(parent, complete=not missing)
+            finally:
                 if db.in_transaction:
                     db.rollback()
 
@@ -3626,7 +3679,21 @@ class ProductWorkService:
             control = admission_control(parent)
             if control["version"] != expected_version:
                 raise WorkLifecycleError("PRODUCT_WORK_ADMISSION_VERSION_CONFLICT")
-            members = self._members(db, parent)
+            members, missing = self._admission_members(db, parent)
+            if missing:
+                # A lost receipt may hide a claimed or already-sent operation.
+                # Only a parent with no held lifecycle/admission slot can be
+                # stopped; the missing row remains missing and cannot resume.
+                if (not paused or parent.get("state") not in {"queued", "active"}
+                        or parent.get("slot_held") or control["slot_held"]
+                        or control["state"] == "pausing"
+                        or any(_live_product_claim(row, float(self.clock())) for _member, row in members)):
+                    raise WorkLifecycleError("PRODUCT_WORK_BINDING_CONFLICT")
+                if control["state"] == "active":
+                    parent["admission_control"] = {
+                        "state": "paused", "version": control["version"] + 1, "slot_held": False}
+                    _save(self.store, db, parent)
+                return self._admission_projection(parent, complete=False)
             if paused:
                 if control["state"] in {"pausing", "paused"}:
                     return self._projection(db, parent)
