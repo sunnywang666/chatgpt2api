@@ -388,7 +388,7 @@ def image_body(store, db, owner: str, root_id: str, root_hash: str,
             or preceding.get("upstream_model", "") != root.get("upstream_model", "")
             or any(not preceding.get(k) or preceding.get(k) != root.get(k) for k in (
                 "provider_binding_id", "provider_account_identity", "model"))
-            or (not bounded or conversation_mode == "same_session") and any(
+            or (not bounded or preceding_id == root_id) and any(
                 not preceding.get(k) or preceding.get(k) != root.get(k)
                 for k in ("client_conversation_id", "conversation_id"))
             or fresh_proof.get("source_task_id") != preceding_id

@@ -732,16 +732,49 @@ def test_bounded_image_new_session_switches_product_and_preserves_old_unknown(im
     assert closed["state"] == "closing" and closed["admission_control"]["slot_held"] is False
 
 
-def test_bounded_image_new_session_runs_without_old_chat_continuation(image_listing):
-    images, completion, store, admission, identity, digest, _proof = image_listing
+def test_bounded_image_new_session_then_same_session_uses_direct_predecessor(image_listing):
+    _images, completion, store, admission, identity, digest, _proof = image_listing
     _bounded_image_root(store, requires_new=True, cursor=False)
+    first = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    context = admission.claim_next()
+    assert context and context.request_id == first["request_id"]
+    context.before_send()
+    with store.transaction() as db:
+        child = store.read_receipt(db, "image", "admin", first["request_id"])
+        child.update(status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                     upstream_outcome="unknown", upstream_unfinished=True,
+                     _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0,
+                     _attempt_finished_at=100.0, _attempt_reason="ORIGINAL_IMAGE_NO_FINAL",
+                     conversation_id="synthetic-new-chat", parent_message_id="synthetic-parent",
+                     request_message_id="synthetic-user", binding_status="bound",
+                     recovery_phase="read_image_request", recovery_requires_new_conversation=False,
+                     last_recovery_failure={"phase": "read_image_request", "type": "UnrecoverableRead", "at": 100.0},
+                     _retry_cursor={"conversation_id": "synthetic-new-chat",
+                                    "request_message_id": "synthetic-user",
+                                    "retry_parent_message_id": "synthetic-tail", "observed_at": 100.0})
+        store.write_receipt(db, "image", "admin", first["request_id"], child)
+    second = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=2)
+    with store.connect() as db:
+        body = store.load_input(store.read_receipt(db, "image", "admin", second["request_id"])["_input_ref"])
+        assert body["payload"]["client_conversation_id"] == child["client_conversation_id"]
+        assert body["payload"]["conversation_id"] == "synthetic-new-chat"
+        assert body["payload"]["parent_message_id"] == "synthetic-tail"
+
+
+@pytest.mark.parametrize("requires_new", [False, True])
+def test_bounded_image_runs_without_terminal_only_chat_preflight(image_listing, requires_new):
+    images, completion, store, admission, identity, digest, _proof = image_listing
+    _bounded_image_root(store, requires_new=requires_new, cursor=not requires_new)
     images.failure_continuation = Mock(side_effect=AssertionError("old chat cannot be continued"))
     def generate(payload):
         current_request.get().before_send()
         payload["progress_callback"].record_submission_started()
         payload["progress_callback"].record_result_ids(["file"], [])
         return {"data": [{"b64_json": "YQ=="}], "_provider_binding_id": "binding",
-                "_provider_account_identity": "account", "_conversation_id": "new-chat",
+                "_provider_account_identity": "account",
+                "_conversation_id": payload.get("conversation_id") or "new-chat",
                 "_parent_message_id": "new-answer"}
     images.generation_handler = generate
     admission.register("image", lambda context, body: images._run_task(
@@ -756,7 +789,7 @@ def test_bounded_image_new_session_runs_without_old_chat_continuation(image_list
     with store.connect() as db:
         child = store.read_receipt(db, "image", "admin", first["request_id"])
         assert child["status"] == "success"
-        assert child["conversation_id"] == "new-chat"
+        assert child["conversation_id"] == ("new-chat" if requires_new else "conversation")
 
 
 @pytest.mark.parametrize("image_listing", ["gpt-5-6-instant"], indirect=True)
