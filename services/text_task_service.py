@@ -2236,6 +2236,18 @@ class TextTaskService:
                 # the stop, including their ordinary retry-after evidence.
                 updated.pop("_attempt_finished_at", None)
                 updated.pop("_attempt_reason", None)
+            if (current.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"
+                    and error_code == "UPSTREAM_OUTCOME_UNKNOWN"
+                    and original_result_get_attempted is True
+                    and observed_read_status == "running"
+                    and completed_read_reason == TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value):
+                # A later exact read sees the original turn still running.
+                # Revoke the old local no-result qualification before a
+                # registered child can reach its send edge. This read does not
+                # reoccupy a foreground slot or rewrite the original outcome.
+                updated.pop("_attempt_finished_at", None)
+                updated.pop("_attempt_reason", None)
+                updated["_result_last_checked_at"] = now
             if successor_evidence is None:
                 updated.pop(COMPLETED_SUCCESSOR_EVIDENCE_FIELD, None)
             if bounded_read_failure:

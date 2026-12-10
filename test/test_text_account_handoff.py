@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from api import ai
 from services.account_service import account_service, AccountService
-from services.conversation_binding_service import ConversationBindingError
+from services.conversation_binding_service import ConversationBindingError, ConversationBindingService
 from services.model_service import model_catalog_service
 from services.product_work import ProductWorkService
 from services.request_context import current_request
@@ -231,6 +231,84 @@ def test_one_completed_original_no_result_read_can_switch_without_terminalizing(
     assert archived["retired_sessions"][0]["archive_status"] == "confirmed"
     closed = product.close(identity, "one-product", expected_version=view["version"])
     assert closed["state"] == "closing"
+
+
+@pytest.mark.parametrize("registered_before_running", [False, True])
+def test_later_running_original_read_revokes_no_final_handoff(
+        h, monkeypatch, registered_before_running):
+    service, store, _target, digest, _context = h
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda *_: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **kw: ("old-binding", "old-account"))
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content")
+        original.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                        upstream_outcome="unknown", upstream_unfinished=True,
+                        _upstream_terminal=False, _turn_reserved=True, recovery_attempt=0)
+        store.write_receipt(db, "text", "owner", "first", original)
+
+    def read_no_result(receipt):
+        request_id = receipt["request_message_id"]
+        document = {"conversation_id": "old-chat", "current_node": request_id,
+                    "mapping": {request_id: {"parent": receipt.get("request_parent_message_id"),
+                        "message": {"id": request_id, "author": {"role": "user"},
+                                    "content": {"content_type": "text", "parts": ["source facts"]}}}}}
+        result = ConversationBindingService._read_text_request_result(None, receipt, document=document)
+        assert result["recovery_reason"] == "REQUEST_RESULT_NOT_FOUND"
+        return result
+
+    service.recovery_reader = read_no_result
+    service.read("owner", "first")
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    body = {"client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "saved source and current step"}],
+        "mode": "unavailable_new_session",
+        "expected_product_work_version": prepared["expected_product_work_version"]}
+    claim = None
+    if registered_before_running:
+        service.submit_account_handoff("owner", "first", body, source="internal:listing")
+        claim = service.admission.claim_next()
+        assert claim is not None and claim.request_id == "child"
+
+    service.clock.now += 60
+
+    def read_running(receipt):
+        document = {"conversation_id": "old-chat", "current_node": "active",
+                    "mapping": {"active": {"message": {"id": "active",
+                        "author": {"role": "assistant"}, "status": "in_progress",
+                        "content": {"content_type": "text", "parts": ["thinking"]}}}}}
+        result = ConversationBindingService._read_text_request_result(None, receipt, document=document)
+        assert result["status"] == "running"
+        assert result["recovery_reason"] == "REQUEST_RESULT_INCOMPLETE"
+        return result
+
+    service.recovery_reader = read_running
+    service.read("owner", "first", _explicit_ended_recheck=True)
+    with store.connect() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        assert original["status"] == "unknown" and original["upstream_outcome"] == "unknown"
+        assert original["recovery_reason"] == "REQUEST_RESULT_INCOMPLETE"
+        assert original.get("_attempt_reason") is None
+        assert original.get("_attempt_finished_at") is None
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == (
+            2 if registered_before_running else 1)
+    with pytest.raises(ConversationBindingError):
+        service.read_account_handoff("owner", "first", source="internal:listing")
+    if registered_before_running:
+        service.admission.execute(claim)
+        with store.connect() as db:
+            assert store.read_receipt(db, "text", "owner", "child")["_submission_started"] is False
+    else:
+        with pytest.raises(ConversationBindingError):
+            service.submit_account_handoff("owner", "first", body, source="internal:listing")
 
 
 @pytest.mark.parametrize("result,read_attempted,active_sender,error,reason", [
