@@ -64,21 +64,42 @@ def _unavailable_session(original, now):
     it is never a terminal result or permission to overwrite the old receipt.
     """
     from services.advanced_session_successor import _idle
+    from services.conversation_binding_service import (
+        ConversationBindingService, RECOVERY_CONVERSATION_SCAN_FIELD,
+        safe_recovery_read_error,
+    )
     from services.text_task_service import TextTaskService
 
     ended = original.get("_attempt_finished_at")
     bounded_incomplete = (original.get("status") == "unknown"
         and original.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
         and type(ended) in (int, float) and 0 < ended <= now)
+    saved_scan = original.get(RECOVERY_CONVERSATION_SCAN_FIELD)
+    scan_identity = ConversationBindingService._recovery_scan_identity(original)
+    scan = (ConversationBindingService._validated_recovery_scan(
+        original, scan_identity)
+        if saved_scan is not None else None)
+    incomplete_scan = bool(scan and scan["coverage_complete"] is False)
+    reason = original.get("recovery_reason")
+    typed_scan_compatible = (saved_scan is None or
+        isinstance(saved_scan, dict)
+        and saved_scan.get("identity") == scan_identity
+        and saved_scan.get("coverage_complete") is not True)
     scan_unrecoverable = (original.get("status") == "failed"
         and original.get("error_code") == "RESULT_UNRECOVERABLE"
-        and original.get("recovery_reason") == "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
+        and ((reason == "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
+              and typed_scan_compatible)
+             or (reason is None and incomplete_scan
+                 and scan.get("page_anchor") and scan.get("failed_reads")))
         and type(original.get("recovery_attempt")) is int
         and original["recovery_attempt"] > 0
         and type(original.get("recovery_no_result_reads")) is int
         and original["recovery_no_result_reads"] >= TextTaskService.UNRECOVERABLE_QUALIFIED_READS)
-    return bool((bounded_incomplete or scan_unrecoverable) and _idle(original, now)
-        and original.get("upstream_outcome") == "unknown"
+    parent_mismatch = _unusable_parent_mismatch(original, safe_recovery_read_error)
+    return bool((bounded_incomplete or scan_unrecoverable or parent_mismatch)
+        and _idle(original, now)
+        and (original.get("upstream_outcome") == "unknown"
+             or parent_mismatch and original.get("upstream_outcome") is None)
         and original.get("_submission_started") is True
         and original.get("_upstream_terminal") is not True
         and original.get("_source") == "internal:listing"
@@ -86,6 +107,32 @@ def _unavailable_session(original, now):
         and original.get("_operation", "text") == "text"
         and not any(original.get(key) for key in (
             "content", "result", "data", "_completion", "_completion_of", "_recovery_suppressed")))
+
+
+def _unusable_parent_mismatch(original, safe_read_error):
+    """The submitted request is present, but neither frozen parent is readable.
+
+    This permits leaving the old physical session while keeping its result
+    unknown. It never changes the old cursor or claims upstream termination.
+    """
+    error = original.get("recovery_last_read_error")
+    if (original.get("status") != "unknown"
+            or original.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
+            or original.get("recovery_reason") != "REQUEST_PARENT_MISMATCH"
+            or original.get("recovery_error_code") != "CONVERSATION_BINDING_MISMATCH"
+            or original.get("recovery_phase") != "conversation_detail"
+            or type(original.get("recovery_attempt")) is not int
+            or original["recovery_attempt"] < 1
+            or original.get("_submission_started") is not True
+            or safe_read_error(error) is None
+            or error.get("expected_parent_present") is not False
+            or error.get("submission_parent_present") is not False):
+        return False
+    expected = str(original.get("request_parent_message_id")
+                   or original.get("parent_message_id") or "").strip()
+    submitted = str(original.get("_submission_parent_message_id") or "").strip()
+    return bool(original.get("conversation_id") and original.get("request_message_id")
+                and expected and submitted and error.get("observed_parent_ref"))
 
 
 def late_child_observed(child):

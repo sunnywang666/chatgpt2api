@@ -297,6 +297,238 @@ def test_unavailable_first_turn_accepts_frozen_null_cursor_without_rebinding(h):
         assert denied.value.code == "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"
 
 
+def test_incomplete_scan_remains_handoff_eligible_after_later_read_failure(h):
+    service, store, _target, digest, _context = h
+    from services.conversation_binding_service import ConversationBindingService
+
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        candidate = "synthetic-conversation"
+        original.update(
+            status="failed", error_code="RESULT_UNRECOVERABLE",
+            upstream_outcome="unknown", _upstream_terminal=False,
+            _submission_started=True, _executing=False, _turn_reserved=False,
+            recovery_reason=None, recovery_error_code="RECOVERY_READ_FAILED",
+            recovery_phase="conversation_anchor", recovery_attempt=4,
+            recovery_no_result_reads=3, _execution_wait_ended_at=service._now(),
+            recovery_last_read_error={"phase": "conversation_anchor", "category": "timeout",
+                "http_status": None, "retry_after_seconds": None, "candidate_ref": None},
+        )
+        original["_recovery_conversation_scan"] = {
+            "identity": ConversationBindingService._recovery_scan_identity(original),
+            "conversation_ids": [candidate], "next_offset": 1, "coverage_complete": False,
+            "time_order_valid": False, "last_update_time": None, "next_index": 0,
+            "matches": [], "page_anchor": {"offset": 0, "ids": [candidate]},
+            "failed_reads": {candidate: {"code": "RECOVERY_READ_FAILED", "attempts": 1,
+                "next_at": 0, "error": {"phase": "conversation_detail", "category": "timeout",
+                    "http_status": None, "retry_after_seconds": None,
+                    "candidate_ref": hashlib.sha256(candidate.encode()).hexdigest()[:16]}}},
+        }
+        store.write_receipt(db, "text", "owner", "first", original)
+
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert prepared["mode"] == "unavailable_new_session"
+    assert prepared["original_input_hash"] == digest
+    retained = service.read_retained_input("owner", "first", source="internal:listing")
+    assert retained["input_hash"] == digest
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+    for error_code, phase, category in (
+        ("RECOVERY_READ_FAILED", "conversation_detail", "http"),
+        ("RECOVERY_TRANSPORT_FAILED", "conversation_detail", "transport"),
+    ):
+        with store.transaction() as db:
+            changed = store.read_receipt(db, "text", "owner", "first")
+            changed["recovery_error_code"] = error_code
+            changed["recovery_phase"] = phase
+            changed["recovery_last_read_error"] = {
+                "phase": phase, "category": category,
+                "http_status": 502 if category == "http" else None,
+                "retry_after_seconds": None, "candidate_ref": None,
+            }
+            store.write_receipt(db, "text", "owner", "first", changed)
+        assert service.read_account_handoff("owner", "first", source="internal:listing")[
+            "mode"] == "unavailable_new_session"
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "owner", "first", original)
+
+    # The original persisted scan format predates coverage/page fields. Its
+    # typed reason remains valid when the frozen request identity still agrees.
+    with store.transaction() as db:
+        changed = store.read_receipt(db, "text", "owner", "first")
+        changed["recovery_reason"] = "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
+        changed["_recovery_conversation_scan"] = {
+            "identity": changed["_recovery_conversation_scan"]["identity"],
+            "conversation_ids": [candidate], "next_index": 0, "matches": [],
+        }
+        store.write_receipt(db, "text", "owner", "first", changed)
+    assert service.read_account_handoff("owner", "first", source="internal:listing")[
+        "mode"] == "unavailable_new_session"
+    with store.transaction() as db:
+        store.write_receipt(db, "text", "owner", "first", original)
+
+    for change in ("different_identity", "typed_reason_wrong_identity",
+                   "no_anchor", "no_failed_reads", "complete", "typed_reason_complete",
+                   "different_reason", "active_claim", "late_content"):
+        with store.transaction() as db:
+            changed = store.read_receipt(db, "text", "owner", "first")
+            if change in {"different_identity", "typed_reason_wrong_identity"}:
+                changed["_recovery_conversation_scan"]["identity"]["request_message_id"] = "other"
+                if change == "typed_reason_wrong_identity":
+                    changed["recovery_reason"] = "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
+            elif change == "no_anchor":
+                changed["_recovery_conversation_scan"].pop("page_anchor")
+            elif change == "no_failed_reads":
+                changed["_recovery_conversation_scan"].pop("failed_reads")
+            elif change == "complete":
+                changed["_recovery_conversation_scan"]["coverage_complete"] = True
+            elif change == "typed_reason_complete":
+                changed["_recovery_conversation_scan"]["coverage_complete"] = True
+                changed["recovery_reason"] = "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
+            elif change == "different_reason":
+                changed["recovery_reason"] = "REQUEST_MESSAGE_NOT_FOUND"
+            elif change == "active_claim":
+                changed["recovery_claim_id"] = "live-claim"
+                changed["recovery_lease_until"] = service._now() + 30
+            else:
+                changed["content"] = "late original answer"
+            store.write_receipt(db, "text", "owner", "first", changed)
+        with pytest.raises(ConversationBindingError) as denied:
+            service.read_account_handoff("owner", "first", source="internal:listing")
+        assert denied.value.code == "CHAT_ACCOUNT_HANDOFF_INVALID"
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "owner", "first", original)
+    from services.text_account_handoff import _unavailable_session
+    assert not _unavailable_session({**original, "status": "succeeded",
+        "content": "late original answer", "upstream_outcome": "completed",
+        "_upstream_terminal": True}, service._now())
+
+
+def test_later_failed_read_keeps_scan_reason_without_terminalizing_original(h):
+    service, store, _target, _digest, _context = h
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content", None)
+        original.update(
+            status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+            upstream_outcome="unknown", _upstream_terminal=False,
+            _submission_started=True, _executing=False, _turn_reserved=False,
+            recovery_reason="REQUEST_CONVERSATION_SCAN_INCOMPLETE",
+            recovery_no_result_reads=3, recovery_attempt=4,
+            recovery_claim_id="reader", recovery_lease_until=service._now() + 30,
+            conversation_id="old-chat", request_message_id="old-request",
+        )
+        store.write_receipt(db, "text", "owner", "first", original)
+    service._finish_recovery(
+        "owner", "first", "reader", error_code="RECOVERY_READ_FAILED",
+        phase="conversation_detail", original_result_get_attempted=True,
+        read_error={"phase": "conversation_detail", "category": "http",
+                    "http_status": 502, "retry_after_seconds": None, "candidate_ref": None},
+    )
+    with store.connect() as db:
+        saved = store.read_receipt(db, "text", "owner", "first")
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+    assert saved["recovery_reason"] == "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
+    assert saved["recovery_error_code"] == "RECOVERY_READ_FAILED"
+    assert saved["recovery_last_read_error"]["http_status"] == 502
+    assert saved["status"] == "unknown" and saved["upstream_outcome"] == "unknown"
+    assert saved.get("_upstream_terminal") is False and not saved.get("content")
+
+
+@pytest.mark.parametrize("step", [
+    "direct-listing.content.main-image-review:first",
+    "direct-listing.content.copy:first",
+    "direct-listing.gallery.review:first",
+])
+def test_unreadable_parent_allows_same_request_handoff_for_listing_text(h, step):
+    service, store, _target, _digest, _context = h
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        parent = store.runtime(db, original["_product_work_key"])
+        parent["members"][0]["step_ref"] = step
+        store.set_runtime(db, parent["key"], parent)
+        original.pop("content", None)
+        original["_product_work"]["step_ref"] = step
+        original.update(
+            status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+            upstream_outcome=None, _upstream_terminal=None,
+            _submission_started=True, _executing=False, _turn_reserved=False,
+            conversation_id="old-chat", parent_message_id="old-parent",
+            request_parent_message_id="old-parent", _submission_parent_message_id="old-parent",
+            request_message_id="old-request", recovery_reason="REQUEST_PARENT_MISMATCH",
+            recovery_error_code="CONVERSATION_BINDING_MISMATCH",
+            recovery_phase="conversation_detail", recovery_attempt=4,
+            recovery_last_read_error={"phase": "conversation_detail", "category": "other",
+                "http_status": None, "retry_after_seconds": None, "candidate_ref": None,
+                "observed_parent_ref": hashlib.sha256(b"different-parent").hexdigest()[:16],
+                "expected_parent_present": False, "submission_parent_present": False},
+        )
+        body = store.load_input(original["_input_ref"])
+        body["product_work"]["step_ref"] = step
+        body["conversation_id"] = "old-chat"
+        body["parent_message_id"] = "old-parent"
+        original["_input_ref"] = store.save_input(body)
+        store.write_receipt(db, "text", "owner", "first", original)
+        digest = service._submission_identity("owner", body)[1]
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (digest, "owner", "first"))
+
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert prepared["mode"] == "unavailable_new_session"
+    assert prepared["original_input_hash"] == digest
+    assert service.read_retained_input("owner", "first", source="internal:listing")["input"] == body
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+    with store.transaction() as db:
+        changed = store.read_receipt(db, "text", "owner", "first")
+        changed["recovery_last_read_error"]["observed_parent_ref"] = hashlib.sha256(
+            b"old-parent").hexdigest()[:16]
+        store.write_receipt(db, "text", "owner", "first", changed)
+    assert service.read_account_handoff("owner", "first", source="internal:listing")[
+        "mode"] == "unavailable_new_session"
+    with store.transaction() as db:
+        store.write_receipt(db, "text", "owner", "first", original)
+
+    for change in ("wrong_step", "expected_parent_exists", "submission_parent_exists",
+                   "bad_diagnostic", "wrong_phase", "wrong_category", "wrong_reason",
+                   "active_claim", "late_content"):
+        with store.transaction() as db:
+            changed = store.read_receipt(db, "text", "owner", "first")
+            if change == "wrong_step":
+                changed["_product_work"]["step_ref"] = "unrelated-step"
+            elif change == "expected_parent_exists":
+                changed["recovery_last_read_error"]["expected_parent_present"] = True
+            elif change == "submission_parent_exists":
+                changed["recovery_last_read_error"]["submission_parent_present"] = True
+            elif change == "bad_diagnostic":
+                changed["recovery_last_read_error"]["observed_parent_ref"] = "wrong-shape"
+            elif change == "wrong_phase":
+                changed["recovery_last_read_error"]["phase"] = "conversation_anchor"
+            elif change == "wrong_category":
+                changed["recovery_last_read_error"]["category"] = "timeout"
+            elif change == "wrong_reason":
+                changed["recovery_reason"] = "CONVERSATION_REQUEST_NOT_FOUND"
+            elif change == "active_claim":
+                changed["recovery_claim_id"] = "live-claim"
+                changed["recovery_lease_until"] = service._now() + 30
+            else:
+                changed["content"] = "late original answer"
+            store.write_receipt(db, "text", "owner", "first", changed)
+        with pytest.raises(ConversationBindingError) as denied:
+            service.read_account_handoff("owner", "first", source="internal:listing")
+        assert denied.value.code in {"CHAT_ACCOUNT_HANDOFF_INVALID",
+                                     "CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT"}
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "owner", "first", original)
+    from services.text_account_handoff import _unavailable_session
+    assert not _unavailable_session({**original, "status": "succeeded",
+        "content": "late original answer", "upstream_outcome": "completed",
+        "_upstream_terminal": True}, service._now())
+
+
 def test_unavailable_handoff_accepts_derived_step_and_retains_exhausted_child_input(h, monkeypatch):
     service, store, _target, _digest, _context = h
     original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
