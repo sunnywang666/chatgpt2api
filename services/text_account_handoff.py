@@ -74,6 +74,14 @@ def _unavailable_session(original, now):
     bounded_incomplete = (original.get("status") == "unknown"
         and original.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
         and type(ended) in (int, float) and 0 < ended <= now)
+    exact_no_final = (original.get("status") == "unknown"
+        and original.get("error_code") == "CONVERSATION_OUTCOME_UNKNOWN"
+        and original.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"
+        and type(ended) in (int, float) and 0 < ended <= now
+        and type(original.get("_result_last_checked_at")) in (int, float)
+        and 0 < original["_result_last_checked_at"] <= ended
+        and type(original.get("recovery_attempt")) is int
+        and original["recovery_attempt"] >= 1)
     saved_scan = original.get(RECOVERY_CONVERSATION_SCAN_FIELD)
     scan_identity = ConversationBindingService._recovery_scan_identity(original)
     scan = (ConversationBindingService._validated_recovery_scan(
@@ -97,7 +105,7 @@ def _unavailable_session(original, now):
         and type(original.get("recovery_no_result_reads")) is int
         and original["recovery_no_result_reads"] >= TextTaskService.UNRECOVERABLE_QUALIFIED_READS)
     parent_mismatch = _unusable_parent_mismatch(original, safe_recovery_read_error)
-    return bool((bounded_incomplete or scan_unrecoverable or parent_mismatch)
+    return bool((bounded_incomplete or scan_unrecoverable or parent_mismatch or exact_no_final)
         and _idle(original, now)
         and (original.get("upstream_outcome") == "unknown"
              or parent_mismatch and original.get("upstream_outcome") is None)
@@ -294,7 +302,8 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
                 if unavailable and allow_late_original else {"unknown", "failed"}
                 if unavailable else {"succeeded", "failed"})
             or not _idle(original, now) and not allow_late_original
-            or original.get("upstream_unfinished") and not allow_late_original
+            or original.get("upstream_unfinished") and not (allow_late_original
+                or unavailable and original.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL")
             or original.get("upstream_outcome") == "unknown" and not unavailable
             or any(not isinstance(original.get(key), str) or not original[key] for key in (
                 "request_id", "client_conversation_id", "provider_binding_id",

@@ -164,6 +164,111 @@ def test_unavailable_original_switches_one_product_session_without_rewriting_it(
     assert closed["state"] == "closing"
 
 
+def test_one_completed_original_no_result_read_can_switch_without_terminalizing(h, monkeypatch):
+    service, store, _target, digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account",
+                        lambda binding, identity, model: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **kw: ("old-binding", "old-account") if kw == {
+                            "text_model": "fixture-model", "requested_account_identity": "old-account"} else None)
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content")
+        original.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+            upstream_outcome="unknown", upstream_unfinished=True, _upstream_terminal=False,
+            _turn_reserved=True, recovery_attempt=0)
+        store.write_receipt(db, "text", "owner", "first", original)
+    service.recovery_reader = lambda receipt: {
+        "status": "unknown", "binding_status": "unknown",
+        "provider_binding_id": "old-binding", "provider_account_identity": "old-account",
+        "client_conversation_id": "old-client", "conversation_id": "old-chat",
+        "recovery_reason": "REQUEST_RESULT_NOT_FOUND"}
+    finished = service.read("owner", "first")
+    assert finished["status"] == "unknown" and finished["upstream_outcome"] == "unknown"
+    with store.connect() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+    assert original["recovery_attempt"] == 1
+    assert original["_turn_reserved"] is False
+    assert original["_attempt_reason"] == "ORIGINAL_RESULT_NO_FINAL"
+    assert original["upstream_unfinished"] is True
+    prepared = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert prepared["mode"] == "unavailable_new_session"
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+        assert store.read_receipt(db, "text", "owner", "first") == original
+    body = {"client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "saved source and current step"}],
+        "mode": "unavailable_new_session",
+        "expected_product_work_version": prepared["expected_product_work_version"]}
+    accepted = service.submit_account_handoff("owner", "first", body, source="internal:listing")
+    assert accepted["request_id"] == "child"
+    with store.connect() as db:
+        old = store.read_receipt(db, "text", "owner", "first")
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert old["status"] == "unknown" and old["upstream_outcome"] == "unknown"
+        assert child["_supersedes_request_id"] == "first"
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "child")["status"] == "succeeded"
+        assert store.read_receipt(db, "text", "owner", "first")["status"] == "unknown"
+
+    from services.conversation_binding_service import conversation_binding_service
+    monkeypatch.setattr(conversation_binding_service, "set_archived",
+                        lambda receipt, archived: {"archived": archived})
+    product = ProductWorkService(service, None, clock=service.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    view = product.get(identity, "one-product")
+    archived = product.archive_retired_session(identity, "one-product", "first", view["version"])
+    assert archived["retired_sessions"][0]["archive_status"] == "confirmed"
+    closed = product.close(identity, "one-product", expected_version=view["version"])
+    assert closed["state"] == "closing"
+
+
+@pytest.mark.parametrize("result,read_attempted,active_sender,error,reason", [
+    ({"status": "unknown"}, False, False, "UPSTREAM_OUTCOME_UNKNOWN", "REQUEST_RESULT_NOT_FOUND"),
+    ({"status": "running"}, True, False, "UPSTREAM_OUTCOME_UNKNOWN", "REQUEST_RESULT_NOT_FOUND"),
+    ({"status": "unknown"}, True, True, "UPSTREAM_OUTCOME_UNKNOWN", "REQUEST_RESULT_NOT_FOUND"),
+    ({"status": "unknown"}, True, False, "RECOVERY_READ_FAILED", "REQUEST_RESULT_NOT_FOUND"),
+    ({"status": "unknown"}, True, False, "UPSTREAM_OUTCOME_UNKNOWN", "REQUEST_MESSAGE_NOT_FOUND"),
+    ({"status": "running"}, True, False, "UPSTREAM_OUTCOME_UNKNOWN", "REQUEST_RESULT_INCOMPLETE"),
+])
+def test_one_read_handoff_rejects_cached_active_or_unfinished_transport(
+        h, result, read_attempted, active_sender, error, reason):
+    service, store, _target, _digest, _context = h
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("content")
+        original.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+            upstream_outcome="unknown", _upstream_terminal=False,
+            _turn_reserved=True, recovery_claim_id="reader", recovery_attempt=1,
+            recovery_claimed_at=service._now(), recovery_lease_until=service._now() + 30,
+            _executing=active_sender, _claim_id="sender" if active_sender else None,
+            _claim_until=service._now() + 30 if active_sender else None)
+        store.write_receipt(db, "text", "owner", "first", original)
+    service._finish_recovery("owner", "first", "reader",
+        recovered={**result, "binding_status": "unknown",
+                   "provider_binding_id": "old-binding", "provider_account_identity": "old-account",
+                   "client_conversation_id": "old-client", "conversation_id": "old-chat"},
+        error_code=error, phase="read_text_result",
+        recovery_reason=reason, original_result_get_attempted=read_attempted)
+    with store.connect() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        assert original.get("_attempt_finished_at") is None
+        assert original["_turn_reserved"] is True
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+    with pytest.raises(ConversationBindingError):
+        service.read_account_handoff("owner", "first", source="internal:listing")
+
+
 def test_unavailable_session_does_not_move_to_another_account(h, monkeypatch):
     service, store, target, digest, _context = h
     with store.transaction() as db:

@@ -1277,7 +1277,9 @@ class TextTaskService:
                 result[RECOVERY_CONVERSATION_SCAN_FIELD] = scan
             return result, None, None, None
         if status in {"running", "unknown"}:
-            anchor = {}
+            # Preserve the observed status only for local recovery decisions;
+            # _finish_recovery never copies it onto the original receipt.
+            anchor = {"status": status}
             for key in ("conversation_id", "parent_message_id", "request_parent_message_id"):
                 value = recovered.get(key)
                 if value is not None:
@@ -2265,7 +2267,24 @@ class TextTaskService:
                 and math.isfinite(old_claim_until)
                 and old_claim_until <= now
             )
-            if ((updated.get("status") == "succeeded" or observed)
+            exact_no_final_read = bool(
+                error_code == "UPSTREAM_OUTCOME_UNKNOWN"
+                and completed_read_reason == TextRecoveryReason.REQUEST_RESULT_NOT_FOUND.value
+                and original_result_get_attempted is True
+                and isinstance(recovered, dict)
+                and recovered.get("status") == "unknown"
+                and updated.get("status") == "unknown"
+                and updated.get("upstream_outcome") == "unknown"
+                and updated.get("_submission_started") is True
+                and updated.get("_source") == "internal:listing"
+                and isinstance(updated.get("_product_work_key"), str)
+                and bool(updated["_product_work_key"])
+                and not updated.get("_work_key")
+                and not any(updated.get(key) for key in (
+                    "content", "result", "data", "_completion", "_completion_of",
+                    "_recovery_paused", "_recovery_suppressed"))
+            )
+            if ((updated.get("status") == "succeeded" or observed or exact_no_final_read)
                     and expired_execution):
                 # The current recovery claim completed a fresh, validated
                 # original-result observation after the sender's lease expired.
@@ -2285,6 +2304,24 @@ class TextTaskService:
                 marker = self._recovered_final_sender_marker(updated, recovered)
                 if marker is not None:
                     updated["_recovered_final_sender"] = marker
+            if exact_no_final_read and updated.get("_executing") is False:
+                claim_until = updated.get("_claim_until")
+                claim_expired = (updated.get("_claim_id") is None and claim_until is None
+                    or isinstance(updated.get("_claim_id"), str)
+                    and type(claim_until) in (int, float) and math.isfinite(claim_until)
+                    and claim_until <= now)
+                if claim_expired:
+                    # End only the local wait after one completed exact branch
+                    # read. The old upstream outcome and original result stay
+                    # UNKNOWN and independently readable. A new physical
+                    # session still needs the listing handoff's PW/identity,
+                    # account, unique child, and send-edge checks.
+                    updated.update(_turn_reserved=False,
+                                   _attempt_finished_at=now,
+                                   _attempt_reason="ORIGINAL_RESULT_NO_FINAL",
+                                   recovery_next_at=None)
+                    updated.pop("_claim_id", None)
+                    updated.pop("_claim_until", None)
             self._end_execution_wait(updated, now, observed=observed)
             self._end_no_final_recovery(updated, now)
             self._end_stalled_incomplete_recovery(updated, now)
@@ -2699,6 +2736,7 @@ class TextTaskService:
                 result = self._finish_recovery(
                     owner, request_id, recovery_claim[0], safe_result, error_code, phase,
                     recovery_reason, count_unrecoverable=allow_unrecoverable_retry,
+                    original_result_get_attempted=True,
                 )
             except ConversationBindingError as exc:
                 recovery_scan = self._safe_recovery_scan(getattr(exc, "recovery_scan", None))
