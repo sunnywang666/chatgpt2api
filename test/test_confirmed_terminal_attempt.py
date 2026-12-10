@@ -5,6 +5,7 @@ from services.request_context import current_request
 from test.test_pool_admission import Clock, build
 from unittest.mock import Mock
 import json
+import time
 import pytest
 
 
@@ -593,6 +594,57 @@ def test_legacy_image_switch_accepts_confirmed_archived_chat(image_listing):
         assert parent["active_session"]["request_id"] == child["request_id"]
         assert [entry["request_id"] for entry in parent["retired_sessions"]] == [
             "archived-image", "original-image"]
+
+
+def test_legacy_image_switch_rejects_unbound_live_and_expired_unknown(image_listing):
+    images, completion, store, admission, identity, digest, _proof = image_listing
+    images._submit(identity, client_task_id="unbound-image", mode="generate", payload={
+        "prompt": "other first image", "model": "gpt-image-2", "size": "1024x1024",
+        "quality": "auto", "client_conversation_id": "unbound-client",
+        "_product_work": {"product_ref": "product", "step_ref": "unbound-image"},
+    })
+    _bounded_image_root(store, requires_new=True, cursor=False)
+    admission.clock.now = time.time()
+    context = admission.claim_next()
+    assert context and context.request_id == "unbound-image"
+    context.before_send()
+    with store.connect() as db:
+        other = store.read_receipt(db, "image", "admin", "unbound-image")
+        assert other["_submission_started"] is True and not other.get("conversation_id")
+    for expired_unknown in (False, True):
+        if expired_unknown:
+            with store.transaction() as db:
+                other = store.read_receipt(db, "image", "admin", "unbound-image")
+                other.update(status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                             upstream_outcome="unknown", upstream_unfinished=True,
+                             _claim_id=None, _claim_until=0, _executing=False, _turn_reserved=False)
+                store.write_receipt(db, "image", "admin", "unbound-image", other)
+        with pytest.raises(Exception) as error:
+            completion.start_bounded_no_image(identity, "original-image",
+                expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+        assert getattr(error.value, "code", None) == "PRODUCT_WORK_SESSION_CONFLICT"
+    with store.connect() as db:
+        assert store.read_receipt(db, "image", "admin",
+            attempt_id("admin", "image", "original-image", 1)) is None
+
+
+def test_legacy_image_switch_accepts_unbound_terminal_rejection(image_listing):
+    images, completion, store, _admission, identity, digest, _proof = image_listing
+    images._submit(identity, client_task_id="rejected-image", mode="generate", payload={
+        "prompt": "rejected image", "model": "gpt-image-2", "size": "1024x1024",
+        "quality": "auto", "client_conversation_id": "rejected-client",
+        "_product_work": {"product_ref": "product", "step_ref": "rejected-image"},
+    })
+    with store.transaction() as db:
+        rejected = store.read_receipt(db, "image", "admin", "rejected-image")
+        rejected.update(status="error", error_code="MODEL_NOT_FOUND", upstream_outcome="rejected",
+                        upstream_unfinished=False, _submission_started=True, _executing=False,
+                        _turn_reserved=False, _claim_id=None, _claim_until=0)
+        store.write_receipt(db, "image", "admin", "rejected-image", rejected)
+    _bounded_image_root(store, requires_new=True, cursor=False)
+    child = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert child["created"] is True
 
 
 def test_bounded_image_same_session_registers_once_and_stops_after_limit(image_listing):

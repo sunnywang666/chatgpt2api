@@ -952,10 +952,22 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                     other = store.read_receipt(db, prior["kind"], prior["owner"], prior["request_id"])
                     if not other or other.get("_product_work_key") != key:
                         raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
+                    if _live_product_claim(other, time.time()):
+                        raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
                     if not _has_physical(other):
+                        no_chat_result = (_saved_current_session_result(other)
+                            or _saved_current_image_result(other)
+                            or other.get("status") in {"failed", "error", "cancelled"}
+                            and other.get("upstream_outcome") in {
+                                "rejected", "failed", "not_sent", "not_submitted"}
+                            and other.get("upstream_unfinished") is False
+                            and (other.get("upstream_outcome") in {"rejected", "failed"}
+                                 or other.get("_submission_started") is False)
+                            and not _claims(other))
+                        if not (_unsent(other) or no_chat_result):
+                            raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
                         continue
-                    if (_live_product_claim(other, time.time())
-                            or not same_chat(other, old_receipt)
+                    if (not same_chat(other, old_receipt)
                             and not any(same_chat(other, saved) for saved in archived)):
                         raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
         if parent["state"] not in {"queued", "active"}:
