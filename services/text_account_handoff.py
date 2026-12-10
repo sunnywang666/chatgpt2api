@@ -90,7 +90,8 @@ def _unavailable_session(original, now):
         and ((reason == "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
               and typed_scan_compatible)
              or (reason is None and incomplete_scan
-                 and scan.get("page_anchor") and scan.get("failed_reads")))
+                 and (scan.get("page_anchor") or scan.get("restart_from_head") is True)
+                 and scan.get("failed_reads")))
         and type(original.get("recovery_attempt")) is int
         and original["recovery_attempt"] > 0
         and type(original.get("recovery_no_result_reads")) is int
