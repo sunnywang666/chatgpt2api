@@ -375,6 +375,11 @@ def image_body(store, db, owner: str, root_id: str, root_hash: str,
     image_kind = (saved_image_bounded_kind if bounded else saved_image_terminal_kind)
     conversation_mode = ("new_session" if bounded and image_kind(preceding, now) in {"new_session", "unavailable"}
                          else "same_session" if bounded else None)
+    if bounded and conversation_mode == "same_session":
+        from services.generation_completion import retry_evidence
+        cursor = retry_evidence(preceding)
+        if not cursor or cursor["retry_parent_message_id"] != fresh_proof.get("parent_message_id"):
+            reject()
     if (not (image_kind(root, now) is not None if bounded else image_kind(root, now) == "terminal_no_image" or allow_late_root_success
              and _saved_late_original("image", root, now))
             or not (image_kind(preceding, now) in ({"new_session", "unavailable"} if conversation_mode == "new_session" else {"same_session"})
@@ -451,6 +456,11 @@ def image_order_link(previous: dict, successor: dict) -> bool:
                      bool(successor.get("parent_message_id") and all(
                          successor.get(k) == previous.get(k) and previous.get(k)
                          for k in ("client_conversation_id", "conversation_id"))))
+    if mode == "same_session":
+        from services.generation_completion import retry_evidence
+        cursor = retry_evidence(previous)
+        physical_link = bool(cursor and physical_link
+                             and successor.get("parent_message_id") == cursor["retry_parent_message_id"])
     return bool(valid_predecessor
         and marker.get("previous_request_id") == previous.get("id")
         and marker.get("previous_input_hash") == previous.get("request_hash")

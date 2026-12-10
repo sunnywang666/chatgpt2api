@@ -912,7 +912,10 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                     or active and (any(active.get(field) != old_receipt.get(field) for field in (
                         "client_conversation_id", "provider_binding_id", "provider_account_identity"))
                         if image_switch else active.get("request_id") != old_id)
-                    or not isinstance(retired, list) or len(retired) >= 2):
+                    or not isinstance(retired, list)
+                    or sum(row.get("archive_status") != "confirmed" for row in retired
+                               if isinstance(row, dict)) >= 2
+                    or any(not isinstance(row, dict) for row in retired)):
                 raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
         if parent["state"] not in {"queued", "active"}:
             raise WorkLifecycleError("PRODUCT_WORK_NOT_ACTIVE")

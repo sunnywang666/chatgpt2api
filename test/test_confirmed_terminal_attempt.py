@@ -626,9 +626,36 @@ def test_bounded_image_stale_read_does_not_register_child(image_listing):
         assert len(store.runtime(db, root["_product_work_key"])["members"]) == 1
 
 
+def test_bounded_image_changed_retry_parent_blocks_claimed_child_send(image_listing):
+    _images, completion, store, admission, identity, digest, _proof = image_listing
+    _bounded_image_root(store)
+    first = completion.start_bounded_no_image(identity, "original-image",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    context = admission.claim_next()
+    assert context and context.request_id == first["request_id"]
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        root["_retry_cursor"]["retry_parent_message_id"] = "later-tail"
+        root["_retry_cursor"]["observed_at"] = 101.0
+        root["last_recovery_failure"]["at"] = 101.0
+        root["_attempt_finished_at"] = 101.0
+        store.write_receipt(db, "image", "admin", "original-image", root)
+    with pytest.raises(Exception):
+        context.before_send()
+    with store.connect() as db:
+        assert store.read_receipt(db, "image", "admin", first["request_id"]).get("_submission_started") is not True
+
+
 def test_bounded_image_new_session_switches_product_and_preserves_old_unknown(image_listing, monkeypatch):
     _images, completion, store, admission, identity, digest, _proof = image_listing
     _bounded_image_root(store, requires_new=True, cursor=False)
+    with store.transaction() as db:
+        root = store.read_receipt(db, "image", "admin", "original-image")
+        parent = store.runtime(db, root["_product_work_key"])
+        # Keep an earlier, already archived conversation in ProductWork history.
+        parent["retired_sessions"] = [{"request_id": "earlier-text",
+            "client_conversation_id": "earlier-client", "archive_status": "confirmed"}]
+        store.set_runtime(db, parent["key"], parent)
     view = completion.read_bounded_no_image(identity, "original-image")
     assert (view["state"], view["conversation_mode"]) == ("eligible", "new_session")
     first = completion.start_bounded_no_image(identity, "original-image",
@@ -639,7 +666,7 @@ def test_bounded_image_new_session_switches_product_and_preserves_old_unknown(im
         parent = store.runtime(db, root["_product_work_key"])
         frozen = store.load_input(child["_input_ref"])["payload"]
         assert parent["active_session"]["request_id"] == first["request_id"]
-        assert parent["retired_sessions"][0]["request_id"] == "original-image"
+        assert parent["retired_sessions"][1]["request_id"] == "original-image"
         assert child["client_conversation_id"] != root["client_conversation_id"]
         assert not frozen.get("conversation_id") and not frozen.get("parent_message_id")
         assert root["upstream_outcome"] == "unknown" and root["upstream_unfinished"] is True
@@ -666,7 +693,7 @@ def test_bounded_image_new_session_switches_product_and_preserves_old_unknown(im
     with store.connect() as db:
         parent = store.runtime(db, child["_product_work_key"])
         assert [item["request_id"] for item in parent["retired_sessions"]] == [
-            "original-image", first["request_id"]]
+            "earlier-text", "original-image", first["request_id"]]
         assert parent["active_session"]["request_id"] == second["request_id"]
         second_child = store.read_receipt(db, "image", "admin", second["request_id"])
         assert second_child["client_conversation_id"] not in {
