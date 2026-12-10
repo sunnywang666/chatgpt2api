@@ -3117,6 +3117,15 @@ class PoolAdmission:
             r = self.store.read_receipt(db, ref.kind, ref.owner, ref.request_id)
             if r.get("status") != "queued" or not r.get("_input_ref"):
                 return None
+            marker = r.get("_confirmed_terminal_successor") if ref.kind == "image" else None
+            if isinstance(marker, dict) and marker.get("proof_kind") == "bounded_no_image":
+                from services.confirmed_terminal_attempt import _saved_late_original
+                original = self.store.read_receipt(db, "image", ref.owner, marker.get("root_request_id"))
+                if (original and original.get("request_hash") == marker.get("root_input_hash")
+                        and _saved_late_original("image", original, now)):
+                    # Leave the child unclaimed for the exact-root retirement
+                    # transaction. Final send validation remains unchanged.
+                    return None
             if r.get("_send_hold") is True:
                 return None
             if ref.kind == "text":

@@ -767,7 +767,7 @@ class GenerationCompletionService:
                         or child.get("_turn_reserved") is not False
                         or any(child.get(key) for key in (
                             "_claim_id", "recovery_claim_id", "_recovery_claim_id", "_send_hold",
-                            "waiting", "data", "result_file_ids", "result_sediment_ids"))
+                            "data", "result_file_ids", "result_sediment_ids"))
                         or child.get("_last_sent_sequence") is not None
                         or child.get("send_count", 0) != 0
                         or child.get("_send_sequence") not in (None, 0)
@@ -782,7 +782,8 @@ class GenerationCompletionService:
                 settled.update(status="error", error_code="COMPLETION_ORIGINAL_RECOVERED",
                                upstream_outcome="not_sent", upstream_unfinished=False,
                                upstream_submission_started=False, _submission_started=False,
-                               _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0)
+                               _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=0,
+                               waiting=None)
             else:
                 settled = child
             members = [(member, settled if member.get("kind") == "image"

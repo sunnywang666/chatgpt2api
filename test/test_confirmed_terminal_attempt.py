@@ -1284,21 +1284,24 @@ def test_late_bounded_image_original_proves_unsent_child(image_listing, requires
     assert closed["state"] == "closing"
 
 
-def test_late_bounded_image_retire_queued_child_is_idempotent(image_listing):
+def test_late_bounded_image_retire_deferred_child_after_cursor_cleared(image_listing):
     from services.product_work import ProductWorkService
-    images, completion, store, _admission, identity, digest, _proof = image_listing
+    images, completion, store, admission, identity, digest, _proof = image_listing
     _bounded_image_root(store)
     child = completion.start_bounded_no_image(identity, "original-image",
         expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    admission.pacing = lambda _account, now: {"next_at": now + 1000}
+    assert admission.claim_next() is None
     with store.transaction() as db:
         root = store.read_receipt(db, "image", "admin", "original-image")
         root.update(status="success", data=[{"b64_json": "YQ=="}], result_file_ids=["file"],
                     upstream_outcome="generated", upstream_unfinished=False,
-                    error_code=None, recovery_reason=None)
+                    error_code=None, recovery_reason=None, _retry_cursor=None)
         store.write_receipt(db, "image", "admin", "original-image", root)
     before = completion.read_bounded_no_image(identity, "original-image")
     assert before["original_result_ready"] is True
     assert before["retired_unsent_attempt_ids"] == []
+    assert admission.claim_next() is None
     for _ in range(2):
         settled = completion.retire_bounded_no_image(identity, "original-image",
             expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)

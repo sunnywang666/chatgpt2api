@@ -383,7 +383,7 @@ def image_body(store, db, owner: str, root_id: str, root_hash: str,
                          else late_conversation_mode if bounded and preceding_late_success
                          and late_conversation_mode in {"same_session", "new_session"}
                          else "same_session" if bounded else None)
-    if bounded and conversation_mode == "same_session":
+    if bounded and conversation_mode == "same_session" and not preceding_late_success:
         from services.generation_completion import retry_evidence
         cursor = retry_evidence(preceding)
         if not cursor or cursor["retry_parent_message_id"] != fresh_proof.get("parent_message_id"):
