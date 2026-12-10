@@ -2407,7 +2407,7 @@ class TextTaskService:
                 }:
                     result["recovery_deferred_reason"] = reason
                 due_ms = observed.get("read_due_in_ms")
-                if (type(due_ms) is int and 0 <= due_ms <= 300000
+                if (type(due_ms) is int and due_ms >= 0
                         and reason in {"fifo_not_head", "clock_not_due"}):
                     result["recovery_read_due_in_ms"] = due_ms
             return result

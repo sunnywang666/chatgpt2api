@@ -899,6 +899,23 @@ def test_explicit_and_background_recovery_share_physical_read_exclusion(recovery
     assert calls == [("GET", "shared-original")] and not r.admission._original_reads
 
 
+def test_deferred_projection_does_not_add_a_wait_time_cap(recovery):
+    r = recovery
+    explicit_original(r, "long-wait-original")
+    projected = r.text.read_snapshot(
+        "owner", "long-wait-original", _deferred_original_read=True,
+        _deferred_diagnostic={"reason": "clock_not_due", "read_due_in_ms": 360001},
+    )
+    assert projected["recovery_deferred"] is True
+    assert projected["recovery_deferred_reason"] == "clock_not_due"
+    assert projected["recovery_read_due_in_ms"] == 360001
+    invalid = r.text.read_snapshot(
+        "owner", "long-wait-original", _deferred_original_read=True,
+        _deferred_diagnostic={"reason": "clock_not_due", "read_due_in_ms": -1},
+    )
+    assert "recovery_read_due_in_ms" not in invalid
+
+
 @pytest.mark.parametrize("changes", [
     {"_attempt_finished_at": 900, "_attempt_reason": "ORIGINAL_RESULT_NO_FINAL",
      "recovery_reason": "REQUEST_RESULT_NOT_FOUND"},
