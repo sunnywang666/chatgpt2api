@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import pytest
 
 from services.image_task_service import ImageTaskService
+from services.conversation_binding_service import ConversationBindingError
 from services.pool_admission import rejected_listing_successor_releases_order
 from services.request_context import AdmissionLost
 from services.text_task_service import TextTaskService
@@ -78,6 +79,31 @@ def test_exact_terminal_child_releases_root_at_claim_and_send_edge(chain):
         assert store.read_receipt(db, "text", "owner", root_id)["status"] == "failed"
 
 
+def test_registered_pair_uses_persisted_hash_without_rereading_input(chain, monkeypatch):
+    store, _, _, clock, root_id, child_id, _ = chain
+    with store.connect() as db:
+        root = store.read_receipt(db, "text", "owner", root_id)
+        child = store.read_receipt(db, "text", "owner", child_id)
+        monkeypatch.setattr(store, "load_input", lambda *_: pytest.fail("duplicate input read"))
+        assert rejected_listing_successor_releases_order(store, db, "owner", root, child, clock())
+
+
+def test_same_child_id_cannot_replace_frozen_registered_input(chain):
+    store, admission, _, clock, root_id, child_id, physical = chain
+    text = TextTaskService(store.path, admission=admission, clock=clock)
+    with pytest.raises(ConversationBindingError) as exc:
+        text.submit("owner", {"client_request_id": child_id,
+            "supersedes_request_id": root_id,
+            "client_conversation_id": "synthetic-client", **physical,
+            "messages": [{"role": "user", "content": "changed child body"}]},
+            source="internal:listing")
+    assert exc.value.code == "CONVERSATION_REQUEST_CONFLICT"
+    with store.connect() as db:
+        root = store.read_receipt(db, "text", "owner", root_id)
+        child = store.read_receipt(db, "text", "owner", child_id)
+        assert rejected_listing_successor_releases_order(store, db, "owner", root, child, clock())
+
+
 @pytest.mark.parametrize("change", [
     ("root", "status", "succeeded"),
     ("root", "_claim_id", "live-claim"),
@@ -92,6 +118,8 @@ def test_exact_terminal_child_releases_root_at_claim_and_send_edge(chain):
     ("child", "conversation_id", "wrong-chat"),
     ("child", "_product_work_key", "wrong-product"),
     ("child", "_supersedes_input_hash", "wrong-hash"),
+    ("child", "_reconciled_queued_successor", True),
+    ("child", "_derived_input", {"kind": "combined_copy_compact_v1"}),
 ])
 def test_unproved_or_changed_chain_never_releases_root(chain, change):
     store, _, _, clock, root_id, child_id, _ = chain

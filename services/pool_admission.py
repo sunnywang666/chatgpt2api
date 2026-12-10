@@ -876,6 +876,14 @@ def rejected_listing_successor_releases_order(store, db, owner, original, child,
             or not Text._rejected_chat_successor_source(child, allow_no_final_successor=True)
             or child.get("_supersedes_no_final") is True
             or child.get("_supersedes_incomplete") is True
+            # Reconciled or derived children have a different frozen body.
+            # Only the ordinary submit path registered this exact same-input
+            # successor; its input/hash relationship was checked at insertion.
+            or any(child.get(key) is not None for key in (
+                Text._RECONCILED_QUEUED_SUCCESSOR, "_derived_input",
+                Text._WORKBENCH_DERIVED_MARKER, "_confirmed_terminal_successor",
+                "_text_account_successor", "_text_account_handoff",
+                "_advanced_session", "_retry_unsent_of"))
             or child.get("_supersedes_request_id") != original.get("request_id")
             or not original_turn_ended("text", child)
             or not Text._supersede_order_link(original, child)):
@@ -897,17 +905,9 @@ def rejected_listing_successor_releases_order(store, db, owner, original, child,
                           (owner, root_id)).fetchone()
     child_row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
                            (owner, child_id)).fetchone()
-    if not root_row or not child_row or child.get("_supersedes_input_hash") != root_row[0]:
-        return False
-    try:
-        root_body = store.load_input(original["_input_ref"])
-        child_body = store.load_input(child["_input_ref"])
-    except (OSError, ValueError, TypeError, KeyError):
-        return False
-    return (Text._submission_identity(owner, root_body) == (root_id, root_row[0])
-            and Text._submission_identity(owner, child_body) == (child_id, child_row[0])
-            and child_body == {**root_body, "client_request_id": child_id,
-                               "supersedes_request_id": root_id})
+    return bool(root_row and child_row and root_row[0] and child_row[0]
+                and original.get("_input_ref") and child.get("_input_ref")
+                and child.get("_supersedes_input_hash") == root_row[0])
 
 
 def rejected_listing_root_released(store, db, owner, original, now):
