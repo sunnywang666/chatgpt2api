@@ -721,6 +721,8 @@ def test_bounded_image_qualified_limit_can_fail_close_without_changing_unknown(i
         last = store.read_receipt(db, "image", "admin", last_id)
         last["_attempt_reason"] = "ORIGINAL_IMAGE_NO_FINAL"
         store.write_receipt(db, "image", "admin", last_id, last)
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_TURN_UNFINISHED"):
+        work.close(identity, "product", outcome="completed")
     closed = work.close(identity, "product", outcome="failed")
     assert closed["state"] == "closing" and closed["outcome"] == "failed"
     assert closed["admission_control"]["slot_held"] is False

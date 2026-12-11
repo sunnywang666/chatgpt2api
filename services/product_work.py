@@ -3178,7 +3178,8 @@ class ProductWorkService:
             self.store, db, parent, float(self.clock())) if outcome == "failed" else None)
         from services.confirmed_terminal_attempt import confirmed_chain_resolution, late_original_waivers
         confirmed_waived, confirmed_exhausted = confirmed_chain_resolution(
-            self.store, db, parent, members, float(self.clock()))
+            self.store, db, parent, members, float(self.clock()),
+            allow_bounded_exhausted=outcome == "failed")
         waived.update(confirmed_waived)
         waived.update(late_original_waivers(self.store, db, parent, members, float(self.clock()))[0])
         # A strict quota terminal is retained for audit and old-session
