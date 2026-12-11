@@ -2122,13 +2122,24 @@ def advanced_derived_continuation_required(store, db, receipt):
     parent = store.runtime(db, receipt.get("_product_work_key", ""))
     root = (store.read_receipt(db, "text", parent["owner"], receipt.get("_supersedes_request_id"))
             if parent else None)
-    if not root or type(root.get("_sequence")) is not int:
+    if (not root or root.get("_product_work_key") != parent["key"]
+            or type(root.get("_sequence")) is not int):
         return False
+    keys = ("provider_binding_id", "provider_account_identity",
+            "client_conversation_id", "conversation_id")
     return any(
         member.get("kind") == "text"
+        and member.get("owner") == parent["owner"]
         and (child := store.read_receipt(db, "text", member["owner"], member["request_id"])) is not None
         and child.get("_supersedes_incomplete") is True
         and type(child.get("_sequence")) is int and child["_sequence"] < root["_sequence"]
+        and (old := store.read_receipt(db, "text", parent["owner"],
+                                      child.get("_supersedes_request_id"))) is not None
+        and old.get("_product_work_key") == parent["key"]
+        and old.get("_source") == parent["source"]
+        and (old.get("status") == "succeeded" or old.get("status") == "unknown"
+             and old.get("recovery_reason") == "REQUEST_CONVERSATION_ADVANCED")
+        and all(old.get(key) and old[key] == root.get(key) for key in keys)
         for member in parent.get("members", []))
 
 

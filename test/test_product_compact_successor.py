@@ -491,7 +491,8 @@ def test_incomplete_advanced_own_successor_closes_archives_and_resumes(product_n
 
 @pytest.mark.parametrize("proof_change", [None, "old_late_success", "old_wrong_evidence",
                                          "child_wrong_binding", "root_wrong_parent",
-                                         "late_before_send"])
+                                         "late_before_send", "old_terminal_empty",
+                                         "old_other_conversation"])
 def test_advanced_attributes_child_allows_unsent_invalid_image_copy_successor(
         product_no_final, monkeypatch, proof_change):
     """A saved attribute child is the parent of the next copy, not a live old turn."""
@@ -540,7 +541,8 @@ def test_advanced_attributes_child_allows_unsent_invalid_image_copy_successor(
     if proof_change and proof_change != "late_before_send":
         with h.service.store.transaction() as db:
             request_id = {"old_late_success": "old", "old_wrong_evidence": "old",
-                          "child_wrong_binding": "successor", "root_wrong_parent": "copy-root"}[proof_change]
+                          "child_wrong_binding": "successor", "root_wrong_parent": "copy-root",
+                          "old_terminal_empty": "old", "old_other_conversation": "old"}[proof_change]
             changed = h.service.store.read_receipt(db, "text", "owner", request_id)
             if proof_change == "old_late_success":
                 changed.update(status="succeeded", upstream_outcome="completed", content="late old result")
@@ -548,12 +550,25 @@ def test_advanced_attributes_child_allows_unsent_invalid_image_copy_successor(
                 changed["_completed_successor_evidence"]["successor_final_message_id"] = "other-final"
             elif proof_change == "child_wrong_binding":
                 changed["provider_account_identity"] = "other-account"
+            elif proof_change == "old_terminal_empty":
+                changed["recovery_reason"] = "REQUEST_RESULT_TERMINAL_EMPTY"
+                changed["_upstream_terminal"] = True
+                changed.pop("_completed_successor_evidence", None)
+            elif proof_change == "old_other_conversation":
+                changed["conversation_id"] = "other-completed-conversation"
+                changed.update(status="succeeded", upstream_outcome="completed", content="historic result")
             else:
                 changed["request_parent_message_id"] = "other-parent"
             h.service.store.write_receipt(db, "text", "owner", request_id, changed)
-        assert h.admission.claim_next() is None
-        assert row(h.service, "copy-retry")["_submission_started"] is False
-        return
+        if proof_change in {"old_terminal_empty", "old_other_conversation"}:
+            from services.product_work import advanced_derived_continuation_required
+            with h.service.store.transaction() as db:
+                assert not advanced_derived_continuation_required(
+                    h.service.store, db, h.service.store.read_receipt(db, "text", "owner", "copy-retry"))
+        else:
+            assert h.admission.claim_next() is None
+            assert row(h.service, "copy-retry")["_submission_started"] is False
+            return
     context = h.admission.claim_next()
     assert context and context.request_id == "copy-retry"
     if proof_change == "late_before_send":
