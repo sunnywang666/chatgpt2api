@@ -1,5 +1,6 @@
 """Saved compact results close only their exact product and ended original turn."""
 from copy import deepcopy
+import base64
 import json
 
 import pytest
@@ -486,6 +487,87 @@ def test_incomplete_advanced_own_successor_closes_archives_and_resumes(product_n
     restarted = ProductWorkService(lifecycle.text, lifecycle.images, clock=h.clock)
     assert restarted.resume(identity, "fixture-product", 1)["state"] == "active"
     assert row(h.service, "successor")["_turn_end_evidence"] == successor["_turn_end_evidence"]
+
+
+@pytest.mark.parametrize("proof_change", [None, "old_late_success", "old_wrong_evidence",
+                                         "child_wrong_binding", "root_wrong_parent",
+                                         "late_before_send"])
+def test_advanced_attributes_child_allows_unsent_invalid_image_copy_successor(
+        product_no_final, monkeypatch, proof_change):
+    """A saved attribute child is the parent of the next copy, not a live old turn."""
+    from test.test_workbench_derived_input import valid_png
+
+    h = product_no_final
+    old, child = advanced_to_own_successor(h, monkeypatch, workbench=True)
+    svg = "data:image/svg+xml;base64," + base64.b64encode(b"<svg/>").decode()
+    body = h.service.store.load_input(old["_input_ref"])
+    body.update(client_request_id="copy-root", parent_message_id=child["parent_message_id"],
+                product_work={**child["_product_work"], "step_ref": "copy-root"},
+                messages=[{"role": "user", "content": [
+                    {"type": "text", "text": "approved copy"},
+                    *[{"type": "image_url", "image_url": {"url": valid_png()}} for _ in range(5)],
+                    {"type": "image_url", "image_url": {"url": svg}},
+                ]}])
+    assert h.service.submit("owner", body, source="internal:listing")["status"] == "queued"
+    with h.service.store.transaction() as db:
+        copy = h.service.store.read_receipt(db, "text", "owner", "copy-root")
+        copy.update(status="failed", error_code="INVALID_IMAGE_INPUT", upstream_outcome="not_sent",
+                    _submission_started=False, _executing=False, _turn_reserved=False,
+                    upstream_unfinished=False, recovery_retryable=False,
+                    recovery_requires_new_conversation=False, recovery_next_at=None,
+                    original_failure_phase="image_input_validation",
+                    original_exception_category="invalid_image_input", _last_sent_sequence=None,
+                    send_count=0, _claim_id=None, _claim_until=None,
+                    _execution_timeline=[{"stage": "accepted"}, {"stage": "execution_claimed"},
+                                         {"stage": "pre_submit_failure"}, {"stage": "task_finished"}])
+        h.service.store.write_receipt(db, "text", "owner", "copy-root", copy)
+    request = {"client_request_id": "copy-retry", "original_input_hash":
+               TextTaskService._submission_identity("owner", body)[1],
+               "mode": "invalid_image_input", "derivation_kind": "omit_invalid_inline_image_v1",
+               "omit_image_parts": [{"message_index": 0, "part_index": 6}]}
+    from services.product_work import advanced_continuation_chain
+    with h.service.store.transaction() as db:
+        copy = h.service.store.read_receipt(db, "text", "owner", "copy-root")
+        assert advanced_continuation_chain(h.service.store, db, {**copy, "status": "queued"}, h.clock())
+    assert h.service.validate_workbench_derived_input(
+        "owner", "copy-root", request, source="internal:listing") is None
+    assert h.service.submit_workbench_derived_input(
+        "owner", "copy-root", request, source="internal:listing")["status"] == "queued"
+    from services.product_work import advanced_derived_continuation_chain
+    with h.service.store.transaction() as db:
+        assert advanced_derived_continuation_chain(
+            h.service.store, db, h.service.store.read_receipt(db, "text", "owner", "copy-retry"), h.clock())
+    if proof_change and proof_change != "late_before_send":
+        with h.service.store.transaction() as db:
+            request_id = {"old_late_success": "old", "old_wrong_evidence": "old",
+                          "child_wrong_binding": "successor", "root_wrong_parent": "copy-root"}[proof_change]
+            changed = h.service.store.read_receipt(db, "text", "owner", request_id)
+            if proof_change == "old_late_success":
+                changed.update(status="succeeded", upstream_outcome="completed", content="late old result")
+            elif proof_change == "old_wrong_evidence":
+                changed["_completed_successor_evidence"]["successor_final_message_id"] = "other-final"
+            elif proof_change == "child_wrong_binding":
+                changed["provider_account_identity"] = "other-account"
+            else:
+                changed["request_parent_message_id"] = "other-parent"
+            h.service.store.write_receipt(db, "text", "owner", request_id, changed)
+        assert h.admission.claim_next() is None
+        assert row(h.service, "copy-retry")["_submission_started"] is False
+        return
+    context = h.admission.claim_next()
+    assert context and context.request_id == "copy-retry"
+    if proof_change == "late_before_send":
+        from services.pool_admission import AdmissionLost
+        with h.service.store.transaction() as db:
+            changed = h.service.store.read_receipt(db, "text", "owner", "old")
+            changed.update(status="succeeded", upstream_outcome="completed", content="late old result")
+            h.service.store.write_receipt(db, "text", "owner", "old", changed)
+        with pytest.raises(AdmissionLost):
+            context.before_send()
+        assert row(h.service, "copy-retry")["_submission_started"] is False
+        return
+    h.admission.execute(context)
+    assert row(h.service, "copy-retry")["status"] == "succeeded"
 
 
 @pytest.mark.parametrize("product_no_final", [None, {"organization_id": "org", "subject_id": "member", "root_workflow_id": "root"}], indirect=True)

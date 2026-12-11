@@ -2162,6 +2162,13 @@ class PoolAdmission:
                             advanced_released.add((owner, chain["original"]["request_id"]))
                         else:
                             advanced_blocked.add((owner, request_id))
+                    elif product_work.advanced_derived_continuation_required(self.store, db, candidate):
+                        chain = product_work.advanced_derived_continuation_chain(
+                            self.store, db, candidate, now)
+                        if chain:
+                            advanced_released.add((owner, chain["original"]["request_id"]))
+                        else:
+                            advanced_blocked.add((owner, request_id))
         by_identity = {str(a.get("provider_account_identity") or ""): a for a in rows}
         identity_counts = {}
         for row in rows:
@@ -3262,7 +3269,8 @@ class PoolAdmission:
                                         and r.get("_route", "chat") == "chat" and not r.get("_forward_protocol"))
             if ref.kind == "text" and r.get("_product_work_key"):
                 chain = (product_work.advanced_session_chain(self.store, db, r, now)
-                         if advanced_session else product_work.advanced_continuation_chain(self.store, db, r, now))
+                         if advanced_session else product_work.advanced_continuation_chain(self.store, db, r, now)
+                         or product_work.advanced_derived_continuation_chain(self.store, db, r, now))
                 if chain:
                     # In-memory claim expectation, never a persisted waiver.
                     # A late original success or proof removal must not make
@@ -3468,11 +3476,14 @@ class PoolAdmission:
             expected_advanced_session = getattr(context, "expected_advanced_session", False)
             if (expected_original is not None
                     or context.kind == "text" and product_work.advanced_session_required(r)
-                    or context.kind == "text" and product_work.advanced_continuation_required(self.store, db, r)):
+                    or context.kind == "text" and product_work.advanced_continuation_required(self.store, db, r)
+                    or context.kind == "text" and product_work.advanced_derived_continuation_required(
+                        self.store, db, r)):
                 chain = (product_work.advanced_session_chain(self.store, db, r, now,
                                                              require_binding=True, require_conversation=False)
                          if expected_advanced_session or product_work.advanced_session_required(r)
-                         else product_work.advanced_continuation_chain(self.store, db, r, now))
+                         else product_work.advanced_continuation_chain(self.store, db, r, now)
+                         or product_work.advanced_derived_continuation_chain(self.store, db, r, now))
                 if not chain or expected_original is not None and chain["original"]["request_id"] != expected_original:
                     raise AdmissionLost("owned successor chain changed before send")
             from services.generation_completion import replacement_send_allowed
