@@ -1003,8 +1003,17 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                 old["kind"] == kind and previous
                 and _advanced_session_registration(store, db, parent, previous, receipt, member, time.time())
             )
+            exhausted_handoff = False
+            if (old["kind"] == kind == "text" and previous and new_session
+                    and isinstance(handoff, dict)
+                    and handoff.get("mode") == "unavailable_new_session"):
+                from services.text_account_handoff import exhausted_prior_child
+                exhausted = exhausted_prior_child(store, db, owner, handoff.get("original_request_id"), time.time())
+                exhausted_handoff = bool(exhausted and exhausted["request_id"] == old["request_id"]
+                    and previous.get("_supersedes_request_id") == handoff.get("original_request_id"))
             if (old["kind"] != kind or not previous
-                    or not advanced_registration and not _successor(store, db, owner, previous, receipt)):
+                    or not advanced_registration and not exhausted_handoff
+                    and not _successor(store, db, owner, previous, receipt)):
                 raise WorkLifecycleError("PRODUCT_WORK_STEP_CONFLICT")
     else:
         parent = {"key": key, "owner": owner, "source": source, "product_ref": metadata["product_ref"],
@@ -1204,6 +1213,14 @@ def _retired_session_waivers(store, db, parent, members):
             return set()
         if marker.get("mode") == "unavailable_new_session":
             waived.add(old_id)
+            from services.text_account_handoff import exhausted_prior_child
+            exhausted = exhausted_prior_child(store, db, parent["owner"], old_id, time.time(),
+                                               historical=True)
+            if (exhausted and exhausted.get("request_id") in by_id
+                    and exhausted.get("_product_work_key") == parent["key"]
+                    and exhausted.get("_product_work") == child.get("_product_work")
+                    and child.get("_product_work") == old.get("_product_work")):
+                waived.add(exhausted["request_id"])
     return waived
 
 
@@ -3659,6 +3676,13 @@ class ProductWorkService:
             from services.confirmed_terminal_attempt import late_original_waivers
             _, late_unsent = late_original_waivers(self.store, db, parent, members, float(self.clock()))
             adopted_waived = _adopted_recognition_waivers(self.store, db, parent, members)
+            retired_waived = _retired_session_waivers(self.store, db, parent, members)
+            retired_archived = [receipt for member, receipt in members
+                if member["request_id"] in retired_waived and any(
+                    isinstance(row, dict) and row.get("archive_status") == "confirmed"
+                    and row.get("request_id") == member["request_id"]
+                    and row.get("client_conversation_id") == receipt.get("client_conversation_id")
+                    for row in parent.get("retired_sessions", []))]
             for member, receipt in members:
                 identity = member["kind"], member["request_id"]
                 if member["request_id"] in adopted_waived:
@@ -3673,6 +3697,11 @@ class ProductWorkService:
                     # and non-product human discussion. Retain all receipts and
                     # ownership, but never turn this product close into an
                     # archive mutation of that conversation.
+                    continue
+                elif any(_same_conversation(receipt, original)
+                         for original in retired_archived):
+                    # Its explicit per-session archive already has a confirmed
+                    # readback.  Do not request the same physical archive again.
                     continue
                 if identity in chain_member_ids:
                     chain = chains.get(receipt.get("request_id"))

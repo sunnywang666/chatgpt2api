@@ -196,7 +196,66 @@ def client_conversation_id(original_id, child_id):
     return "account-handoff:" + hashlib.sha256((original_id + "\0" + child_id).encode()).hexdigest()
 
 
-def _later_members_safe(store, db, parent, original_id):
+def exhausted_prior_child(store, db, owner, original_id, now, *, historical=False):
+    """Read the one registered, proved-unsent no-final attempt before a handoff."""
+    from services.text_task_service import TextTaskService
+
+    rows = db.execute("SELECT id,request_hash,receipt FROM requests WHERE owner=? AND "
+                      "json_extract(receipt,'$._supersedes_request_id')=?",
+                      (owner, original_id)).fetchall()
+    if len(rows) not in {1, 2}:
+        return None
+    try:
+        children = [(request_id, digest, json.loads(raw)) for request_id, digest, raw in rows]
+    except (TypeError, ValueError):
+        return None
+    if any(not isinstance(child, dict) for _, _, child in children):
+        return None
+    prior = [row for row in children if not isinstance(row[2].get(FIELD), dict)]
+    if (len(prior) != 1 or len(rows) == 2 and not all(
+            request_id == prior[0][0] or isinstance(child.get(FIELD), dict)
+            for request_id, _, child in children)):
+        return None
+    request_id, digest, child = prior[0]
+    original = store.read_receipt(db, "text", owner, original_id)
+    parent = store.runtime(db, (original or {}).get("_product_work_key", ""))
+    if (not isinstance(original, dict) or not isinstance(parent, dict)
+            or original.get("_source") != "internal:listing"
+            or child.get("_source") != original["_source"]
+            or (child.get("_scheduling_owner") or child.get("_source")) != parent.get("source")
+            or child.get("_product_work") != original.get("_product_work")
+            or child.get("_product_work_key") != parent.get("key")
+            or parent.get("owner") != owner
+            or not isinstance(original.get("_product_work"), dict)
+            or not isinstance(parent.get("members"), list)
+            or any({"kind": "text", "owner": owner, "request_id": item.get("request_id"),
+                    "step_ref": item.get("_product_work", {}).get("step_ref")}
+                   not in parent["members"] for item in (original, child))):
+        return None
+    current = TextTaskService._exhausted_unsent_no_final_successor(
+        store, db, owner, digest, child, now)
+    if not current and historical:
+        from services.product_work import _saved_current_session_result
+        root_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                               (owner, original_id)).fetchone()
+        try:
+            frozen = store.load_input(child["_input_ref"])
+            root_input = store.load_input(original["_input_ref"])
+            current = bool(root_hash and _saved_current_session_result(original)
+                and TextTaskService._exhausted_unsent_no_final_shape(child, now)
+                and child.get("_supersedes_input_hash") == root_hash[0]
+                and TextTaskService._submission_identity(owner, root_input) == (original_id, root_hash[0])
+                and TextTaskService._strict_successor_sequence(original, child)
+                and TextTaskService._supersede_order_link(original, child)
+                and TextTaskService._submission_identity(owner, frozen) == (request_id, digest))
+        except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
+            current = False
+    if child.get("request_id") != request_id or not current:
+        return None
+    return child
+
+
+def _later_members_safe(store, db, parent, original_id, now):
     """A saved image after the text cursor need not force a new text turn."""
     from services.product_work import _claims
     members = parent["members"]
@@ -204,6 +263,7 @@ def _later_members_safe(store, db, parent, original_id):
                   if item.get("kind") == "text" and item.get("request_id") == original_id), None)
     if index is None:
         return False
+    exhausted = exhausted_prior_child(store, db, parent["owner"], original_id, now)
     for member in members[index + 1:]:
         if member.get("kind") not in {"text", "image"}:
             return False
@@ -212,6 +272,9 @@ def _later_members_safe(store, db, parent, original_id):
                 and row.get("_supersedes_request_id") == original_id
                 and isinstance(row.get(FIELD), dict)
                 and row[FIELD].get("original_request_id") == original_id):
+            continue
+        if (row and member["kind"] == "text" and exhausted
+                and row.get("request_id") == exhausted.get("request_id")):
             continue
         if (not row or row.get("_product_work_key") != parent["key"]
                 or row.get("status") != ("succeeded" if member["kind"] == "text" else "success")
@@ -340,11 +403,13 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
         prior = db.execute("SELECT id FROM requests WHERE owner=? AND "
             "json_extract(receipt,'$._supersedes_request_id')=?",
             (owner, original_id)).fetchall()
-        if (len(prior) > 1 or active and active.get("request_id") != original_id
-                and prior != [(active.get("request_id"),)]
+        exhausted = exhausted_prior_child(store, db, owner, original_id, now)
+        if (len(prior) > (2 if exhausted else 1)
+                or active and active.get("request_id") != original_id
+                and active.get("request_id") not in {item[0] for item in prior}
                 or not prior and len(parent.get("retired_sessions", [])) >= 2):
             reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
-    if not _later_members_safe(store, db, parent, original_id):
+    if not _later_members_safe(store, db, parent, original_id, now):
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     try:
         retained = store.load_input(original["_input_ref"])
@@ -597,9 +662,13 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     children = db.execute("SELECT id FROM requests WHERE owner=? AND "
                           "json_extract(receipt,'$._supersedes_request_id')=?",
                           (owner, original_id)).fetchall()
-    if children != ([] if registering else [(child["request_id"],)]):
+    exhausted = exhausted_prior_child(store, db, owner, original_id, now) if unavailable else None
+    expected_children = ({exhausted["request_id"]} if exhausted else set())
+    if not registering:
+        expected_children.add(child["request_id"])
+    if len(children) != len(expected_children) or {item[0] for item in children} != expected_children:
         reject("CHAT_ACCOUNT_HANDOFF_CONFLICT")
-    if registering and not _later_members_safe(store, db, parent, original_id):
+    if registering and not _later_members_safe(store, db, parent, original_id, now):
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     if body is None:
         try:

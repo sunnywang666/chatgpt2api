@@ -2059,6 +2059,27 @@ class PoolAdmission:
             from services.text_task_service import TextTaskService
             for key, candidates in successors.items():
                 if len(candidates) != 1:
+                    if len(candidates) == 2 and db is not None:
+                        from services.conversation_binding_service import ConversationBindingError
+                        from services.text_account_handoff import (FIELD as HANDOFF_FIELD,
+                            exhausted_prior_child, validate as validate_handoff)
+                        handoffs = [receipt for _, receipt in candidates
+                                    if isinstance(receipt.get(HANDOFF_FIELD), dict)]
+                        exhausted = (exhausted_prior_child(self.store, db, key[0], key[1], now)
+                                     if len(handoffs) == 1 else None)
+                        next_turn = handoffs[0] if exhausted else None
+                        if (exhausted and next_turn
+                                and isinstance(next_turn.get(HANDOFF_FIELD), dict)
+                                and next_turn.get("status") in {"queued", "running", "unknown", "succeeded"}
+                                and TextTaskService._supersede_order_link(
+                                    text_receipts.get(key), next_turn)):
+                            try:
+                                validate_handoff(self.store, db, key[0], next_turn, now,
+                                                 require_target_current=False)
+                            except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+                                pass
+                            else:
+                                released_order_heads.add(key)
                     continue
                 request_id, successor = candidates[0]
                 previous = text_receipts.get(key)
