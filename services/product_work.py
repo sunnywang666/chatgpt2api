@@ -2049,7 +2049,7 @@ def completed_text_image_continuation(store, db, owner, image, child, now):
                 and previous.get("parent_message_id") == image.get("parent_message_id"))
 
 
-def advanced_continuation_chain(store, db, receipt, now):
+def advanced_continuation_chain(store, db, receipt, now, *, derived_child=None):
     """Read-only send proof for one new normal step after an owned completed chain."""
     parent = store.runtime(db, receipt.get("_product_work_key", ""))
     if (not parent or parent.get("state") != "active" or admission_control(parent)["state"] != "active"
@@ -2064,10 +2064,83 @@ def advanced_continuation_chain(store, db, receipt, now):
     for _, candidate in members:
         if candidate.get("_supersedes_incomplete"):
             chain = _no_final_successor_chain(store, db, parent, candidate, members, now,
-                                              pending=receipt)
+                                              pending=receipt, derived_child=derived_child)
             if chain and chain["advanced_by_own_successor"]:
                 return chain
     return None
+
+
+def advanced_derived_continuation_chain(store, db, receipt, now):
+    """Recheck a registered invalid-image child after an owned completed prefix."""
+    from services.conversation_binding_service import ConversationBindingError
+    from services.text_task_service import TextTaskService
+
+    marker = receipt.get(TextTaskService._WORKBENCH_DERIVED_MARKER)
+    if (not isinstance(marker, dict) or marker.get("mode") != "invalid_image_input"
+            or receipt.get("status") not in {"queued", "running"}
+            or receipt.get("_submission_started") is not False
+            or not isinstance(receipt.get("_supersedes_request_id"), str)):
+        return None
+    # The owner comes from the ProductWork record, never the caller body.
+    parent = store.runtime(db, receipt.get("_product_work_key", ""))
+    root = (store.read_receipt(db, "text", parent["owner"], receipt["_supersedes_request_id"])
+            if parent else None)
+    if (not parent or not root or root.get("_product_work_key") != parent["key"]
+            or root.get("status") != "failed" or root.get("error_code") != "INVALID_IMAGE_INPUT"
+            or root.get("upstream_outcome") != "not_sent"
+            or root.get("_submission_started") is not False):
+        return None
+    matching = [member for member in parent.get("members", [])
+                if member.get("kind") == "text" and member.get("owner") == parent["owner"]
+                and member.get("request_id") == receipt.get("request_id")]
+    if (len(matching) != 1 or receipt.get("_product_work_key") != parent["key"]
+            or _source(receipt) != parent["source"]
+            or receipt.get("_product_work") != _metadata(parent, matching[0].get("step_ref"))):
+        return None
+    try:
+        TextTaskService._validate_supersede(store, db, parent["owner"], receipt, now)
+        body = store.load_input(receipt["_input_ref"])
+        row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                         (parent["owner"], receipt["request_id"])).fetchone()
+        if (not row or TextTaskService._submission_identity(parent["owner"], body)
+                != (receipt["request_id"], row[0])
+                or body.get("product_work") != receipt.get("_product_work")):
+            return None
+    except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+        return None
+    return advanced_continuation_chain(store, db, {**root, "status": "queued"}, now,
+                                       derived_child=receipt)
+
+
+def advanced_derived_continuation_required(store, db, receipt):
+    """Only a later derived step behind an incomplete predecessor needs this proof."""
+    from services.text_task_service import TextTaskService
+
+    marker = receipt.get(TextTaskService._WORKBENCH_DERIVED_MARKER)
+    if not isinstance(marker, dict) or marker.get("mode") != "invalid_image_input":
+        return False
+    parent = store.runtime(db, receipt.get("_product_work_key", ""))
+    root = (store.read_receipt(db, "text", parent["owner"], receipt.get("_supersedes_request_id"))
+            if parent else None)
+    if (not root or root.get("_product_work_key") != parent["key"]
+            or type(root.get("_sequence")) is not int):
+        return False
+    keys = ("provider_binding_id", "provider_account_identity",
+            "client_conversation_id", "conversation_id")
+    return any(
+        member.get("kind") == "text"
+        and member.get("owner") == parent["owner"]
+        and (child := store.read_receipt(db, "text", member["owner"], member["request_id"])) is not None
+        and child.get("_supersedes_incomplete") is True
+        and type(child.get("_sequence")) is int and child["_sequence"] < root["_sequence"]
+        and (old := store.read_receipt(db, "text", parent["owner"],
+                                      child.get("_supersedes_request_id"))) is not None
+        and old.get("_product_work_key") == parent["key"]
+        and old.get("_source") == parent["source"]
+        and (old.get("status") == "succeeded" or old.get("status") == "unknown"
+             and old.get("recovery_reason") == "REQUEST_CONVERSATION_ADVANCED")
+        and all(old.get(key) and old[key] == root.get(key) for key in keys)
+        for member in parent.get("members", []))
 
 
 def advanced_capacity_originals(store, db, product_key, now):
@@ -2258,7 +2331,8 @@ def advanced_session_close_chain(store, db, parent, receipt, members, now):
             "members": [chain["original"], receipt, *(row for _, row in tail_rows)]}
 
 
-def _no_final_successor_chain(store, db, parent, receipt, members, now, *, pending=None, capacity_tail=None):
+def _no_final_successor_chain(store, db, parent, receipt, members, now, *, pending=None, capacity_tail=None,
+                              derived_child=None):
     """Resolve one saved successor using the exact original recovery proof.
 
     Close and archive re-read frozen inputs, hashes, ownership and live
@@ -2604,6 +2678,8 @@ def _no_final_successor_chain(store, db, parent, receipt, members, now, *, pendi
                          for member, row in tail_rows)
         if continuation is not None:
             chain_ids.add(("text", parent["owner"], continuation["request_id"]))
+        if derived_child is not None:
+            chain_ids.add(("text", parent["owner"], derived_child["request_id"]))
         registered = {(member["kind"], member["owner"], member["request_id"]) for member, _ in members}
         all_rows = store.claim_receipts(db)
         all_receipts = [other for _, _, _, other in all_rows]

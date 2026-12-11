@@ -5613,6 +5613,15 @@ class TextTaskService:
         if workbench_derived:
             candidate["_workbench_derived_body"] = body
         self._validate_supersede(self.store, db, owner, candidate, self._now())
+        advanced_predecessor = None
+        if (workbench_derived and marker["mode"] == "invalid_image_input"
+                and original.get("status") == "failed"
+                and original.get("upstream_outcome") == "not_sent"
+                and original.get("_submission_started") is False):
+            from services.product_work import advanced_continuation_chain
+            chain = advanced_continuation_chain(self.store, db, {**original, "status": "queued"}, self._now())
+            if chain and chain["advanced_by_own_successor"]:
+                advanced_predecessor = chain["original"]["request_id"]
         from services.pool_admission import unfinished
         # Do not move an intervening queued/unknown turn ahead of this explicit successor.
         for kind, other_owner, other_id, other in self.store.receipts(db):
@@ -5638,6 +5647,8 @@ class TextTaskService:
                         and other_id == receipt.get(self.MISSING_NODE_RETRY_FIELD)):
                     continue
                 if kind == "text" and self._completed_historical_successor(db, owner, other_id, other, original, self._now()):
+                    continue
+                if kind == "text" and other_id == advanced_predecessor:
                     continue
                 reject("CHAT_SUPERSEDE_CONFLICT")
         return native_sequence if native_no_final_retry else None
