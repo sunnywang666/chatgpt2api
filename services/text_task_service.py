@@ -722,6 +722,7 @@ class TextTaskService:
         # emitted only from the exact internal terminal-state predicate above.
         result.pop("upstream_submission_started", None)
         result.pop("bound_successor_resume_retryable", None)
+        result.pop("bound_successor_resume_exhausted", None)
         if TextTaskService._public_not_submitted(receipt):
             result["upstream_submission_started"] = False
         # Derive diagnostics only from validated private records. Never trust a
@@ -2563,7 +2564,57 @@ class TextTaskService:
                               upstream_submission_started=False)
             except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
                 pass
+        if self._exhausted_unsent_no_final_successor(db, owner, request_hash, receipt, now):
+            # Observation only. The original may still yield a late result;
+            # this never permits another send or changes either receipt.
+            result["bound_successor_resume_exhausted"] = True
         return result
+
+    def _exhausted_unsent_no_final_successor(self, db, owner, request_hash, receipt, now):
+        """Project a proved one-use, still-unsent plain no-final child."""
+        timeline = receipt.get("_execution_timeline")
+        failure = receipt.get("_bound_successor_resume_failure")
+        prior_timeline = failure.get("_execution_timeline") if isinstance(failure, dict) else None
+        if (self.admission is None or type(receipt.get("_bound_successor_resume_count")) is not int
+                or receipt["_bound_successor_resume_count"] != 1
+                or not isinstance(prior_timeline, list) or not prior_timeline
+                or not isinstance(timeline, list) or len(timeline) != len(prior_timeline) + 2
+                or timeline[:len(prior_timeline)] != prior_timeline
+                or not all(isinstance(item, dict) for item in timeline[-2:])
+                or [item.get("stage") for item in timeline[-2:]] !=
+                   ["known_unsent_successor_resumed", "execution_claimed"]
+                or failure.get("status") != "failed"
+                or failure.get("error_code") != "CHAT_SUPERSEDE_CURSOR_CHANGED"
+                or failure.get("upstream_outcome") != "not_sent"
+                or not self._known_unsent_no_final_successor({
+                    **receipt, "_execution_timeline": prior_timeline,
+                    "_bound_successor_resume_count": 0,
+                }, now)):
+            return False
+        original_id = receipt.get("_supersedes_request_id")
+        if (not isinstance(original_id, str) or not original_id
+                or not all(isinstance(receipt.get(k), str) and receipt[k]
+                           for k in ("request_id", "request_message_id", "_input_ref"))):
+            return False
+        row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                         (owner, original_id)).fetchone()
+        if not row or receipt.get("_supersedes_input_hash") != row[0]:
+            return False
+        original = json.loads(row[1])
+        from services.advanced_session_successor import _idle
+        if (original.get("status") not in {"unknown", "failed"}
+                or original.get("upstream_outcome") != "unknown"
+                or not _idle(original, now)
+                or not self._no_final_successor_source(original, now)
+                or not self._strict_successor_sequence(original, receipt)
+                or not self._supersede_order_link(original, receipt)
+                or original.get("_product_work_key") != receipt.get("_product_work_key")):
+            return False
+        try:
+            body = self.store.load_input(receipt["_input_ref"])
+            return self._submission_identity(owner, body) == (receipt["request_id"], request_hash)
+        except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
+            return False
 
     def read(self, owner: str, request_id: str, *, allow_unrecoverable_retry: bool = False,
              _explicit_ended_recheck: bool = False, _explicit_recovery: bool = False,

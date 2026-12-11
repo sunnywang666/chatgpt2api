@@ -245,6 +245,51 @@ def test_plain_no_final_resume_repeats_fresh_tail_guard_before_send(task, bound_
     assert "send" not in bound_chat.calls
 
 
+def test_plain_no_final_snapshot_distinguishes_exhausted_unsent_from_first_failure(task, bound_chat):
+    h = failed_plain_no_final_successor(task, bound_chat)
+    update(h.service, "successor", bound_successor_resume_exhausted=True)
+    assert "bound_successor_resume_exhausted" not in h.service.read_snapshot("owner", "successor")
+    h.service.resume_unsent_successor("owner", "successor", h.envelope)
+    bound_chat.document["current_node"] = "different-synthetic-head"
+    h.admission.execute(h.admission.claim_next())
+
+    before = deepcopy(row(h.service, "successor"))
+    snapshot = h.service.read_snapshot("owner", "successor")
+    assert snapshot["bound_successor_resume_exhausted"] is True
+    assert "bound_successor_resume_retryable" not in snapshot
+    assert "bound_successor_resume_exhausted" not in h.service._public(before)
+    assert row(h.service, "successor") == before
+    assert "send" not in bound_chat.calls
+
+
+@pytest.mark.parametrize("change", [
+    "sent", "live_claim", "unknown", "forged_timeline", "changed_original_hash",
+    "root_live_claim", "root_succeeded",
+])
+def test_plain_no_final_exhaustion_requires_stopped_unsent_lineage(task, bound_chat, change):
+    h = failed_plain_no_final_successor(task, bound_chat)
+    h.service.resume_unsent_successor("owner", "successor", h.envelope)
+    bound_chat.document["current_node"] = "different-synthetic-head"
+    h.admission.execute(h.admission.claim_next())
+    if change == "sent":
+        update(h.service, "successor", _submission_started=True)
+    elif change == "live_claim":
+        update(h.service, "successor", _claim_id="live", _claim_until=h.service._now() + 60)
+    elif change == "unknown":
+        update(h.service, "successor", status="unknown", upstream_outcome="unknown")
+    elif change == "forged_timeline":
+        update(h.service, "successor", _execution_timeline=[{"stage": "accepted"}])
+    elif change == "root_live_claim":
+        update(h.service, "old", recovery_claim_id="live", recovery_lease_until=h.service._now() + 60)
+    elif change == "root_succeeded":
+        update(h.service, "old", status="succeeded", upstream_outcome="completed", content="late answer")
+    else:
+        with h.service.store.transaction() as db:
+            db.execute("UPDATE requests SET request_hash='changed' WHERE owner=? AND id=?", ("owner", "old"))
+    assert "bound_successor_resume_exhausted" not in h.service.read_snapshot("owner", "successor")
+    assert "send" not in bound_chat.calls
+
+
 def test_plain_no_final_resume_sends_once_from_the_verified_tail_and_preserves_original(task, bound_chat, monkeypatch):
     import services.conversation_binding_service as module
 
