@@ -153,6 +153,31 @@ def late_child_observed(child):
         for item in timeline))
 
 
+def registered_new_session(store, db, owner, original_id, child, now):
+    """A saved switch, rather than a late old answer, owns the active session."""
+    from services.product_work import _saved_current_session_result
+    marker = child.get(FIELD) if isinstance(child, dict) else None
+    original = store.read_receipt(db, "text", owner, original_id)
+    parent = store.runtime(db, (original or {}).get("_product_work_key", ""))
+    active = (parent or {}).get("active_session")
+    retired = (parent or {}).get("retired_sessions")
+    return bool(isinstance(marker, dict) and marker.get("mode") == UNAVAILABLE_SESSION_MODE
+        and marker.get("original_request_id") == original_id
+        and isinstance(original, dict) and isinstance(parent, dict)
+        and (_saved_current_session_result(original) or _unavailable_session(original, now))
+        and parent.get("owner") == owner and parent.get("source") == "internal:listing"
+        and child.get("_product_work_key") == original.get("_product_work_key") == parent.get("key")
+        and child.get("_product_work") == original.get("_product_work")
+        and isinstance(active, dict) and active.get("request_id") == child.get("request_id")
+        and active.get("client_conversation_id") == child.get("client_conversation_id")
+        and active.get("provider_binding_id") == child.get("provider_binding_id")
+        and active.get("provider_account_identity") == child.get("provider_account_identity")
+        and isinstance(retired, list) and any(isinstance(row, dict)
+            and row.get("request_id") == original_id
+            and row.get("client_conversation_id") == original.get("client_conversation_id")
+            for row in retired))
+
+
 def original_account_target(original):
     from services.account_service import account_service
     identity = original.get("provider_account_identity")
@@ -197,7 +222,7 @@ def client_conversation_id(original_id, child_id):
 
 
 def exhausted_prior_child(store, db, owner, original_id, now, *, historical=False):
-    """Read the one registered, proved-unsent no-final attempt before a handoff."""
+    """Read the one bounded first attempt before a final fresh-session handoff."""
     from services.text_task_service import TextTaskService
 
     rows = db.execute("SELECT id,request_hash,receipt FROM requests WHERE owner=? AND "
@@ -234,6 +259,35 @@ def exhausted_prior_child(store, db, owner, original_id, now, *, historical=Fals
         return None
     current = TextTaskService._exhausted_unsent_no_final_successor(
         store, db, owner, digest, child, now)
+    from services.product_work import _saved_current_session_result
+    if (not current and child.get("_supersedes_no_final") is True
+            and (_unavailable_session(child, now)
+                 or historical and _saved_current_session_result(child))):
+        # A submitted first attempt may remain unreadable after its own
+        # qualified result read. Structural lineage does not establish the
+        # business send count; UNKNOWN, age and idle claims prove neither.
+        root_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                               (owner, original_id)).fetchone()
+        root_ready = (original.get("status") in {"unknown", "failed"}
+            and original.get("upstream_outcome") == "unknown"
+            and TextTaskService._no_final_successor_source(original, now))
+        if historical:
+            root_ready = root_ready or _saved_current_session_result(original)
+        try:
+            frozen = store.load_input(child["_input_ref"])
+            root_input = store.load_input(original["_input_ref"])
+            current = bool(root_ready and root_hash
+                and child.get("_derived_input") is None
+                and child.get("_supersedes_input_hash") == root_hash[0]
+                and TextTaskService._submission_identity(owner, root_input) == (original_id, root_hash[0])
+                and TextTaskService._submission_identity(owner, frozen) == (request_id, digest)
+                and TextTaskService._strict_successor_sequence(original, child)
+                and TextTaskService._supersede_order_link(original, child)
+                and all(child.get(key) == original.get(key) and original.get(key) for key in (
+                    "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                    "conversation_id", "model")))
+        except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
+            current = False
     if not current and historical:
         from services.product_work import _saved_current_session_result
         root_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
@@ -255,7 +309,37 @@ def exhausted_prior_child(store, db, owner, original_id, now, *, historical=Fals
     return child
 
 
-def _later_members_safe(store, db, parent, original_id, now):
+def _prior_redo_sends(store, db, owner, original, parent, now):
+    """Count saved physical sends, not structural successor registration."""
+    marker = original.get(FIELD)
+    if not isinstance(marker, dict) or marker.get("mode") != UNAVAILABLE_SESSION_MODE:
+        return 0
+    root_id = marker.get("original_request_id")
+    if (not isinstance(root_id, str) or root_id != original.get("_supersedes_request_id")
+            or original.get("_product_work_key") != parent.get("key")):
+        return None
+    root = store.read_receipt(db, "text", owner, root_id)
+    if (not isinstance(root, dict) or root.get("_product_work_key") != parent.get("key")
+            or root.get("_product_work") != original.get("_product_work")):
+        return None
+    siblings = db.execute("SELECT id,receipt FROM requests WHERE owner=? AND "
+        "json_extract(receipt,'$._supersedes_request_id')=?", (owner, root_id)).fetchall()
+    first = [json.loads(raw) for request_id, raw in siblings
+             if request_id != original.get("request_id")]
+    if len(first) > 1 or first and (isinstance(first[0].get(FIELD), dict)
+            or not exhausted_prior_child(store, db, owner, root_id, now, historical=True)):
+        return None
+    def sent(receipt):
+        count = receipt.get("send_count", 0)
+        if type(count) is not int or count < 0:
+            return None
+        return max(count, 1 if receipt.get("_submission_started") is True
+                   or receipt.get("_last_sent_sequence") is not None else 0)
+    amounts = [sent(row) for row in [*first, original]]
+    return None if any(amount is None for amount in amounts) else sum(amounts)
+
+
+def _later_members_safe(store, db, parent, original_id, now, *, historical=False):
     """A saved image after the text cursor need not force a new text turn."""
     from services.product_work import _claims
     members = parent["members"]
@@ -263,7 +347,8 @@ def _later_members_safe(store, db, parent, original_id, now):
                   if item.get("kind") == "text" and item.get("request_id") == original_id), None)
     if index is None:
         return False
-    exhausted = exhausted_prior_child(store, db, parent["owner"], original_id, now)
+    exhausted = exhausted_prior_child(store, db, parent["owner"], original_id, now,
+                                      historical=historical)
     for member in members[index + 1:]:
         if member.get("kind") not in {"text", "image"}:
             return False
@@ -400,16 +485,21 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     if mode == UNAVAILABLE_SESSION_MODE:
         active = parent.get("active_session")
+        prior_sends = _prior_redo_sends(store, db, owner, original, parent, now)
+        if prior_sends is None or prior_sends >= 2:
+            reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
         prior = db.execute("SELECT id FROM requests WHERE owner=? AND "
             "json_extract(receipt,'$._supersedes_request_id')=?",
             (owner, original_id)).fetchall()
-        exhausted = exhausted_prior_child(store, db, owner, original_id, now)
+        exhausted = exhausted_prior_child(store, db, owner, original_id, now,
+                                          historical=allow_late_original)
         if (len(prior) > (2 if exhausted else 1)
                 or active and active.get("request_id") != original_id
                 and active.get("request_id") not in {item[0] for item in prior}
                 or not prior and len(parent.get("retired_sessions", [])) >= 2):
             reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
-    if not _later_members_safe(store, db, parent, original_id, now):
+    if not _later_members_safe(store, db, parent, original_id, now,
+                               historical=allow_late_original):
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     try:
         retained = store.load_input(original["_input_ref"])
@@ -621,7 +711,8 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     unavailable = marker.get("mode") == UNAVAILABLE_SESSION_MODE
     digest, old, parent = source(store, db, owner, original_id, now,
         input_hash=marker.get("original_input_hash"), mode=marker.get("mode"),
-        allow_late_original=unavailable and late_child_observed(child))
+        allow_late_original=unavailable and not registering and (
+            late_child_observed(child) or registered_new_session(store, db, owner, original_id, child, now)))
     non_text = _non_text_recognition(old)
     if ((marker.get("mode") == NON_TEXT_MODE) != non_text
             or unavailable != ("expected_product_work_version" in marker)
@@ -662,7 +753,9 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     children = db.execute("SELECT id FROM requests WHERE owner=? AND "
                           "json_extract(receipt,'$._supersedes_request_id')=?",
                           (owner, original_id)).fetchall()
-    exhausted = exhausted_prior_child(store, db, owner, original_id, now) if unavailable else None
+    exhausted = (exhausted_prior_child(store, db, owner, original_id, now,
+        historical=not registering and registered_new_session(store, db, owner, original_id, child, now))
+        if unavailable else None)
     expected_children = ({exhausted["request_id"]} if exhausted else set())
     if not registering:
         expected_children.add(child["request_id"])

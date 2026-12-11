@@ -6055,7 +6055,7 @@ class TextTaskService:
         from services.text_account_handoff import (source as handoff_source, FIELD, validate,
             original_bound_model_eligibility, _non_text_recognition, original_account_target,
             migration_allowed, UNAVAILABLE_SESSION_MODE, late_child_observed,
-            exhausted_prior_child)
+            exhausted_prior_child, registered_new_session)
         from services.account_service import account_service
         if source != "internal:listing":
             raise ConversationBindingError("listing owner required", code="CHAT_ACCOUNT_HANDOFF_INVALID")
@@ -6066,18 +6066,21 @@ class TextTaskService:
                 rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
                                   "json_extract(receipt,'$._supersedes_request_id')=?",
                                   (owner, original_id)).fetchall()
-                exhausted = exhausted_prior_child(self.store, db, owner, original_id, self._now())
-                if len(rows) > (2 if exhausted else 1):
-                    raise ConversationBindingError("account handoff fork", code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
                 children = [json.loads(raw) for (raw,) in rows]
                 child = next((item for item in children if isinstance(item.get(FIELD), dict)), None)
+                historical = bool(child and registered_new_session(
+                    self.store, db, owner, original_id, child, self._now()))
+                exhausted = exhausted_prior_child(self.store, db, owner, original_id,
+                                                  self._now(), historical=historical)
+                if len(rows) > (2 if exhausted else 1):
+                    raise ConversationBindingError("account handoff fork", code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
                 if len(children) != bool(exhausted) + bool(child):
                     raise ConversationBindingError("another successor exists", code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
                 child_mode = (child or {}).get(FIELD, {}).get("mode")
                 if child_mode == UNAVAILABLE_SESSION_MODE:
                     digest, original, _parent = handoff_source(self.store, db, owner, original_id,
                         self._now(), mode=UNAVAILABLE_SESSION_MODE,
-                        allow_late_original=late_child_observed(child))
+                        allow_late_original=late_child_observed(child) or historical)
                     unavailable = True
                 else:
                     try:
@@ -6122,7 +6125,7 @@ class TextTaskService:
         from services.text_account_handoff import (source as handoff_source, _context, _image_context,
             body_from_source, FIELD, validate, _non_text_recognition, original_bound_model_eligibility,
             original_account_target, migration_allowed, UNAVAILABLE_SESSION_MODE,
-            exhausted_prior_child)
+            exhausted_prior_child, registered_new_session)
         from services.account_service import account_service
         from services.product_work import locking_product_conversations
         required = {"client_request_id", "original_input_hash", "target_account_ref",
@@ -6137,8 +6140,17 @@ class TextTaskService:
             raise ConversationBindingError("listing handoff input invalid", code="CHAT_ACCOUNT_HANDOFF_INVALID")
         with self._db() as db:
             unavailable = payload.get("mode") == UNAVAILABLE_SESSION_MODE
+            existing_rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
+                "json_extract(receipt,'$._supersedes_request_id')=?",
+                (owner, original_id)).fetchall()
+            existing_child = next((item for (raw,) in existing_rows
+                if isinstance((item := json.loads(raw)).get(FIELD), dict)
+                and item.get("request_id") == payload["client_request_id"]), None)
+            historical = bool(unavailable and existing_child and registered_new_session(
+                self.store, db, owner, original_id, existing_child, self._now()))
             digest, old, parent = handoff_source(self.store, db, owner, original_id, self._now(),
-                input_hash=payload["original_input_hash"], mode=payload.get("mode"))
+                input_hash=payload["original_input_hash"], mode=payload.get("mode"),
+                allow_late_original=historical)
             if unavailable and parent.get("version", 1) != payload["expected_product_work_version"]:
                 raise ConversationBindingError("product version changed",
                     code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
@@ -6149,7 +6161,8 @@ class TextTaskService:
             rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
                               "json_extract(receipt,'$._supersedes_request_id')=?",
                               (owner, original_id)).fetchall()
-            exhausted = (exhausted_prior_child(self.store, db, owner, original_id, self._now())
+            exhausted = (exhausted_prior_child(self.store, db, owner, original_id, self._now(),
+                                               historical=historical)
                          if unavailable else None)
             children = [json.loads(raw) for (raw,) in rows]
             if len(children) > bool(exhausted) + 1:

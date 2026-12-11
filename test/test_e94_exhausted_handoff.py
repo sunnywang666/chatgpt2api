@@ -1,4 +1,4 @@
-"""An exhausted unsent no-final child can consume the second, fresh session."""
+"""A qualified old-session attempt can hand off to one fresh session."""
 from copy import deepcopy
 
 import pytest
@@ -74,6 +74,82 @@ def fresh_payload(h, account_ref, child_id="fresh"):
             "mode": "unavailable_new_session", "expected_product_work_version": 1}
 
 
+@pytest.mark.parametrize("first_result", ["unknown_no_final", "failed_scan", "late_success"])
+def test_qualified_submitted_first_attempt_can_use_final_fresh_session(
+        product_no_final, monkeypatch, first_result):
+    h, account_ref = exhausted_listing(product_no_final, monkeypatch)
+    with h.service.store.transaction() as db:
+        first = h.service.store.read_receipt(db, "text", "owner", "successor")
+        first.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                     upstream_outcome="unknown", _submission_started=True,
+                     _upstream_terminal=False, _executing=False, _turn_reserved=False,
+                     _claim_id=None, _claim_until=None, send_count=1,
+                     _last_sent_sequence=first["_sequence"],
+                     _bound_successor_resume_count=0,
+                     _attempt_reason="ORIGINAL_RESULT_NO_FINAL",
+                     _attempt_finished_at=h.clock(), _result_last_checked_at=h.clock(),
+                     recovery_attempt=1, recovery_no_result_reads=1,
+                     _execution_timeline=[{"stage": "accepted"}, {"stage": "execution_claimed"},
+                                          {"stage": "response_headers_received"}])
+        if first_result == "failed_scan":
+            from services.text_task_service import TextTaskService
+            first.update(status="failed", error_code="RESULT_UNRECOVERABLE",
+                         recovery_reason="REQUEST_CONVERSATION_SCAN_INCOMPLETE",
+                         recovery_no_result_reads=TextTaskService.UNRECOVERABLE_QUALIFIED_READS)
+        first.pop("_bound_successor_resume_failure", None)
+        h.service.store.write_receipt(db, "text", "owner", "successor", first)
+    observed = h.service.read_account_handoff("owner", "old", source="internal:listing")
+    assert observed["mode"] == "unavailable_new_session" and observed["existing"] is None
+    h.service.submit_account_handoff("owner", "old", {
+        **fresh_payload(h, account_ref),
+        "expected_product_work_version": observed["expected_product_work_version"],
+    }, source="internal:listing")
+    if first_result == "late_success":
+        update(h.service, "successor", status="succeeded", error_code=None,
+               upstream_outcome="completed", _upstream_terminal=True,
+               upstream_unfinished=False, content="late old-session success")
+        assert h.service.read_account_handoff("owner", "old", source="internal:listing")[
+            "existing"]["request_id"] == "fresh"
+    from services.request_context import current_request
+    def runner(_body, on_cursor):
+        current_request.get().before_send()
+        return {"content": "final fresh-session result", "conversation_id": "second-chat",
+                "parent_message_id": "fresh-answer"}
+    h.service.runner = runner
+    claim = h.admission.claim_next()
+    assert claim is not None and claim.request_id == "fresh"
+    h.admission.execute(claim)
+    assert row(h.service, "fresh")["status"] == "succeeded"
+    assert row(h.service, "successor")["status"] == (
+        "unknown" if first_result == "unknown_no_final" else
+        "succeeded" if first_result == "late_success" else "failed")
+    from services.conversation_binding_service import conversation_binding_service
+    monkeypatch.setattr(conversation_binding_service, "set_archived",
+                        lambda receipt, archived: {"archived": archived})
+    product = ProductWorkService(h.service, None, clock=h.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    assert product.archive_retired_session(identity, "fixture-product", "old", 1)[
+        "retired_sessions"][0]["archive_status"] == "confirmed"
+    assert product.close(identity, "fixture-product", expected_version=1)["state"] == "closing"
+
+
+@pytest.mark.parametrize("failure", ["unread_unknown", "model_rejected", "live_claim"])
+def test_submitted_first_attempt_without_bounded_read_cannot_switch(
+        product_no_final, monkeypatch, failure):
+    h, _account_ref = exhausted_listing(product_no_final, monkeypatch)
+    changes = {"status": "unknown", "error_code": "CONVERSATION_OUTCOME_UNKNOWN",
+               "upstream_outcome": "unknown", "_submission_started": True,
+               "_attempt_reason": None, "_attempt_finished_at": None}
+    if failure == "model_rejected":
+        changes.update(status="failed", error_code="MODEL_NOT_FOUND",
+                       upstream_outcome="rejected", _upstream_terminal=True)
+    elif failure == "live_claim":
+        changes.update(_claim_id="live", _claim_until=h.clock() + 60)
+    update(h.service, "successor", **changes)
+    with pytest.raises(ConversationBindingError):
+        h.service.read_account_handoff("owner", "old", source="internal:listing")
+
+
 @pytest.mark.parametrize("late_root", [False, True])
 def test_exhausted_unsent_child_admits_one_fresh_session(product_no_final, monkeypatch, late_root):
     h, account_ref = exhausted_listing(product_no_final, monkeypatch)
@@ -131,7 +207,7 @@ def test_exhausted_unsent_child_admits_one_fresh_session(product_no_final, monke
 
 
 @pytest.mark.parametrize("change", ["sent", "unknown", "live_claim", "wrong_hash",
-                                    "wrong_pw", "wrong_source", "late_root"])
+                                    "wrong_pw", "wrong_source", "late_root", "late_first"])
 def test_exhausted_child_does_not_authorize_fresh_session(product_no_final, monkeypatch, change):
     h, _account_ref = exhausted_listing(product_no_final, monkeypatch)
     if change == "sent":
@@ -142,6 +218,9 @@ def test_exhausted_child_does_not_authorize_fresh_session(product_no_final, monk
         update(h.service, "successor", _claim_id="live", _claim_until=h.clock() + 60)
     elif change == "late_root":
         update(h.service, "old", status="succeeded", upstream_outcome="completed", content="late answer")
+    elif change == "late_first":
+        update(h.service, "successor", status="succeeded", upstream_outcome="completed",
+               content="late answer", _upstream_terminal=True)
     elif change == "wrong_pw":
         update(h.service, "successor", _product_work_key="other-product")
     elif change == "wrong_source":
@@ -153,7 +232,7 @@ def test_exhausted_child_does_not_authorize_fresh_session(product_no_final, monk
         h.service.read_account_handoff("owner", "old", source="internal:listing")
 
 
-def test_late_root_success_after_child_claim_blocks_send(product_no_final, monkeypatch):
+def test_late_root_success_after_switch_remains_historical(product_no_final, monkeypatch):
     h, account_ref = exhausted_listing(product_no_final, monkeypatch)
     prepared = h.service.read_account_handoff("owner", "old", source="internal:listing")
     body = {**fresh_payload(h, account_ref),
@@ -163,9 +242,32 @@ def test_late_root_success_after_child_claim_blocks_send(product_no_final, monke
     assert claim is not None and claim.request_id == "fresh"
     update(h.service, "old", status="succeeded", upstream_outcome="completed",
            content="late original answer", _upstream_terminal=True)
+    observed = h.service.read_account_handoff("owner", "old", source="internal:listing")
+    assert observed["existing"]["request_id"] == "fresh"
+    assert h.service.submit_account_handoff("owner", "old", body,
+                                            source="internal:listing")["existing"] is True
+    from services.request_context import current_request
+    def fresh_runner(_body, on_cursor):
+        current_request.get().before_send()
+        return {"content": "fresh accepted recognition", "conversation_id": "second-chat",
+                "parent_message_id": "fresh-answer"}
+    h.service.runner = fresh_runner
     h.admission.execute(claim)
-    assert h.sent == []
-    assert row(h.service, "fresh").get("_submission_started") is False
+    assert row(h.service, "fresh")["status"] == "succeeded"
+    assert row(h.service, "fresh")["_submission_started"] is True
+    product = ProductWorkService(h.service, None, clock=h.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    parent = product.get(identity, "fixture-product")
+    assert parent["active_session"]["request_id"] == "fresh"
+    from services.conversation_binding_service import conversation_binding_service
+    monkeypatch.setattr(conversation_binding_service, "set_archived",
+                        lambda receipt, archived: {"archived": archived})
+    product.archive_retired_session(identity, "fixture-product", "old", parent["version"])
+    parent = product.get(identity, "fixture-product")
+    assert parent["blocked_reasons"] == []
+    assert product.close(identity, "fixture-product", expected_version=parent["version"])[
+        "state"] == "closing"
+    assert row(h.service, "old")["status"] == "succeeded"
 
 
 def test_prior_unsent_child_becomes_unknown_before_send(product_no_final, monkeypatch):
@@ -181,3 +283,65 @@ def test_prior_unsent_child_becomes_unknown_before_send(product_no_final, monkey
     h.admission.execute(claim)
     assert h.sent == []
     assert row(h.service, "fresh").get("_submission_started") is False
+    product = ProductWorkService(h.service, None, clock=h.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    parent = product.get(identity, "fixture-product")
+    assert parent["blocked_reasons"] == ["PRODUCT_WORK_TURN_UNFINISHED"]
+    paused = product.admission_control(identity, "fixture-product", True,
+                                        parent["admission_control"]["version"])
+    assert paused["admission_control"]["state"] == "paused"
+    assert paused["admission_control"]["slot_held"] is False
+    assert paused["state"] == "active"
+    assert row(h.service, "successor")["status"] == "unknown"
+
+
+def test_second_fresh_session_uses_qualified_first_fresh_result(product_no_final, monkeypatch):
+    h, account_ref = exhausted_listing(product_no_final, monkeypatch)
+    prepared = h.service.read_account_handoff("owner", "old", source="internal:listing")
+    h.service.submit_account_handoff("owner", "old", {
+        **fresh_payload(h, account_ref),
+        "expected_product_work_version": prepared["expected_product_work_version"],
+    }, source="internal:listing")
+    fresh = row(h.service, "fresh")
+    update(h.service, "fresh", status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+           upstream_outcome="unknown", _submission_started=True, _upstream_terminal=False,
+           _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=None,
+           _attempt_reason="ORIGINAL_RESULT_NO_FINAL", _attempt_finished_at=h.clock(),
+           _result_last_checked_at=h.clock(), recovery_attempt=1, recovery_no_result_reads=1,
+           send_count=1, _last_sent_sequence=fresh["_sequence"])
+    observed = h.service.read_account_handoff("owner", "fresh", source="internal:listing")
+    assert observed["mode"] == "unavailable_new_session"
+    assert observed["expected_product_work_version"] == 1
+    accepted = h.service.submit_account_handoff("owner", "fresh", {
+        "client_request_id": "final", "original_input_hash": observed["original_input_hash"],
+        "target_account_ref": account_ref, "context_refs": [],
+        "product_work": {"product_ref": "fixture-product", "step_ref": "title"},
+        "messages": [{"role": "user", "content": "saved facts and final attempt"}],
+        "mode": "unavailable_new_session", "expected_product_work_version": 1,
+    }, source="internal:listing")
+    assert accepted["request_id"] == "final"
+
+
+def test_two_sent_redoes_cannot_register_third(product_no_final, monkeypatch):
+    h, account_ref = exhausted_listing(product_no_final, monkeypatch)
+    first = row(h.service, "successor")
+    update(h.service, "successor", status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+           upstream_outcome="unknown", _submission_started=True, _upstream_terminal=False,
+           _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=None,
+           _attempt_reason="ORIGINAL_RESULT_NO_FINAL", _attempt_finished_at=h.clock(),
+           _result_last_checked_at=h.clock(), recovery_attempt=1, recovery_no_result_reads=1,
+           send_count=1, _last_sent_sequence=first["_sequence"])
+    prepared = h.service.read_account_handoff("owner", "old", source="internal:listing")
+    h.service.submit_account_handoff("owner", "old", {
+        **fresh_payload(h, account_ref),
+        "expected_product_work_version": prepared["expected_product_work_version"],
+    }, source="internal:listing")
+    fresh = row(h.service, "fresh")
+    update(h.service, "fresh", status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+           upstream_outcome="unknown", _submission_started=True, _upstream_terminal=False,
+           _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=None,
+           _attempt_reason="ORIGINAL_RESULT_NO_FINAL", _attempt_finished_at=h.clock(),
+           _result_last_checked_at=h.clock(), recovery_attempt=1, recovery_no_result_reads=1,
+           send_count=1, _last_sent_sequence=fresh["_sequence"])
+    with pytest.raises(ConversationBindingError):
+        h.service.read_account_handoff("owner", "fresh", source="internal:listing")
