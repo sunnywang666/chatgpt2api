@@ -7,6 +7,7 @@ from services.account_service import account_service, AccountService
 from services.conversation_binding_service import ConversationBindingError
 from services.model_service import model_catalog_service
 from services.product_work import ProductWorkService, _key
+from services.work_lifecycle import WorkLifecycleError
 from test.test_explicit_unknown_successor import row, update
 from test.test_no_final_successor import no_final, product_no_final
 
@@ -345,3 +346,15 @@ def test_two_sent_redoes_cannot_register_third(product_no_final, monkeypatch):
            send_count=1, _last_sent_sequence=fresh["_sequence"])
     with pytest.raises(ConversationBindingError):
         h.service.read_account_handoff("owner", "fresh", source="internal:listing")
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    product = ProductWorkService(h.service, None, clock=h.clock)
+    parent = product.get(identity, "fixture-product")
+    assert parent["blocked_reasons"] == ["PRODUCT_WORK_TURN_UNFINISHED"]
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_SESSION_NOT_READY"):
+        product.archive_retired_session(identity, "fixture-product", "old", parent["version"])
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_TURN_UNFINISHED"):
+        product.close(identity, "fixture-product", outcome="failed", expected_version=parent["version"])
+    paused = product.admission_control(identity, "fixture-product", True,
+                                        parent["admission_control"]["version"])
+    assert paused["admission_control"]["slot_held"] is False
+    assert paused["state"] == "queued"
