@@ -528,7 +528,8 @@ def validate_image_receipt(store, db, owner: str, receipt: dict, now: float) -> 
         reject()
 
 
-def confirmed_chain_resolution(store, db, parent: dict, members: list, now: float) -> tuple[set[str], bool]:
+def confirmed_chain_resolution(store, db, parent: dict, members: list, now: float,
+                               *, allow_bounded_exhausted: bool = False) -> tuple[set[str], bool]:
     """Waive proven empty predecessors of a saved or exhausted bounded chain.
 
     ProductWork keeps every request as an archive member.  The predecessor's
@@ -564,9 +565,11 @@ def confirmed_chain_resolution(store, db, parent: dict, members: list, now: floa
         bounded_image = kind == "image" and marker.get("proof_kind") == "bounded_no_image"
         if kind == "image" and marker.get("proof_kind") not in (None, "bounded_no_image"):
             continue
-        final_exhausted = (not bounded_image and marker["ordinal"] == max_count and (
-            saved_text_terminal_kind(final, now) if kind == "text"
-            else saved_image_terminal_kind(final, now)))
+        final_kind = (saved_text_terminal_kind(final, now) if kind == "text" else
+                      saved_image_bounded_kind(final, now) if bounded_image else
+                      saved_image_terminal_kind(final, now))
+        final_exhausted = (marker["ordinal"] == max_count and final_kind is not None
+                           and (not bounded_image or allow_bounded_exhausted))
         if (final_saved and (final.get("_submission_started") is not True
                 or final.get("upstream_unfinished") is not False
                 or kind == "image" and final.get("binding_status") != "bound")):
@@ -650,7 +653,8 @@ def confirmed_chain_resolution(store, db, parent: dict, members: list, now: floa
 
 
 def completed_chain_waivers(store, db, parent: dict, members: list, now: float) -> set[str]:
-    return confirmed_chain_resolution(store, db, parent, members, now)[0] | late_original_waivers(
+    return confirmed_chain_resolution(store, db, parent, members, now,
+        allow_bounded_exhausted=parent.get("outcome") == "failed")[0] | late_original_waivers(
         store, db, parent, members, now)[0]
 
 

@@ -1003,8 +1003,17 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                 old["kind"] == kind and previous
                 and _advanced_session_registration(store, db, parent, previous, receipt, member, time.time())
             )
+            exhausted_handoff = False
+            if (old["kind"] == kind == "text" and previous and new_session
+                    and isinstance(handoff, dict)
+                    and handoff.get("mode") == "unavailable_new_session"):
+                from services.text_account_handoff import exhausted_prior_child
+                exhausted = exhausted_prior_child(store, db, owner, handoff.get("original_request_id"), time.time())
+                exhausted_handoff = bool(exhausted and exhausted["request_id"] == old["request_id"]
+                    and previous.get("_supersedes_request_id") == handoff.get("original_request_id"))
             if (old["kind"] != kind or not previous
-                    or not advanced_registration and not _successor(store, db, owner, previous, receipt)):
+                    or not advanced_registration and not exhausted_handoff
+                    and not _successor(store, db, owner, previous, receipt)):
                 raise WorkLifecycleError("PRODUCT_WORK_STEP_CONFLICT")
     else:
         parent = {"key": key, "owner": owner, "source": source, "product_ref": metadata["product_ref"],
@@ -1162,7 +1171,7 @@ def _saved_current_image_result(receipt):
         and not _claims(receipt))
 
 
-def _retired_session_waivers(store, db, parent, members):
+def _retired_session_waivers(store, db, parent, members, now, outcome=None):
     """Resolve only old UNKNOWN turns with a confirmed archive and saved tail."""
     retired = parent.get("retired_sessions", [])
     active = parent.get("active_session")
@@ -1170,17 +1179,32 @@ def _retired_session_waivers(store, db, parent, members):
         return set()
     by_id = {row.get("request_id"): row for member, row in members if member.get("kind") == "text"}
     current = by_id.get(active.get("request_id"))
+    from services.text_account_handoff import exhausted_listing_handoff_failure
+    failed_chain = (exhausted_listing_handoff_failure(store, db, parent, now)
+                    if outcome == "failed" else None)
     if (not current or current.get("client_conversation_id") != active.get("client_conversation_id")
             or current.get("provider_binding_id") != active.get("provider_binding_id")
             or current.get("provider_account_identity") != active.get("provider_account_identity")
-            or not _saved_current_session_result(current)):
+            or not (_saved_current_session_result(current) or failed_chain
+                    and current.get("request_id") == failed_chain[-1])):
         return set()
     waived = set()
     for row in retired:
-        if not isinstance(row, dict) or row.get("archive_status") != "confirmed":
+        if not isinstance(row, dict):
             return set()
         old_id = row.get("request_id")
         old = by_id.get(old_id)
+        # A bounded failed handoff can have been submitted without ever
+        # receiving a physical Chat cursor.  There is no conversation to
+        # archive in that case; every physical retired session still needs a
+        # confirmed archive readback.
+        no_physical_failed_turn = bool(failed_chain and old_id in failed_chain[:-1]
+            and old and not old.get("conversation_id") and not old.get("parent_message_id")
+            and not _claims(old))
+        if (row.get("archive_status") != "confirmed"
+                and not (row.get("archive_status") == "cursor_unavailable"
+                         and no_physical_failed_turn)):
+            return set()
         children = [child for child in by_id.values() if child.get("_supersedes_request_id") == old_id
                     and isinstance(child.get("_text_account_handoff"), dict)]
         if not old or len(children) != 1 or _claims(old) or old.get("_product_work_key") != parent["key"]:
@@ -1204,6 +1228,17 @@ def _retired_session_waivers(store, db, parent, members):
             return set()
         if marker.get("mode") == "unavailable_new_session":
             waived.add(old_id)
+            from services.text_account_handoff import exhausted_prior_child
+            exhausted = exhausted_prior_child(store, db, parent["owner"], old_id, now,
+                                               historical=True)
+            if (exhausted and exhausted.get("request_id") in by_id
+                    and exhausted.get("_product_work_key") == parent["key"]
+                    and exhausted.get("_product_work") == child.get("_product_work")
+                    and child.get("_product_work") == old.get("_product_work")):
+                waived.add(exhausted["request_id"])
+            if failed_chain and old_id in failed_chain[:-1] and all(
+                    request_id in by_id for request_id in failed_chain):
+                waived.update(failed_chain)
     return waived
 
 
@@ -3114,7 +3149,8 @@ class ProductWorkService:
         waived.update(_adopted_recognition_waivers(self.store, db, parent, owned))
         waived.update(self._advanced_session_waivers(db, parent, owned))
         waived.update(_manual_followup_waivers(self.store, db, parent, owned))
-        waived.update(_retired_session_waivers(self.store, db, parent, owned))
+        waived.update(_retired_session_waivers(self.store, db, parent, owned, float(self.clock()),
+                                              parent.get("outcome")))
         from services.confirmed_terminal_attempt import completed_chain_waivers
         waived.update(completed_chain_waivers(self.store, db, parent, owned, float(self.clock())))
         for member, receipt in owned:
@@ -3126,6 +3162,7 @@ class ProductWorkService:
                        for receipt in members)
 
     def _reasons(self, db, parent, members, outcome=None):
+        outcome = outcome or parent.get("outcome")
         reasons = set()
         receipts = [r for _, r in members]
         chains = self._missing_node_chains(db, parent, members)
@@ -3145,10 +3182,15 @@ class ProductWorkService:
         waived.update(_adopted_recognition_waivers(self.store, db, parent, members))
         waived.update(self._advanced_session_waivers(db, parent, members))
         waived.update(_manual_followup_waivers(self.store, db, parent, members))
-        waived.update(_retired_session_waivers(self.store, db, parent, members))
+        waived.update(_retired_session_waivers(self.store, db, parent, members,
+                                              float(self.clock()), outcome))
+        from services.text_account_handoff import exhausted_listing_handoff_failure
+        failed_handoff = (exhausted_listing_handoff_failure(
+            self.store, db, parent, float(self.clock())) if outcome == "failed" else None)
         from services.confirmed_terminal_attempt import confirmed_chain_resolution, late_original_waivers
         confirmed_waived, confirmed_exhausted = confirmed_chain_resolution(
-            self.store, db, parent, members, float(self.clock()))
+            self.store, db, parent, members, float(self.clock()),
+            allow_bounded_exhausted=outcome == "failed")
         waived.update(confirmed_waived)
         waived.update(late_original_waivers(self.store, db, parent, members, float(self.clock()))[0])
         # A strict quota terminal is retained for audit and old-session
@@ -3193,7 +3235,13 @@ class ProductWorkService:
             if (outcome in {"failed", "cancelled"} and receipt_id not in waived
                     and status not in {"succeeded", "success", "failed", "error", "cancelled"}):
                 reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
-        if outcome == "failed" and not confirmed_exhausted and not any(
+        # A trusted listing caller may save a business review rejection after
+        # every Provider result was saved; the business skip is its own outcome.
+        business_failed_after_success = bool(members) and all(
+            _saved_current_session_result(receipt) if member["kind"] == "text" else
+            _saved_current_image_result(receipt) if member["kind"] == "image" else False
+            for member, receipt in members)
+        if outcome == "failed" and not confirmed_exhausted and not failed_handoff and not business_failed_after_success and not any(
                 r.get("status") in {"failed", "error"} for r in receipts):
             reasons.add("PRODUCT_WORK_FAILURE_REQUIRED")
         for kind, owner, rid, receipt in self.store.receipts(db):
@@ -3330,7 +3378,11 @@ class ProductWorkService:
                     current = candidates[0]
                 result_saved = len(candidates) == 1 and request_id in resolved
             else:
-                result_saved = _saved_current_session_result(current)
+                from services.text_account_handoff import exhausted_listing_handoff_failure
+                failed_chain = exhausted_listing_handoff_failure(self.store, db, parent, now)
+                result_saved = (_saved_current_session_result(current)
+                    or bool(failed_chain and request_id in failed_chain[:-1]
+                            and failed_chain[-1] == active["request_id"]))
             if (not current or not old or current.get("_product_work_key") != parent["key"]
                     or old.get("_product_work_key") != parent["key"]
                     or current.get("client_conversation_id") != active.get("client_conversation_id")
@@ -3659,6 +3711,18 @@ class ProductWorkService:
             from services.confirmed_terminal_attempt import late_original_waivers
             _, late_unsent = late_original_waivers(self.store, db, parent, members, float(self.clock()))
             adopted_waived = _adopted_recognition_waivers(self.store, db, parent, members)
+            retired_waived = _retired_session_waivers(self.store, db, parent, members,
+                                                      float(self.clock()), outcome)
+            from services.text_account_handoff import exhausted_listing_handoff_failure
+            failed_handoff = (exhausted_listing_handoff_failure(
+                self.store, db, parent, float(self.clock())) if outcome == "failed" else None)
+            unarchivable_failed_turns = set(failed_handoff or ())
+            retired_archived = [receipt for member, receipt in members
+                if member["request_id"] in retired_waived and any(
+                    isinstance(row, dict) and row.get("archive_status") == "confirmed"
+                    and row.get("request_id") == member["request_id"]
+                    and row.get("client_conversation_id") == receipt.get("client_conversation_id")
+                    for row in parent.get("retired_sessions", []))]
             for member, receipt in members:
                 identity = member["kind"], member["request_id"]
                 if member["request_id"] in adopted_waived:
@@ -3673,6 +3737,11 @@ class ProductWorkService:
                     # and non-product human discussion. Retain all receipts and
                     # ownership, but never turn this product close into an
                     # archive mutation of that conversation.
+                    continue
+                elif any(_same_conversation(receipt, original)
+                         for original in retired_archived):
+                    # Its explicit per-session archive already has a confirmed
+                    # readback.  Do not request the same physical archive again.
                     continue
                 if identity in chain_member_ids:
                     chain = chains.get(receipt.get("request_id"))
@@ -3709,6 +3778,14 @@ class ProductWorkService:
                 elif _codex_product_bridge(receipt):
                     continue
                 elif _rejected_chat_replaced(self.store, db, member["owner"], receipt, members):
+                    continue
+                elif (member["kind"] == "text" and member["request_id"] in unarchivable_failed_turns
+                      and not _claims(receipt) and not receipt.get("conversation_id")
+                      and not receipt.get("parent_message_id")
+                      and receipt.get("_submission_started") is True):
+                    # The exact exhausted failed chain has no physical Chat
+                    # for this turn.  Keep its UNKNOWN receipt and do not
+                    # invent an archive target.
                     continue
                 elif (receipt.get("_submission_started") or receipt.get("upstream_submission_started")
                       or receipt.get("upstream_outcome") not in {"not_sent", "not_submitted"}

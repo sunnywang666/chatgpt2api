@@ -1004,7 +1004,7 @@ def test_retired_session_archive_requires_saved_completed_child(h, monkeypatch, 
                        "one-product")["retired_sessions"][0]["archive_status"] == "pending"
 
 
-def test_new_session_cannot_send_after_original_answer_arrives(h, monkeypatch):
+def test_switched_new_session_keeps_late_original_answer_historical(h, monkeypatch):
     service, store, _target, digest, _context = h
     old_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
         if row["provider_account_identity"] == "old-account"))
@@ -1036,7 +1036,7 @@ def test_new_session_cannot_send_after_original_answer_arrives(h, monkeypatch):
     service.admission.execute(claim)
     with store.connect() as db:
         child = store.read_receipt(db, "text", "owner", "child")
-        assert child["_submission_started"] is False
+        assert child["_submission_started"] is True
         assert store.read_receipt(db, "text", "owner", "first")["content"] == "late original answer"
 
 
