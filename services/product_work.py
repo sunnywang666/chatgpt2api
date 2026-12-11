@@ -1190,10 +1190,21 @@ def _retired_session_waivers(store, db, parent, members, now, outcome=None):
         return set()
     waived = set()
     for row in retired:
-        if not isinstance(row, dict) or row.get("archive_status") != "confirmed":
+        if not isinstance(row, dict):
             return set()
         old_id = row.get("request_id")
         old = by_id.get(old_id)
+        # A bounded failed handoff can have been submitted without ever
+        # receiving a physical Chat cursor.  There is no conversation to
+        # archive in that case; every physical retired session still needs a
+        # confirmed archive readback.
+        no_physical_failed_turn = bool(failed_chain and old_id in failed_chain[:-1]
+            and old and not old.get("conversation_id") and not old.get("parent_message_id")
+            and not _claims(old))
+        if (row.get("archive_status") != "confirmed"
+                and not (row.get("archive_status") == "cursor_unavailable"
+                         and no_physical_failed_turn)):
+            return set()
         children = [child for child in by_id.values() if child.get("_supersedes_request_id") == old_id
                     and isinstance(child.get("_text_account_handoff"), dict)]
         if not old or len(children) != 1 or _claims(old) or old.get("_product_work_key") != parent["key"]:
@@ -3702,6 +3713,10 @@ class ProductWorkService:
             adopted_waived = _adopted_recognition_waivers(self.store, db, parent, members)
             retired_waived = _retired_session_waivers(self.store, db, parent, members,
                                                       float(self.clock()), outcome)
+            from services.text_account_handoff import exhausted_listing_handoff_failure
+            failed_handoff = (exhausted_listing_handoff_failure(
+                self.store, db, parent, float(self.clock())) if outcome == "failed" else None)
+            unarchivable_failed_turns = set(failed_handoff or ())
             retired_archived = [receipt for member, receipt in members
                 if member["request_id"] in retired_waived and any(
                     isinstance(row, dict) and row.get("archive_status") == "confirmed"
@@ -3763,6 +3778,14 @@ class ProductWorkService:
                 elif _codex_product_bridge(receipt):
                     continue
                 elif _rejected_chat_replaced(self.store, db, member["owner"], receipt, members):
+                    continue
+                elif (member["kind"] == "text" and member["request_id"] in unarchivable_failed_turns
+                      and not _claims(receipt) and not receipt.get("conversation_id")
+                      and not receipt.get("parent_message_id")
+                      and receipt.get("_submission_started") is True):
+                    # The exact exhausted failed chain has no physical Chat
+                    # for this turn.  Keep its UNKNOWN receipt and do not
+                    # invent an archive target.
                     continue
                 elif (receipt.get("_submission_started") or receipt.get("upstream_submission_started")
                       or receipt.get("upstream_outcome") not in {"not_sent", "not_submitted"}
