@@ -329,14 +329,105 @@ def _prior_redo_sends(store, db, owner, original, parent, now):
     if len(first) > 1 or first and (isinstance(first[0].get(FIELD), dict)
             or not exhausted_prior_child(store, db, owner, root_id, now, historical=True)):
         return None
-    def sent(receipt):
-        count = receipt.get("send_count", 0)
-        if type(count) is not int or count < 0:
-            return None
-        return max(count, 1 if receipt.get("_submission_started") is True
-                   or receipt.get("_last_sent_sequence") is not None else 0)
-    amounts = [sent(row) for row in [*first, original]]
+    amounts = [_redo_sent_count(row) for row in [*first, original]]
     return None if any(amount is None for amount in amounts) else sum(amounts)
+
+
+def _redo_sent_count(receipt):
+    count = receipt.get("send_count", 0)
+    if type(count) is not int or count < 0:
+        return None
+    return max(count, 1 if receipt.get("_submission_started") is True
+               or receipt.get("_last_sent_sequence") is not None else 0)
+
+
+def exhausted_listing_handoff_failure(store, db, parent, now):
+    """Two saved redo sends were exhausted on one exact product chain."""
+    from services.product_work import _claims, _saved_current_session_result
+    from services.text_task_service import TextTaskService
+
+    active = parent.get("active_session")
+    if (parent.get("source") != "internal:listing" or not isinstance(active, dict)
+            or not isinstance(parent.get("members"), list)):
+        return None
+    owner = parent.get("owner")
+    closed_failure = (parent.get("outcome") == "failed"
+        and parent.get("results_saved") is True
+        and parent.get("state") in {"closing", "failed"})
+    def exhausted(receipt):
+        return _unavailable_session(receipt, now) or bool(
+            closed_failure and _saved_current_session_result(receipt))
+    final_id = active.get("request_id")
+    final = store.read_receipt(db, "text", owner, final_id)
+    marker = (final or {}).get(FIELD)
+    if (not isinstance(marker, dict) or marker.get("mode") != UNAVAILABLE_SESSION_MODE
+            or final.get("_source") != parent["source"]
+            or final.get("_product_work_key") != parent.get("key")
+            or final.get("_product_work", {}).get("product_ref") != parent.get("product_ref")
+            or any(final.get(key) != active.get(key) or not active.get(key) for key in (
+                "client_conversation_id", "provider_binding_id", "provider_account_identity"))
+            or _redo_sent_count(final) != 1 or not exhausted(final)
+            or _claims(final)):
+        return None
+    predecessor_id = marker.get("original_request_id")
+    predecessor = store.read_receipt(db, "text", owner, predecessor_id)
+    if not isinstance(predecessor, dict):
+        return None
+    first = exhausted_prior_child(store, db, owner, predecessor_id, now, historical=True)
+    if first and _redo_sent_count(first) == 1 and exhausted(first):
+        # R -> sent B -> sent C.
+        chain = [predecessor, first, final]
+        links = [(predecessor, final)]
+    else:
+        # R -> never-sent B -> sent C -> sent D. The second switch is
+        # permitted only after C's own qualified read, not from its age.
+        prior_marker = predecessor.get(FIELD)
+        if not isinstance(prior_marker, dict) or prior_marker.get("mode") != UNAVAILABLE_SESSION_MODE:
+            return None
+        root = store.read_receipt(db, "text", owner, prior_marker.get("original_request_id"))
+        first = (exhausted_prior_child(store, db, owner, root["request_id"], now,
+                                       historical=True) if isinstance(root, dict) else None)
+        if (not first or _redo_sent_count(first) != 0
+                or _redo_sent_count(predecessor) != 1
+                or not exhausted(predecessor)):
+            return None
+        chain = [root, first, predecessor, final]
+        links = [(root, predecessor), (predecessor, final)]
+    root = chain[0]
+    root_id = root["request_id"]
+    if (any(_claims(receipt) or receipt.get("_product_work_key") != parent.get("key")
+            or receipt.get("_product_work") != final.get("_product_work") for receipt in chain)
+            or not registered_new_session(store, db, owner, predecessor_id, final, now)
+            or [member.get("request_id") for member in parent["members"]
+                if member.get("request_id") in {receipt["request_id"] for receipt in chain}]
+                != [receipt["request_id"] for receipt in chain]):
+        return None
+    for old, child in links:
+        proof = child.get(FIELD)
+        saved = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                           (owner, old["request_id"])).fetchone()
+        current = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                             (owner, child["request_id"])).fetchone()
+        if (not isinstance(proof, dict) or proof.get("mode") != UNAVAILABLE_SESSION_MODE
+                or not saved or not current
+                or proof.get("original_request_id") != old["request_id"]
+                or proof.get("child_request_id") != child["request_id"]
+                or proof.get("original_input_hash") != saved[0]
+                or child.get("_supersedes_request_id") != old["request_id"]
+                or child.get("_supersedes_input_hash") != saved[0]
+                or not order_link(old, child)
+                or not any(isinstance(row, dict) and row.get("request_id") == old["request_id"]
+                    and row.get("client_conversation_id") == old.get("client_conversation_id")
+                    for row in parent["retired_sessions"])):
+            return None
+        try:
+            body = store.load_input(child["_input_ref"])
+            if (TextTaskService._submission_identity(owner, body) != (child["request_id"], current[0])
+                    or body.get(FIELD) != proof):
+                return None
+        except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
+            return None
+    return tuple(receipt["request_id"] for receipt in chain)
 
 
 def _later_members_safe(store, db, parent, original_id, now, *, historical=False):
