@@ -704,6 +704,65 @@ def test_bounded_image_same_session_registers_once_and_stops_after_limit(image_l
     assert completion.read_bounded_no_image(identity, "original-image")["state"] == "exhausted"
 
 
+def test_bounded_image_qualified_limit_can_fail_close_without_changing_unknown(image_listing):
+    from services.product_work import ProductWorkService
+    images, completion, store, admission, identity, _digest, _proof = image_listing
+    test_bounded_image_same_session_registers_once_and_stops_after_limit(image_listing)
+    last_id = attempt_id("admin", "image", "original-image", 2)
+    work = ProductWorkService(Mock(store=store), images)
+    with store.transaction() as db:
+        last = store.read_receipt(db, "image", "admin", last_id)
+        last.pop("_attempt_reason")
+        store.write_receipt(db, "image", "admin", last_id, last)
+    from services.work_lifecycle import WorkLifecycleError
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_TURN_UNFINISHED"):
+        work.close(identity, "product", outcome="failed")
+    with store.transaction() as db:
+        last = store.read_receipt(db, "image", "admin", last_id)
+        last["_attempt_reason"] = "ORIGINAL_IMAGE_NO_FINAL"
+        store.write_receipt(db, "image", "admin", last_id, last)
+    closed = work.close(identity, "product", outcome="failed")
+    assert closed["state"] == "closing" and closed["outcome"] == "failed"
+    assert closed["admission_control"]["slot_held"] is False
+    with store.connect() as db:
+        parent = store.runtime(db, last["_product_work_key"])
+        archive = store.runtime(db, parent["archive_keys"][0])
+        receipts = [row for _, _, _, row in store.receipts(db)
+                    if row.get("_product_work_key") == parent["key"]]
+        assert work.archive_turns_ready(db, archive, receipts)
+        assert all(store.read_receipt(db, "image", "admin", rid)["upstream_outcome"] == "unknown"
+                   for rid in ("original-image", attempt_id("admin", "image", "original-image", 1), last_id))
+
+
+def test_saved_business_review_exhaustion_can_fail_close_with_successful_members(listing):
+    from services.product_work import ProductWorkService
+    text, _completion, clock, _digest = listing
+    identity = {"id": "admin", "role": "admin", "_trusted_source": "internal:listing"}
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(status="succeeded", content="", error_code=None,
+                    recovery_reason=None, upstream_outcome="completed",
+                    upstream_unfinished=False, _upstream_terminal=True)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    work = ProductWorkService(text, Mock(), clock=clock)
+    from services.work_lifecycle import WorkLifecycleError
+    with pytest.raises(WorkLifecycleError):
+        work.close(identity, "product", outcome="failed", results_saved=True)
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root["content"] = "saved technical answer"
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    closed = work.close(identity, "product", outcome="failed", results_saved=True)
+    assert closed["state"] == "closing" and closed["outcome"] == "failed"
+    assert closed["admission_control"]["slot_held"] is False
+    with text.store.connect() as db:
+        parent = text.store.runtime(db, root["_product_work_key"])
+        archive = text.store.runtime(db, parent["archive_keys"][0])
+        receipts = [row for _, _, _, row in text.store.receipts(db)
+                    if row.get("_product_work_key") == parent["key"]]
+        assert work.archive_turns_ready(db, archive, receipts)
+
+
 def test_bounded_image_missing_cursor_stops_and_late_original_blocks_send(image_listing):
     _images, completion, store, admission, identity, digest, _proof = image_listing
     _bounded_image_root(store, cursor=False)

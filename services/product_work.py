@@ -3223,7 +3223,13 @@ class ProductWorkService:
             if (outcome in {"failed", "cancelled"} and receipt_id not in waived
                     and status not in {"succeeded", "success", "failed", "error", "cancelled"}):
                 reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
-        if outcome == "failed" and not confirmed_exhausted and not failed_handoff and not any(
+        # A trusted listing caller may save a business review rejection after
+        # every Provider result was saved; the business skip is its own outcome.
+        business_failed_after_success = bool(members) and all(
+            _saved_current_session_result(receipt) if member["kind"] == "text" else
+            _saved_current_image_result(receipt) if member["kind"] == "image" else False
+            for member, receipt in members)
+        if outcome == "failed" and not confirmed_exhausted and not failed_handoff and not business_failed_after_success and not any(
                 r.get("status") in {"failed", "error"} for r in receipts):
             reasons.add("PRODUCT_WORK_FAILURE_REQUIRED")
         for kind, owner, rid, receipt in self.store.receipts(db):

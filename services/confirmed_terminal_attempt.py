@@ -564,9 +564,10 @@ def confirmed_chain_resolution(store, db, parent: dict, members: list, now: floa
         bounded_image = kind == "image" and marker.get("proof_kind") == "bounded_no_image"
         if kind == "image" and marker.get("proof_kind") not in (None, "bounded_no_image"):
             continue
-        final_exhausted = (not bounded_image and marker["ordinal"] == max_count and (
-            saved_text_terminal_kind(final, now) if kind == "text"
-            else saved_image_terminal_kind(final, now)))
+        final_kind = (saved_text_terminal_kind(final, now) if kind == "text" else
+                      saved_image_bounded_kind(final, now) if bounded_image else
+                      saved_image_terminal_kind(final, now))
+        final_exhausted = marker["ordinal"] == max_count and final_kind is not None
         if (final_saved and (final.get("_submission_started") is not True
                 or final.get("upstream_unfinished") is not False
                 or kind == "image" and final.get("binding_status") != "bound")):
