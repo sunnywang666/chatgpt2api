@@ -413,7 +413,7 @@ def test_http_explicit_no_final_mode_reaches_reconcile_service(reconciled, monke
 
 
 @pytest.fixture
-def attempt_steps(tmp_path):
+def attempt_steps(tmp_path, request):
     """Actual Node contract: the business step address contains its write UUID."""
     (tmp_path / "accounts.json").write_text(json.dumps([{
         "access_token": "fixture", "account_id": "physical", "provider_account_identity": "account",
@@ -437,6 +437,18 @@ def attempt_steps(tmp_path):
             "provider_account_identity": "account", "conversation_id": "conversation",
             "parent_message_id": "parent", "model": "fixture-text", "image_model": "gpt-image-2",
             "thinking_effort": "standard", "messages": [{"role": "user", "content": "frozen recognition"}]}
+    first_id = None
+    if getattr(request, "param", None) == "with_first":
+        first_id = "00000000-0000-4000-8000-000000000000"
+        first_body = {**base, "client_request_id": first_id,
+            "messages": [{"role": "user", "content": "earlier distinct recognition"}],
+            "product_work": {"product_ref": "same-product",
+                "step_ref": "direct-listing.accessory.recognition:" + first_id}}
+        service.submit("owner", first_body, source="internal:listing")
+        first_claim = admission.claim_next()
+        assert first_claim and first_claim.request_id == first_id
+        admission.execute(first_claim)
+        assert row(service, first_id)["status"] == "succeeded"
     bodies = []
     for rid in (original_id, queued_id):
         body = {**base, "client_request_id": rid, "product_work": {
@@ -451,7 +463,7 @@ def attempt_steps(tmp_path):
            _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=None,
            recovery_claim_id=None, recovery_lease_until=None)
     return SimpleNamespace(service=service, admission=admission, sent=sent, before_send=before_send,
-                           original=original_id, queued=queued_id, bodies=bodies, root=tmp_path)
+                           first=first_id, original=original_id, queued=queued_id, bodies=bodies, root=tmp_path)
 
 
 def reconcile_attempt(h, **overrides):
@@ -513,6 +525,90 @@ def test_attempt_addressed_reconcile_preserves_inputs_and_completes_archive_afte
         source="internal:listing", dry_run=False, continue_after_no_final=True, reconcile_attempt_step=True)["reconciled"]
     assert row(h.service, h.original)["upstream_outcome"] == "unknown"
     assert len(h.sent) == 1
+
+
+def stopped_attempt_pair(h):
+    assert reconcile_attempt(h)["reconciled"] is True
+    stages = ["accepted", "execution_claimed", "send_guard_passed", "send_call_started",
+              "response_headers_received", "first_output", "task_finished"]
+    for request_id in (h.original, h.queued):
+        update(h.service, request_id, status="failed", error_code="RESULT_UNRECOVERABLE",
+               upstream_outcome="unknown", recovery_reason="REQUEST_RESULT_NOT_FOUND",
+               recovery_no_result_reads=3, _attempt_reason="ORIGINAL_RESULT_NO_FINAL",
+               _attempt_finished_at=900, _execution_wait_ended_at=900,
+               _submission_started=True, _last_sent_sequence=0, send_count=1,
+               _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=None,
+               recovery_claim_id=None, recovery_lease_until=None,
+               _execution_timeline=[{"stage": stage} for stage in stages])
+
+
+def test_attempt_addressed_no_final_exhaustion_can_failed_close_and_archive(attempt_steps, monkeypatch):
+    h = attempt_steps
+    stopped_attempt_pair(h)
+    product = ProductWorkService(h.service, SimpleNamespace(archive_product_work=lambda *_: None),
+                                 clock=h.service.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    assert product.close(identity, "same-product", results_saved=True, outcome="failed")["state"] == "closing"
+    archived = []
+    monkeypatch.setattr("services.text_task_service.conversation_binding_service.set_archived",
+                        lambda receipt, value: archived.append((receipt["request_id"], value)))
+    lifecycle = WorkLifecycleService(h.service, SimpleNamespace(archive_product_work=lambda *_: None),
+                                     clock=h.service.clock)
+    assert lifecycle.process_one()
+    assert archived == [(h.queued, True)]
+    assert product.get(identity, "same-product")["state"] == "failed"
+
+
+@pytest.mark.parametrize("attempt_steps", ["with_first"], indirect=True)
+def test_failed_close_preserves_independent_saved_recognition(attempt_steps, monkeypatch):
+    h = attempt_steps
+    stopped_attempt_pair(h)
+    before = deepcopy(row(h.service, h.first))
+    assert before["status"] == "succeeded" and before["content"] == "answer"
+    product = ProductWorkService(h.service, SimpleNamespace(archive_product_work=lambda *_: None),
+                                 clock=h.service.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    assert product.close(identity, "same-product", outcome="failed")["state"] == "closing"
+    archived = []
+    monkeypatch.setattr("services.text_task_service.conversation_binding_service.set_archived",
+                        lambda receipt, value: archived.append((receipt["request_id"], value)))
+    lifecycle = WorkLifecycleService(h.service, SimpleNamespace(archive_product_work=lambda *_: None),
+                                     clock=h.service.clock)
+    assert lifecycle.process_one()
+    assert archived == [(h.queued, True)]
+    assert product.get(identity, "same-product")["state"] == "failed"
+    assert row(h.service, h.first) == before
+
+
+@pytest.mark.parametrize("change", ["late_original", "live_claim", "upstream_unfinished", "paused",
+                                   "missing_send", "unqualified_read", "changed_hash", "changed_chat",
+                                   "completed_outcome"])
+def test_attempt_addressed_failed_close_keeps_unproved_turns(attempt_steps, change):
+    h = attempt_steps
+    stopped_attempt_pair(h)
+    if change == "late_original":
+        update(h.service, h.original, status="succeeded", upstream_outcome="completed",
+               content="late original result")
+    elif change == "live_claim":
+        update(h.service, h.queued, _executing=True, _claim_id="live", _claim_until=9999)
+    elif change == "upstream_unfinished":
+        update(h.service, h.queued, upstream_unfinished=True)
+    elif change == "paused":
+        update(h.service, h.queued, _recovery_paused=True)
+    elif change == "missing_send":
+        update(h.service, h.queued, _last_sent_sequence=None)
+    elif change == "unqualified_read":
+        update(h.service, h.queued, recovery_no_result_reads=2)
+    elif change == "changed_hash":
+        update(h.service, h.queued, _supersedes_input_hash="0" * 64)
+    elif change == "changed_chat":
+        update(h.service, h.queued, conversation_id="other-chat")
+    product = ProductWorkService(h.service, SimpleNamespace(archive_product_work=lambda *_: None),
+                                 clock=h.service.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_TURN_UNFINISHED"):
+        product.close(identity, "same-product", results_saved=True,
+                      outcome="completed" if change == "completed_outcome" else "failed")
 
 
 @pytest.mark.parametrize("mutation", ["prompt", "model", "product", "fairness", "operation", "wrong_attempt", "member", "hash", "third_child"])
