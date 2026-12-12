@@ -239,6 +239,7 @@ print(json.dumps(config.update_resource_settings(0, 2, 3)), flush=True)
                       "occupancy_uncertain": False, "inflight": 1, "dispatchable_now": 0},
         })
         tasks.resource_occupancy.assert_not_called()
+        codex.resource_snapshot.assert_not_called()
 
     def test_legacy_projection_still_reads_durable_occupancy(self):
         accounts = Mock()
