@@ -713,7 +713,9 @@ class TextTaskService:
                            and receipt.get("status") == "unknown"
                            and receipt.get("upstream_outcome") == "unknown"
                            and not receipt.get("_completion"))
-        if no_final_stop or incomplete_stop:
+        parent_stop = (receipt.get("_attempt_reason") == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value
+                       and receipt.get("_attempt_finished_at") and receipt.get("status") == "unknown")
+        if no_final_stop or incomplete_stop or parent_stop:
             result.update(recovery_automatic_stopped=True, recovery_stop_reason=receipt["_attempt_reason"])
         if (receipt.get("_route", "chat") == "chat" and receipt.get("_operation", "text") == "text"
                 and not receipt.get("_forward_protocol")):
@@ -2251,6 +2253,33 @@ class TextTaskService:
                 updated["_result_last_checked_at"] = now
             if successor_evidence is None:
                 updated.pop(COMPLETED_SUCCESSOR_EVIDENCE_FIELD, None)
+            mismatch = completed_read_reason == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value
+            if ((current.get("_attempt_reason") == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value
+                 and (completed_read_reason or not error_code))
+                    or (mismatch and current.get("status") == "unknown" and current.get("_attempt_reason")
+                        in {"ORIGINAL_RESULT_NO_FINAL", "ORIGINAL_RESULT_INCOMPLETE"})):
+                # An explicit recheck supplied a fresh observation. Never
+                # carry an old mismatch into a live, advanced or saved turn.
+                updated.pop("_attempt_reason", None)
+                updated.pop("_attempt_finished_at", None)
+            if (mismatch and error_code == "CONVERSATION_BINDING_MISMATCH"
+                    and read_failure and read_failure.get("observed_parent_ref")
+                    and self._bounded_chat_wait(updated) and updated.get("status") == "unknown"
+                    and updated.get("error_code") == "CONVERSATION_OUTCOME_UNKNOWN"
+                    and updated.get("_submission_started") is True
+                    and updated.get("upstream_outcome") in (None, "unknown")
+                    and "_missing_successor_resume" not in updated and not updated.get("_attempt_finished_at")
+                    and updated.get("_source") == "internal:listing" and updated.get("_product_work_key")
+                    and updated.get("conversation_id") and not updated.get("_work_key")
+                    and not any(updated.get(k) for k in (
+                        "_upstream_terminal", "upstream_unfinished", "content", "result", "data"))):
+                from services.advanced_session_successor import _idle
+                if _idle(updated, now):
+                    # The original user node was found under a different
+                    # parent. Stop only this automatic read, never treat it
+                    # as empty or relax the independent handoff predicate.
+                    updated.update(_attempt_finished_at=now, _attempt_reason=completed_read_reason,
+                                   _result_last_checked_at=now, recovery_next_at=None)
             if bounded_read_failure:
                 # This claim completed an exact original-result GET and could
                 # not read it. Preserve the first marker across later errors
@@ -2726,7 +2755,8 @@ class TextTaskService:
                 compatibility_final_recheck = self._completed_reserved_original_recheck(previous, now)
                 no_final_recheck = bool(
                     _explicit_ended_recheck and previous.get("_attempt_finished_at")
-                    and previous.get("_attempt_reason") in self._BOUNDED_RECOVERY_STOPS.values()
+                    and (previous.get("_attempt_reason") in self._BOUNDED_RECOVERY_STOPS.values()
+                         or previous.get("_attempt_reason") == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value)
                     and not previous.get("_completion") and not previous.get("_completion_of")
                 )
                 ended_recheck = completion_recheck or no_final_recheck
@@ -2923,6 +2953,8 @@ class TextTaskService:
                 return {"request_id": request_id, "status": "not_found"}
             current = json.loads(row[0])
             if (current.get("status") == "succeeded" or current.get("error_code") == "RESULT_UNRECOVERABLE"
+                    or current.get("recovery_reason") == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value
+                    or current.get("_attempt_reason") == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value
                     or current.get("recovery_claim_id") or current.get("_executing") is True
                     or current.get("_recovery_paused") is True):
                 return self._public(current)

@@ -2349,17 +2349,6 @@ class ConversationBindingService:
                 recovery_reason=TextRecoveryReason.REQUEST_MESSAGE_NOT_FOUND.value,
             )
 
-        request_parent = str(request_node.get("parent") or "").strip()
-        if not _request_parent_matches_receipt(receipt, request_parent, mapping):
-            raise ConversationBindingError(
-                "original request parent changed",
-                code="CONVERSATION_BINDING_MISMATCH",
-                conversation_id=conversation_id,
-                parent_message_id=request_parent,
-                recovery_reason=TextRecoveryReason.REQUEST_PARENT_MISMATCH.value,
-                recovery_read_error=_parent_mismatch_read_error(receipt, request_parent, mapping),
-            )
-
         children: dict[str, list[str]] = {}
         for raw_node_id, raw_node in mapping.items():
             if not isinstance(raw_node, dict):
@@ -2420,6 +2409,20 @@ class ConversationBindingService:
         )
         partial_result_seen = _partial_result_observation(observation)
         incomplete_result_seen = active_result_seen or partial_result_seen
+
+        request_parent = str(request_node.get("parent") or "").strip()
+        if not _request_parent_matches_receipt(receipt, request_parent, mapping):
+            # A wrong branch can never supply our answer. While a descendant
+            # is still generating, do not attest it as an idle, unusable chat.
+            raise ConversationBindingError(
+                "original request parent changed",
+                code="CONVERSATION_BINDING_MISMATCH",
+                conversation_id=conversation_id,
+                parent_message_id=request_parent,
+                recovery_reason=TextRecoveryReason.REQUEST_PARENT_MISMATCH.value,
+                recovery_read_error=None if incomplete_result_seen else
+                    _parent_mismatch_read_error(receipt, request_parent, mapping),
+            )
 
         if len(candidates) > 1:
             raise ConversationBindingError(
