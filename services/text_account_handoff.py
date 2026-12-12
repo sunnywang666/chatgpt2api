@@ -482,8 +482,6 @@ def exhausted_listing_handoff_failure(store, db, parent, now):
             if (not _unavailable_step(old["request_id"], old["_product_work"].get("step_ref"),
                                       child["request_id"], child["_product_work"].get("step_ref"),
                                       bound_copy_proven=bound_copy_proven)
-                    or TextTaskService._submission_identity(owner, old_body)
-                        != (old["request_id"], saved[0])
                     or TextTaskService._submission_identity(owner, body) != (child["request_id"], current[0])
                     or body.get(FIELD) != proof):
                 return None

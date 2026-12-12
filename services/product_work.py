@@ -1329,8 +1329,6 @@ def _failed_reconciled_no_final_waivers(store, db, parent, members, now):
                 or first.get("_last_sent_sequence") is None
                 or first.get("send_count") not in (None, 1)):
             continue
-        first_row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
-                               (parent["owner"], first_member["request_id"])).fetchone()
         root_row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
                               (parent["owner"], original_id)).fetchone()
         # Every valid listing successor is attached to this exact ProductWork
@@ -1341,19 +1339,14 @@ def _failed_reconciled_no_final_waivers(store, db, parent, members, now):
         grandchildren = any(row.get("_supersedes_request_id") == child["request_id"]
                             or row.get("_codex_fallback_of") == child["request_id"]
                             for _, row in members)
-        if (not first_row or not root_row or children != [child["request_id"]] or grandchildren
-                or child.get("_supersedes_input_hash") != root_row[0]):
+        if (not root_row or children != [child["request_id"]] or grandchildren
+                or child.get("_supersedes_input_hash") != root_row[0]
+                or not isinstance(first.get("_product_work"), dict)
+                or first["_product_work"].get("product_ref") != parent.get("product_ref")
+                or first["_product_work"].get("step_ref") != first_member["step_ref"]):
             continue
         try:
-            first_body = store.load_input(first["_input_ref"])
             root_body = store.load_input(original["_input_ref"])
-            if (TextTaskService._submission_identity(parent["owner"], first_body) != (
-                    first_member["request_id"], first_row[0])
-                    or not isinstance(first.get("_product_work"), dict)
-                    or first_body.get("product_work") != first.get("_product_work")
-                    or first["_product_work"].get("product_ref") != parent.get("product_ref")
-                    or first["_product_work"].get("step_ref") != first_member["step_ref"]):
-                continue
             TextTaskService._validate_reconciled_queued_successor(
                 store, db, parent["owner"], child, original, root_row[0], root_body, now)
         except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
