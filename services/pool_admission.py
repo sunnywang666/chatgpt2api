@@ -2172,13 +2172,21 @@ class PoolAdmission:
                              or product_work.advanced_session_required(item)}
         if db is not None and advanced_products:
             for product_key in advanced_products - {None}:
-                advanced_released.update(product_work.advanced_capacity_originals(
-                    self.store, db, product_key, now))
-                advanced_released.update(product_work.advanced_session_capacity_originals(
-                    self.store, db, product_key, now,
-                    # The final send guard supplies a filtered occupancy set.
-                    # Only a full claim snapshot can replace the conflict read.
-                    all_receipts=None if capacity_only and not dashboard else receipts))
+                # The dashboard always has the complete receipt projection.
+                # A compact transfer requires a succeeded incomplete successor;
+                # a session transfer requires an explicit advanced-session child.
+                # Without that evidence no original can be released. Avoid
+                # rereading every member and its saved bodies just to learn this.
+                members = product_members.get(product_key, ())
+                if not dashboard or any(m.get("_supersedes_incomplete") is True
+                                        and m.get("status") == "succeeded" for m in members):
+                    advanced_released.update(product_work.advanced_capacity_originals(
+                        self.store, db, product_key, now))
+                if not dashboard or any(product_work.advanced_session_required(m) for m in members):
+                    advanced_released.update(product_work.advanced_session_capacity_originals(
+                        self.store, db, product_key, now,
+                        # A filtered final send guard must still read conflicts.
+                        all_receipts=None if capacity_only and not dashboard else receipts))
             for kind, owner, request_id, candidate in receipts:
                 if (kind == "text" and candidate.get("_product_work_key") in advanced_products
                         and candidate.get("status") in {"queued", "running"}

@@ -1995,6 +1995,24 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.read("text", "happy", "sent"), before)
         self.assertEqual(self.calls, [])
 
+    def test_dashboard_skips_unfinished_transfer_proofs_without_releasing_original(self):
+        self.submit("sent")
+        self.admission.claim_next().before_send()
+        self.text._update("happy", "sent", status="unknown", upstream_outcome="unknown", _executing=False)
+        self.submit("child")
+        with self.store.transaction() as db:
+            for name in ("sent", "child"):
+                receipt = self.store.read_receipt(db, "text", "happy", name)
+                receipt["_product_work_key"] = "product_work:test"
+                if name == "child":
+                    receipt.update(_supersedes_request_id="sent", _supersedes_incomplete=True,
+                                   status="failed", _submission_started=True)
+                self.store.write_receipt(db, "text", "happy", name, receipt)
+        with patch.object(product_work, "advanced_capacity_originals", side_effect=AssertionError("no success")), \
+                patch.object(product_work, "advanced_session_capacity_originals", side_effect=AssertionError("no session")):
+            self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 1)
+            self.admission.model_resources([])
+
     def assert_slow_resource_read_releases_guards(self, phase, *, models=False):
         self.submit("original")
         before = self.read("text", "happy", "original")
