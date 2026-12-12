@@ -107,8 +107,9 @@ def capability_payload(request, authorization, observation=None):
         return {"protocol": "product-work-v1", "shared_capacity_scope": "provider",
             "capacity_source": "eligible_chat_turn_total", "cross_kind": True,
             "admission_scope": "product",
+            # Existing clients require a numeric Chat capacity hint to use pause/resume.
             "product_count_limit": capacity,
-            "retained_products_consume_capacity": True,
+            "retained_products_consume_capacity": False,
             "close_after_archive": True, "adoption": True, "resume": True,
             "cancel_unsent_text_step": True, "admission_control": True}
     except Exception as exc:

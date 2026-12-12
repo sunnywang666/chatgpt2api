@@ -318,8 +318,39 @@ def test_resume_cannot_drop_a_live_pausing_lease_or_overadmit(runtime):
     assert resumed["admission_control"] == {"state": "active", "version": 2, "slot_held": False}
 
 
-def test_product_capacity_releases_only_after_completed_close(runtime):
-    """The actual 24-turn configuration replenishes only its three closures."""
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_eighteen_idle_products_do_not_block_ai_after_restart(runtime, tmp_path, kind):
+    for i in range(18):
+        request_id = f"saved-{i}"
+        text_submit(runtime, request_id, product=f"held-{i}")
+        held_parent(runtime, "text", "owner-a", request_id)
+        finish(runtime, "text", "owner-a", request_id)
+    old = [parent(runtime, receipt(runtime, "text", "owner-a", f"saved-{i}")) for i in range(18)]
+    assert all(item["admission_control"]["slot_held"] for item in old)
+    submit = text_submit if kind == "text" else image_submit
+    submit(runtime, "waiting", owner="owner-b", source=SOURCE_B, product="fresh")
+    update_receipt(runtime, kind, "owner-b", "waiting", waiting={"reasons": ["resource_full"]})
+
+    _, store, admission = build(tmp_path, runtime[0])
+    admission.settings = lambda: {"chat_account_concurrency": 9, "image_account_concurrency": 1,
+                                  "codex_max_concurrency": 4}
+    snapshot = admission.resource_snapshot()
+    assert snapshot["chat_turn"]["slots_free"] == 18
+    assert snapshot["products"]["slots_held"] == 18
+    claim = admission.claim_next()
+    assert claim and (claim.kind, claim.owner, claim.request_id) == (kind, "owner-b", "waiting")
+    claim.before_send()
+    assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 17
+    with store.connect() as db:
+        assert all(store.runtime(db, item["key"]) == item for item in old)
+        assert not store.read_receipt(db, kind, "owner-b", "waiting").get("waiting")
+    assert admission.claim_next() is None
+    assert snapshot["products"]["admission_limited"] is False
+    assert snapshot["products"]["slots_total"] is snapshot["products"]["slots_free"] is None
+
+
+def test_chat_capacity_replenishes_after_turns_finish_without_product_close(runtime):
+    """Three ended turns permit three new claims even before close or archive."""
     runtime[3].settings = lambda: {"image_account_concurrency": 4, "codex_max_concurrency": 4,
                                    "chat_account_concurrency": 12}
     jobs = [(f"product-{number}", f"owner-{number}", SOURCE_A if number % 2 else SOURCE_B)
@@ -333,15 +364,18 @@ def test_product_capacity_releases_only_after_completed_close(runtime):
     sources = {owner: source for _request_id, owner, source in jobs}
     for item in claimed[:3]:
         finish(runtime, "text", item.owner, item.request_id)
+    replenished = [runtime[3].claim_next() for _ in range(3)]
+    assert all(replenished)
+    assert {item.request_id for item in replenished}.isdisjoint({item.request_id for item in claimed})
+    assert runtime[3].claim_next() is None
+    for item in claimed[:3]:
         # This fixture models a completed local result with no physical archive
         # target; the archive-pending close release has its own regression.
         update_receipt(runtime, "text", item.owner, item.request_id, upstream_outcome="not_sent")
         closed = service.close({"id": item.owner, "role": "admin", "_trusted_source": sources[item.owner]},
                                item.request_id + "-product")
         assert closed["admission_control"]["slot_held"] is False
-    replenished = [runtime[3].claim_next() for _ in range(3)]
-    assert all(replenished)
-    assert {item.request_id for item in replenished}.isdisjoint({item.request_id for item in claimed})
+    # Closing the three products cannot create more physical capacity.
     assert runtime[3].claim_next() is None
 
 
@@ -448,8 +482,8 @@ def test_rejected_parent_releases_one_slot_without_rewriting_receipt_and_recover
     # GET is a projection only: it reports retained parent identity without
     # releasing the historical rejection outside the normal claim transaction.
     snapshot = admission.resource_snapshot()
-    assert snapshot["products"] == {"slots_total": 1, "slots_held": 1, "slots_free": 0,
-                                    "lifecycle_slots_held": 1, "admission_limited": True,
+    assert snapshot["products"] == {"slots_total": None, "slots_held": 1, "slots_free": None,
+                                    "lifecycle_slots_held": 1, "admission_limited": False,
                                     "queued_products": 1, "active_products": 1}
     assert parent(runtime, original) == original_parent
 

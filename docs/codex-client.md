@@ -325,13 +325,12 @@ or mark the business task complete. Products with unknown results, existing
 conversations, or unfinished members retain their protection. The management
 `/api/workbench/ai/pool/resources` response reports these lifecycle counts in
 `products`, separately from physical Chat turns and generic `workflows`.
-`products.admission_limited=true` and numeric `slots_total`/`slots_free` describe
-the concurrent product AI budget. `products.slots_held` counts active admission;
-`products.lifecycle_slots_held` separately counts retained lifecycle ownership.
-A product keeps its AI admission between steps, then releases it when saved AI
-results are closed or an explicit admission pause has no live execution lease.
-Archive/publication work and retained historical UNKNOWN evidence do not by
-themselves occupy this budget. The ProductWork object's legacy top-level
+`products.admission_limited=false` and null `slots_total` and `slots_free`
+indicate that there is no separate product count limit. `products.slots_held`
+counts admission markers and live legacy claims. `products.lifecycle_slots_held`
+counts retained lifecycle ownership. Neither count reserves AI capacity between
+steps. Use the Chat, image and Codex resource summaries for execution capacity.
+The ProductWork object's legacy top-level
 `slot_held` still represents lifecycle ownership; use its independent
 `admission_control` state/version for pause and resume. See the
 [deployment contract](deployment.md) for capability checks and deployment order.

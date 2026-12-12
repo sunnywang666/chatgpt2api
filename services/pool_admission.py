@@ -1881,8 +1881,7 @@ class PoolAdmission:
                     not in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}):
                 continue
             keys.add(account_clock_key(account))
-        # Match ordinary chat_turn.capacity, while deliberately excluding the
-        # one-request temporary second-slot trial from general product slots.
+        # Compatibility hint for ProductWork clients, never a dispatch limit.
         return len(keys) * max(1, int(settings.get("chat_account_concurrency", 1)))
 
     def product_capacity_limit(self):
@@ -1991,20 +1990,6 @@ class PoolAdmission:
         from services.text_task_service import TextTaskService
         works, workflow_clocks = workflow_state or ({}, {})
         product_works = product_state or {}
-        product_capacity = self._product_capacity_limit(rows, settings)
-        product_members = {}
-        for _kind, _owner, _request_id, receipt in receipts:
-            if isinstance(receipt, dict) and isinstance(receipt.get("_product_work_key"), str):
-                product_members.setdefault(receipt["_product_work_key"], []).append(receipt)
-        # Explicit admission markers survive ordinary AI-turn gaps.  A legacy
-        # parent counts only during a genuine live claim, never for retained
-        # archive/history ownership or paused/UNKNOWN history.
-        product_occupied = sum(
-            bool(parent.get("state") == "active" and (
-                product_work.admission_slot_held(parent)
-                or product_work.legacy_live_admission(parent, product_members.get(key, ()), now)))
-            for key, parent in product_works.items() if isinstance(parent, dict)
-        )
         # Product parents are opt-in and intentionally separate from generic
         # work rows: one product may contain both text and image originals.
         # Retained parents track ownership/closeout, not generation capacity.
@@ -2359,11 +2344,6 @@ class PoolAdmission:
                         (owner + "\0" + kind + "\0" + request_id).encode()).hexdigest()
                     thread_resources.append(Resource(dependency, 0, 0, now))
                     product_needs = (Need(dependency),)
-                if valid_parent and control["state"] == "active" and not control["slot_held"]:
-                    # Continuations keep their own fair lane, but a resumed or
-                    # adopted product must reacquire capacity through this
-                    # claim transaction before any next turn can run.
-                    product_needs += (Need("product_admission"),)
             physical_needs = ()
             physical = physical_conversation_key(r)
             if physical:
@@ -2440,8 +2420,7 @@ class PoolAdmission:
         codex_used = sum(value for key, value in occupied.items() if key.startswith("codex_turn:"))
         resources = {"execution_input_bytes": Resource("execution_input_bytes", self.MAX_ACTIVE_INPUT_BYTES, active_bytes, now),
                      "chat_executor": Resource("chat_executor", self.text_workers or 0, active_text, now),
-                     "codex_server": Resource("codex_server", int(settings.get("codex_max_concurrency", 4)), codex_used, now),
-                     "product_admission": Resource("product_admission", product_capacity, product_occupied, now)}
+                     "codex_server": Resource("codex_server", int(settings.get("codex_max_concurrency", 4)), codex_used, now)}
         resources.update({resource.key: resource for resource in thread_resources})
         offers = []
         # Offers are account capabilities, not per-request state.  The planner
@@ -2734,15 +2713,23 @@ class PoolAdmission:
                      and (kind == "image" or r.get("_operation") == "image")
                      and not image_generation_active(kind, r, True))
         product_parents = [parent for parent in product_state.values() if isinstance(parent, dict)]
+        # Keep the historical marker count for operators, outside the planner.
+        product_members = {}
+        for _kind, _owner, _request_id, receipt in receipts:
+            if isinstance(receipt, dict) and isinstance(receipt.get("_product_work_key"), str):
+                product_members.setdefault(receipt["_product_work_key"], []).append(receipt)
+        product_held = sum(
+            parent.get("state") == "active" and (
+                product_work.admission_slot_held(parent)
+                or product_work.legacy_live_admission(parent, product_members.get(key, ()), now))
+            for key, parent in product_state.items() if isinstance(parent, dict)
+        )
         return {"accounts": result, "settings": settings, "chat_turn": aggregate("chat_turn"), "image": image_summary, "codex": native,
                 "workflows": {"slots_held": sum(bool(w.get("slot_held")) for w in workflow_state[0].values()),
                               "active_work": sum(w.get("state") == "active" for w in workflow_state[0].values()),
                               "paused_work": sum(w.get("state") == "paused" for w in workflow_state[0].values())},
-                "products": {"admission_limited": True,
-                             "slots_total": resources["product_admission"].capacity,
-                             "slots_held": resources["product_admission"].occupied,
-                             "slots_free": (None if resources["product_admission"].occupied is None else max(
-                                 0, resources["product_admission"].capacity - resources["product_admission"].occupied)),
+                "products": {"admission_limited": False,
+                             "slots_total": None, "slots_held": product_held, "slots_free": None,
                              # Existing lifecycle ownership remains observable
                              # separately; archive/history cannot be mistaken
                              # for a product-admission reservation.
