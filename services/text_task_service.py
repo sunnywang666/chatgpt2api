@@ -6125,7 +6125,7 @@ class TextTaskService:
         from services.text_account_handoff import (source as handoff_source, _context, _image_context,
             body_from_source, FIELD, validate, _non_text_recognition, original_bound_model_eligibility,
             original_account_target, migration_allowed, UNAVAILABLE_SESSION_MODE,
-            exhausted_prior_child, registered_new_session)
+            exhausted_prior_child, registered_new_session, resumable_failed_handoff)
         from services.account_service import account_service
         from services.product_work import locking_product_conversations
         required = {"client_request_id", "original_input_hash", "target_account_ref",
@@ -6183,6 +6183,32 @@ class TextTaskService:
                     if expected != retained:
                         raise ConversationBindingError("account handoff input changed",
                                                        code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
+                    if resumable_failed_handoff(child, self._now()):
+                        # Replay the same frozen request only after its old
+                        # result read has settled. The original, child ID,
+                        # binding and input hash remain unchanged.
+                        with locking_product_conversations([expected]):
+                            db.execute("BEGIN IMMEDIATE")
+                            current = self.store.read_receipt(db, "text", owner, child["request_id"])
+                            saved = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                               (owner, child["request_id"])).fetchone()
+                            if (not current or not saved
+                                    or self._submission_identity(owner, expected) != (child["request_id"], saved[0])
+                                    or self.store.load_input(current["_input_ref"]) != expected):
+                                raise ConversationBindingError("account handoff input changed",
+                                                               code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
+                            if resumable_failed_handoff(current, self._now()):
+                                validate(self.store, db, owner, current, self._now())
+                                current.update(status="queued", error_code=None, upstream_outcome="not_sent",
+                                               waiting=None, _ready_at=self._now(),
+                                               _claim_id=None, _claim_until=None)
+                                current.pop("finished_at", None)
+                                current["_execution_timeline"] = [*current["_execution_timeline"],
+                                    {"stage": "known_unsent_successor_resumed", "at": self._now()}][-32:]
+                                self.store.write_receipt(db, "text", owner, child["request_id"], current)
+                            db.commit()
+                        self.admission.wake()
+                        child = current
                     return {"protocol": "text-account-handoff-v1", "existing": True,
                             "request_id": child["request_id"], "status": child["status"],
                             "client_conversation_id": child["client_conversation_id"],
