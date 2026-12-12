@@ -2101,3 +2101,125 @@ def test_failed_review_close_archives_exact_late_original_without_adopting_it(h,
     final = product.get(identity, "one-product")
     assert final["state"] == "failed" and not final["slot_held"] and archives == ["first"]
     assert final["retired_sessions"][0]["archive_status"] == "confirmed"
+
+
+@pytest.mark.parametrize("change", [
+    "exact", "other_text", "other_asset", "file_unreadable", "wrong_order", "other_hash", "other_binding",
+    "unsigned_url", "unsubmitted", "duplicate_user", "other_final", "in_progress", "missing_final_proof",
+    "missing_parent", "paused",
+])
+def test_explicit_mismatched_review_requires_the_original_user_and_every_sent_image(h, monkeypatch, change):
+    import base64
+    from io import BytesIO
+    from types import SimpleNamespace
+    from PIL import Image
+    from services.openai_backend_api import OpenAIBackendAPI
+    from services.protocol.conversation import normalize_messages
+
+    service, store, *_ = h
+    _, mapping, user = _parent_read(h, parent_present=True)
+    mapping["other"] = {"message": None}
+    images = []
+    for color in ("red", "blue"):
+        buf = BytesIO()
+        Image.new("RGB", (2, 2), color).save(buf, format="PNG")
+        images.append(buf.getvalue())
+    digest = hashlib.sha256(images[0]).hexdigest()
+    url = "https://local.invalid/ozon/fast-listing/generated-main-images/org/product/" + digest + ".png"
+    data = ["data:image/png;base64," + base64.b64encode(x).decode() for x in images]
+    content = [{"type": "text", "text": "Review this exact item."},
+               {"type": "image_url", "image_url": {"url": data[0]}},
+               {"type": "text", "text": " Compare with source."},
+               {"type": "image_url", "image_url": {"url": data[1]}}]
+    files, downloads, reads = {}, [], []
+
+    def upload(value, name):
+        file_id = "file-" + str(len(files))
+        raw = base64.b64decode(value.split(",", 1)[1])
+        files[file_id] = raw
+        return {"file_id": file_id, "width": 2, "height": 2, "file_size": len(raw),
+                "file_name": name, "mime_type": "image/png"}
+
+    def download(urls):
+        downloads.extend(urls)
+        if change == "file_unreadable":
+            raise OSError("unavailable")
+        return [files[urls[0]]]
+
+    backend = SimpleNamespace(access_token="fixture", text_request_message_id=user, _upload_image=upload,
+                              _get_file_download_url=lambda file_id: file_id, download_image_bytes=download)
+    sent = OpenAIBackendAPI._api_messages_to_conversation_messages(
+        backend, normalize_messages([{"role": "user", "content": content}]))[-1]
+    mapping[user]["message"] = sent
+    content[1]["image_url"]["url"] = "https://local.invalid/mutable.png" if change == "unsigned_url" else url
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        body = store.load_input(original["_input_ref"])
+        body["messages"][0]["content"] = content
+        if change == "other_binding":
+            body["provider_binding_id"] = "other"
+        original["_input_ref"] = store.save_input(body)
+        store.write_receipt(db, "text", "owner", "first", original)
+        request_hash = service._submission_identity("owner", body)[1]
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   ("0"*64 if change == "other_hash" else request_hash, "owner", "first"))
+
+    def get_conversation(chat, **options):
+        assert chat == "old-chat" and options["deadline_monotonic"] is not None
+        reads.append(chat)
+        return {"conversation_id": chat, "current_node": "reply", "mapping": mapping}
+
+    backend._get_conversation = get_conversation
+    backend.close = lambda: None
+    monkeypatch.setattr(account_service, "get_bound_account_identity", lambda binding: "old-account")
+    monkeypatch.setattr(account_service, "get_bound_text_access_token", lambda binding, model: "fixture")
+    monkeypatch.setattr("services.conversation_binding_service.OpenAIBackendAPI", lambda access_token: backend)
+    service.recovery_reader = ConversationBindingService().read_text_request
+    service.runner = lambda *_a, **_k: pytest.fail("must never generate")
+    assert service.read("owner", "first")["recovery_stop_reason"] == "REQUEST_PARENT_MISMATCH"
+    assert not downloads
+    if change == "other_text":
+        sent["content"]["parts"][-1] += "x"
+    elif change == "other_asset":
+        files["file-1"] = files["file-0"]
+    elif change == "wrong_order":
+        sent["content"]["parts"][:2] = reversed(sent["content"]["parts"][:2])
+    elif change == "duplicate_user":
+        mapping["alias"] = mapping[user]
+    elif change == "other_final":
+        mapping["second"] = {"parent": user, "message": {**mapping["reply"]["message"], "id": "second"}}
+    elif change == "in_progress":
+        mapping["reply"]["message"].update(status="in_progress", end_turn=False)
+    elif change == "missing_final_proof":
+        mapping["reply"]["message"].pop("end_turn")
+    elif change == "missing_parent":
+        del mapping["expected"]
+    elif change in {"paused", "unsubmitted"}:
+        with store.transaction() as db:
+            row = store.read_receipt(db, "text", "owner", "first")
+            row.update({"_recovery_paused": True} if change == "paused" else {"_submission_started": False})
+            store.write_receipt(db, "text", "owner", "first", row)
+    monkeypatch.setattr(ai, "text_task_service", service)
+    monkeypatch.setattr(ai, "require_identity", lambda _: {"id": "owner", "role": "user"})
+    monkeypatch.setattr(ai, "trusted_source", lambda *_: "internal:listing")
+    app = FastAPI()
+    app.include_router(ai.create_router())
+    with TestClient(app) as client:
+        response = client.post("/api/conversation-bindings/text-requests/first/recover", json={})
+    assert response.status_code == 200
+    result = response.json()
+    with store.connect() as db:
+        saved = store.read_receipt(db, "text", "owner", "first")
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+    assert mapping[user]["parent"] == "other" and saved["request_parent_message_id"] == "expected"
+    assert saved["_input_ref"] == original["_input_ref"] and "_review_recheck" not in saved
+    assert reads == ["old-chat"] * (1 if change == "paused" else 2)
+    if change == "exact":
+        assert downloads == ["file-0", "file-1"]
+        assert result["status"] == "succeeded" and result["content"] == "answer"
+        assert saved["_turn_end_evidence"]["final_message_id"] == "reply"
+        assert service.read("owner", "first")["content"] == "answer" and len(reads) == 2
+    else:
+        assert result["status"] == "unknown" and not result.get("content")
+        if change not in {"other_asset", "file_unreadable", "wrong_order"}:
+            assert not downloads
