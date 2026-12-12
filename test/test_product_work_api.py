@@ -308,7 +308,7 @@ def test_parent_api_strict_auth_and_durable_close(services, monkeypatch):
     assert caps.json()["capacity_source"] == "eligible_chat_turn_total"
     assert caps.json()["admission_scope"] == "product"
     assert caps.json()["product_count_limit"] == 0
-    assert caps.json()["retained_products_consume_capacity"] is True
+    assert caps.json()["retained_products_consume_capacity"] is False
     assert caps.json()["admission_control"] is True
     assert caps.json()["resume"] is True
     assert caps.json()["cancel_unsent_text_step"] is True

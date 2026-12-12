@@ -49,13 +49,13 @@
 不能据此重发。后来读到真实新进展会重新计入占位，迟到完整答案仍沿原 ID 保存。
 
 `GET /api/product-works/capabilities` 保留 `capacity_source=eligible_chat_turn_total`
-以兼容现有调用方的能力检查。`admission_scope=product` 和数值型
-`product_count_limit` 表示按可用物理账号的 Chat 容量限制同时进行 AI 的商品数。
-同款在文案、主图等 AI 步骤之间保留名额，已就绪的同款接续先于新商品准入；
-`close` 确认结果已保存后释放 AI 名额，归档和发布不继续占用该名额。
-资源快照的 `products.admission_limited=true`，`slots_total`、`slots_held`、
-`slots_free` 分别表示商品 AI 容量、实际占用和剩余名额；`lifecycle_slots_held`
-单独统计保留原任务归属的记录。历史归属和 UNKNOWN 防重发证据本身不占活动名额。
+以兼容现有调用方的能力检查。`admission_scope=product` 表示按商品暂停和恢复。
+数值型 `product_count_limit` 只提供可用账号的 Chat 并发参考值。
+`retained_products_consume_capacity=false` 表示调度不按保留的商品数限流。
+已就绪的同款接续保持原优先级，新请求可使用空闲 AI 资源。
+资源快照的 `products.admission_limited=false`，`slots_total` 和 `slots_free`
+均为 null。`slots_held` 统计原准入标记和仍有执行租约的旧版商品，
+`lifecycle_slots_held` 单独统计保留归属的记录。实际余量请查看 Chat、生图和 Codex 资源。
 
 排查该 GET 的间歇慢读时，调用方可发送 `x-workbench-capability-probe`（带连字符的 UUID）。
 现有日志中的 `product_work_capability_probe` 按 `probe_id` 关联 `received` 和 `completed`，
@@ -73,7 +73,7 @@ ProductWork 顶层旧 `slot_held` 仍表示归属；活动准入应读取独立�
 `admission_control.slot_held`，不能混用二者。
 
 部署接续方前先部署并读回 Provider 的上述能力；旧 Provider 未声明能力时，调用方不能
-声称商品名额控制已生效。文档和测试通过不代表部署或原批次已经恢复。
+声称商品暂停和恢复已生效。文档和测试通过不代表部署或原批次已经恢复。
 
 ### 取消一条确定未发送的商品文字步骤
 
