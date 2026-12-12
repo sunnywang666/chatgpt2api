@@ -2,7 +2,7 @@
 import json
 import hashlib
 import multiprocessing
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import tempfile
@@ -2010,6 +2010,77 @@ class AdmissionTests(unittest.TestCase):
             self.assertEqual((self.store.dashboard_runtime(db, "work:%"),
                               self.store.dashboard_runtime(db, "workflow_send:%")),
                              workflow_scheduling.state_snapshot(self.store, db))
+
+    def test_dashboard_overlapping_views_share_only_inflight_history(self):
+        self.submit("waiting")
+        read, wait = self.store.claim_receipts, Future.result
+        for fail in (False, True):
+            with self.subTest(fail=fail), ThreadPoolExecutor(1) as pool:
+                entered, release = threading.Event(), threading.Event()
+
+                def history(db, **kwargs):
+                    result = read(db, **kwargs)
+                    if entered.is_set():
+                        release.set()  # A duplicate query must fail the count assertion.
+                    entered.set()
+                    if not release.wait(5):
+                        raise TimeoutError("unreleased history")
+                    if fail:
+                        raise OSError("history unavailable")
+                    return result
+
+                def joined(future, *args, **kwargs):
+                    release.set()
+                    return wait(future, *args, **kwargs)
+
+                with patch.object(self.store, "claim_receipts", side_effect=history) as reads:
+                    first = pool.submit(self.admission.resource_snapshot)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        with patch.object(Future, "result", joined):
+                            if fail:
+                                with self.assertRaisesRegex(OSError, "history unavailable"):
+                                    self.admission.model_resources([])
+                            else:
+                                self.assertEqual(self.admission.model_resources([]), {})
+                    finally:
+                        release.set()
+                    if fail:
+                        with self.assertRaisesRegex(OSError, "history unavailable"):
+                            first.result(5)
+                    else:
+                        self.assertEqual(first.result(5)["queue"]["queued"], 1)
+                    self.assertEqual(reads.call_count, 1)
+                with patch.object(self.store, "claim_receipts", wraps=read) as after:
+                    self.assertEqual(self.admission.resource_snapshot()["queue"]["queued"], 1)
+                    after.assert_called_once()
+
+    def test_dashboard_new_account_or_settings_get_fresh_history_during_model_read(self):
+        entered, release = threading.Event(), threading.Event()
+        read = self.store.claim_receipts
+
+        def history(db, **kwargs):
+            result = read(db, **kwargs)
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("unreleased model read")
+            return result
+
+        with ThreadPoolExecutor(1) as pool, patch.object(self.store, "claim_receipts", side_effect=history) as reads:
+            first = pool.submit(self.admission.model_resources, [])
+            try:
+                self.assertTrue(entered.wait(5))
+                settings = {**self.admission._settings(), "codex_max_concurrency": 2}
+                with patch.object(self.admission, "_settings", return_value=settings):
+                    self.assertEqual(self.admission.resource_snapshot()["codex"]["server_limit"], 2)
+                self.write_accounts(5)
+                with patch.object(self.admission, "_rows", return_value=self.rows):
+                    self.assertEqual(len(self.admission.resource_snapshot()["accounts"]), 5)
+                self.assertEqual(reads.call_count, 3)
+            finally:
+                release.set()
+            self.assertEqual(first.result(5), {})
 
     def test_dashboard_reads_only_metadata_and_preserves_unknown_and_queued(self):
         self.submit("sent")
