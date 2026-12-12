@@ -725,6 +725,8 @@ class TextTaskService:
         result.pop("upstream_submission_started", None)
         result.pop("bound_successor_resume_retryable", None)
         result.pop("bound_successor_resume_exhausted", None)
+        result.pop("handoff_unsent_failed_resume_at", None)
+        result.pop("handoff_unsent_resume_eligible", None)
         if TextTaskService._public_not_submitted(receipt):
             result["upstream_submission_started"] = False
         # Derive diagnostics only from validated private records. Never trust a
@@ -2598,6 +2600,20 @@ class TextTaskService:
             # Observation only. The original may still yield a late result;
             # this never permits another send or changes either receipt.
             result["bound_successor_resume_exhausted"] = True
+        if receipt.get("error_code") == "CHAT_ACCOUNT_HANDOFF_INVALID":
+            from services.text_account_handoff import (
+                failed_review_resume_at, resumable_failed_handoff, review_handoff, validate)
+            resumed_at = failed_review_resume_at(receipt, now)
+            if resumed_at is not None:
+                result["handoff_unsent_failed_resume_at"] = resumed_at
+            elif (self.admission is not None and resumable_failed_handoff(receipt, now)
+                  and review_handoff(receipt)):
+                try:
+                    validate(self.store, db, owner, receipt, now)
+                except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+                    pass
+                else:
+                    result["handoff_unsent_resume_eligible"] = True
         return result
 
     @staticmethod
@@ -6157,7 +6173,7 @@ class TextTaskService:
         from services.text_account_handoff import (source as handoff_source, _context, _image_context,
             body_from_source, FIELD, validate, _non_text_recognition, original_bound_model_eligibility,
             original_account_target, migration_allowed, UNAVAILABLE_SESSION_MODE,
-            exhausted_prior_child, registered_new_session, resumable_failed_handoff)
+            exhausted_prior_child, registered_new_session, resumable_failed_handoff, review_handoff)
         from services.account_service import account_service
         from services.product_work import locking_product_conversations
         required = {"client_request_id", "original_input_hash", "target_account_ref",
@@ -6230,6 +6246,8 @@ class TextTaskService:
                                 current.update(status="queued", error_code=None, upstream_outcome="not_sent",
                                                waiting=None, _ready_at=self._now(),
                                                _claim_id=None, _claim_until=None)
+                                if review_handoff(current):
+                                    current["_bound_successor_resume_count"] = 1
                                 current.pop("finished_at", None)
                                 current["_execution_timeline"] = [*current["_execution_timeline"],
                                     {"stage": "known_unsent_successor_resumed", "at": self._now()}][-32:]

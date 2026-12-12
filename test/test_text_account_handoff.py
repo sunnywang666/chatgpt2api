@@ -936,8 +936,7 @@ def test_advanced_recheck_replaces_mismatch_without_adopting_later_answer(h):
         assert not row.get("_attempt_finished_at")
 
 
-@pytest.mark.parametrize("race", ["none", "late_before_register", "running_before_send"])
-def test_parent_mismatch_reuses_same_bound_handoff_without_an_extra_send(h, monkeypatch, race):
+def _parent_handoff(h, monkeypatch):
     service, store, *_ = h
     calls, mapping, user = _parent_read(h)
     monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
@@ -955,6 +954,136 @@ def test_parent_mismatch_reuses_same_bound_handoff_without_an_extra_send(h, monk
             "expected_product_work_version": first["expected_product_work_version"]}
     def submit():
         return service.submit_account_handoff("owner", "first", body, source="internal:listing")
+    return service, store, calls, mapping, user, body, submit
+
+
+def _twice_refused_review(h, monkeypatch):
+    from unittest.mock import patch
+    service, store, _, _, _, _, submit = _parent_handoff(h, monkeypatch)
+    key = "handoff_unsent_failed_resume_at"
+    eligible = "handoff_unsent_resume_eligible"
+
+    def snapshot():
+        return service.read_snapshot("owner", "child", include_manual_result=True)
+
+    def reject_before_send():
+        claim = service.admission.claim_next()
+        assert claim and claim.request_id == "child" and key not in snapshot()
+        refusal = ConversationBindingError("preflight rejected", code="CHAT_ACCOUNT_HANDOFF_INVALID")
+        with patch.object(TextTaskService, "_validate_supersede", side_effect=refusal):
+            service.admission.execute(claim)
+        with store.connect() as db:
+            child = store.read_receipt(db, "text", "owner", "child")
+        assert child["status"] == "failed" and child["upstream_outcome"] == "not_sent"
+        assert child["_submission_started"] is False and not child.get("send_count")
+        assert key not in snapshot() and eligible not in snapshot()  # outstanding execution lease
+        assert submit()["status"] == "failed"  # existing acknowledgement, no requeue
+        service.clock.now = child["_claim_until"] + 1
+        return child
+
+    assert submit()["existing"] is False
+    reject_before_send()
+    before = snapshot()
+    assert before.get(eligible) is True
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "blocked")
+    assert eligible not in snapshot()
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    resumed_at = service._now()
+    assert submit()["status"] == "queued"  # discard the acknowledgement
+    assert key not in snapshot()
+    child = reject_before_send()
+    after = snapshot()
+    assert eligible not in after and submit()["status"] == "failed"
+    assert service.admission.claim_next() is None
+    return service, store, child, before, after, resumed_at
+
+
+def test_unsent_handoff_snapshot_distinguishes_rejection_after_actual_requeue(h, monkeypatch):
+    service, store, child, before, after, resumed_at = _twice_refused_review(h, monkeypatch)
+    key = "handoff_unsent_failed_resume_at"
+    assert before["execution"] == after["execution"]
+    assert key not in before and after.get(key) == resumed_at
+    assert service.read_snapshot("owner", "child")[key] == resumed_at
+    assert key not in service.read_snapshot("other-owner", "child")
+    assert key not in service._public({**child, key: 9})
+    with store.transaction() as db:
+        timeline = child["_execution_timeline"]
+        tail = {**child, "_execution_timeline": timeline[-2:]}
+        assert service._local_read_projection(db, "owner", "", tail, service._now())[key] == resumed_at
+        for change in ({"_execution_timeline": timeline[-1:]},
+                       {"_execution_timeline": timeline[:-1]},
+                       {"_execution_timeline": [*timeline, timeline[-2]]},
+                       {"_execution_timeline": [*timeline, {"stage": "send_call_started"}]},
+                       {"_recovery_paused": True}, {"_send_hold": True},
+                       {"upstream_outcome": "unknown"}, {"_submission_started": True},
+                       {"content": "late answer", "status": "succeeded"}):
+            altered = {**child, key: 9, **change}
+            projected = service._local_read_projection(db, "owner", "", altered, service._now())
+            assert key not in projected and "handoff_unsent_resume_eligible" not in projected
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+
+
+def test_failed_review_close_requires_current_consumed_event_and_preserves_receipts(h, monkeypatch):
+    from api import product_works
+    service, store, child, _, after, _ = _twice_refused_review(h, monkeypatch)
+    product = ProductWorkService(service, None, clock=service.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    monkeypatch.setattr(product_works, "require_identity", lambda *a, **k: identity)
+    monkeypatch.setattr(product_works, "trusted_source", lambda *_: "internal:listing")
+    monkeypatch.setattr(product_works, "get_product_work_service", lambda: product)
+    app = FastAPI()
+    app.include_router(product_works.create_router())
+    proof = {"request_id": "child", "resumed_at": after["handoff_unsent_failed_resume_at"]}
+    args = {"product_ref": "one-product", "results_saved": True,
+            "outcome": "failed", "expected_version": 1, "failed_review_resume": proof}
+    with TestClient(app) as client:
+        def close(**kw):
+            return client.post("/api/product-works/close", json={**args, **kw})
+        for change in ({"failed_review_resume": None}, {"outcome": "completed"},
+                       {"expected_version": 2}, {"expected_version": None},
+                       {"failed_review_resume": {**proof, "resumed_at": 1}},
+                       {"failed_review_resume": {**proof, "request_id": "stale"}}):
+            assert close(**change).status_code == 409
+        with store.connect() as db:
+            old = store.read_receipt(db, "text", "owner", "first")
+            parent = store.runtime(db, child["_product_work_key"])
+        for receipt, change in (
+                (old, {"content": "late", "status": "succeeded", "upstream_outcome": "completed"}),
+                (old, {"upstream_unfinished": True}), (old, {"_recovery_paused": True}),
+                (old, {"recovery_claim_id": "active", "recovery_lease_until": service._now()+5}),
+                (child, {"provider_account_identity": "different"}), (child, {"_submission_started": True}),
+                (child, {"_send_hold": True}), (child, {"send_count": 1}),
+                (child, {"status": "succeeded", "content": "late"})):
+            with store.transaction() as db:
+                store.write_receipt(db, "text", "owner", receipt["request_id"], {**receipt, **change})
+            assert close().status_code == 409
+            with store.transaction() as db:
+                store.write_receipt(db, "text", "owner", receipt["request_id"], receipt)
+        for change in ({"members": [*parent["members"], parent["members"][0]]},
+                       {"admission_control": {"state": "paused", "version": 1, "slot_held": False}}):
+            with store.transaction() as db:
+                store.set_runtime(db, parent["key"], {**parent, **change})
+            assert close().status_code == 409
+        with store.transaction() as db:
+            store.set_runtime(db, parent["key"], parent)
+        result = close()
+        assert result.status_code == 200, result.json()
+        view = result.json()
+        assert view["state"] == "closing" and not view["admission_control"]["slot_held"]
+        assert view["archive"] == {"total": 1, "confirmed": 0, "pending": 1}
+        assert close().json() == view
+        assert close(failed_review_resume={**proof, "resumed_at": 1}).status_code == 409
+        with store.connect() as db:
+            assert store.read_receipt(db, "text", "owner", "first") == old
+            assert store.read_receipt(db, "text", "owner", "child") == child
+            saved = store.runtime(db, parent["key"])
+            intent = store.runtime(db, saved["archive_keys"][0])
+            assert product.load_archive_target(db, intent)[0]["request_id"] == "first"
+
+
+@pytest.mark.parametrize("race", ["none", "late_before_register", "running_before_send"])
+def test_parent_mismatch_reuses_same_bound_handoff_without_an_extra_send(h, monkeypatch, race):
+    service, store, calls, mapping, user, body, submit = _parent_handoff(h, monkeypatch)
     if race == "late_before_register":
         mapping[user]["parent"] = "expected"
         assert service.recover("owner", "first", explicit_ended_recheck=True)["status"] == "succeeded"

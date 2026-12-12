@@ -135,12 +135,19 @@ class AdoptedRecognitionRejection(BaseModel):
     accepted_content_sha256: str = Field(strict=True, pattern=r"^[0-9a-f]{64}$")
 
 
+class FailedReviewResume(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(strict=True, min_length=1, max_length=200)
+    resumed_at: float = Field(strict=True, gt=0, allow_inf_nan=False)
+
+
 class CloseProductWork(BaseModel):
     model_config = ConfigDict(extra="forbid")
     product_ref: str = Field(strict=True, min_length=1, max_length=200)
     results_saved: Literal[True]
     outcome: Literal["completed", "failed", "cancelled"] = "completed"
     expected_version: int | None = Field(default=None, strict=True, ge=1)
+    failed_review_resume: FailedReviewResume | None = None
     adopted_recognition_rejections: list[AdoptedRecognitionRejection] | None = Field(default=None, max_length=8)
 
     @field_validator("results_saved", mode="before")
@@ -245,6 +252,8 @@ def create_router():
         return await invoke(request, authorization, response, "close", body.product_ref,
                             results_saved=body.results_saved, outcome=body.outcome,
                             expected_version=body.expected_version,
+                            **({"failed_review_resume": body.failed_review_resume.model_dump()}
+                               if body.failed_review_resume is not None else {}),
                             adopted_recognition_rejections=(
                                 [item.model_dump() for item in body.adopted_recognition_rejections]
                                 if body.adopted_recognition_rejections is not None else None))

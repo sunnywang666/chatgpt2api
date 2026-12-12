@@ -7,6 +7,7 @@ previous message is sent again.
 from copy import deepcopy
 import hashlib
 import json
+import math
 
 from services.conversation_binding_service import ConversationBindingError
 
@@ -247,7 +248,7 @@ def _unavailable_step(original_id, old_step, child_id, next_step, *, bound_copy_
         or bound_copy_proven and next_step == "direct-listing.content.copy:" + child_id)
 
 
-def resumable_failed_handoff(child, now):
+def _idle_failed_handoff(child, now):
     """The same saved child may resume only after a proved pre-send rejection."""
     from services.advanced_session_successor import _idle
     from services.task_store import _SEND_EVIDENCE_STAGES
@@ -270,6 +271,36 @@ def resumable_failed_handoff(child, now):
         and all(isinstance(item, dict) and item.get("stage") not in
                 _SEND_EVIDENCE_STAGES - {"task_finished"} for item in timeline)
         and _idle(child, now))
+
+
+def review_handoff(child):
+    work = child.get("_product_work")
+    return isinstance(work, dict) and work.get("step_ref") == (
+        "direct-listing.content.main-image-review:" + str(child.get("request_id")))
+
+
+def resumable_failed_handoff(child, now):
+    if not _idle_failed_handoff(child, now):
+        return False
+    # Older children already record the committed requeue in their timeline.
+    # Keep the existing one-use count too: repeated claims trim that timeline.
+    return not review_handoff(child) or (
+        child.get("_bound_successor_resume_count", 0) == 0
+        and not any(e.get("stage") == "known_unsent_successor_resumed"
+                    for e in child["_execution_timeline"]))
+
+
+def failed_review_resume_at(child, now):
+    """A pre-send refusal after a committed same-ID requeue and a new claim."""
+    if not _idle_failed_handoff(child, now) or not review_handoff(child):
+        return None
+    timeline = child["_execution_timeline"]
+    resumes = [i for i, e in enumerate(timeline) if e.get("stage") == "known_unsent_successor_resumed"]
+    if (len(resumes) != 1 or child.get("_bound_successor_resume_count", 1) != 1
+            or not any(e.get("stage") == "execution_claimed" for e in timeline[resumes[0] + 1:])):
+        return None
+    at = timeline[resumes[0]].get("at")
+    return at if type(at) in (int, float) and math.isfinite(at) and 0 < at <= now else None
 
 
 def exhausted_prior_child(store, db, owner, original_id, now, *, historical=False):
