@@ -63,7 +63,6 @@ def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
     evidence. Neither UNKNOWN nor a mere not_submitted label is sufficient.
     """
     failure = receipt.get("last_recovery_failure")
-    timeline = receipt.get("_execution_timeline")
     claim = receipt.get("_claim_id")
     if (receipt.get("status") != "error" or receipt.get("error_code") != "RESULT_UNRECOVERABLE"
             or receipt.get("upstream_outcome") != "not_submitted"
@@ -75,8 +74,6 @@ def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
             or not isinstance(claim, str) or not claim.strip()
             or not isinstance(failure, dict) or failure.get("type") != "ImageGenerationError"
             or failure.get("phase") not in {"bootstrap", "chat_requirements", "prepare_conversation"}
-            or not isinstance(timeline, list)
-            or not any(isinstance(item, dict) and item.get("stage") == "execution_claimed" for item in timeline)
             or any(receipt.get(key) for key in ("recovery_claim_id", "_recovery_claim_id", "_send_hold",
                 "_recovery_paused", "_recovery_suppressed", "_completion", "_completion_of",
                 "result_file_ids", "result_sediment_ids", "_pending_image_result_ids", "_pending_image_output"))):
@@ -90,6 +87,18 @@ def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
         if ((key == "_claim_until" or lease is not None)
                 and (type(lease) not in {int, float} or not math.isfinite(lease) or not 0 <= lease <= now)):
             return False
+    if not image_failure_has_no_send_evidence(receipt):
+        return False
+    receipt["_turn_reserved"] = False
+    return True
+
+
+def image_failure_has_no_send_evidence(receipt):
+    """Check for contradictory send/output evidence before clearing a failed image turn."""
+    timeline = receipt.get("_execution_timeline", [])
+    if not isinstance(timeline, list) or (receipt.get("_turn_reserved") and not any(
+            isinstance(item, dict) and item.get("stage") == "execution_claimed" for item in timeline)):
+        return False
     # Reuse the existing send-evidence guard, excluding only this terminal
     # failure's empty data and local failure observation (neither is a send).
     probe = dict(receipt)
@@ -104,10 +113,7 @@ def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
             continue
         stages.append(item)
     probe["_execution_timeline"] = stages
-    if _has_send_evidence(probe):
-        return False
-    receipt["_turn_reserved"] = False
-    return True
+    return not _has_send_evidence(probe)
 
 
 def send_hold_control(receipt):
