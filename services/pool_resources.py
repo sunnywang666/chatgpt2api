@@ -68,7 +68,7 @@ def resource_snapshot(accounts, image_tasks, codex) -> dict:
                   "process_inflight": process_inflight,
                   "durable_inflight": sum(held.values()) + durable["unattributed"],
                   "occupancy_uncertain": uncertain},
-        "codex": codex.resource_snapshot(),
+        "codex": codex.resource_snapshot() if admission is None else {},
         "queue": {"mode": "immediate_or_existing_wait", "queued": None},
     }
     if admission is not None:

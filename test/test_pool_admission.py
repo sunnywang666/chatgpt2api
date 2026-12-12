@@ -1964,7 +1964,56 @@ class AdmissionTests(unittest.TestCase):
     def test_slow_resource_planner_does_not_block_capacity_claim_or_send(self):
         self.assert_slow_resource_read_releases_guards("planner")
 
-    def assert_slow_resource_read_releases_guards(self, phase):
+    def test_slow_model_read_does_not_block_capacity_claim_or_send(self):
+        self.assert_slow_resource_read_releases_guards("planner", models=True)
+
+    def test_dashboard_reads_only_metadata_and_preserves_unknown_and_queued(self):
+        self.submit("sent")
+        self.admission.claim_next().before_send()
+        self.text._update("happy", "sent", status="unknown", upstream_outcome="unknown", _executing=False)
+        self.submit("waiting")
+        self.submit("saved-text")
+        self.image("saved-image")
+        with self.store.transaction() as db:
+            for kind, name, fields in (
+                ("text", "saved-text", dict(status="succeeded", content="x" * 100000, upstream_outcome="completed")),
+                ("image", "saved-image", dict(status="success", data=[{"b64_json": "x" * 100000}], upstream_unfinished=False)),
+            ):
+                receipt = self.store.read_receipt(db, kind, "happy", name)
+                receipt.update(fields)
+                self.store.write_receipt(db, kind, "happy", name, receipt)
+        before = self.read("text", "happy", "sent")
+        with patch.object(self.store, "receipts", side_effect=AssertionError("full history scan")), \
+                patch.object(ReceiptProjection, "_hydrate", side_effect=AssertionError("unrelated result body")), \
+                patch.object(self.admission, "_missing_node_unfinished_by_conversation",
+                             side_effect=AssertionError("dispatch planner")):
+            summary = self.admission.resource_snapshot()
+            self.admission.model_resources([])
+        self.assertEqual(summary["chat_turn"]["inflight"], 1)
+        self.assertEqual(summary["queue"]["queued"], 1)
+        self.assertEqual(summary["execution"]["image_workers_limit"], 2 * summary["image"]["slots_total"])
+        self.assertEqual(self.read("text", "happy", "sent"), before)
+        self.assertEqual(self.calls, [])
+
+    def test_dashboard_skips_unfinished_transfer_proofs_without_releasing_original(self):
+        self.submit("sent")
+        self.admission.claim_next().before_send()
+        self.text._update("happy", "sent", status="unknown", upstream_outcome="unknown", _executing=False)
+        self.submit("child")
+        with self.store.transaction() as db:
+            for name in ("sent", "child"):
+                receipt = self.store.read_receipt(db, "text", "happy", name)
+                receipt["_product_work_key"] = "product_work:test"
+                if name == "child":
+                    receipt.update(_supersedes_request_id="sent", _supersedes_incomplete=True,
+                                   status="failed", _submission_started=True)
+                self.store.write_receipt(db, "text", "happy", name, receipt)
+        with patch.object(product_work, "advanced_capacity_originals", side_effect=AssertionError("no success")), \
+                patch.object(product_work, "advanced_session_capacity_originals", side_effect=AssertionError("no session")):
+            self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 1)
+            self.admission.model_resources([])
+
+    def assert_slow_resource_read_releases_guards(self, phase, *, models=False):
         self.submit("original")
         before = self.read("text", "happy", "original")
         # Exercise both shared locks, not just the account-only fixture path.
@@ -1972,7 +2021,7 @@ class AdmissionTests(unittest.TestCase):
         self.admission._settings_guard = lambda: settings_lock
         entered, release, writer_done = (threading.Event() for _ in range(3))
         result, errors = {}, []
-        original_receipts, original_snapshot = self.store.receipts, self.admission._snapshot
+        original_receipts, original_snapshot = self.store.claim_receipts, self.admission._snapshot
 
         def pause_reader():
             if threading.current_thread().name == "slow-resource-reader":
@@ -1980,11 +2029,11 @@ class AdmissionTests(unittest.TestCase):
                 if not release.wait(5):
                     raise TimeoutError("test did not release resource reader")
 
-        def receipts(db):
-            saved = list(original_receipts(db))
+        def receipts(db, **kwargs):
+            saved = original_receipts(db, **kwargs)
             if phase == "history":
                 pause_reader()
-            return iter(saved)
+            return saved
 
         def snapshot(*args, **kwargs):
             if phase == "planner":
@@ -1993,7 +2042,7 @@ class AdmissionTests(unittest.TestCase):
 
         def observe():
             try:
-                result["snapshot"] = self.admission.resource_snapshot()
+                result["snapshot"] = self.admission.model_resources([]) if models else self.admission.resource_snapshot()
             except BaseException as exc:
                 errors.append(exc)
 
@@ -2007,7 +2056,7 @@ class AdmissionTests(unittest.TestCase):
             finally:
                 writer_done.set()
 
-        with patch.object(self.store, "receipts", side_effect=receipts), \
+        with patch.object(self.store, "claim_receipts", side_effect=receipts), \
                 patch.object(self.admission, "_snapshot", side_effect=snapshot):
             reader = threading.Thread(target=observe, name="slow-resource-reader")
             writer = threading.Thread(target=dispatch)
@@ -2026,7 +2075,10 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(result["context"].request_id, "original")
         self.assertGreater(result["capacity"], 0)
-        self.assertEqual(result["snapshot"]["chat_turn"]["inflight"], 0)
+        if models:
+            self.assertEqual(result["snapshot"], {})
+        else:
+            self.assertEqual(result["snapshot"]["chat_turn"]["inflight"], 0)
         after = self.read("text", "happy", "original")
         self.assertEqual(after["request_message_id"], before["request_message_id"])
         fresh = self.admission.resource_snapshot()
