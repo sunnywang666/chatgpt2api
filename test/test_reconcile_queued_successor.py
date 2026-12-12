@@ -542,9 +542,18 @@ def stopped_attempt_pair(h):
                _execution_timeline=[{"stage": stage} for stage in stages])
 
 
+@pytest.mark.parametrize("attempt_steps", ["with_first"], indirect=True)
 def test_attempt_addressed_no_final_exhaustion_can_failed_close_and_archive(attempt_steps, monkeypatch):
     h = attempt_steps
     stopped_attempt_pair(h)
+    from api.task_results import _status, _text_projection
+    child = row(h.service, h.queued)
+    assert _status("text", child) == "unknown"  # The upstream outcome remains unknown.
+    public, content, ready = _text_projection(child)
+    assert not ready and content is None
+    assert public["recovery"]["automatic_stopped"] is True
+    assert public["recovery"]["stop_reason"] == "ORIGINAL_RESULT_NO_FINAL"
+    assert h.service.read_snapshot("owner", h.queued)["status"] == "failed"
     product = ProductWorkService(h.service, SimpleNamespace(archive_product_work=lambda *_: None),
                                  clock=h.service.clock)
     identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
@@ -559,12 +568,47 @@ def test_attempt_addressed_no_final_exhaustion_can_failed_close_and_archive(atte
     assert product.get(identity, "same-product")["state"] == "failed"
 
 
+def test_two_sent_attempts_without_prior_recognition_cannot_close_failed(attempt_steps):
+    h = attempt_steps
+    stopped_attempt_pair(h)
+    product = ProductWorkService(h.service, SimpleNamespace(archive_product_work=lambda *_: None),
+                                 clock=h.service.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_TURN_UNFINISHED"):
+        product.close(identity, "same-product", outcome="failed")
+
+
+@pytest.mark.parametrize("attempt_steps", ["with_first"], indirect=True)
+@pytest.mark.parametrize("change", ["foreign_member", "wrong_parent_key"])
+def test_failed_close_rejects_member_outside_parent(attempt_steps, change):
+    h = attempt_steps
+    stopped_attempt_pair(h)
+    if change == "foreign_member":
+        with h.service.store.transaction() as db:
+            key = row(h.service, h.original)["_product_work_key"]
+            parent = h.service.store.runtime(db, key)
+            parent["members"][0]["owner"] = "foreign"
+            h.service.store.set_runtime(db, key, parent)
+    else:
+        update(h.service, h.queued, _product_work_key="other-parent")
+    product = ProductWorkService(h.service, SimpleNamespace(archive_product_work=lambda *_: None),
+                                 clock=h.service.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_BINDING_CONFLICT"):
+        product.close(identity, "same-product", outcome="failed")
+
+
 @pytest.mark.parametrize("attempt_steps", ["with_first"], indirect=True)
 def test_failed_close_preserves_independent_saved_recognition(attempt_steps, monkeypatch):
     h = attempt_steps
     stopped_attempt_pair(h)
     before = deepcopy(row(h.service, h.first))
     assert before["status"] == "succeeded" and before["content"] == "answer"
+    assert before["_submission_started"] is True and before["_last_sent_sequence"] is not None
+    with h.service.store.connect() as db:
+        first_hash = db.execute("SELECT request_hash FROM requests WHERE id=?", (h.first,)).fetchone()[0]
+        second_hash = db.execute("SELECT request_hash FROM requests WHERE id=?", (h.original,)).fetchone()[0]
+    assert first_hash != second_hash
     product = ProductWorkService(h.service, SimpleNamespace(archive_product_work=lambda *_: None),
                                  clock=h.service.clock)
     identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
@@ -583,6 +627,7 @@ def test_failed_close_preserves_independent_saved_recognition(attempt_steps, mon
 @pytest.mark.parametrize("change", ["late_original", "live_claim", "upstream_unfinished", "paused",
                                    "missing_send", "unqualified_read", "changed_hash", "changed_chat",
                                    "completed_outcome"])
+@pytest.mark.parametrize("attempt_steps", ["with_first"], indirect=True)
 def test_attempt_addressed_failed_close_keeps_unproved_turns(attempt_steps, change):
     h = attempt_steps
     stopped_attempt_pair(h)

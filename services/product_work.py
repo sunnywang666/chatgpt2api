@@ -1262,12 +1262,13 @@ def _unresolved(receipt, members):
 
 
 def _failed_reconciled_no_final_waivers(store, db, parent, members, now):
-    """A stopped, sent listing retry may be skipped without calling it terminal."""
+    """Keep one saved recognition and close its two exhausted sent retries as failed."""
     from services.conversation_binding_service import ConversationBindingError
     from services.text_task_service import TextTaskService
 
     if parent.get("source") != "internal:listing":
         return set()
+    step_prefix = "direct-listing.accessory.recognition:"
     by_id = {member["request_id"]: (member, receipt) for member, receipt in members
              if member["kind"] == "text"}
 
@@ -1293,6 +1294,7 @@ def _failed_reconciled_no_final_waivers(store, db, parent, members, now):
     waived = set()
     for member, child in members:
         if (member["kind"] != "text"
+                or member.get("step_ref") != step_prefix + str(member.get("request_id"))
                 or child.get(TextTaskService._RECONCILED_QUEUED_SUCCESSOR) is not True
                 or child.get(TextTaskService._RECONCILED_ATTEMPT_STEP) is not True
                 or child.get("_supersedes_no_final") is not True
@@ -1305,12 +1307,30 @@ def _failed_reconciled_no_final_waivers(store, db, parent, members, now):
             continue
         original_member, original = original_pair
         if (not stopped(original) or original.get("_supersedes_request_id")
+                or original_member.get("step_ref") != step_prefix + original_id
                 or not _same_conversation(original, child)
-                or original_member["owner"] != member["owner"] == parent.get("owner")
-                or original.get("_product_work_key") != child.get("_product_work_key") == parent.get("key")
                 or not TextTaskService._strict_successor_sequence(original, child)
                 or not TextTaskService._supersede_order_link(original, child)):
             continue
+        earlier = [(prior_member, prior) for prior_member, prior in members
+                   if prior_member["kind"] == "text"
+                   and prior_member.get("step_ref") == step_prefix + str(prior_member.get("request_id"))
+                   and prior_member["request_id"] not in {original_id, child["request_id"]}
+                   and prior.get("client_conversation_id") == original.get("client_conversation_id")
+                   and _same_conversation(prior, original)
+                   and type(prior.get("_sequence")) is int
+                   and prior["_sequence"] < original.get("_sequence", 0)]
+        if len(earlier) != 1:
+            continue
+        first_member, first = earlier[0]
+        if (not _saved_current_session_result(first)
+                or first.get("_supersedes_request_id")
+                or first.get("_expected_sends") != 1
+                or first.get("_last_sent_sequence") is None
+                or first.get("send_count") not in (None, 1)):
+            continue
+        first_row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                               (parent["owner"], first_member["request_id"])).fetchone()
         root_row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
                               (parent["owner"], original_id)).fetchone()
         children = db.execute("SELECT id FROM requests WHERE owner=? AND "
@@ -1321,11 +1341,19 @@ def _failed_reconciled_no_final_waivers(store, db, parent, members, now):
             "(json_extract(receipt,'$._supersedes_request_id')=? OR "
             "json_extract(receipt,'$._codex_fallback_of')=?) LIMIT 1",
             (parent["owner"], child["request_id"], child["request_id"])).fetchone()
-        if (not root_row or children != [(child["request_id"],)] or grandchildren
+        if (not first_row or not root_row or children != [(child["request_id"],)] or grandchildren
                 or child.get("_supersedes_input_hash") != root_row[0]):
             continue
         try:
+            first_body = store.load_input(first["_input_ref"])
             root_body = store.load_input(original["_input_ref"])
+            if (TextTaskService._submission_identity(parent["owner"], first_body) != (
+                    first_member["request_id"], first_row[0])
+                    or not isinstance(first.get("_product_work"), dict)
+                    or first_body.get("product_work") != first.get("_product_work")
+                    or first["_product_work"].get("product_ref") != parent.get("product_ref")
+                    or first["_product_work"].get("step_ref") != first_member["step_ref"]):
+                continue
             TextTaskService._validate_reconciled_queued_successor(
                 store, db, parent["owner"], child, original, root_row[0], root_body, now)
         except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
