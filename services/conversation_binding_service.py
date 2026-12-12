@@ -258,6 +258,41 @@ def _request_parent_matches_receipt(
     )
 
 
+def _matches_rechecked_review(backend, receipt, mapping, user_message, answer_id):
+    comparison = receipt.get("_review_recheck")
+    if not comparison:
+        return False
+    # The mapping key alone is insufficient if the same message id appears
+    # elsewhere. A file pointer, size or name alone cannot prove image identity.
+    for key, node in mapping.items():
+        message = node.get("message") if isinstance(node, dict) else None
+        if (isinstance(message, dict) and message.get("id") in (receipt["request_message_id"], answer_id)
+                and message["id"] != key):
+            return False
+    text, images = comparison
+    content = user_message.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if (not isinstance(parts, list) or content.get("content_type") != "multimodal_text"
+            or len(parts) != len(images) + 1 or parts[-1] != text):
+        return False
+    for part, digest in zip(parts, images):
+        pointer = part.get("asset_pointer") if isinstance(part, dict) else None
+        if (not is_recovery_image_pointer(pointer) or not pointer.startswith("file-service://")
+                or part.get("content_type") != "image_asset_pointer"):
+            return False
+        try:
+            url = backend._get_file_download_url(pointer.removeprefix("file-service://"))
+            if not url:
+                return False
+            data, = backend.download_image_bytes([url])
+            if not data or hashlib.sha256(data).hexdigest() != digest:
+                return False
+        except Exception:
+            # A missing attachment is not a missing conversation or an empty answer.
+            return False
+    return True
+
+
 def _parent_mismatch_read_error(
     receipt: dict[str, Any], observed_parent: str, mapping: dict[str, Any],
 ) -> dict[str, Any]:
@@ -2411,9 +2446,18 @@ class ConversationBindingService:
         incomplete_result_seen = active_result_seen or partial_result_seen
 
         request_parent = str(request_node.get("parent") or "").strip()
-        if not _request_parent_matches_receipt(receipt, request_parent, mapping):
-            # A wrong branch can never supply our answer. While a descendant
-            # is still generating, do not attest it as an idle, unusable chat.
+        parent_matches = _request_parent_matches_receipt(receipt, request_parent, mapping)
+        ended = None
+        if (not parent_matches and receipt.get("_review_recheck")
+                and len(candidates) == 1 and not incomplete_result_seen
+                and document.get("conversation_id") == conversation_id
+                and receipt.get("request_parent_message_id") in mapping and request_parent in mapping):
+            ended = _completed_request_turn(mapping, children, request_message_id, conversation_id,
+                                            allow_completed_tool_call=True)
+            if (not ended or ended["final_message_id"] != candidates[0][0]
+                    or not _matches_rechecked_review(backend, receipt, mapping, request_message, candidates[0][0])):
+                ended = None
+        if not parent_matches and not ended:
             raise ConversationBindingError(
                 "original request parent changed",
                 code="CONVERSATION_BINDING_MISMATCH",
@@ -2477,8 +2521,8 @@ class ConversationBindingService:
                     mapping, children, request_message_id, conversation_id, document.get("current_node"))) else {}),
             }
         parent_message_id, text = candidates[0]
-        ended = _completed_request_turn(mapping, children, request_message_id, conversation_id,
-                                        allow_completed_tool_call=True)
+        ended = ended or _completed_request_turn(mapping, children, request_message_id, conversation_id,
+                                                 allow_completed_tool_call=True)
         if not ended or ended["final_message_id"] != parent_message_id:
             # One completed text message is insufficient when another branch
             # remains active or ambiguous. Use the same positive evidence as

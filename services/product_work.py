@@ -1173,8 +1173,8 @@ def _saved_current_image_result(receipt):
 
 def _failed_review_turns(store, db, parent, members, now, proof=None):
     """Only a consumed, retried-but-unsent review can retire its own old turn."""
-    from services.text_account_handoff import (
-        _unavailable_session, failed_review_resume_at, order_link, registered_new_session)
+    from services.advanced_session_successor import _idle
+    from services.text_account_handoff import failed_review_resume_at, order_link, registered_new_session
     active = parent.get("active_session")
     if (not isinstance(active, dict) or not members
             or admission_control(parent)["state"] != "active"
@@ -1199,12 +1199,12 @@ def _failed_review_turns(store, db, parent, members, now, proof=None):
     old_id = child.get("_supersedes_request_id")
     old = next((r for m, r in members if m["kind"] == "text" and m["request_id"] == old_id
                 and m["step_ref"] == "direct-listing.content.main-image-review:" + m["request_id"]), None)
-    if (not old or old.get("request_id") != old_id or not _unavailable_session(old, now)
+    if (not old or old.get("request_id") != old_id or not _idle(old, now)
             or old.get("upstream_unfinished")
             or old.get("manual_result") or not old.get("conversation_id") or not old.get("parent_message_id")
             or old.get("provider_account_identity") != child.get("provider_account_identity")
             or not order_link(old, child)
-            or not registered_new_session(store, db, parent["owner"], old_id, child, now)
+            or not registered_new_session(store, db, parent["owner"], old_id, child, now, closing_review=True)
             or any(_claims(r) or r.get("_recovery_paused") or r.get("_send_hold") for _, r in members)
             or any(r.get("archive_claim") or (r.get("request_id") != old_id
                    and r.get("archive_status") != "confirmed") for r in parent["retired_sessions"])):
@@ -1215,7 +1215,8 @@ def _failed_review_turns(store, db, parent, members, now, proof=None):
         from services.text_account_handoff import validate
         from services.conversation_binding_service import ConversationBindingError
         try:
-            validate(store, db, parent["owner"], child, now, require_target_current=False)
+            validate(store, db, parent["owner"], child, now, require_target_current=False,
+                     closing_review=True)
         except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
             return set()
     return {old_id, child["request_id"]}

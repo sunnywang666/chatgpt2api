@@ -461,3 +461,126 @@ def test_bound_text_retry_distinguishes_temporary_read_failure(boundary, code, s
     assert response.json() == {"detail": {"code": code}}
     service.text.retry_bound_attempt.assert_called_once_with("admin", "original")
     service.start.assert_not_called()
+
+
+@pytest.fixture
+def failed_bound_edit(setup, monkeypatch):
+    from datetime import datetime, timezone
+    import api.task_results as results
+
+    service, admission, _ = setup
+    identity = {"id": "admin", "role": "admin", "_trusted_source": "internal:listing"}
+    admission.accounts.update_account("fixture-1", {
+        "limits_progress": [{"feature_name": "image_gen", "remaining": 99}],
+        "capacity_observed_at": datetime.now(timezone.utc).isoformat(),
+    }, quiet=True)
+    service.images.submit_edit(identity, client_task_id="bound-edit", prompt="original", model="gpt-image-2",
+        size=None, images=[(b"reference", "source.png", "image/png")], provider_binding_id="binding-1",
+        provider_account_identity="account-1", client_conversation_id="client-1",
+        conversation_id="chat-1", parent_message_id="parent-1", retain_conversation=True,
+        product_work={"product_ref": "p", "step_ref": "image-1"})
+    context = admission.claim_next()
+    assert context and context.request_id == "bound-edit"
+
+    def saved(**updates):
+        with service.store.transaction() as db:
+            row = service.store.read_receipt(db, "image", "admin", "bound-edit")
+            if updates:
+                row.update(updates)
+                service.store.write_receipt(db, "image", "admin", "bound-edit", row)
+            return row
+
+    saved(status="error", error_code="RESULT_UNRECOVERABLE", upstream_outcome="not_submitted",
+          upstream_submission_started=False, upstream_unfinished=False, data=[], _executing=False,
+          _claim_until=2990, _attempt_finished_at=2985, request_message_id="message", recovery_retryable=True,
+          recovery_requires_new_conversation=False, last_recovery_failure={
+              "phase": "prepare_conversation", "type": "ImageGenerationError", "at": 2985, "status_code": 502},
+          _execution_timeline=saved()["_execution_timeline"] + [
+              {"stage": "task_finished", "at": 2985, "task_status": "failed", "image_count": None}])
+    for module in (api, results):
+        monkeypatch.setattr(module, "require_identity", lambda *a, **kw: identity)
+        monkeypatch.setattr(module, "require_image_policy", lambda *a, **kw: None)
+    monkeypatch.setattr(results, "image_task_service", service.images)
+    monkeypatch.setattr(api, "get_generation_completion_service", lambda: service)
+    app = FastAPI()
+    app.include_router(results.create_router())
+    app.include_router(api.create_router("image"))
+    return TestClient(app), service, saved
+
+
+@pytest.mark.parametrize("phase", ["prepare_conversation", "upload_image_reference"])
+def test_bound_edit_observation_and_one_same_id_retry(failed_bound_edit, phase):
+    client, service, saved = failed_bound_edit
+    limit = {"origin": "http_429", "scope": "account", "cooldown_until": 2986, "observed_at": 2980}
+    before = saved(last_recovery_failure={**saved()["last_recovery_failure"], "phase": phase},
+                   rate_limit=limit if phase == "upload_image_reference" else None)
+    result = client.get("/api/task-results/image/bound-edit").json()
+    receipt = result["receipt"]
+    assert result["status"] == "failed" and not result["result_ready"]
+    assert receipt["last_recovery_failure"] == before["last_recovery_failure"]
+    assert receipt.get("rate_limit") == before["rate_limit"]
+    assert receipt["upstream_submission_started"] is False and receipt["upstream_outcome"] == "not_submitted"
+    assert receipt["image_session_parent_id"] == "parent-1" and "_claim_until" not in receipt
+    path = "/api/image-tasks/bound-edit/completion"
+    assert client.get(path + "?action=retry").status_code == 404
+    assert saved() == before and before["_turn_reserved"] is True
+    attempt = client.post(path, json={"action": "retry"}).json()
+    assert attempt["attempt_id"] == "bound-edit" and attempt["status"] == "queued"
+    assert client.post(path, json={"action": "retry"}).json()["existing"]
+    assert saved()["_turn_reserved"] is False and saved()["_input_ref"] == before["_input_ref"]
+    context = service.text.admission.claim_next()
+    assert context and context.request_id == "bound-edit"
+    context.before_send()
+    assert service.text.admission.claim_next() is None
+
+
+@pytest.mark.parametrize("change", [
+    {"_claim_until": 3001}, {"_recovery_claim_id": "reader", "_recovery_claim_until": 3010},
+    {"_claim_id": None, "_claim_until": None}, {"_execution_timeline": []},
+    {"_last_sent_sequence": 7}, {"_execution_timeline": [{"stage": "execution_claimed"},
+                                                          {"stage": "response_headers_received"}]},
+    {"_pending_image_result_ids": {"file_ids": ["observed"]}}, {"_pending_image_output": {"output_ref": "saved"}},
+    {"upstream_outcome": "unknown", "upstream_submission_started": True}, {"_recovery_paused": True},
+    {"result_file_ids": ["observed"]}, {"_first_qualified_image_assets_observed_at": 2984},
+])
+def test_bound_edit_never_discards_live_or_ambiguous_receipt(failed_bound_edit, change):
+    client, _, saved = failed_bound_edit
+    before = saved(**change)
+    response = client.post("/api/image-tasks/bound-edit/completion", json={"action": "retry"})
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "COMPLETION_BOUND_RETRY_NOT_ELIGIBLE"
+    assert saved() == before
+
+
+def test_bound_edit_rechecks_pending_output_between_registration_and_queue(failed_bound_edit, monkeypatch):
+    client, service, saved = failed_bound_edit
+    advance = service.advance
+
+    def late_result(*args, **kwargs):
+        saved(_pending_image_result_ids={"file_ids": ["late"]})
+        return advance(*args, **kwargs)
+
+    monkeypatch.setattr(service, "advance", late_result)
+    client.post("/api/image-tasks/bound-edit/completion", json={"action": "retry"})
+    row = saved()
+    assert row["status"] == "error" and row["_pending_image_result_ids"]["file_ids"] == ["late"]
+    assert row["_completion"]["reason"] == "COMPLETION_BOUND_RETRY_NOT_ELIGIBLE"
+    assert service.text.admission.claim_next() is None
+
+
+@pytest.mark.parametrize("blocker", ["cooldown", "physical_turn"])
+def test_bound_edit_retry_still_obeys_live_account_and_chat(failed_bound_edit, blocker):
+    client, service, saved = failed_bound_edit
+    admission = service.text.admission
+    if blocker == "cooldown":
+        admission.pacing = lambda account, now: {"next_at": now, "cooldown_until": 3010}
+    else:
+        with service.store.transaction() as db:
+            other = service.store.read_receipt(db, "text", "owner", "old-0")
+            other.update(provider_binding_id="binding-1", provider_account_identity="account-1",
+                         conversation_id="chat-1", client_conversation_id="client-1",
+                         _executing=True, status="running", _claim_id="busy", _claim_until=3010)
+            service.store.write_receipt(db, "text", "owner", "old-0", other)
+        admission.settings = lambda: {"chat_account_concurrency": 6, "image_account_concurrency": 4}
+    assert client.post("/api/image-tasks/bound-edit/completion", json={"action": "retry"}).status_code == 200
+    assert admission.claim_next() is None
+    assert saved()["_submission_started"] is False

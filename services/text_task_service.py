@@ -2670,6 +2670,54 @@ class TextTaskService:
         except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
             return False
 
+    def _review_recheck_input(self, owner, request_id, request_hash, receipt):
+        """Build a transient comparison for an explicitly re-read, already sent review."""
+        from urllib.parse import urlsplit
+        import re
+        from services.protocol.conversation import message_text
+
+        work = receipt.get("_product_work")
+        if (receipt.get("_attempt_reason") != TextRecoveryReason.REQUEST_PARENT_MISMATCH.value
+                or receipt.get("_source") != "internal:listing" or not isinstance(work, dict)
+                or work.get("step_ref") != "direct-listing.content.main-image-review:" + request_id
+                or receipt.get("_submission_started") is not True or receipt.get("status") != "unknown"
+                or receipt.get("upstream_outcome") not in {None, "unknown"}
+                or receipt.get("upstream_unfinished") or receipt.get("_executing")
+                or receipt.get("content") or receipt.get("manual_result")):
+            return None
+        try:
+            body = self.store.load_input(receipt["_input_ref"])
+            if not self._bound_workbench_retained_input(owner, request_id, request_hash, receipt, body):
+                return None
+            message, = body["messages"]
+            content = message["content"]
+            if message["role"] != "user" or not isinstance(content, list):
+                return None
+            text = message_text(content)
+            images = []
+            for part in content:
+                if part["type"] == "text" and isinstance(part["text"], str):
+                    continue
+                if part["type"] != "image_url":
+                    return None
+                url = part["image_url"]
+                url = url["url"] if isinstance(url, dict) else url
+                if url.startswith("data:image/"):
+                    images.append(hashlib.sha256(self._inline_image_bytes(part)[0]).hexdigest())
+                else:
+                    # Workbench names the generated main image after the encoded
+                    # bytes' SHA-256. Never refetch a URL from retained input.
+                    parsed = urlsplit(url)
+                    match = re.fullmatch(
+                        r"/ozon/fast-listing/generated-main-images/[^/]+/[^/]+/([a-f0-9]{64})[.](?:png|jpg|webp)",
+                        parsed.path)
+                    if images or not match or parsed.scheme != "https" or not parsed.netloc:
+                        return None
+                    images.append(match[1])
+            return (text, images) if text.strip() and images else None
+        except (ConversationBindingError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
     def read(self, owner: str, request_id: str, *, allow_unrecoverable_retry: bool = False,
              _explicit_ended_recheck: bool = False, _explicit_recovery: bool = False,
              _initial_snapshot=None):
@@ -2836,6 +2884,10 @@ class TextTaskService:
                         self.admission.wake()
                     return result
                 target = recovery_target or recovery_claim[1]
+                if _explicit_ended_recheck and no_final_recheck and snapshot:
+                    comparison = self._review_recheck_input(owner, request_id, snapshot[0], target)
+                    if comparison:
+                        target = {**target, "_review_recheck": comparison}
                 recovered = self.recovery_reader(target)
                 safe_result, error_code, phase, recovery_reason = self._safe_recovery_result(recovered, target)
                 if not error_code and recovery_claim[1].get("_forward_protocol"):

@@ -932,8 +932,14 @@ class GenerationCompletionService:
             return child
 
     @staticmethod
-    def _bound_image_retry_candidate(root):
-        if root.get("_recovery_paused") or root.get("_recovery_suppressed"):
+    def _bound_image_retry_candidate(root, now):
+        from services.task_store import image_failure_has_no_send_evidence
+
+        if original_image_read_blocked(root, now):
+            return False
+        # A legacy reservation is not an idle claim by itself. Do not clear
+        # it without its original, expired owner and recorded claim.
+        if root.get("_turn_reserved") and (not root.get("_claim_id") or root.get("_executing") is not False):
             return False
         not_sent = (
             root.get("status") == "error"
@@ -941,10 +947,10 @@ class GenerationCompletionService:
             and root.get("_submission_started") is False
             and root.get("upstream_submission_started") is False
             and root.get("recovery_retryable") is True
-            and not root.get("upstream_unfinished")
-            and not any(root.get(key) for key in ("data", "result_file_ids", "result_sediment_ids"))
-            and not any(item.get("stage") == "send_call_started"
-                        for item in root.get("_execution_timeline", []) if isinstance(item, dict))
+            and root.get("upstream_unfinished") is False
+            and not any(root.get(key) for key in ("result_file_ids", "result_sediment_ids",
+                "_pending_image_result_ids", "_pending_image_output", "_first_qualified_image_assets_observed_at"))
+            and image_failure_has_no_send_evidence(root)
         )
         # A cursor-shaped UNKNOWN is not a terminal no-result proof.  The
         # ordinary client policy may explicitly authorize its longer bounded
@@ -968,7 +974,7 @@ class GenerationCompletionService:
                 # bound marker proves this is the same attempt.
                 already_bound_attempt = bool(state and state.get("bound_retry"))
                 if (kind != "image" or not already_bound_attempt
-                        and not self._bound_image_retry_candidate(root)):
+                        and not self._bound_image_retry_candidate(root, now)):
                     raise CompletionError("COMPLETION_BOUND_RETRY_NOT_ELIGIBLE")
                 if state:
                     # Never take over a chain that has already reserved or
@@ -1412,6 +1418,9 @@ class GenerationCompletionService:
                                 or kind == "image" and root.get("error_code") == "RESULT_UNRECOVERABLE"
                                 and root.get("recovery_retryable") is True)):
                             raise CompletionError("COMPLETION_ORIGINAL_NOT_RETRYABLE")
+                        if (kind == "image" and state.get("bound_retry")
+                                and not self._bound_image_retry_candidate(root, now)):
+                            raise CompletionError("COMPLETION_BOUND_RETRY_NOT_ELIGIBLE")
                         self._queue_not_sent(root, state, now, kind)
                         self.store.write_receipt(db, kind, owner, request_id, root)
                         self.text.admission.wake()
