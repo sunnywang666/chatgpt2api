@@ -1333,15 +1333,15 @@ def _failed_reconciled_no_final_waivers(store, db, parent, members, now):
                                (parent["owner"], first_member["request_id"])).fetchone()
         root_row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
                               (parent["owner"], original_id)).fetchone()
-        children = db.execute("SELECT id FROM requests WHERE owner=? AND "
-            "(json_extract(receipt,'$._supersedes_request_id')=? OR "
-            "json_extract(receipt,'$._codex_fallback_of')=?)",
-            (parent["owner"], original_id, original_id)).fetchall()
-        grandchildren = db.execute("SELECT id FROM requests WHERE owner=? AND "
-            "(json_extract(receipt,'$._supersedes_request_id')=? OR "
-            "json_extract(receipt,'$._codex_fallback_of')=?) LIMIT 1",
-            (parent["owner"], child["request_id"], child["request_id"])).fetchone()
-        if (not first_row or not root_row or children != [(child["request_id"],)] or grandchildren
+        # Every valid listing successor is attached to this exact ProductWork
+        # by ensure_product_work. Reuse its already-validated members instead
+        # of scanning all receipts for this owner at each close/readback.
+        children = [row["request_id"] for _, row in members if row.get("_supersedes_request_id") == original_id
+                    or row.get("_codex_fallback_of") == original_id]
+        grandchildren = any(row.get("_supersedes_request_id") == child["request_id"]
+                            or row.get("_codex_fallback_of") == child["request_id"]
+                            for _, row in members)
+        if (not first_row or not root_row or children != [child["request_id"]] or grandchildren
                 or child.get("_supersedes_input_hash") != root_row[0]):
             continue
         try:

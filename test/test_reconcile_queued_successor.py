@@ -543,7 +543,9 @@ def stopped_attempt_pair(h):
 
 
 @pytest.mark.parametrize("attempt_steps", ["with_first"], indirect=True)
-def test_attempt_addressed_no_final_exhaustion_can_failed_close_and_archive(attempt_steps, monkeypatch):
+@pytest.mark.parametrize("paused", [False, True])
+def test_attempt_addressed_no_final_exhaustion_can_failed_close_and_archive(
+        attempt_steps, monkeypatch, paused):
     h = attempt_steps
     stopped_attempt_pair(h)
     from api.task_results import _status, _text_projection
@@ -557,6 +559,11 @@ def test_attempt_addressed_no_final_exhaustion_can_failed_close_and_archive(atte
     product = ProductWorkService(h.service, SimpleNamespace(archive_product_work=lambda *_: None),
                                  clock=h.service.clock)
     identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    if paused:
+        control = product.admission_control(identity, "same-product", True, 0)
+        assert control["admission_control"]["state"] == "paused"
+        assert control["admission_control"]["slot_held"] is False
+        assert h.service.read_snapshot("owner", h.queued)["recovery_control"]["state"] == "active"
     assert product.close(identity, "same-product", results_saved=True, outcome="failed")["state"] == "closing"
     archived = []
     monkeypatch.setattr("services.text_task_service.conversation_binding_service.set_archived",
