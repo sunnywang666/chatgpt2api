@@ -2151,10 +2151,16 @@ class PoolAdmission:
         # the leaf's own running/UNKNOWN occupancy remains counted below.
         # This projection also runs at the final send snapshot; no receipt ends.
         advanced_released, advanced_blocked = set(), set()
-        advanced_products = {item.get("_product_work_key") for _, _, _, item in receipts
-                             if item.get("_completed_successor_evidence")
-                             or item.get("_supersedes_incomplete")
-                             or product_work.advanced_session_required(item)}
+        advanced_products, compact_proofs, session_proofs = set(), set(), set()
+        for _, _, _, item in receipts:
+            product_key = item.get("_product_work_key")
+            session = product_work.advanced_session_required(item)
+            if item.get("_completed_successor_evidence") or item.get("_supersedes_incomplete") or session:
+                advanced_products.add(product_key)
+            if dashboard and item.get("_supersedes_incomplete") is True and item.get("status") == "succeeded":
+                compact_proofs.add(product_key)
+            if dashboard and session:
+                session_proofs.add(product_key)
         if db is not None and advanced_products:
             for product_key in advanced_products - {None}:
                 # The dashboard always has the complete receipt projection.
@@ -2162,12 +2168,10 @@ class PoolAdmission:
                 # a session transfer requires an explicit advanced-session child.
                 # Without that evidence no original can be released. Avoid
                 # rereading every member and its saved bodies just to learn this.
-                members = product_members.get(product_key, ())
-                if not dashboard or any(m.get("_supersedes_incomplete") is True
-                                        and m.get("status") == "succeeded" for m in members):
+                if not dashboard or product_key in compact_proofs:
                     advanced_released.update(product_work.advanced_capacity_originals(
                         self.store, db, product_key, now))
-                if not dashboard or any(product_work.advanced_session_required(m) for m in members):
+                if not dashboard or product_key in session_proofs:
                     advanced_released.update(product_work.advanced_session_capacity_originals(
                         self.store, db, product_key, now,
                         # A filtered final send guard must still read conflicts.
