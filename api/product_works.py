@@ -141,6 +141,14 @@ class FailedReviewResume(BaseModel):
     resumed_at: float = Field(strict=True, gt=0, allow_inf_nan=False)
 
 
+class FailedCopyResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(strict=True, min_length=1, max_length=200)
+    result_sha256: str = Field(strict=True, pattern=r"^[0-9a-f]{64}$")
+    attributes_request_id: str = Field(strict=True, min_length=1, max_length=200)
+    attributes_result_sha256: str = Field(strict=True, pattern=r"^[0-9a-f]{64}$")
+
+
 class CloseProductWork(BaseModel):
     model_config = ConfigDict(extra="forbid")
     product_ref: str = Field(strict=True, min_length=1, max_length=200)
@@ -148,6 +156,7 @@ class CloseProductWork(BaseModel):
     outcome: Literal["completed", "failed", "cancelled"] = "completed"
     expected_version: int | None = Field(default=None, strict=True, ge=1)
     failed_review_resume: FailedReviewResume | None = None
+    failed_copy_result: FailedCopyResult | None = None
     adopted_recognition_rejections: list[AdoptedRecognitionRejection] | None = Field(default=None, max_length=8)
 
     @field_validator("results_saved", mode="before")
@@ -254,6 +263,8 @@ def create_router():
                             expected_version=body.expected_version,
                             **({"failed_review_resume": body.failed_review_resume.model_dump()}
                                if body.failed_review_resume is not None else {}),
+                            **({"failed_copy_result": body.failed_copy_result.model_dump()}
+                               if body.failed_copy_result is not None else {}),
                             adopted_recognition_rejections=(
                                 [item.model_dump() for item in body.adopted_recognition_rejections]
                                 if body.adopted_recognition_rejections is not None else None))

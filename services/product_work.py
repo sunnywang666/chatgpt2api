@@ -1222,6 +1222,52 @@ def _failed_review_turns(store, db, parent, members, now, proof=None):
     return {old_id, child["request_id"]}
 
 
+def _failed_copy_turns(store, db, parent, members, now, proof):
+    """Bind the listing decision to both saved answers. An unseen late answer cannot match."""
+    from services.conversation_binding_service import ConversationBindingError
+    from services.text_account_handoff import (FIELD, UNAVAILABLE_SESSION_MODE,
+        exhausted_listing_handoff_failure, saved_copy_redo_budget, validate)
+    from services.text_task_service import TextTaskService
+
+    by_id = {m["request_id"]: r for m, r in members if m["kind"] == "text"}
+    child = by_id.get((parent.get("active_session") or {}).get("request_id"))
+    attributes_id = proof.get("attributes_request_id")
+    attributes = by_id.get(attributes_id) if isinstance(attributes_id, str) else None
+    if (not _saved_current_session_result(child) or not _saved_current_session_result(attributes)
+            or proof != {"request_id": child["request_id"],
+                         "result_sha256": hashlib.sha256(child["content"].encode()).hexdigest(),
+                         "attributes_request_id": attributes["request_id"],
+                         "attributes_result_sha256": hashlib.sha256(attributes["content"].encode()).hexdigest()}
+            or not isinstance(attributes.get("_product_work"), dict)
+            or not str(attributes["_product_work"].get("step_ref")).startswith("direct-listing.content.attributes:")
+            or TextTaskService._stale_copy_cursor(attributes)
+            or any(row.get(k) for row in (attributes, child) for k in (
+                "manual_result", "_recovery_paused", "_send_hold"))):
+        return ()
+    marker = child.get(FIELD)
+    if not isinstance(marker, dict) or marker.get("mode") != UNAVAILABLE_SESSION_MODE:
+        return ()
+    old = by_id.get(marker.get("original_request_id"))
+    if (not old or type(attributes.get("_sequence")) is not int or type(old.get("_sequence")) is not int
+            or attributes["_sequence"] >= old["_sequence"]
+            or not all(old.get(k) and old[k] == attributes.get(k) for k in (
+                "conversation_id", "provider_account_identity", "provider_binding_id", "client_conversation_id"))
+            or not isinstance(marker.get("context_refs"), list)
+            or any(not isinstance(ref, dict) or ref.get("request_id") == attributes["request_id"]
+                   for ref in marker["context_refs"])
+            or any(row.get("archive_status") != "confirmed" for row in parent.get("retired_sessions", []))):
+        return ()
+    if not parent.get("outcome"):
+        try:
+            validate(store, db, parent["owner"], child, now, require_target_current=False)
+        except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+            return ()
+    budget = saved_copy_redo_budget(store, db, parent, child, now)
+    if budget.get("redo_sends", budget.get("redo_sends_upper_bound")) != 2:
+        return ()
+    return exhausted_listing_handoff_failure(store, db, parent, now, rejected_copy=child)
+
+
 def _retired_session_waivers(store, db, parent, members, now, outcome=None):
     """Resolve only old UNKNOWN turns with a confirmed archive and saved tail."""
     retired = parent.get("retired_sessions", [])
@@ -3313,13 +3359,14 @@ class ProductWorkService:
                        and (receipt.get("request_id") or receipt.get("id")) not in waived
                        for receipt in members)
 
-    def _reasons(self, db, parent, members, outcome=None, *, failed_review=()):
+    def _reasons(self, db, parent, members, outcome=None, *, failed_review=(), failed_copy=()):
         outcome = outcome or parent.get("outcome")
         reasons = set()
         receipts = [r for _, r in members]
         chains = self._missing_node_chains(db, parent, members)
         chains.update(self._closed_missing_node_chains(db, parent, members))
         waived = set(failed_review)
+        waived.update(failed_copy[:-1])
         if self._advanced_session_marker_conflict(
                 members, self._advanced_session_retired_originals(parent, members)):
             reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
@@ -3337,7 +3384,7 @@ class ProductWorkService:
         waived.update(_retired_session_waivers(self.store, db, parent, members,
                                               float(self.clock()), outcome))
         from services.text_account_handoff import exhausted_listing_handoff_failure
-        failed_handoff = (exhausted_listing_handoff_failure(
+        failed_handoff = failed_copy or (exhausted_listing_handoff_failure(
             self.store, db, parent, float(self.clock())) if outcome == "failed" else None)
         if outcome == "failed":
             waived.update(_failed_reconciled_no_final_waivers(
@@ -3396,8 +3443,9 @@ class ProductWorkService:
             _saved_current_session_result(receipt) if member["kind"] == "text" else
             _saved_current_image_result(receipt) if member["kind"] == "image" else False
             for member, receipt in members)
-        if outcome == "failed" and not confirmed_exhausted and not failed_handoff and not business_failed_after_success and not any(
-                r.get("status") in {"failed", "error"} for r in receipts):
+        if (outcome == "failed" and not confirmed_exhausted and not failed_handoff
+                and not business_failed_after_success
+                and not any(r.get("status") in {"failed", "error"} for r in receipts)):
             reasons.add("PRODUCT_WORK_FAILURE_REQUIRED")
         for kind, owner, rid, receipt in self.store.receipts(db):
             if any(_same_conversation(receipt, own) for own in receipts):
@@ -3775,7 +3823,7 @@ class ProductWorkService:
                 return self._projection(db, parent)
 
     def close(self, identity, product_ref, results_saved=True, outcome="completed", expected_version=None,
-              adopted_recognition_rejections=None, failed_review_resume=None):
+              adopted_recognition_rejections=None, failed_review_resume=None, failed_copy_result=None):
         if outcome not in {"completed", "failed", "cancelled"}:
             raise WorkLifecycleError("PRODUCT_WORK_OUTCOME_INVALID", 400)
         if results_saved is not True:
@@ -3783,6 +3831,9 @@ class ProductWorkService:
         if expected_version is not None and (type(expected_version) is not int or expected_version < 1):
             raise WorkLifecycleError("PRODUCT_WORK_VERSION_INVALID", 400)
         if failed_review_resume is not None and (expected_version is None or outcome != "failed"):
+            raise WorkLifecycleError("PRODUCT_WORK_CLOSE_CONFLICT")
+        if failed_copy_result is not None and (expected_version is None or outcome != "failed"
+                or failed_review_resume is not None or not isinstance(failed_copy_result, dict)):
             raise WorkLifecycleError("PRODUCT_WORK_CLOSE_CONFLICT")
         adopted = _adopted_recognition_input(adopted_recognition_rejections)
         if adopted is not None and outcome != "completed":
@@ -3794,6 +3845,14 @@ class ProductWorkService:
                 raise WorkLifecycleError("PRODUCT_WORK_VERSION_REQUIRED")
             if expected_version is not None and expected_version != version:
                 raise WorkLifecycleError("PRODUCT_WORK_VERSION_CONFLICT")
+            members = None
+            failed_copy = ()
+            if failed_copy_result is not None:
+                members = self._members(db, parent)
+                failed_copy = _failed_copy_turns(self.store, db, parent, members,
+                                                 float(self.clock()), failed_copy_result)
+                if not failed_copy:
+                    raise WorkLifecycleError("PRODUCT_WORK_CLOSE_CONFLICT")
             existing = parent.get("adopted_recognition_rejections")
             if adopted is not None and existing is not None and adopted != existing:
                 raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_CONFLICT")
@@ -3812,7 +3871,8 @@ class ProductWorkService:
                 return self._projection(db, parent)
             if adopted is not None:
                 parent["adopted_recognition_rejections"] = adopted
-            members = self._members(db, parent)
+            if members is None:
+                members = self._members(db, parent)
             if adopted is not None and len(_adopted_recognition_waivers(self.store, db, parent, members)) != len(adopted):
                 raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID")
             failed_review = set()
@@ -3821,7 +3881,7 @@ class ProductWorkService:
                     self.store, db, parent, members, float(self.clock()), failed_review_resume)
                 if not failed_review:
                     raise WorkLifecycleError("PRODUCT_WORK_TURN_UNFINISHED")
-            reasons = self._reasons(db, parent, members, outcome, failed_review=failed_review)
+            reasons = self._reasons(db, parent, members, outcome, failed_review=failed_review, failed_copy=failed_copy)
             if reasons:
                 raise WorkLifecycleError(reasons[0])
             targets = {}
