@@ -1987,7 +1987,16 @@ class PoolAdmission:
         return indexed
 
     def _snapshot(self, rows, receipts, settings, types, now, cursor, workflow_state=None, product_state=None, *, db=None,
-                  capacity_only=False):
+                  capacity_only=False, dashboard=False):
+        # Both dashboard views have every original, including UNKNOWN and
+        # terminal transfer evidence. Only a live scoped second slot needs
+        # the planner's exact queued/bound candidate check.
+        trial = settings.get("temporary_chat_second_slot")
+        trial_active = (isinstance(trial, dict)
+                        and int(settings.get("chat_account_concurrency", 1)) == 1
+                        and type(trial.get("expires_at")) is int
+                        and now < trial["expires_at"])
+        capacity_only = capacity_only or (dashboard and not trial_active)
         from services.text_task_service import TextTaskService
         works, workflow_clocks = workflow_state or ({}, {})
         product_works = product_state or {}
@@ -2169,7 +2178,7 @@ class PoolAdmission:
                     self.store, db, product_key, now,
                     # The final send guard supplies a filtered occupancy set.
                     # Only a full claim snapshot can replace the conflict read.
-                    all_receipts=None if capacity_only else receipts))
+                    all_receipts=None if capacity_only and not dashboard else receipts))
             for kind, owner, request_id, candidate in receipts:
                 if (kind == "text" and candidate.get("_product_work_key") in advanced_products
                         and candidate.get("status") in {"queued", "running"}
@@ -2455,11 +2464,6 @@ class PoolAdmission:
             for request in requests if request.state == "queued"
         }))
         scoped_extra_turn = None
-        trial = settings.get("temporary_chat_second_slot")
-        trial_active = (isinstance(trial, dict)
-                        and int(settings.get("chat_account_concurrency", 1)) == 1
-                        and type(trial.get("expires_at")) is int
-                        and now < trial["expires_at"])
         for account in rows:
             identity = str(account.get("provider_account_identity") or "")
             if not identity:
@@ -2564,7 +2568,7 @@ class PoolAdmission:
                         ineligible.append("model_limit_zero")
                 offers.append(Offer(identity, "chat", model, operation, needs, enabled=bool(enabled),
                                     ineligible_reasons=tuple(dict.fromkeys(ineligible))))
-        if capacity_only:
+        if capacity_only and not dashboard:
             return Snapshot(uuid.uuid4().hex, now, now + 1, tuple(resources.values()), (), ())
         if self.text_workers is None:
             # Execution threads follow the same usable physical account turns.
@@ -2643,13 +2647,7 @@ class PoolAdmission:
                          _claim_until=None, _executing=False, upstream_unfinished=False)
             self.store.write_receipt(db, kind, owner, request_id, r)
 
-    def resource_snapshot(self):
-        """Read-only projection of the same persisted occupancy used to claim.
-
-        Null means unresolved occupancy; zero is a known empty/closed resource.
-        Session counts are intentionally absent from execution capacity.
-        """
-        now = float(self.clock())
+    def _dashboard_snapshot(self, now):
         # Freeze nested account/config values in the same order as admission,
         # then release both locks before reading history or running the planner.
         # This is an observation, not authority to claim or send; those paths
@@ -2658,10 +2656,21 @@ class PoolAdmission:
             rows = copy.deepcopy(self._rows())
             settings = copy.deepcopy(self._settings())
         with self.store.connect() as db:
-            receipts = list(self.store.receipts(db))
+            receipts = self.store.claim_receipts(db)
             workflow_state = workflow_scheduling.state_snapshot(self.store, db)
             product_state = product_work.state_snapshot(self.store, db)
-            snapshot = self._snapshot(rows, receipts, settings, {}, now, {}, workflow_state, product_state, db=db)
+            snapshot = self._snapshot(rows, receipts, settings, {}, now, {}, workflow_state, product_state,
+                                      db=db, dashboard=True)
+        return rows, settings, receipts, workflow_state, product_state, snapshot
+
+    def resource_snapshot(self):
+        """Read-only projection of the same persisted occupancy used to claim.
+
+        Null means unresolved occupancy; zero is a known empty/closed resource.
+        Session counts are intentionally absent from execution capacity.
+        """
+        now = float(self.clock())
+        rows, settings, receipts, workflow_state, product_state, snapshot = self._dashboard_snapshot(now)
         resources = {r.key: r for r in snapshot.resources}
         result = []
         seen = set()
@@ -2762,11 +2771,7 @@ class PoolAdmission:
         """Exact-model readback of original physical turns, no additional pool."""
         from services.owned_accounts import public_pool_account
         now = float(self.clock())
-        with self._settings_guard(), self.store.connect() as db, self._account_guard():
-            rows = self._rows()
-            snapshot = self._snapshot(rows, list(self.store.receipts(db)), self._settings(), {}, now, {},
-                                      workflow_scheduling.state_snapshot(self.store, db), product_work.state_snapshot(self.store, db),
-                                      db=db)
+        rows, _, _, _, _, snapshot = self._dashboard_snapshot(now)
         resources = {resource.key: resource for resource in snapshot.resources}
         server = resources["codex_server"]
         server_free = None if server.occupied is None else max(0, server.capacity - server.occupied)
