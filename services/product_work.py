@@ -1171,12 +1171,66 @@ def _saved_current_image_result(receipt):
         and not _claims(receipt))
 
 
+def _failed_review_turns(store, db, parent, members, now, proof=None):
+    """Only a consumed, retried-but-unsent review can retire its own old turn."""
+    from services.text_account_handoff import (
+        _unavailable_session, failed_review_resume_at, order_link, registered_new_session)
+    active = parent.get("active_session")
+    if (not isinstance(active, dict) or not members
+            or admission_control(parent)["state"] != "active"
+            or active.get("product_version") != parent.get("version", 1)):
+        return set()
+    member, child = members[-1]
+    resumed_at = failed_review_resume_at(child, now)
+    if (resumed_at is None or member["kind"] != "text"
+            or member["request_id"] != active.get("request_id")
+            or child.get("request_id") != member["request_id"]
+            or member["step_ref"] != child["_product_work"]["step_ref"]
+            or child.get("conversation_id") or child.get("parent_message_id")
+            or child.get("manual_result")
+            or child["_text_account_handoff"].get("expected_product_work_version") != active["product_version"]):
+        return set()
+    if proof is not None:
+        if proof != {"request_id": child["request_id"], "resumed_at": resumed_at}:
+            return set()
+    elif not (parent.get("state") in {"closing", "failed"}
+              and parent.get("outcome") == "failed" and parent.get("results_saved") is True):
+        return set()
+    old_id = child.get("_supersedes_request_id")
+    old = next((r for m, r in members if m["kind"] == "text" and m["request_id"] == old_id
+                and m["step_ref"] == "direct-listing.content.main-image-review:" + m["request_id"]), None)
+    if (not old or old.get("request_id") != old_id or not _unavailable_session(old, now)
+            or old.get("upstream_unfinished")
+            or old.get("manual_result") or not old.get("conversation_id") or not old.get("parent_message_id")
+            or old.get("provider_account_identity") != child.get("provider_account_identity")
+            or not order_link(old, child)
+            or not registered_new_session(store, db, parent["owner"], old_id, child, now)
+            or any(_claims(r) or r.get("_recovery_paused") or r.get("_send_hold") for _, r in members)
+            or any(r.get("archive_claim") or (r.get("request_id") != old_id
+                   and r.get("archive_status") != "confirmed") for r in parent["retired_sessions"])):
+        return set()
+    if proof is not None:
+        # Use the registration identity/hash checks without demanding working
+        # model capacity for a close that cannot send.
+        from services.text_account_handoff import validate
+        from services.conversation_binding_service import ConversationBindingError
+        try:
+            validate(store, db, parent["owner"], child, now, require_target_current=False)
+        except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+            return set()
+    return {old_id, child["request_id"]}
+
+
 def _retired_session_waivers(store, db, parent, members, now, outcome=None):
     """Resolve only old UNKNOWN turns with a confirmed archive and saved tail."""
     retired = parent.get("retired_sessions", [])
     active = parent.get("active_session")
     if not isinstance(active, dict) or not isinstance(retired, list) or not retired:
         return set()
+    if outcome == "failed" and parent.get("results_saved") is True:
+        failed_review = _failed_review_turns(store, db, parent, members, now)
+        if failed_review:
+            return failed_review
     by_id = {row.get("request_id"): row for member, row in members if member.get("kind") == "text"}
     current = by_id.get(active.get("request_id"))
     from services.text_account_handoff import exhausted_listing_handoff_failure
@@ -3258,13 +3312,13 @@ class ProductWorkService:
                        and (receipt.get("request_id") or receipt.get("id")) not in waived
                        for receipt in members)
 
-    def _reasons(self, db, parent, members, outcome=None):
+    def _reasons(self, db, parent, members, outcome=None, *, failed_review=()):
         outcome = outcome or parent.get("outcome")
         reasons = set()
         receipts = [r for _, r in members]
         chains = self._missing_node_chains(db, parent, members)
         chains.update(self._closed_missing_node_chains(db, parent, members))
-        waived = set()
+        waived = set(failed_review)
         if self._advanced_session_marker_conflict(
                 members, self._advanced_session_retired_originals(parent, members)):
             reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
@@ -3720,13 +3774,15 @@ class ProductWorkService:
                 return self._projection(db, parent)
 
     def close(self, identity, product_ref, results_saved=True, outcome="completed", expected_version=None,
-              adopted_recognition_rejections=None):
+              adopted_recognition_rejections=None, failed_review_resume=None):
         if outcome not in {"completed", "failed", "cancelled"}:
             raise WorkLifecycleError("PRODUCT_WORK_OUTCOME_INVALID", 400)
         if results_saved is not True:
             raise WorkLifecycleError("PRODUCT_WORK_RESULTS_SAVE_REQUIRED", 400)
         if expected_version is not None and (type(expected_version) is not int or expected_version < 1):
             raise WorkLifecycleError("PRODUCT_WORK_VERSION_INVALID", 400)
+        if failed_review_resume is not None and (expected_version is None or outcome != "failed"):
+            raise WorkLifecycleError("PRODUCT_WORK_CLOSE_CONFLICT")
         adopted = _adopted_recognition_input(adopted_recognition_rejections)
         if adopted is not None and outcome != "completed":
             raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID", 400)
@@ -3745,13 +3801,26 @@ class ProductWorkService:
                     raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_CONFLICT")
                 if parent["outcome"] != outcome or parent["results_saved"] != results_saved:
                     raise WorkLifecycleError("PRODUCT_WORK_CLOSE_CONFLICT")
+                if failed_review_resume is not None:
+                    from services.text_account_handoff import failed_review_resume_at
+                    child_id = (parent.get("active_session") or {}).get("request_id")
+                    child = self.store.read_receipt(db, "text", parent["owner"], child_id)
+                    if (not child or failed_review_resume != {"request_id": child_id,
+                            "resumed_at": failed_review_resume_at(child, float(self.clock()))}):
+                        raise WorkLifecycleError("PRODUCT_WORK_CLOSE_CONFLICT")
                 return self._projection(db, parent)
             if adopted is not None:
                 parent["adopted_recognition_rejections"] = adopted
             members = self._members(db, parent)
             if adopted is not None and len(_adopted_recognition_waivers(self.store, db, parent, members)) != len(adopted):
                 raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID")
-            reasons = self._reasons(db, parent, members, outcome)
+            failed_review = set()
+            if failed_review_resume is not None:
+                failed_review = _failed_review_turns(
+                    self.store, db, parent, members, float(self.clock()), failed_review_resume)
+                if not failed_review:
+                    raise WorkLifecycleError("PRODUCT_WORK_TURN_UNFINISHED")
+            reasons = self._reasons(db, parent, members, outcome, failed_review=failed_review)
             if reasons:
                 raise WorkLifecycleError(reasons[0])
             targets = {}
@@ -4016,6 +4085,13 @@ class ProductWorkService:
         if (not parent or parent["state"] != "closing" or child["key"] not in parent["archive_keys"]
                 or child.get("_product_archive_version", 1) != parent.get("version", 1)):
             return
+        if parent.get("outcome") == "failed" and child["kind"] == "text":
+            for row in parent.get("retired_sessions", []):
+                if (row.get("request_id") == child["last_request_id"] and row.get("archive_status") == "pending"
+                        and row["request_id"] in _failed_review_turns(
+                            self.store, db, parent, self._members(db, parent), float(self.clock()))):
+                    row.update(archive_status="confirmed", archive_confirmed_at=float(self.clock()))
+                    _save(self.store, db, parent)
         if all((self.store.runtime(db, key) or {}).get("archive", {}).get("status") == "confirmed"
                for key in parent["archive_keys"]):
             parent.update(state=parent["outcome"], slot_held=False, cleanup_pending=False, updated_at=float(self.clock()))
