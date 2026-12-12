@@ -346,7 +346,9 @@ class ChatLoginService:
         except ValueError:
             raise ChatLoginError(422, "chat_login_invalid_callback") from None
         # OpenAI includes scope in the redirect. It is metadata, not a claim of granted access.
-        allowed = {"code", "state", "scope", "error", "error_description"}
+        allowed = {"code", "state", "scope", "iss", "error", "error_description"}
+        if "iss" in query and query["iss"] != [auth_base]:
+            raise ChatLoginError(422, "chat_login_invalid_callback")
         if set(query) - allowed or any(len(values) != 1 for values in query.values()):
             raise ChatLoginError(422, "chat_login_invalid_callback")
         state = str((query.get("state") or [""])[0]).strip()

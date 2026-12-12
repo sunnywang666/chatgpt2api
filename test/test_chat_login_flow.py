@@ -107,8 +107,8 @@ def make_service(root: Path, accounts: FakeAccounts, http: FakeHttp) -> ChatLogi
     return ChatLoginService(root / "chat_login_sessions.json", accounts, http.factory)
 
 
-@pytest.mark.parametrize("include_scope", [True, False])
-def test_success_is_manual_callback_durable_redacted_and_idempotent(root, include_scope):
+@pytest.mark.parametrize("include_scope,include_issuer", [(True, True), (True, False), (False, False)])
+def test_success_is_manual_callback_durable_redacted_and_idempotent(root, include_scope, include_issuer):
     accounts = FakeAccounts()
     tokens = {
         "access_token": "private-access",
@@ -124,6 +124,8 @@ def test_success_is_manual_callback_durable_redacted_and_idempotent(root, includ
     assert started["return_mode"] == "manual_callback"
     assert started["authorize_url"].startswith(ChatLoginService.AUTHORIZE_URL + "?")
     callback = callback_for(started)
+    if include_issuer:
+        callback += "&iss=https%3A%2F%2Fauth.openai.com"
     if not include_scope:
         callback = callback.split("&scope=", 1)[0]
     result = service.submit_callback(OWNER, "pool", started["id"], callback)
@@ -140,6 +142,7 @@ def test_success_is_manual_callback_durable_redacted_and_idempotent(root, includ
     assert http.calls[0][1]["json"]["client_id"] == ChatLoginService.CLIENT_ID
     assert http.calls[0][1]["json"]["code"] == "private-code"
     assert "scope" not in http.calls[0][1]["json"]
+    assert "iss" not in http.calls[0][1]["json"]
     assert accounts.imports[0][1]["source_type"] == "oauth_login"
     persisted = (root / "chat_login_sessions.json").read_text()
     assert os.stat(root / "chat_login_sessions.json").st_mode & 0o777 == 0o600
@@ -159,6 +162,11 @@ def test_callback_requires_exact_url_and_state_before_any_exchange(root):
         "https://evil.example/auth/callback?code=x&state=y",
         "https://platform.openai.com/other?code=x&state=y",
         "https://platform.openai.com/auth/callback?code=x&state=y#fragment",
+        callback_for(started) + "&iss=",
+        callback_for(started) + "&iss=https://auth.openai.com.evil.example",
+        callback_for(started) + "&iss=http://auth.openai.com",
+        callback_for(started) + "&iss=https://auth.openai.com/path",
+        callback_for(started) + "&iss=https://auth.openai.com&iss=https://auth.openai.com",
         callback_for(started) + "&scope=duplicate",
         callback_for(started) + "&state=duplicate",
         callback_for(started) + "&code=duplicate",
