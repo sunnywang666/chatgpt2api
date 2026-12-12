@@ -1967,6 +1967,50 @@ class AdmissionTests(unittest.TestCase):
     def test_slow_model_read_does_not_block_capacity_claim_or_send(self):
         self.assert_slow_resource_read_releases_guards("planner", models=True)
 
+    def test_dashboard_batches_keep_full_index_metadata_order_and_lazy_results(self):
+        # Cross two batch boundaries. Reversed ids exercise covering-index order
+        # versus rowid order, including escaped text and a sparse last group.
+        with self.store.transaction() as db:
+            for i in range(271):
+                key = str(1000 - i) + '"雪\n'
+                receipt = dict(status=("succeeded", "unknown", "queued")[i % 3],
+                               request_id=key, owner_id="owner", id=key,
+                               _execution_timeline=[dict(stage="accepted", at=i)],
+                               content="payload-" + key if i % 3 == 0 else None)
+                if i % 7 == 0:
+                    receipt.update(_supersedes_incomplete=True, _supersedes_request_id="prior")
+                db.execute("INSERT INTO requests VALUES(?,?,?,?)", ("owner", key, "hash", json.dumps(receipt)))
+                db.execute("INSERT INTO image_requests VALUES(?,?)", ("owner:" + key, json.dumps(
+                    {**receipt, "data": [{"b64_json": "image-" + key}]})))
+                self.store.set_runtime(db, "product_work:" + key, {"state": "active", "value": key})
+            db.execute("DELETE FROM requests WHERE rowid=17")
+            db.execute("UPDATE image_requests SET rowid=10001 WHERE rowid=14")
+            self.store.set_runtime(db, "work:test", {"state": "paused", "slot_held": False})
+            self.store.set_runtime(db, "workflow_send:fixture", {"at": 0.25})
+            self.store.set_runtime(db, "other", {"ignore": True})
+        with self.store.connect() as db:
+            expected = self.store.claim_receipts(db)
+            statements = []
+            db.set_trace_callback(statements.append)
+            with patch.object(ReceiptProjection, "_hydrate", side_effect=AssertionError("payload read")):
+                actual = self.store.claim_receipts(db, dashboard=True)
+            db.set_trace_callback(None)
+            self.assertEqual(len(statements), 2)
+            for statement in statements:
+                self.assertLessEqual(len(db.execute(statement).fetchall()), 4)
+                # SQLite can silently recompute the projection from the full
+                # receipt if a surrounding aggregate flattens the indexed read.
+                table = "image_requests" if " FROM image_requests " in statement else "requests"
+                root = db.execute("SELECT rootpage FROM sqlite_master WHERE name=?", (table,)).fetchone()[0]
+                program = list(db.execute("EXPLAIN " + statement))
+                base = {op[2] for op in program if op[1] == "OpenRead" and op[3] == root}
+                self.assertFalse(any(op[1] in {"Column", "RowData"} and op[2] in base for op in program))
+            self.assertEqual(actual, expected)
+            self.assertEqual(self.store.dashboard_runtime(db, "product_work:%"), product_work.state_snapshot(self.store, db))
+            self.assertEqual((self.store.dashboard_runtime(db, "work:%"),
+                              self.store.dashboard_runtime(db, "workflow_send:%")),
+                             workflow_scheduling.state_snapshot(self.store, db))
+
     def test_dashboard_reads_only_metadata_and_preserves_unknown_and_queued(self):
         self.submit("sent")
         self.admission.claim_next().before_send()
