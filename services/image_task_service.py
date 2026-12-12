@@ -817,6 +817,15 @@ def _public_task(task: dict[str, Any]) -> dict[str, Any]:
             if k in task["_completion"]}
     if task.get("_requested_account_ref"):
         item["account_ref"] = task["_requested_account_ref"]
+    # The trusted listing boundary uses these already-durable scalars to
+    # identify an unbound first-image request before a Chat cursor exists.
+    # api.external_images.client_task removes them for ordinary/public reads.
+    if task.get("request_hash"):
+        item["request_hash"] = task["request_hash"]
+    if task.get("_requested_account_identity"):
+        item["selected_account_identity"] = task["_requested_account_identity"]
+    if task.get("_source"):
+        item["request_source"] = task["_source"]
     if isinstance(task.get("_image_account_handoff"), dict):
         from services.image_account_handoff import INPUT_FIELD
         marker = task["_image_account_handoff"]
