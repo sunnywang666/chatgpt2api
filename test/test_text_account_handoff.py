@@ -2022,3 +2022,82 @@ def test_two_concurrent_child_ids_admit_only_one(h):
     assert "CHAT_ACCOUNT_HANDOFF_CONFLICT" in outcomes
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+
+
+def test_failed_review_close_archives_exact_late_original_without_adopting_it(h, monkeypatch):
+    from services.work_lifecycle import WorkLifecycleService
+
+    service, store, child, _, observed, _ = _twice_refused_review(h, monkeypatch)
+    proof = {"request_id": "child", "resumed_at": observed["handoff_unsent_failed_resume_at"]}
+    product = ProductWorkService(service, None, clock=service.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+
+    def close():
+        return product.close(identity, "one-product", expected_version=1, results_saved=True,
+                             outcome="failed", failed_review_resume=proof)
+
+    def read(receipt):
+        user = receipt["request_message_id"]
+        document = {"conversation_id": receipt["conversation_id"], "current_node": "late-id",
+                    "mapping": {"expected": {"message": None},
+                                user: {"parent": "expected", "message": {"id": user, "author": {"role": "user"}}},
+                                "late-id": {"parent": user, "message": {
+                                    "id": "late-id", "author": {"role": "assistant"},
+                                    "status": "finished_successfully", "end_turn": True, "channel": "final",
+                                    "content": {"content_type": "text", "parts": ["late original"]}}}}}
+        return ConversationBindingService._read_text_request_result(None, receipt, document=document)
+
+    service.recovery_reader = read
+    assert service.recover("owner", "first", explicit_ended_recheck=True)["status"] == "succeeded"
+    with store.connect() as db:
+        old = store.read_receipt(db, "text", "owner", "first")
+    assert old["_upstream_terminal"] is False
+    assert old["_turn_end_evidence"]["final_message_id"] == old["parent_message_id"] == "late-id"
+    for receipt, change in (
+            (child, {"status": "succeeded", "content": "current", "upstream_outcome": "completed",
+                     "_submission_started": True}),
+            (old, {"_turn_end_evidence": None}),
+            (old, {"_turn_end_evidence": {**old["_turn_end_evidence"], "final_message_id": "other"}}),
+            (old, {"_recovery_suppressed": True}), (old, {"_recovery_paused": True}),
+            (old, {"upstream_unfinished": True}), (old, {"provider_account_identity": "different"}),
+            (old, {"recovery_claim_id": "live", "recovery_lease_until": service._now() + 5})):
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "owner", receipt["request_id"], {**receipt, **change})
+        with pytest.raises(WorkLifecycleError):
+            close()
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "owner", receipt["request_id"], receipt)
+
+    with store.transaction() as db:
+        parent = store.runtime(db, old["_product_work_key"])
+        meta = {**old["_product_work"], "step_ref": "direct-listing.content.copy:unrelated"}
+        unrelated = {**old, "request_id": "unrelated", "_product_work": meta, "status": "unknown",
+                     "upstream_outcome": "unknown", "client_conversation_id": "different-logic",
+                     "conversation_id": "other-chat", "content": None, "_turn_end_evidence": None}
+        db.execute("INSERT INTO requests VALUES(?,?,?,?)", ("owner", "unrelated", "f"*64, json.dumps(unrelated)))
+        member = {"kind": "text", "owner": "owner", "request_id": "unrelated", "step_ref": meta["step_ref"]}
+        store.set_runtime(db, parent["key"], {**parent, "members": [member, *parent["members"]]})
+    with pytest.raises(WorkLifecycleError) as blocked:
+        close()
+    assert blocked.value.code == "PRODUCT_WORK_TURN_UNFINISHED"
+    with store.transaction() as db:
+        store.set_runtime(db, parent["key"], parent)
+        db.execute("DELETE FROM requests WHERE owner=? AND id=?", ("owner", "unrelated"))
+    view = close()
+    assert view["state"] == "closing" and not view["admission_control"]["slot_held"]
+    with store.connect() as db:
+        assert store.runtime(db, parent["key"])["active_session"]["request_id"] == "child"
+        assert store.read_receipt(db, "text", "owner", "first") == old
+        assert store.read_receipt(db, "text", "owner", "child") == child
+    archives = []
+
+    def archive(receipt, archived):
+        assert archived is True and receipt["parent_message_id"] == "late-id"
+        archives.append(receipt["request_id"])
+        return {"archived": True}
+
+    monkeypatch.setattr("services.conversation_binding_service.conversation_binding_service.set_archived", archive)
+    assert WorkLifecycleService(service, None, clock=service.clock).process_one()
+    final = product.get(identity, "one-product")
+    assert final["state"] == "failed" and not final["slot_held"] and archives == ["first"]
+    assert final["retired_sessions"][0]["archive_status"] == "confirmed"

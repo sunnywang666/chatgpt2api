@@ -154,7 +154,18 @@ def late_child_observed(child):
         for item in timeline))
 
 
-def registered_new_session(store, db, owner, original_id, child, now):
+def _recovered_review_final(original):
+    # A successful original-result lookup preserves the earlier stream's
+    # _upstream_terminal=False. Only accept its exact completed turn for close.
+    from services.text_task_service import TextTaskService
+    if (original.get("status") != "succeeded" or original.get("upstream_outcome") != "completed"
+            or original.get("_submission_started") is not True or not original.get("_turn_end_evidence")):
+        return False
+    saved, error, _, _ = TextTaskService._safe_recovery_result(original, original)
+    return not error and saved and saved.get("_turn_end_evidence") == original["_turn_end_evidence"]
+
+
+def registered_new_session(store, db, owner, original_id, child, now, *, closing_review=False):
     """A saved switch, rather than a late old answer, owns the active session."""
     from services.product_work import _saved_current_session_result
     marker = child.get(FIELD) if isinstance(child, dict) else None
@@ -176,7 +187,8 @@ def registered_new_session(store, db, owner, original_id, child, now):
     return bool(isinstance(marker, dict) and marker.get("mode") == UNAVAILABLE_SESSION_MODE
         and marker.get("original_request_id") == original_id
         and isinstance(original, dict) and isinstance(parent, dict)
-        and (_saved_current_session_result(original) or _unavailable_session(original, now))
+        and (_unavailable_session(original, now) or
+             (_recovered_review_final(original) if closing_review else _saved_current_session_result(original)))
         and parent.get("owner") == owner and parent.get("source") == "internal:listing"
         and child.get("_product_work_key") == original.get("_product_work_key") == parent.get("key")
         and isinstance(original.get("_product_work"), dict) and isinstance(child_work, dict)
@@ -863,7 +875,7 @@ def order_link(previous, child):
 
 
 def validate(store, db, owner, child, now, *, body=None, registering=False,
-             require_target_current=True):
+             require_target_current=True, closing_review=False):
     from services.account_service import account_service
     from services.model_service import model_catalog_service
     from services.text_task_service import TextTaskService
@@ -897,10 +909,12 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
                 and type(lease) in (int, float) and lease > now
                 and child.get("_supersedes_request_id") == original_id):
             reject("CHAT_SUPERSEDE_PREDECESSOR_BUSY")
+    switched = unavailable and not registering and registered_new_session(
+        store, db, owner, original_id, child, now, closing_review=closing_review)
     digest, old, parent = source(store, db, owner, original_id, now,
         input_hash=marker.get("original_input_hash"), mode=marker.get("mode"),
         allow_late_original=unavailable and not registering and (
-            late_child_observed(child) or registered_new_session(store, db, owner, original_id, child, now)))
+            late_child_observed(child) or switched))
     non_text = _non_text_recognition(old)
     if ((marker.get("mode") == NON_TEXT_MODE) != non_text
             or unavailable != ("expected_product_work_version" in marker)
@@ -942,7 +956,7 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
                           "json_extract(receipt,'$._supersedes_request_id')=?",
                           (owner, original_id)).fetchall()
     exhausted = (exhausted_prior_child(store, db, owner, original_id, now,
-        historical=not registering and registered_new_session(store, db, owner, original_id, child, now))
+        historical=switched)
         if unavailable else None)
     expected_children = ({exhausted["request_id"]} if exhausted else set())
     if not registering:
