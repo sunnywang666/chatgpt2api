@@ -175,12 +175,15 @@ def registered_new_session(store, db, owner, original_id, child, now):
     return bool(isinstance(marker, dict) and marker.get("mode") == UNAVAILABLE_SESSION_MODE
         and marker.get("original_request_id") == original_id
         and isinstance(original, dict) and isinstance(parent, dict)
-        and original.get("request_id") == original_id
         and (_saved_current_session_result(original) or _unavailable_session(original, now))
         and parent.get("owner") == owner and parent.get("source") == "internal:listing"
         and child.get("_product_work_key") == original.get("_product_work_key") == parent.get("key")
-        and _unavailable_product_work(original, child.get("request_id"), child_work,
-                                      bound_copy_proven=bound_copy_proven)
+        and isinstance(original.get("_product_work"), dict) and isinstance(child_work, dict)
+        and {key: value for key, value in original["_product_work"].items() if key != "step_ref"}
+            == {key: value for key, value in child_work.items() if key != "step_ref"}
+        and _unavailable_step(original_id, original["_product_work"].get("step_ref"),
+                              child.get("request_id"), child_work.get("step_ref"),
+                              bound_copy_proven=bound_copy_proven)
         and isinstance(active, dict) and active.get("request_id") == child.get("request_id")
         and active.get("client_conversation_id") == child.get("client_conversation_id")
         and active.get("provider_binding_id") == child.get("provider_binding_id")
@@ -234,17 +237,10 @@ def client_conversation_id(original_id, child_id):
     return "account-handoff:" + hashlib.sha256((original_id + "\0" + child_id).encode()).hexdigest()
 
 
-def _unavailable_product_work(original, child_id, child_work, *, bound_copy_proven=False):
-    old_work = original.get("_product_work") if isinstance(original, dict) else None
-    original_id = original.get("request_id") if isinstance(original, dict) else None
-    if (not isinstance(old_work, dict) or not isinstance(child_work, dict)
-            or not isinstance(original_id, str) or not original_id
-            or not isinstance(child_id, str) or not child_id
-            or {key: value for key, value in old_work.items() if key != "step_ref"}
-                != {key: value for key, value in child_work.items() if key != "step_ref"}):
+def _unavailable_step(original_id, old_step, child_id, next_step, *, bound_copy_proven=False):
+    if (not isinstance(original_id, str) or not original_id
+            or not isinstance(child_id, str) or not child_id):
         return False
-    old_step = old_work.get("step_ref")
-    next_step = child_work.get("step_ref")
     return bool(next_step == old_step
         or isinstance(old_step, str) and old_step.endswith(":" + original_id)
             and next_step == old_step[:-len(original_id)] + child_id
@@ -254,6 +250,7 @@ def _unavailable_product_work(original, child_id, child_work, *, bound_copy_prov
 def resumable_failed_handoff(child, now):
     """The same saved child may resume only after a proved pre-send rejection."""
     from services.advanced_session_successor import _idle
+    from services.task_store import _SEND_EVIDENCE_STAGES
 
     timeline = child.get("_execution_timeline") if isinstance(child, dict) else None
     return bool(isinstance(child, dict)
@@ -270,9 +267,8 @@ def resumable_failed_handoff(child, now):
         and not child.get("upstream_unfinished")
         and not any(key in child for key in ("content", "result", "data"))
         and isinstance(timeline, list) and timeline
-        and all(isinstance(item, dict) and item.get("stage") in {
-            "accepted", "execution_claimed", "pre_submit_failure", "task_finished"}
-            for item in timeline)
+        and all(isinstance(item, dict) and item.get("stage") not in
+                _SEND_EVIDENCE_STAGES - {"task_finished"} for item in timeline)
         and _idle(child, now))
 
 
@@ -761,8 +757,8 @@ def body_from_source(original_id, digest, original, parent, payload,
     refs = payload.get("context_refs")
     original_step = original["_product_work"].get("step_ref")
     next_step = metadata.get("step_ref") if metadata else None
-    unavailable_step = _unavailable_product_work(
-        original, child_id, metadata,
+    unavailable_step = _unavailable_step(
+        original_id, original_step, child_id, next_step,
         bound_copy_proven=original.get("_handoff_bound_copy_step_proven") is True)
     if (not isinstance(child_id, str) or not child_id.strip() or child_id != child_id.strip()
             or len(child_id) > 200 or child_id == original_id

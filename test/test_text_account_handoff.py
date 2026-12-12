@@ -1108,6 +1108,13 @@ def test_derived_step_handoff_keeps_late_original_answer_historical(h, monkeypat
         child["_execution_timeline"].append({"stage": "task_finished", "at": service._now()})
         store.write_receipt(db, "text", "owner", "child", child)
     assert resumable_failed_handoff(child, service._now())
+    assert resumable_failed_handoff({**child, "_execution_timeline": [
+        *child["_execution_timeline"], {"stage": "recovery_read_finished", "at": service._now()}]},
+        service._now())
+    assert not resumable_failed_handoff({**child, "_execution_timeline": [
+        *child["_execution_timeline"], {"stage": "send_call_started", "at": service._now()}]},
+        service._now())
+    assert not resumable_failed_handoff({**child, "_last_sent_sequence": 1}, service._now())
     assert not resumable_failed_handoff({**child, "send_count": 1}, service._now())
     assert not resumable_failed_handoff({**child, "_submission_started": True}, service._now())
     assert not resumable_failed_handoff({**child, "upstream_outcome": "unknown"}, service._now())

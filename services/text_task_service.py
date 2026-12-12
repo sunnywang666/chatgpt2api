@@ -6190,11 +6190,7 @@ class TextTaskService:
                         with locking_product_conversations([expected]):
                             db.execute("BEGIN IMMEDIATE")
                             current = self.store.read_receipt(db, "text", owner, child["request_id"])
-                            saved = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
-                                               (owner, child["request_id"])).fetchone()
-                            if (not current or not saved
-                                    or self._submission_identity(owner, expected) != (child["request_id"], saved[0])
-                                    or self.store.load_input(current["_input_ref"]) != expected):
+                            if not current:
                                 raise ConversationBindingError("account handoff input changed",
                                                                code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
                             if resumable_failed_handoff(current, self._now()):
