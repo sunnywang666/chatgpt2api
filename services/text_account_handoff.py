@@ -371,7 +371,7 @@ def _prior_redo_sends(store, db, owner, original, parent, now):
         return None
     root = store.read_receipt(db, "text", owner, root_id)
     if (not isinstance(root, dict) or root.get("_product_work_key") != parent.get("key")
-            or root.get("_product_work") != original.get("_product_work")):
+            or not registered_new_session(store, db, owner, root_id, original, now)):
         return None
     siblings = db.execute("SELECT id,receipt FROM requests WHERE owner=? AND "
         "json_extract(receipt,'$._supersedes_request_id')=?", (owner, root_id)).fetchall()
@@ -447,7 +447,10 @@ def exhausted_listing_handoff_failure(store, db, parent, now):
     root = chain[0]
     root_id = root["request_id"]
     if (any(_claims(receipt) or receipt.get("_product_work_key") != parent.get("key")
-            or receipt.get("_product_work") != final.get("_product_work") for receipt in chain)
+            or not isinstance(receipt.get("_product_work"), dict)
+            or {key: value for key, value in receipt["_product_work"].items() if key != "step_ref"}
+                != {key: value for key, value in final["_product_work"].items() if key != "step_ref"}
+            for receipt in chain)
             or not registered_new_session(store, db, owner, predecessor_id, final, now)
             or [member.get("request_id") for member in parent["members"]
                 if member.get("request_id") in {receipt["request_id"] for receipt in chain}]
@@ -472,8 +475,16 @@ def exhausted_listing_handoff_failure(store, db, parent, now):
                     for row in parent["retired_sessions"])):
             return None
         try:
+            old_body = store.load_input(old["_input_ref"])
             body = store.load_input(child["_input_ref"])
-            if (TextTaskService._submission_identity(owner, body) != (child["request_id"], current[0])
+            bound_copy_proven = _bound_copy_step_proven(
+                store, db, owner, old["request_id"], old, parent, old_body)
+            if (not _unavailable_step(old["request_id"], old["_product_work"].get("step_ref"),
+                                      child["request_id"], child["_product_work"].get("step_ref"),
+                                      bound_copy_proven=bound_copy_proven)
+                    or TextTaskService._submission_identity(owner, old_body)
+                        != (old["request_id"], saved[0])
+                    or TextTaskService._submission_identity(owner, body) != (child["request_id"], current[0])
                     or body.get(FIELD) != proof):
                 return None
         except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
