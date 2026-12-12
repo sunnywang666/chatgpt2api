@@ -581,7 +581,7 @@ class TaskStore:
             yield "image", receipt["owner_id"], receipt["id"], receipt
 
     def claim_receipts(self, db, *, statuses=None, include_pending_completion=False,
-                       include_upstream_unfinished=False):
+                       include_upstream_unfinished=False, dashboard=False):
         """Return every receipt from its covering scheduling projection.
 
         ``content`` and ``data`` retain their ordinary mapping behavior, but
@@ -610,7 +610,26 @@ class TaskStore:
             conditions.append(f"json_extract({_CLAIM_METADATA},'$.upstream_unfinished')=1")
         where = (" WHERE (" + " OR ".join(conditions) + ")" if conditions
                  else " WHERE 0" if statuses is not None else "")
-        return self._projected_receipts(db, where, values)
+        return self._projected_receipts(db, where, values, dashboard=dashboard)
+
+    @staticmethod
+    def _dashboard_rows(db, sql, values, columns):
+        # sqlite3 releases the GIL at every step. With busy workers, crossing
+        # that boundary once per historical request can stall both management
+        # reads for longer than the API deadline. Return at most 128 rows per
+        # step, without filtering out any terminal or conflicting evidence.
+        # LIMIT -1 keeps SQLite from flattening the covering-index projection
+        # into the aggregate and reading the underlying text/image payloads.
+        query = (f"WITH src({columns}) AS ({sql} LIMIT -1) "
+                 f"SELECT json_group_array(json_array({columns})) FROM src GROUP BY rid >> 7")
+        for batch, in db.execute(query, values):
+            yield from json.loads(batch)
+
+    @classmethod
+    def dashboard_runtime(cls, db, pattern):
+        sql = "SELECT rowid,name,value FROM task_runtime WHERE name LIKE ?"
+        return {key: json.loads(value) for _, key, value in
+                cls._dashboard_rows(db, sql, (pattern,), "rid,name,value")}
 
     @staticmethod
     def sole_text_successor(db, owner, original_id):
@@ -646,7 +665,7 @@ class TaskStore:
                   original['conversation_id'], *external_request_ids)
         return self._projected_receipts(db, where, values)
 
-    def _projected_receipts(self, db, where, values):
+    def _projected_receipts(self, db, where, values, *, dashboard=False):
         rows = []
 
         def load_canonical(kind, owner, request_id):
@@ -677,7 +696,8 @@ class TaskStore:
         # order in Python using only small scalar references.
         text_sql = (f"SELECT rowid,owner,id,{_CLAIM_METADATA},{_CONTENT_TYPE},{_DATA_TYPE}" +
                     " FROM requests INDEXED BY requests_claim_receipt_projection" + where.format(owner="owner"))
-        text_rows = list(db.execute(text_sql, values))
+        text_rows = list(self._dashboard_rows(db, text_sql, values, "rid,owner,id,meta,ct,dt")
+                         if dashboard else db.execute(text_sql, values))
         text_rows.sort(key=lambda row: row[0])
         for _rowid, owner, request_id, raw, content, data in text_rows:
             rows.append(projected("text", owner, request_id, json.loads(raw), content, data))
@@ -685,7 +705,8 @@ class TaskStore:
         image_sql = (f"SELECT rowid,task_key,{_CLAIM_METADATA},{_CONTENT_TYPE},{_DATA_TYPE}" +
                      " FROM image_requests INDEXED BY image_requests_claim_receipt_projection" +
                      where.format(owner=f"json_extract({_CLAIM_METADATA},'$.owner_id')"))
-        image_rows = list(db.execute(image_sql, values))
+        image_rows = list(self._dashboard_rows(db, image_sql, values, "rid,task_key,meta,ct,dt")
+                          if dashboard else db.execute(image_sql, values))
         image_rows.sort(key=lambda row: row[0])
         for _rowid, _task_key, raw, content, data in image_rows:
             compact_receipt = json.loads(raw)

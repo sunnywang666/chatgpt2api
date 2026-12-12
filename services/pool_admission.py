@@ -2647,9 +2647,10 @@ class PoolAdmission:
             rows = copy.deepcopy(self._rows())
             settings = copy.deepcopy(self._settings())
         with self.store.connect() as db:
-            receipts = self.store.claim_receipts(db)
-            workflow_state = workflow_scheduling.state_snapshot(self.store, db)
-            product_state = product_work.state_snapshot(self.store, db)
+            receipts = self.store.claim_receipts(db, dashboard=True)
+            workflow_state = (self.store.dashboard_runtime(db, "work:%"),
+                              self.store.dashboard_runtime(db, "workflow_send:%"))
+            product_state = self.store.dashboard_runtime(db, "product_work:%")
             snapshot = self._snapshot(rows, receipts, settings, {}, now, {}, workflow_state, product_state,
                                       db=db, dashboard=True)
         return rows, settings, receipts, workflow_state, product_state, snapshot
