@@ -1933,11 +1933,59 @@ class TextTaskService:
                        updated_at=now)
         return True
 
+    @staticmethod
+    def _stale_copy_cursor(receipt):
+        work = receipt.get("_product_work")
+        submitted = receipt.get("_submission_parent_message_id") or receipt.get("request_parent_message_id")
+        return bool(receipt.get("status") == "succeeded" and submitted
+                    and receipt.get("parent_message_id") == submitted
+                    and isinstance(work, dict) and work.get("step_ref") in {
+                        f"direct-listing.content.{role}:{receipt.get('request_id')}"
+                        for role in ("copy", "attributes")})
+
+    def _stale_copy_scope(self, db, owner, request_id, receipt):
+        """Check the original sent turn and the still-open last product step under the writer lock."""
+        from services.product_work import _claims, _metadata, admission_control
+
+        if (not self._stale_copy_cursor(receipt) or receipt.get("_source") != "internal:listing"
+                or receipt.get("_submission_started") is not True
+                or receipt.get("upstream_outcome") != "completed"
+                or not isinstance(receipt.get("content"), str) or not receipt["content"].strip()
+                or not receipt.get("request_message_id") or not receipt.get("_product_work_key")
+                or receipt.get("request_message_id") == receipt.get("parent_message_id")
+                or receipt.get("request_parent_message_id") not in (None, receipt.get("parent_message_id"))
+                or receipt.get("_executing") is not False or receipt.get("_turn_reserved") is not False
+                or _claims(receipt) or any(receipt.get(k) for k in (
+                    "manual_result", "_completion", "_completion_of", "_missing_successor_resume",
+                    "_send_hold", "_recovery_paused", "_recovery_suppressed", "_work_key",
+                    "upstream_unfinished", "result", "data", TURN_END_EVIDENCE_FIELD))):
+            return None
+        parent = self.store.runtime(db, receipt["_product_work_key"])
+        work = receipt["_product_work"]
+        if (not parent or parent.get("owner") != owner or parent.get("source") != "internal:listing"
+                or parent.get("state") != "active" or parent.get("results_saved") is not False
+                or admission_control(parent)["state"] != "active"
+                or not parent.get("members") or parent["members"][-1] != {
+                    "kind": "text", "owner": owner, "request_id": request_id, "step_ref": work["step_ref"]}
+                or work != _metadata(parent, work["step_ref"])):
+            return None
+        digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                            (owner, request_id)).fetchone()[0]
+        try:
+            body = self.store.load_input(receipt["_input_ref"])
+            if (not self._bound_workbench_retained_input(owner, request_id, digest, receipt, body)
+                    or body.get("product_work") != work or body.get("model") != receipt.get("model")):
+                return None
+        except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
+            return None
+        return (digest, parent.get("version", 1), admission_control(parent)["version"],
+                receipt["request_message_id"], receipt["content"], recovery_control(receipt)["version"])
+
     def _finish_recovery(
         self, owner, request_id, claim_id, recovered=None, error_code=None,
         phase=None, recovery_reason=None, retry_after_seconds=None, *, count_unrecoverable=False,
         read_error=None, original_result_get_attempted=False, original_result_get_waited=False,
-        observed_read_status=None,
+        observed_read_status=None, stale_copy_scope=None,
     ):
         now = self._now()
         with self._db() as db:
@@ -1955,6 +2003,25 @@ class TextTaskService:
                     and any(key in recovered for key in identity_fields)
                     and any(recovered.get(key) != current.get(key) for key in identity_fields)):
                 recovered, error_code, phase = None, "RECOVERY_INVALID_RESULT", "read_text_result"
+            if (stale_copy_scope is not None and current.get("recovery_claim_id") == claim_id
+                    and original_result_get_attempted and (
+                        not error_code and observed_read_status == "succeeded" and (recovered or {}).get(TURN_END_EVIDENCE_FIELD)
+                        and recovered.get("parent_message_id") != current.get("parent_message_id")
+                        or error_code == "UPSTREAM_OUTCOME_UNKNOWN" and observed_read_status == "unknown"
+                        and recovery_reason == TextRecoveryReason.REQUEST_RESULT_NOT_FOUND.value
+                        and (recovered or {}).get("conversation_id") == current.get("conversation_id"))
+                    and self._stale_copy_scope(db, owner, request_id,
+                        {**current, "recovery_claim_id": None}) == stale_copy_scope):
+                # The stored text belongs to the submitted parent. Keep it as
+                # history, never as the result of this user node. Use the same
+                # exact-branch recovery and no-final stop as an ordinary sent turn.
+                current["_stale_parent_result"] = {
+                    "content": current.pop("content"), "product_version": stale_copy_scope[1],
+                    "request_message_id": current["request_message_id"],
+                }
+                current.update(status="unknown", upstream_outcome="unknown",
+                               error_code="CONVERSATION_OUTCOME_UNKNOWN", _upstream_terminal=False,
+                               upstream_unfinished=True, _claim_id=None, _claim_until=None)
             if current.get("status") == "succeeded" or (
                 current.get("status") == "failed" and current.get("error_code") == "CHAT_RESPONSE_NOT_TEXT"
             ):
@@ -2162,6 +2229,9 @@ class TextTaskService:
                     "recovery_reason": None,
                     "recovery_requires_new_conversation": False,
                 }
+            if (current.get("_stale_parent_result") and changes.get("status") == "succeeded"
+                    and changes.get(TURN_END_EVIDENCE_FIELD)):
+                changes.update(_upstream_terminal=True, upstream_unfinished=False)
             if missing_attempt:
                 # The recovered branch belongs to the new private message ID.
                 # Its request-parent cursor must not overwrite the original
@@ -2724,6 +2794,7 @@ class TextTaskService:
         from services.pool_admission import unknown_text_result
         recovery_claim = None
         recovery_target = None
+        stale_copy_scope = None
         now = self._now()
         # Queued originals and saved answers that need no maintenance can be
         # projected without competing with admission for the SQLite writer
@@ -2743,7 +2814,8 @@ class TextTaskService:
                          # Probe a copy: an eligible cleanup must be persisted
                          # transactionally below, never only in the response.
                          and not self._retire_completed_recovery_claim(dict(receipt), now))
-            if self._queued_read_snapshot(receipt) or completed and not compatibility_recheck:
+            if self._queued_read_snapshot(receipt) or (completed and not compatibility_recheck
+                    and not (_explicit_ended_recheck and self._stale_copy_cursor(receipt))):
                 if receipt.get("_product_unsent_cancelled"):
                     return self.read_snapshot(owner, request_id)
                 return self._public(receipt)
@@ -2824,11 +2896,13 @@ class TextTaskService:
                     and not previous.get("_completion") and not previous.get("_completion_of")
                 )
                 ended_recheck = completion_recheck or no_final_recheck
+                if _explicit_ended_recheck and self._stale_copy_cursor(previous):
+                    stale_copy_scope = self._stale_copy_scope(db, owner, request_id, previous)
                 if (previous.get("_recovery_suppressed") is not True
                         and previous.get("_recovery_paused") is not True
                         and (not previous.get("_attempt_finished_at") or ended_recheck
                              or compatibility_final_recheck)
-                        and (unknown_text_result(previous) or compatibility_final_recheck)
+                        and (unknown_text_result(previous) or compatibility_final_recheck or stale_copy_scope)
                         and previous.get("request_message_id")
                         and previous.get("provider_binding_id")
                         and previous.get("provider_account_identity")
@@ -2890,6 +2964,10 @@ class TextTaskService:
                         target = {**target, "_review_recheck": comparison}
                 recovered = self.recovery_reader(target)
                 safe_result, error_code, phase, recovery_reason = self._safe_recovery_result(recovered, target)
+                if stale_copy_scope and (not isinstance(recovered, dict) or any(
+                        recovered.get(k) != target.get(k) for k in ("provider_binding_id",
+                            "provider_account_identity", "client_conversation_id", "conversation_id"))):
+                    stale_copy_scope = None
                 if not error_code and recovery_claim[1].get("_forward_protocol"):
                     from services.durable_forward import recovered_chat_wire
                     if recovered.get("status") == "succeeded":
@@ -2905,7 +2983,7 @@ class TextTaskService:
                     owner, request_id, recovery_claim[0], safe_result, error_code, phase,
                     recovery_reason, count_unrecoverable=allow_unrecoverable_retry,
                     original_result_get_attempted=True,
-                    observed_read_status=recovered.get("status"),
+                    observed_read_status=recovered.get("status"), stale_copy_scope=stale_copy_scope,
                 )
             except ConversationBindingError as exc:
                 recovery_scan = self._safe_recovery_scan(getattr(exc, "recovery_scan", None))
@@ -2989,7 +3067,8 @@ class TextTaskService:
                     "SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?", (owner, request_id),
                 ).fetchone()
             receipt = json.loads(initial_snapshot[1]) if initial_snapshot else None
-            if (receipt and self._normal_sent_chat_result_recovery(receipt)
+            if (receipt and (self._normal_sent_chat_result_recovery(receipt)
+                             or explicit_ended_recheck and self._stale_copy_cursor(receipt))
                     and not receipt.get("_recovery_paused") and not receipt.get("_recovery_suppressed")
                     and self._recovery_due(receipt, self._now())
                     and all(isinstance(receipt.get(field), str) and receipt[field].strip()
@@ -5612,6 +5691,10 @@ class TextTaskService:
         if not row:
             reject("CHAT_SUPERSEDE_INVALID")
         original = json.loads(row[1])
+        if original.get("_stale_parent_result") and original.get("status") == "unknown":
+            # This correction may only leave the old parent through the
+            # product-bound, same-account handoff checked above.
+            reject("CHAT_SUPERSEDE_INVALID")
         direct_rejected_model = self._rejected_chat_successor_source(original)
         model_rejection_retry = (not direct_rejected_model and self._rejected_no_final_successor_source(
             self.store, db, owner, original, self._now()))
@@ -6155,7 +6238,7 @@ class TextTaskService:
         from services.text_account_handoff import (source as handoff_source, FIELD, validate,
             original_bound_model_eligibility, _non_text_recognition, original_account_target,
             migration_allowed, UNAVAILABLE_SESSION_MODE, late_child_observed,
-            exhausted_prior_child, registered_new_session)
+            exhausted_prior_child, registered_new_session, saved_copy_redo_budget)
         from services.account_service import account_service
         if source != "internal:listing":
             raise ConversationBindingError("listing owner required", code="CHAT_ACCOUNT_HANDOFF_INVALID")
@@ -6180,18 +6263,23 @@ class TextTaskService:
                 if child_mode == UNAVAILABLE_SESSION_MODE:
                     digest, original, _parent = handoff_source(self.store, db, owner, original_id,
                         self._now(), mode=UNAVAILABLE_SESSION_MODE,
+                        failed_copy_result=child[FIELD].get("failed_copy_result"),
                         allow_late_original=late_child_observed(child) or historical)
                     unavailable = True
                 else:
                     try:
-                        digest, original, _parent = handoff_source(self.store, db, owner, original_id, self._now())
-                        unavailable = False
+                        digest, original, _parent = handoff_source(self.store, db, owner, original_id, self._now(),
+                            prepare_copy=child is None)
+                        unavailable = bool(original.get("_missing_copy_result"))
                     except ConversationBindingError:
                         digest, original, _parent = handoff_source(self.store, db, owner, original_id,
                             self._now(), mode=UNAVAILABLE_SESSION_MODE)
                         unavailable = True
+                redo_budget = {}
                 if child:
                     validate(self.store, db, owner, child, self._now(), require_target_current=False)
+                    if unavailable and not exhausted:
+                        redo_budget = saved_copy_redo_budget(self.store, db, _parent, child, self._now())
             finally:
                 if db.in_transaction:
                     db.rollback()
@@ -6199,6 +6287,9 @@ class TextTaskService:
         same_ref = original_account_target(original) if (_non_text_recognition(original) or unavailable) and eligibility["state"] == "eligible" else None
         return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
                 "original_input_hash": digest, "original_status": original["status"],
+                **({"reason": "missing_attributes_context"} if original.get("_missing_copy_result") else {}),
+                **({"reason": "stale_result_after_recovery"}
+                   if unavailable and original.get("_stale_parent_result") else {}),
                 "model": original["model"], "product_work": original["_product_work"],
                 "original_bound_model_eligibility": eligibility,
                 "eligibility_watch": self.eligibility_watch.read(owner, original_id, source=source),
@@ -6208,6 +6299,7 @@ class TextTaskService:
                     "active_session": _parent.get("active_session")}
                    if unavailable else {}),
                 "existing": {"request_id": child["request_id"], "status": child["status"],
+                             **redo_budget,
                              "client_conversation_id": child["client_conversation_id"],
                              "target_account_ref": child[FIELD]["target_account_ref"],
                              "account_binding": {"provider_binding_id": child["provider_binding_id"],
@@ -6233,7 +6325,7 @@ class TextTaskService:
         if (source != "internal:listing" or not isinstance(payload, dict)
                 or not required <= set(payload)
                 or set(payload) - required - {"thinking_effort", "image_task_ids", "mode",
-                                            "expected_product_work_version"}
+                                            "expected_product_work_version", "failed_copy_result"}
                 or (payload.get("mode") == UNAVAILABLE_SESSION_MODE) !=
                     (type(payload.get("expected_product_work_version")) is int)
                 or payload.get("mode") not in {None, UNAVAILABLE_SESSION_MODE}):
@@ -6250,7 +6342,7 @@ class TextTaskService:
                 self.store, db, owner, original_id, existing_child, self._now()))
             digest, old, parent = handoff_source(self.store, db, owner, original_id, self._now(),
                 input_hash=payload["original_input_hash"], mode=payload.get("mode"),
-                allow_late_original=historical)
+                failed_copy_result=payload.get("failed_copy_result"), allow_late_original=historical)
             if unavailable and parent.get("version", 1) != payload["expected_product_work_version"]:
                 raise ConversationBindingError("product version changed",
                     code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")

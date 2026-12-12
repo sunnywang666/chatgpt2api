@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from api.external_images import client_sync_result, validate_external_input, is_external, synchronous_external_task
 from api.image_inputs import parse_image_edit_request, read_image_sources
 from api.support import require_identity, resolve_image_base_url
+from api.product_works import FailedCopyResult
 from api.key_policy import require_image_policy, require_chat_text_policy
 from utils.helper import UpstreamHTTPError, is_image_chat_request, has_response_image_generation_tool
 from services.content_filter import check_request, request_shape, request_text
@@ -204,6 +205,7 @@ class AccountHandoffRequest(BaseModel):
     original_input_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     target_account_ref: str = Field(pattern=r"^car_[A-Za-z0-9_-]{43}$")
     messages: list[dict[str, object]] = Field(min_length=1)
+    failed_copy_result: FailedCopyResult | None = None
     context_refs: list[WorkbenchContextReference] = Field(max_length=8)
     image_task_ids: list[str] = Field(default_factory=list, max_length=8)
     product_work: dict[str, object]
