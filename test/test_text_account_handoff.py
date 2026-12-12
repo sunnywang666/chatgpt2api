@@ -776,6 +776,218 @@ def test_unreadable_parent_allows_same_request_handoff_for_listing_text(h, step)
         "_upstream_terminal": True}, service._now())
 
 
+def _parent_read(h, *, parent_present=False, active=False):
+    service, store, *_ = h
+    with store.transaction() as db:
+        row = store.read_receipt(db, "text", "owner", "first")
+        row.pop("content")
+        row.pop("upstream_outcome")
+        step = "direct-listing.content.main-image-review:first"
+        parent = store.runtime(db, row["_product_work_key"])
+        parent["members"][0]["step_ref"] = step
+        store.set_runtime(db, parent["key"], parent)
+        row["_product_work"]["step_ref"] = step
+        body = store.load_input(row["_input_ref"])
+        body["product_work"]["step_ref"] = step
+        body.update(conversation_id="old-chat", parent_message_id="expected")
+        row["_input_ref"] = store.save_input(body)
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (service._submission_identity("owner", body)[1], "owner", "first"))
+        row.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                   _upstream_terminal=False, parent_message_id="expected",
+                   request_parent_message_id="expected", _submission_parent_message_id="expected",
+                   recovery_attempt=320, recovery_no_result_reads=0)
+        store.write_receipt(db, "text", "owner", "first", row)
+    user = row["request_message_id"]
+    mapping = {
+        user: {"parent": "other", "message": {"id": user, "author": {"role": "user"}}},
+        "reply": {"parent": user, "message": {"id": "reply", "author": {"role": "assistant"},
+            "status": "in_progress" if active else "finished_successfully",
+            "end_turn": not active, "channel": "final",
+            "content": {"content_type": "text", "parts": ["answer"]}}},
+    }
+    if parent_present:
+        mapping["expected"] = {"message": None}
+    calls = []
+    def read(receipt):
+        calls.append(receipt["request_id"])
+        return ConversationBindingService._read_text_request_result(None, receipt, document={
+            "conversation_id": "old-chat", "current_node": "reply", "mapping": mapping})
+    service.recovery_reader = read
+    return calls, mapping, user
+
+
+@pytest.mark.parametrize("parent_present", [False, True])
+def test_parent_mismatch_stops_only_automatic_reads_and_can_adopt_late_answer(h, parent_present):
+    service, store, *_ = h
+    calls, mapping, user = _parent_read(h, parent_present=parent_present)
+    result = service.read("owner", "first")
+    assert result["recovery_reason"] == "REQUEST_PARENT_MISMATCH"
+    assert result["recovery_no_result_reads"] == 0 and result["status"] == "unknown"
+    assert not result.get("content") and result.get("upstream_outcome") is None
+    assert result["execution"]["attempt_state"] == result["execution"]["wait_state"] == "ended"
+    assert result["execution"]["last_checked_at"] == service._now()
+    assert result["execution"]["resources"]["conversation"] == "protected"
+    assert result["recovery_next_at"] is None
+    assert result["recovery_automatic_stopped"] and result["recovery_stop_reason"] == "REQUEST_PARENT_MISMATCH"
+    with store.connect() as db:
+        from services.text_account_handoff import _unavailable_session
+        row = store.read_receipt(db, "text", "owner", "first")
+        assert _unavailable_session(row, service._now()) is (not parent_present)
+        assert row["parent_message_id"] == "expected" and row["_upstream_terminal"] is False
+    service.clock.now += 3600
+    restarted = TextTaskService(store.path, runner=service.runner, clock=service.clock,
+                                recovery_reader=service.recovery_reader, admission=service.admission)
+    service.admission.recoveries["text"] = lambda *_: pytest.fail("automatic retry after stop")
+    service.admission.recover_one()
+    assert restarted.read("owner", "first")["status"] == "unknown" and calls == ["first"]
+    assert restarted.recover("owner", "first")["status"] == "unknown" and calls == ["first"]
+    mapping[user]["parent"] = "expected"
+    late = restarted.recover("owner", "first", explicit_ended_recheck=True)
+    assert late["status"] == "succeeded" and late["content"] == "answer"
+    assert "recovery_automatic_stopped" not in late
+    assert restarted.read("owner", "first")["content"] == "answer" and calls == ["first", "first"]
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+        assert not _unavailable_session(store.read_receipt(db, "text", "owner", "first"), service._now())
+
+
+@pytest.mark.parametrize("change", ["active", "sender", "wrong_conversation", "read_error",
+                                    "reserved", "paused", "unfinished", "reader"])
+def test_parent_read_does_not_stop_live_or_unverified_turn(h, change):
+    service, store, *_ = h
+    calls, mapping, user = _parent_read(h, active=change == "active")
+    if change == "sender":
+        service._update("owner", "first", _claim_id="live", _claim_until=service._now() + 60, _executing=True)
+    elif change == "reserved":
+        service._update("owner", "first", _turn_reserved=True)
+    elif change == "paused":
+        service._update("owner", "first", _recovery_paused=True)
+    elif change == "reader":
+        service._update("owner", "first", recovery_claim_id="active", recovery_lease_until=service._now() + 60)
+    elif change == "unfinished":
+        service._update("owner", "first", upstream_unfinished=True)
+    elif change == "wrong_conversation":
+        service.recovery_reader = lambda row: ConversationBindingService._read_text_request_result(
+            None, row, document={"conversation_id": "other-chat", "mapping": mapping})
+    elif change == "read_error":
+        def unavailable(row):
+            raise TimeoutError()
+        service.recovery_reader = unavailable
+    result = service.read("owner", "first")
+    assert result["status"] == "unknown" and not result.get("recovery_automatic_stopped")
+    assert result["execution"]["attempt_state"] == "active" and result["recovery_no_result_reads"] == 0
+    if change in {"reader", "paused"}:
+        assert calls == []
+    if change == "unfinished":
+        with pytest.raises(ConversationBindingError):
+            service.read_account_handoff("owner", "first", source="internal:listing")
+        return
+    with store.connect() as db:
+        from services.text_account_handoff import _unavailable_session
+        assert not _unavailable_session(store.read_receipt(db, "text", "owner", "first"), service._now())
+
+
+def test_mismatch_recheck_cannot_use_old_empty_budget_or_authorize_a_live_branch(h):
+    service, store, *_ = h
+    calls, mapping, user = _parent_read(h)
+    service.clock.now += 3600
+    service._update("owner", "first", upstream_outcome=None, recovery_no_result_reads=3)
+    observed = service.recover("owner", "first", allow_unrecoverable_retry=True)
+    assert observed["status"] == "unknown" and observed["recovery_no_result_reads"] == 3
+    assert observed["recovery_stop_reason"] == "REQUEST_PARENT_MISMATCH"
+    mapping["reply"]["message"].update(status="in_progress", end_turn=False)
+    live = service.recover("owner", "first", explicit_ended_recheck=True)
+    assert "recovery_automatic_stopped" not in live and live["execution"]["attempt_state"] == "active"
+    assert calls == ["first", "first"]
+    with pytest.raises(ConversationBindingError):
+        service.read_account_handoff("owner", "first", source="internal:listing")
+
+
+@pytest.mark.parametrize("previous", ["ORIGINAL_RESULT_NO_FINAL", "ORIGINAL_RESULT_INCOMPLETE"])
+def test_live_parent_mismatch_supersedes_earlier_idle_evidence(h, previous):
+    service, store, *_ = h
+    _parent_read(h, active=True)
+    service._update("owner", "first", upstream_outcome="unknown", _attempt_reason=previous,
+                    _attempt_finished_at=service._now(), _result_last_checked_at=service._now())
+    result = service.recover("owner", "first", explicit_ended_recheck=True)
+    assert result["execution"]["attempt_state"] == "active"
+    assert result["recovery_reason"] == "REQUEST_PARENT_MISMATCH"
+    with pytest.raises(ConversationBindingError):
+        service.read_account_handoff("owner", "first", source="internal:listing")
+
+
+def test_advanced_recheck_replaces_mismatch_without_adopting_later_answer(h):
+    from test.test_stalled_text_diagnostics import external_continuation
+    service, store, *_ = h
+    _, mapping, user = _parent_read(h)
+    assert service.read("owner", "first")["recovery_stop_reason"] == "REQUEST_PARENT_MISMATCH"
+    mapping[user]["parent"] = "expected"
+    document = external_continuation({"conversation_id": "old-chat", "current_node": "reply", "mapping": mapping})
+    service.recovery_reader = lambda row: ConversationBindingService._read_text_request_result(
+        None, row, document=document)
+    result = service.recover("owner", "first", explicit_ended_recheck=True)
+    assert result["status"] == "unknown" and not result.get("content")
+    assert result["recovery_reason"] == "REQUEST_CONVERSATION_ADVANCED"
+    assert "recovery_automatic_stopped" not in result and result["execution"]["wait_state"] == "ended"
+    with store.connect() as db:
+        row = store.read_receipt(db, "text", "owner", "first")
+        assert row["_completed_successor_evidence"]["successor_final_message_id"] == "external-final"
+        assert not row.get("_attempt_finished_at")
+
+
+@pytest.mark.parametrize("race", ["none", "late_before_register", "running_before_send"])
+def test_parent_mismatch_reuses_same_bound_handoff_without_an_extra_send(h, monkeypatch, race):
+    service, store, *_ = h
+    calls, mapping, user = _parent_read(h)
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **_: ("old-binding", "old-account"))
+    service.read("owner", "first")
+    first = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert first["mode"] == "unavailable_new_session" and len(first["targets"]) == 1
+    retained = service.read_retained_input("owner", "first", source="internal:listing")
+    assert first["original_input_hash"] == retained["input_hash"]
+    body = {"client_request_id": "child", "original_input_hash": retained["input_hash"],
+            "target_account_ref": first["targets"][0]["target_account_ref"], "context_refs": [],
+            "product_work": {"product_ref": "one-product", "step_ref": "direct-listing.content.main-image-review:child"},
+            "messages": [{"role": "user", "content": "review"}], "mode": first["mode"],
+            "expected_product_work_version": first["expected_product_work_version"]}
+    def submit():
+        return service.submit_account_handoff("owner", "first", body, source="internal:listing")
+    if race == "late_before_register":
+        mapping[user]["parent"] = "expected"
+        assert service.recover("owner", "first", explicit_ended_recheck=True)["status"] == "succeeded"
+        with pytest.raises(ConversationBindingError):
+            submit()
+        assert service.admission.claim_next() is None
+        return
+    assert submit()["existing"] is False
+    existing = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert existing["targets"] == [] and existing["existing"]["target_account_ref"] == body["target_account_ref"]
+    assert submit()["existing"] is True
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == "child"
+    if race == "running_before_send":
+        mapping["reply"]["message"].update(status="in_progress", end_turn=False)
+        live = service.recover("owner", "first", explicit_ended_recheck=True)
+        assert "recovery_automatic_stopped" not in live
+        service.admission.execute(claim)
+        with store.connect() as db:
+            assert store.read_receipt(db, "text", "owner", "child")["_submission_started"] is False
+        return
+    service.admission.execute(claim)
+    assert submit()["existing"] is True and service.admission.claim_next() is None
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert child["status"] == "succeeded" and child["_submission_started"] is True
+        assert child["_last_sent_sequence"] == 0
+        assert sum(item["stage"] == "execution_claimed" for item in child["_execution_timeline"]) == 1
+        assert store.read_receipt(db, "text", "owner", "first")["status"] == "unknown"
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+    assert calls == ["first"]
+
+
 def test_unavailable_handoff_accepts_derived_step_and_retains_exhausted_child_input(h, monkeypatch):
     service, store, _target, _digest, _context = h
     original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
