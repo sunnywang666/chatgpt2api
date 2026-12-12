@@ -75,6 +75,110 @@ def fresh_payload(h, account_ref, child_id="fresh"):
             "mode": "unavailable_new_session", "expected_product_work_version": 1}
 
 
+def copy_step_root(h):
+    """Retain the original registered body while using the real write step shape."""
+    step = "direct-listing.content.copy:old"
+    with h.service.store.transaction() as db:
+        original = h.service.store.read_receipt(db, "text", "owner", "old")
+        body = h.service.store.load_input(original["_input_ref"])
+        body["product_work"]["step_ref"] = step
+        original["_input_ref"] = h.service.store.save_input(body)
+        original["_product_work"]["step_ref"] = step
+        parent = h.service.store.runtime(db, original["_product_work_key"])
+        parent["members"][0]["step_ref"] = step
+        h.service.store.set_runtime(db, parent["key"], parent)
+        h.service.store.write_receipt(db, "text", "owner", "old", original)
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id='old'",
+                   (h.service._submission_identity("owner", body)[1], "owner"))
+
+
+@pytest.mark.parametrize("invalid_first_step,invalid_final_step", [
+    (None, None), ("unrelated", None), ("other-product", None), (None, "unrelated")])
+def test_second_copy_session_uses_each_registered_step(
+        product_no_final, monkeypatch, invalid_first_step, invalid_final_step):
+    copy_step_root(product_no_final)
+    h, account_ref = exhausted_listing(product_no_final, monkeypatch)
+    observed = h.service.read_account_handoff("owner", "old", source="internal:listing")
+    first_body = {**fresh_payload(h, account_ref),
+        "product_work": {"product_ref": "fixture-product",
+                         "step_ref": "direct-listing.content.copy:fresh"},
+        "expected_product_work_version": observed["expected_product_work_version"]}
+    assert h.service.submit_account_handoff("owner", "old", first_body,
+                                            source="internal:listing")["request_id"] == "fresh"
+    from services.request_context import current_request
+    def no_result_runner(_body, on_cursor):
+        current_request.get().before_send()
+        raise RuntimeError("synthetic upstream result unavailable")
+    h.service.runner = no_result_runner
+    claim = h.admission.claim_next()
+    assert claim and claim.request_id == "fresh"
+    h.admission.execute(claim)
+    fresh = row(h.service, "fresh")
+    update(h.service, "fresh", status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+           upstream_outcome="unknown", _submission_started=True, _upstream_terminal=False,
+           _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=None,
+           _attempt_reason="ORIGINAL_RESULT_NO_FINAL", _attempt_finished_at=h.clock(),
+           _result_last_checked_at=h.clock(), recovery_attempt=1, recovery_no_result_reads=1,
+           send_count=1, _last_sent_sequence=fresh["_sequence"],
+           conversation_id="second-chat", parent_message_id="second-user")
+    if invalid_first_step:
+        work = deepcopy(row(h.service, "fresh")["_product_work"])
+        if invalid_first_step == "unrelated":
+            work["step_ref"] = "unrelated:fresh"
+        else:
+            work["product_ref"] = "other-product"
+        update(h.service, "fresh", _product_work=work)
+        with pytest.raises(ConversationBindingError):
+            h.service.read_account_handoff("owner", "fresh", source="internal:listing")
+        with h.service.store.connect() as db:
+            assert h.service.store.read_receipt(db, "text", "owner", "final") is None
+        return
+    second = h.service.read_account_handoff("owner", "fresh", source="internal:listing")
+    assert second["mode"] == "unavailable_new_session"
+    final_body = {**fresh_payload(h, account_ref, child_id="final"),
+        "original_input_hash": second["original_input_hash"],
+        "product_work": {"product_ref": "fixture-product",
+                         "step_ref": "direct-listing.content.copy:final"},
+        "expected_product_work_version": second["expected_product_work_version"]}
+    assert h.service.submit_account_handoff("owner", "fresh", final_body,
+                                            source="internal:listing")["request_id"] == "final"
+    claim = h.admission.claim_next()
+    assert claim and claim.request_id == "final"
+    h.admission.execute(claim)
+    final = row(h.service, "final")
+    update(h.service, "final", status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+           upstream_outcome="unknown", _submission_started=True, _upstream_terminal=False,
+           _executing=False, _turn_reserved=False, _claim_id=None, _claim_until=None,
+           _attempt_reason="ORIGINAL_RESULT_NO_FINAL", _attempt_finished_at=h.clock(),
+           _result_last_checked_at=h.clock(), recovery_attempt=1, recovery_no_result_reads=1,
+           send_count=1, _last_sent_sequence=final["_sequence"],
+           conversation_id="third-chat", parent_message_id="third-user")
+    if invalid_final_step:
+        work = deepcopy(row(h.service, "final")["_product_work"])
+        work["step_ref"] = "unrelated:final"
+        update(h.service, "final", _product_work=work)
+        from services.text_account_handoff import exhausted_listing_handoff_failure
+        with h.service.store.connect() as db:
+            parent = h.service.store.runtime(db, row(h.service, "old")["_product_work_key"])
+            assert exhausted_listing_handoff_failure(h.service.store, db, parent, h.clock()) is None
+        return
+    with pytest.raises(ConversationBindingError):
+        h.service.read_account_handoff("owner", "final", source="internal:listing")
+    from services.conversation_binding_service import conversation_binding_service
+    monkeypatch.setattr(conversation_binding_service, "set_archived",
+                        lambda receipt, archived: {"archived": archived})
+    product = ProductWorkService(h.service, None, clock=h.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    for old_id in ("old", "fresh"):
+        assert product.archive_retired_session(identity, "fixture-product", old_id, 1)[
+            "retired_sessions"][0]["archive_status"] == "confirmed"
+    closed = product.close(identity, "fixture-product", outcome="failed", expected_version=1)
+    assert closed["state"] == "closing"
+    from services.work_lifecycle import WorkLifecycleService
+    assert WorkLifecycleService(h.service, None, clock=h.clock).process_one()
+    assert product.get(identity, "fixture-product")["state"] == "failed"
+
+
 @pytest.mark.parametrize("first_result", ["unknown_no_final", "failed_scan", "late_success"])
 def test_qualified_submitted_first_attempt_can_use_final_fresh_session(
         product_no_final, monkeypatch, first_result):

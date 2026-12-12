@@ -1261,6 +1261,100 @@ def _unresolved(receipt, members):
     return _blocked(receipt, members=members)
 
 
+def _failed_reconciled_no_final_waivers(store, db, parent, members, now):
+    """Keep one saved recognition and close its two exhausted sent retries as failed."""
+    from services.conversation_binding_service import ConversationBindingError
+    from services.text_task_service import TextTaskService
+
+    if parent.get("source") != "internal:listing":
+        return set()
+    step_prefix = "direct-listing.accessory.recognition:"
+    by_id = {member["request_id"]: (member, receipt) for member, receipt in members
+             if member["kind"] == "text"}
+
+    def stopped(receipt):
+        timeline = receipt.get("_execution_timeline")
+        stages = [item.get("stage") for item in timeline] if isinstance(timeline, list) and all(
+            isinstance(item, dict) for item in timeline) else []
+        return bool(receipt.get("status") == "failed"
+            and receipt.get("error_code") == "RESULT_UNRECOVERABLE"
+            and receipt.get("upstream_outcome") == "unknown"
+            and receipt.get("upstream_unfinished") is not True
+            and receipt.get("_upstream_terminal") is not True
+            and receipt.get("_submission_started") is True
+            and receipt.get("_expected_sends") == 1
+            and receipt.get("_last_sent_sequence") is not None
+            and receipt.get("send_count") in (None, 1)
+            and all(stages.count(stage) == 1 for stage in (
+                "send_call_started", "response_headers_received", "first_output", "task_finished"))
+            and not any(key in receipt for key in ("content", "result", "data"))
+            and not _claims(receipt)
+            and TextTaskService._no_final_successor_source(receipt, now))
+
+    waived = set()
+    for member, child in members:
+        if (member["kind"] != "text"
+                or member.get("step_ref") != step_prefix + str(member.get("request_id"))
+                or child.get(TextTaskService._RECONCILED_QUEUED_SUCCESSOR) is not True
+                or child.get(TextTaskService._RECONCILED_ATTEMPT_STEP) is not True
+                or child.get("_supersedes_no_final") is not True
+                or child.get("_supersedes_incomplete") is True
+                or not stopped(child)):
+            continue
+        original_id = child.get("_supersedes_request_id")
+        original_pair = by_id.get(original_id)
+        if not original_pair:
+            continue
+        original_member, original = original_pair
+        if (not stopped(original) or original.get("_supersedes_request_id")
+                or original_member.get("step_ref") != step_prefix + original_id
+                or not _same_conversation(original, child)
+                or not TextTaskService._strict_successor_sequence(original, child)
+                or not TextTaskService._supersede_order_link(original, child)):
+            continue
+        earlier = [(prior_member, prior) for prior_member, prior in members
+                   if prior_member["kind"] == "text"
+                   and prior_member.get("step_ref") == step_prefix + str(prior_member.get("request_id"))
+                   and prior_member["request_id"] not in {original_id, child["request_id"]}
+                   and prior.get("client_conversation_id") == original.get("client_conversation_id")
+                   and _same_conversation(prior, original)
+                   and type(prior.get("_sequence")) is int
+                   and prior["_sequence"] < original.get("_sequence", 0)]
+        if len(earlier) != 1:
+            continue
+        first_member, first = earlier[0]
+        if (not _saved_current_session_result(first)
+                or first.get("_supersedes_request_id")
+                or first.get("_expected_sends") != 1
+                or first.get("_last_sent_sequence") is None
+                or first.get("send_count") not in (None, 1)):
+            continue
+        root_row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                              (parent["owner"], original_id)).fetchone()
+        # Every valid listing successor is attached to this exact ProductWork
+        # by ensure_product_work. Reuse its already-validated members instead
+        # of scanning all receipts for this owner at each close/readback.
+        children = [row["request_id"] for _, row in members if row.get("_supersedes_request_id") == original_id
+                    or row.get("_codex_fallback_of") == original_id]
+        grandchildren = any(row.get("_supersedes_request_id") == child["request_id"]
+                            or row.get("_codex_fallback_of") == child["request_id"]
+                            for _, row in members)
+        if (not root_row or children != [child["request_id"]] or grandchildren
+                or child.get("_supersedes_input_hash") != root_row[0]
+                or not isinstance(first.get("_product_work"), dict)
+                or first["_product_work"].get("product_ref") != parent.get("product_ref")
+                or first["_product_work"].get("step_ref") != first_member["step_ref"]):
+            continue
+        try:
+            root_body = store.load_input(original["_input_ref"])
+            TextTaskService._validate_reconciled_queued_successor(
+                store, db, parent["owner"], child, original, root_row[0], root_body, now)
+        except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+            continue
+        waived.update((original_id, child["request_id"]))
+    return waived
+
+
 def _manual_followup_waivers(store, db, parent, members):
     """Retire only an UNKNOWN root whose adopted cursor has a strict saved tail.
 
@@ -3151,6 +3245,9 @@ class ProductWorkService:
         waived.update(_manual_followup_waivers(self.store, db, parent, owned))
         waived.update(_retired_session_waivers(self.store, db, parent, owned, float(self.clock()),
                                               parent.get("outcome")))
+        if parent.get("outcome") == "failed":
+            waived.update(_failed_reconciled_no_final_waivers(
+                self.store, db, parent, owned, float(self.clock())))
         from services.confirmed_terminal_attempt import completed_chain_waivers
         waived.update(completed_chain_waivers(self.store, db, parent, owned, float(self.clock())))
         for member, receipt in owned:
@@ -3187,6 +3284,9 @@ class ProductWorkService:
         from services.text_account_handoff import exhausted_listing_handoff_failure
         failed_handoff = (exhausted_listing_handoff_failure(
             self.store, db, parent, float(self.clock())) if outcome == "failed" else None)
+        if outcome == "failed":
+            waived.update(_failed_reconciled_no_final_waivers(
+                self.store, db, parent, members, float(self.clock())))
         from services.confirmed_terminal_attempt import confirmed_chain_resolution, late_original_waivers
         confirmed_waived, confirmed_exhausted = confirmed_chain_resolution(
             self.store, db, parent, members, float(self.clock()),
