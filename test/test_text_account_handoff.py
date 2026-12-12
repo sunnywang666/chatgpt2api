@@ -1040,6 +1040,127 @@ def test_switched_new_session_keeps_late_original_answer_historical(h, monkeypat
         assert store.read_receipt(db, "text", "owner", "first")["content"] == "late original answer"
 
 
+def test_derived_step_handoff_keeps_late_original_answer_historical(h, monkeypatch):
+    service, store, _target, _digest, _context = h
+    old_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda *_: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding",
+                        lambda **_: ("old-binding", "old-account"))
+    old_step = "direct-listing.content.main-image-review:first"
+    child_step = "direct-listing.content.main-image-review:child"
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        parent = store.runtime(db, original["_product_work_key"])
+        parent["members"][0]["step_ref"] = old_step
+        store.set_runtime(db, parent["key"], parent)
+        original.pop("content", None)
+        original["_product_work"]["step_ref"] = old_step
+        original.update(status="unknown", upstream_outcome="unknown", _upstream_terminal=False,
+                        _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                        _attempt_finished_at=service._now(), recovery_next_at=None)
+        frozen = store.load_input(original["_input_ref"])
+        frozen["product_work"]["step_ref"] = old_step
+        original["_input_ref"] = store.save_input(frozen)
+        store.write_receipt(db, "text", "owner", "first", original)
+        digest = service._submission_identity("owner", frozen)[1]
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                   (digest, "owner", "first"))
+    handoff = {
+        "client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": old_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": child_step},
+        "messages": [{"role": "user", "content": "adopted image and review"}],
+        "mode": "unavailable_new_session", "expected_product_work_version": 1}
+    service.submit_account_handoff("owner", "first", handoff, source="internal:listing")
+    from services.text_account_handoff import registered_new_session
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert registered_new_session(store, db, "owner", "first", child, service._now())
+        wrong_product = {**child, "_product_work": {**child["_product_work"], "product_ref": "another-product"}}
+        wrong_step = {**child, "_product_work": {**child["_product_work"], "step_ref": "unrelated:child"}}
+        assert not registered_new_session(store, db, "owner", "first", wrong_product, service._now())
+        assert not registered_new_session(store, db, "owner", "first", wrong_step, service._now())
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original["recovery_claim_id"] = "original-read-active"
+        original["recovery_lease_until"] = service._now() + 30
+        original["upstream_outcome"] = None
+        original.pop("_attempt_reason", None)
+        store.write_receipt(db, "text", "owner", "first", original)
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert not registered_new_session(store, db, "owner", "first", child, service._now())
+    busy_claim = service.admission.claim_next()
+    assert busy_claim is not None and busy_claim.request_id == "child"
+    service.admission.execute(busy_claim)
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert child["status"] == "queued" and child["error_code"] == "CHAT_SUPERSEDE_PREDECESSOR_BUSY"
+        assert child["upstream_outcome"] == "not_sent" and child["_submission_started"] is False
+    from services.text_account_handoff import resumable_failed_handoff
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        child.update(status="failed", error_code="CHAT_ACCOUNT_HANDOFF_INVALID",
+                     _claim_id=None, _claim_until=None, _executing=False, _turn_reserved=False)
+        child["_execution_timeline"].append({"stage": "task_finished", "at": service._now()})
+        store.write_receipt(db, "text", "owner", "child", child)
+    assert resumable_failed_handoff(child, service._now())
+    assert resumable_failed_handoff({**child, "_execution_timeline": [
+        *child["_execution_timeline"], {"stage": "recovery_read_finished", "at": service._now()}]},
+        service._now())
+    assert not resumable_failed_handoff({**child, "_execution_timeline": [
+        *child["_execution_timeline"], {"stage": "send_call_started", "at": service._now()}]},
+        service._now())
+    assert not resumable_failed_handoff({**child, "_last_sent_sequence": 1}, service._now())
+    assert not resumable_failed_handoff({**child, "send_count": 1}, service._now())
+    assert not resumable_failed_handoff({**child, "_submission_started": True}, service._now())
+    assert not resumable_failed_handoff({**child, "upstream_outcome": "unknown"}, service._now())
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.pop("recovery_claim_id")
+        original.pop("recovery_lease_until")
+        original.update(upstream_outcome="unknown", _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
+                        _attempt_finished_at=service._now())
+        store.write_receipt(db, "text", "owner", "first", original)
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        child["send_count"] = 1
+        store.write_receipt(db, "text", "owner", "child", child)
+    blocked = service.submit_account_handoff("owner", "first", handoff, source="internal:listing")
+    assert blocked["existing"] is True and blocked["status"] == "failed"
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        child["send_count"] = 0
+        store.write_receipt(db, "text", "owner", "child", child)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        resumed = list(workers.map(
+            lambda _: service.submit_account_handoff("owner", "first", handoff,
+                                                     source="internal:listing"), range(2)))
+    assert all(item["existing"] is True and item["status"] == "queued" for item in resumed)
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert sum(item["stage"] == "known_unsent_successor_resumed"
+                   for item in child["_execution_timeline"]) == 1
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner", "first")
+        original.update(status="succeeded", upstream_outcome="completed", content="late answer",
+                        _upstream_terminal=True)
+        store.write_receipt(db, "text", "owner", "first", original)
+    service.clock.now += service.RECOVERY_BASE_BACKOFF_SECONDS + 1
+    claim = service.admission.claim_next()
+    assert claim is not None and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert child["_submission_started"] is True, (child.get("status"), child.get("error_code"), child.get("_execution_timeline"))
+        assert child["status"] == "succeeded"
+        assert store.read_receipt(db, "text", "owner", "first")["content"] == "late answer"
+
+
 def test_sent_new_session_remains_readable_after_late_original_answer(h, monkeypatch):
     service, store, _target, digest, _context = h
     original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
