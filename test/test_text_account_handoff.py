@@ -2986,3 +2986,167 @@ def test_explicit_mismatched_review_requires_the_original_user_and_every_sent_im
         assert result["status"] == "unknown" and not result.get("content")
         if change not in {"other_asset", "file_unreadable", "wrong_order"}:
             assert not downloads
+
+
+@pytest.mark.parametrize("h", ["direct-listing.content.attributes:first"], indirect=True)
+@pytest.mark.parametrize("case", ["missing", "stopped", "carried", "paused", "mutated", "exhausted",
+                                  "post_pause", "stopped_exhausted", "bad_hash", "input_drift", "over_budget", "lost_claim",
+                                  "unconfirmed", "drift_after_get", "stopped_blocked", "stopped_intent"])
+def test_last_copy_redo_from_saved_or_stopped_session(h, monkeypatch, case):
+    from services.conversation_binding_service import conversation_binding_service
+    from services.work_lifecycle import WorkLifecycleService
+    service, store, _, _, ref = h
+    src = "internal:listing"
+    identity = {"id": "owner", "role": "admin", "_trusted_source": src}
+    product = ProductWorkService(service, None, clock=service.clock)
+    reads, sends, *_ = _stale_copy(h, monkeypatch)
+    assert service.recover("owner", "edit", explicit_ended_recheck=True)["status"] == "unknown"
+    def prepare(rid):
+        return service.read_account_handoff("owner", rid, source=src)
+    def request(prep, rid):
+        return {**payload(prep["targets"][0]["target_account_ref"], prep["original_input_hash"], ref,
+                         step="direct-listing.content.copy:" + rid),
+                "client_request_id": rid, "mode": prep["mode"], "expected_product_work_version": 1}
+    first = request(prepare("edit"), "child")
+    if case != "carried":
+        first["context_refs"] = []
+    service.submit_account_handoff("owner", "edit", first, source=src)
+    monkeypatch.setattr(conversation_binding_service, "set_archived", lambda receipt, archived: {"archived": archived})
+    if case.startswith("stopped"):
+        sends.extend(_compact_child_without_result(service, store))
+        with store.transaction() as db:
+            row = store.read_receipt(db, "text", "owner", "child")
+            _stopped_copy_without_transport_events(row, service._now())
+            store.write_receipt(db, "text", "owner", "child", row)
+        if case == "stopped_intent":
+            with store.transaction() as db:
+                row["_result_last_checked_at"] = None
+                store.write_receipt(db, "text", "owner", "child", row)
+            assert "redo_sends_upper_bound" not in prepare("edit")["existing"]
+            with pytest.raises(ConversationBindingError):
+                prepare("child")
+            return
+        assert prepare("edit")["existing"]["redo_sends_upper_bound"] == 1
+        if case == "stopped_blocked":
+            monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "blocked")
+            assert prepare("child")["targets"] == []
+            return
+    else:
+        service.admission.execute(service.admission.claim_next())
+        assert prepare("edit")["existing"]["redo_sends"] == 1
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+    service.clock.now = max(service.clock.now, (child.get("_claim_until") or 0) + 1)
+    if case == "unconfirmed":
+        assert prepare("child").get("mode") is None
+        return
+    if not case.startswith("stopped"):
+        product.archive_retired_session(identity, "one-product", "edit", 1)
+    if case in {"paused", "over_budget", "lost_claim"}:
+        with store.transaction() as db:
+            rid = "edit" if case == "over_budget" else "first"
+            row = store.read_receipt(db, "text", "owner", rid)
+            row.update({"paused": {"_recovery_paused": True}, "over_budget": {"send_count": 2},
+                        "lost_claim": {"recovery_claim_id": "reader", "recovery_lease_until": 2000}}[case])
+            store.write_receipt(db, "text", "owner", rid, row)
+    prep = prepare("child")
+    if case in {"carried", "paused", "over_budget", "lost_claim"}:
+        assert prep.get("mode") is None
+        return
+    assert prep["mode"] == "unavailable_new_session" and prep["original_status"] == (
+        "unknown" if case.startswith("stopped") else "succeeded")
+    body = request(prep, "last")
+    def submit(**changes):
+        return service.submit_account_handoff("owner", "child", {**body, **changes}, source=src)
+    if not case.startswith("stopped"):
+        assert prep["reason"] == "missing_attributes_context"
+        proof = {"request_id": "child", "result_sha256": hashlib.sha256(b"fresh copy").hexdigest(),
+                 "attributes_request_id": "first", "attributes_result_sha256": ref["result_sha256"]}
+        with pytest.raises(ConversationBindingError):
+            submit()
+        body["failed_copy_result"] = proof
+        for key in proof:
+            with pytest.raises(ConversationBindingError):
+                submit(failed_copy_result={**proof, key: "a" * 64})
+        with pytest.raises(ConversationBindingError):
+            submit(context_refs=[])
+    if case == "drift_after_get":
+        with store.transaction() as db:
+            old = store.read_receipt(db, "text", "owner", "first")
+            old["content"] = "new attributes"
+            store.write_receipt(db, "text", "owner", "first", old)
+        with pytest.raises(ConversationBindingError):
+            submit()
+        with store.connect() as db:
+            assert store.read_receipt(db, "text", "owner", "last") is None
+        return
+    if case in {"bad_hash", "input_drift"}:
+        change = ({"context_refs": [{**ref, "input_hash": "0" * 64}]} if case == "bad_hash" else
+                  {"original_input_hash": "a" * 64})
+        with pytest.raises(ConversationBindingError):
+            submit(**change)
+        assert service.read_snapshot("owner", "child")["content"] == "fresh copy"
+        return
+    if case == "missing":
+        monkeypatch.setattr(ai, "text_task_service", service)
+        monkeypatch.setattr(ai, "trusted_source", lambda *_: src)
+        monkeypatch.setattr(ai, "require_identity", lambda *a, **kw: identity)
+        app = FastAPI()
+        app.include_router(ai.create_router())
+        with TestClient(app) as client:
+            path = "/api/conversation-bindings/text-requests/child/account-handoff"
+            assert client.get(path).json()["reason"] == "missing_attributes_context"
+            response = client.post(path, json=body)
+            assert response.status_code == 200, response.text
+            assert response.json()["request_id"] == "last"
+            assert client.get(path).json()["existing"]["request_id"] == "last"
+    else:
+        assert submit()["request_id"] == "last"
+    assert submit()["request_id"] == "last"
+    assert prepare("child")["existing"]["request_id"] == "last"
+    with pytest.raises(ConversationBindingError):
+        submit(client_request_id="fork")
+    def last(body, on_cursor):
+        current_request.get().before_send()
+        sends.append(body["client_request_id"])
+        cursor = {"conversation_id": "final-chat", "parent_message_id": "final-answer"}
+        on_cursor(cursor)
+        if case.endswith("exhausted"):
+            raise RuntimeError("synthetic interrupted stream")
+        return {**cursor, "content": "corrected copy", "binding_status": "bound", "upstream_outcome": "completed"}
+    service.runner = last
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == "last"
+    if case in {"mutated", "post_pause"}:
+        with store.transaction() as db:
+            row = store.read_receipt(db, "text", "owner", "child")
+            row.update(content="replacement" if case == "mutated" else "fresh copy", _recovery_paused=case == "post_pause")
+            store.write_receipt(db, "text", "owner", "child", row)
+        with pytest.raises(ConversationBindingError):
+            claim.before_send()
+        assert sends == ["edit", "child"]
+        return
+    service.admission.execute(claim)
+    assert sends == ["edit", "child", "last"]
+    if case.endswith("exhausted"):
+        with store.transaction() as db:
+            row = store.read_receipt(db, "text", "owner", "last")
+            assert row["status"] == "unknown"
+            row.update(_executing=False, _turn_reserved=False, _claim_id=None, _claim_until=None,
+                       _upstream_terminal=False, upstream_outcome="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                       _attempt_reason="ORIGINAL_RESULT_NO_FINAL", _attempt_finished_at=service._now(),
+                       _result_last_checked_at=service._now(), recovery_attempt=1)
+            store.write_receipt(db, "text", "owner", "last", row)
+        assert prepare("child")["existing"]["redo_sends_upper_bound"] == 2
+        with pytest.raises(ConversationBindingError):
+            prepare("last")
+    else:
+        assert service.read_snapshot("owner", "last")["content"] == "corrected copy"
+        assert prepare("child")["existing"].get("redo_sends_upper_bound" if case.startswith("stopped") else "redo_sends") == 2
+    if case.startswith("stopped"):
+        product.archive_retired_session(identity, "one-product", "edit", 1)
+    product.archive_retired_session(identity, "one-product", "child", 1)
+    outcome = "failed" if case.endswith("exhausted") else "completed"
+    assert product.close(identity, "one-product", outcome=outcome, results_saved=True, expected_version=1)["state"] == "closing"
+    assert WorkLifecycleService(service, None, clock=service.clock).process_one()
+    assert product.get(identity, "one-product")["state"] == outcome

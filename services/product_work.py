@@ -1222,39 +1222,48 @@ def _failed_review_turns(store, db, parent, members, now, proof=None):
     return {old_id, child["request_id"]}
 
 
-def _failed_copy_turns(store, db, parent, members, now, proof):
-    """Bind the listing decision to both saved answers. An unseen late answer cannot match."""
-    from services.conversation_binding_service import ConversationBindingError
-    from services.text_account_handoff import (FIELD, UNAVAILABLE_SESSION_MODE,
-        exhausted_listing_handoff_failure, saved_copy_redo_budget, validate)
+def _missing_copy_attributes(child, attributes, old):
+    """The same reviewed answers must bind both a correction and a failed close."""
+    from services.text_account_handoff import FIELD, UNAVAILABLE_SESSION_MODE
     from services.text_task_service import TextTaskService
 
-    by_id = {m["request_id"]: r for m, r in members if m["kind"] == "text"}
-    child = by_id.get((parent.get("active_session") or {}).get("request_id"))
-    attributes_id = proof.get("attributes_request_id")
-    attributes = by_id.get(attributes_id) if isinstance(attributes_id, str) else None
     if (not _saved_current_session_result(child) or not _saved_current_session_result(attributes)
-            or proof != {"request_id": child["request_id"],
-                         "result_sha256": hashlib.sha256(child["content"].encode()).hexdigest(),
-                         "attributes_request_id": attributes["request_id"],
-                         "attributes_result_sha256": hashlib.sha256(attributes["content"].encode()).hexdigest()}
             or not isinstance(attributes.get("_product_work"), dict)
             or not str(attributes["_product_work"].get("step_ref")).startswith("direct-listing.content.attributes:")
             or TextTaskService._stale_copy_cursor(attributes)
             or any(row.get(k) for row in (attributes, child) for k in (
                 "manual_result", "_recovery_paused", "_send_hold"))):
-        return ()
+        return None
     marker = child.get(FIELD)
     if not isinstance(marker, dict) or marker.get("mode") != UNAVAILABLE_SESSION_MODE:
-        return ()
-    old = by_id.get(marker.get("original_request_id"))
+        return None
     if (not old or type(attributes.get("_sequence")) is not int or type(old.get("_sequence")) is not int
             or attributes["_sequence"] >= old["_sequence"]
             or not all(old.get(k) and old[k] == attributes.get(k) for k in (
                 "conversation_id", "provider_account_identity", "provider_binding_id", "client_conversation_id"))
             or not isinstance(marker.get("context_refs"), list)
             or any(not isinstance(ref, dict) or ref.get("request_id") == attributes["request_id"]
-                   for ref in marker["context_refs"])
+                   for ref in marker["context_refs"])):
+        return None
+    return {"request_id": child["request_id"],
+            "result_sha256": hashlib.sha256(child["content"].encode()).hexdigest(),
+            "attributes_request_id": attributes["request_id"],
+            "attributes_result_sha256": hashlib.sha256(attributes["content"].encode()).hexdigest()}
+
+
+def _failed_copy_turns(store, db, parent, members, now, proof):
+    """Bind the listing decision to both saved answers. An unseen late answer cannot match."""
+    from services.conversation_binding_service import ConversationBindingError
+    from services.text_account_handoff import (FIELD, exhausted_listing_handoff_failure,
+                                               saved_copy_redo_budget, validate)
+
+    by_id = {m["request_id"]: r for m, r in members if m["kind"] == "text"}
+    child = by_id.get((parent.get("active_session") or {}).get("request_id"))
+    attributes_id = proof.get("attributes_request_id")
+    attributes = by_id.get(attributes_id) if isinstance(attributes_id, str) else None
+    marker = (child or {}).get(FIELD)
+    old = by_id.get(marker.get("original_request_id")) if isinstance(marker, dict) else None
+    if (proof != _missing_copy_attributes(child, attributes, old)
             or any(row.get("archive_status") != "confirmed" for row in parent.get("retired_sessions", []))):
         return ()
     if not parent.get("outcome"):

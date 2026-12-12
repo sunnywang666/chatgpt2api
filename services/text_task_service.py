@@ -6263,12 +6263,14 @@ class TextTaskService:
                 if child_mode == UNAVAILABLE_SESSION_MODE:
                     digest, original, _parent = handoff_source(self.store, db, owner, original_id,
                         self._now(), mode=UNAVAILABLE_SESSION_MODE,
+                        failed_copy_result=child[FIELD].get("failed_copy_result"),
                         allow_late_original=late_child_observed(child) or historical)
                     unavailable = True
                 else:
                     try:
-                        digest, original, _parent = handoff_source(self.store, db, owner, original_id, self._now())
-                        unavailable = False
+                        digest, original, _parent = handoff_source(self.store, db, owner, original_id, self._now(),
+                            prepare_copy=child is None)
+                        unavailable = bool(original.get("_missing_copy_result"))
                     except ConversationBindingError:
                         digest, original, _parent = handoff_source(self.store, db, owner, original_id,
                             self._now(), mode=UNAVAILABLE_SESSION_MODE)
@@ -6285,6 +6287,7 @@ class TextTaskService:
         same_ref = original_account_target(original) if (_non_text_recognition(original) or unavailable) and eligibility["state"] == "eligible" else None
         return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
                 "original_input_hash": digest, "original_status": original["status"],
+                **({"reason": "missing_attributes_context"} if original.get("_missing_copy_result") else {}),
                 **({"reason": "stale_result_after_recovery"}
                    if unavailable and original.get("_stale_parent_result") else {}),
                 "model": original["model"], "product_work": original["_product_work"],
@@ -6322,7 +6325,7 @@ class TextTaskService:
         if (source != "internal:listing" or not isinstance(payload, dict)
                 or not required <= set(payload)
                 or set(payload) - required - {"thinking_effort", "image_task_ids", "mode",
-                                            "expected_product_work_version"}
+                                            "expected_product_work_version", "failed_copy_result"}
                 or (payload.get("mode") == UNAVAILABLE_SESSION_MODE) !=
                     (type(payload.get("expected_product_work_version")) is int)
                 or payload.get("mode") not in {None, UNAVAILABLE_SESSION_MODE}):
@@ -6339,7 +6342,7 @@ class TextTaskService:
                 self.store, db, owner, original_id, existing_child, self._now()))
             digest, old, parent = handoff_source(self.store, db, owner, original_id, self._now(),
                 input_hash=payload["original_input_hash"], mode=payload.get("mode"),
-                allow_late_original=historical)
+                failed_copy_result=payload.get("failed_copy_result"), allow_late_original=historical)
             if unavailable and parent.get("version", 1) != payload["expected_product_work_version"]:
                 raise ConversationBindingError("product version changed",
                     code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")

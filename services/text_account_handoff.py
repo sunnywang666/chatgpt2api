@@ -504,9 +504,13 @@ def saved_copy_redo_budget(store, db, parent, child, now):
             or parent["members"][-1].get("request_id") != child["request_id"]):
         return {}
     if not _saved_current_session_result(child):
-        if (_unavailable_session(child, now)
-                and exhausted_listing_handoff_failure(store, db, parent, now)):
-            return {"redo_sends_upper_bound": 2}
+        if _unavailable_session(child, now):
+            if exhausted_listing_handoff_failure(store, db, parent, now):
+                return {"redo_sends_upper_bound": 2}
+            chain = _copy_send_chain(store, db, parent, child)
+            if (chain and len(chain) == 2 and all(_redo_sent_count(row) == 1 for row in chain)
+                    and _copy_redo_sends(chain, now) == 1):
+                return {"redo_sends_upper_bound": 1}
         return {}
     chain = _copy_send_chain(store, db, parent, child)
     proved = _copy_redo_sends(chain)
@@ -525,7 +529,7 @@ def _prior_copy_step(receipt):
                                                   "direct-listing.content.attributes:")))
 
 
-def _prior_redo_sends(store, db, owner, original, parent, now):
+def _prior_redo_sends(store, db, owner, original, parent, now, *, historical=False):
     """Bound redo exposure, excluding registration, reads and proved unsent steps."""
     if _prior_copy_step(original):
         chain = _copy_send_chain(store, db, parent, original)
@@ -546,9 +550,18 @@ def _prior_redo_sends(store, db, owner, original, parent, now):
             or original.get("_product_work_key") != parent.get("key")):
         return None
     root = store.read_receipt(db, "text", owner, root_id)
-    if (not isinstance(root, dict) or root.get("_product_work_key") != parent.get("key")
-            or not registered_new_session(store, db, owner, root_id, original, now)):
+    if not isinstance(root, dict) or root.get("_product_work_key") != parent.get("key"):
         return None
+    copy_step = str(original.get("_product_work", {}).get("step_ref")).startswith("direct-listing.content.copy:")
+    if not registered_new_session(store, db, owner, root_id, original, now):
+        # After the second switch, the first child is retired. Only revalidate
+        # the already registered last copy, never admit from a retired session.
+        if not (historical and copy_step and order_link(root, original)
+                and all(any(r.get("request_id") == row["request_id"]
+                    and r.get("client_conversation_id") == row.get("client_conversation_id")
+                    for r in parent.get("retired_sessions", [])) for row in (root, original))):
+            return None
+        return _copy_redo_sends(_copy_send_chain(store, db, parent, original), now)
     if _prior_copy_step(root):
         return _copy_redo_sends(_copy_send_chain(store, db, parent, original), now)
     siblings = db.execute("SELECT id,receipt FROM requests WHERE owner=? AND "
@@ -558,6 +571,8 @@ def _prior_redo_sends(store, db, owner, original, parent, now):
     if len(first) > 1 or first and (isinstance(first[0].get(FIELD), dict)
             or not exhausted_prior_child(store, db, owner, root_id, now, historical=True)):
         return None
+    if copy_step and not first:
+        return _copy_redo_sends(_copy_send_chain(store, db, parent, original), now)
     amounts = [_redo_sent_count(row) for row in [*first, original]]
     return None if any(amount is None for amount in amounts) else sum(amounts)
 
@@ -626,11 +641,20 @@ def exhausted_listing_handoff_failure(store, db, parent, now, *, rejected_copy=N
         root = store.read_receipt(db, "text", owner, prior_marker.get("original_request_id"))
         first = (exhausted_prior_child(store, db, owner, root["request_id"], now,
                                        historical=True) if isinstance(root, dict) else None)
-        if (not first or _redo_sent_count(first) != 0
-                or _redo_sent_count(predecessor) != 1
+        if not first:
+            # A direct R -> C -> D copy has no extra unsent sibling.
+            chain = _copy_send_chain(store, db, parent, final)
+            if (not str(final["_product_work"].get("step_ref")).startswith("direct-listing.content.copy:")
+                    or not root or not chain or len(chain) != 3 or chain[0] != root
+                    or chain[1] != predecessor or _copy_redo_sends(chain, now) != 2
+                    or not all(_redo_sent_count(item) == 1 for item in chain)
+                    or not all(exhausted(item) or _saved_current_session_result(item) for item in chain[:-1])):
+                return None
+        elif (_redo_sent_count(first) != 0 or _redo_sent_count(predecessor) != 1
                 or not exhausted(predecessor)):
             return None
-        chain = [root, first, predecessor, final]
+        else:
+            chain = [root, first, predecessor, final]
         links = [(root, predecessor), (predecessor, final)]
     root = chain[0]
     root_id = root["request_id"]
@@ -766,8 +790,48 @@ def _bound_copy_step_proven(store, db, owner, original_id, original, parent, ret
     return True
 
 
+def _missing_copy_correction(store, db, owner, child, now, *, historical=False):
+    """Only a first switch whose exact preceding attributes were omitted."""
+    from services.product_work import _missing_copy_attributes
+    from services.advanced_session_successor import _idle
+
+    marker = child.get(FIELD)
+    if (not isinstance(marker, dict) or marker.get("mode") != UNAVAILABLE_SESSION_MODE
+            or child.get("status") != "succeeded" or not _idle(child, now)
+            or not isinstance(child.get("_product_work"), dict) or not child.get("_product_work_key")
+            or child["_product_work"].get("step_ref") != "direct-listing.content.copy:" + str(child.get("request_id"))):
+        return None
+    parent = store.runtime(db, child["_product_work_key"])
+    if (not isinstance(parent, dict) or parent.get("owner") != owner or parent.get("results_saved") is not False
+            or not isinstance(parent.get("members"), list) or not isinstance(parent.get("retired_sessions"), list)):
+        return None
+    members = parent["members"][:-1] if historical else parent["members"]
+    if (len(members) < 3 or members[-1]["request_id"] != child["request_id"]
+            or members[-2]["request_id"] != marker.get("original_request_id")
+            or any(m["kind"] != "text" or m["owner"] != owner for m in members[-3:])):
+        return None
+    chain = _copy_send_chain(store, db, parent, child)
+    if (not chain or len(chain) != 2 or _copy_redo_sends(chain, now) != 1
+            or any(_redo_sent_count(row) != 1 for row in chain)
+            or child.get("_supersedes_request_id") != chain[0]["request_id"]
+            or not any(r.get("request_id") == chain[0]["request_id"]
+                       and r.get("client_conversation_id") == chain[0].get("client_conversation_id")
+                       and r.get("archive_status") == "confirmed" for r in parent["retired_sessions"])):
+        return None
+    old = chain[0]
+    attributes = store.read_receipt(db, "text", owner, members[-3]["request_id"])
+    if (not attributes or not _idle(attributes, now) or attributes.get("_source") != parent["source"]
+            or attributes.get("_product_work_key") != parent["key"]
+            or attributes.get("request_id") != members[-3]["request_id"]
+            or (attributes.get("_product_work") or {}).get("step_ref") != members[-3]["step_ref"]
+            or attributes.get("parent_message_id") != (old.get("_submission_parent_message_id")
+                or old.get("request_parent_message_id"))):
+        return None
+    return _missing_copy_attributes(child, attributes, old)
+
+
 def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
-           allow_late_original=False):
+           allow_late_original=False, prepare_copy=False, failed_copy_result=None):
     from services.advanced_session_successor import _idle
     from services.product_work import admission_control
     from services.text_task_service import TextTaskService
@@ -778,8 +842,16 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
         reject()
     original = json.loads(row[1])
     non_text = _non_text_recognition(original)
+    correction = (_missing_copy_correction(store, db, owner, original, now,
+                                           historical=allow_late_original)
+                  if prepare_copy or failed_copy_result is not None else None)
+    if failed_copy_result is not None and (
+            mode != UNAVAILABLE_SESSION_MODE or failed_copy_result != correction):
+        reject()
+    if correction:
+        mode = UNAVAILABLE_SESSION_MODE
     unavailable = mode == UNAVAILABLE_SESSION_MODE and (
-        _unavailable_session(original, now) or allow_late_original)
+        _unavailable_session(original, now) or allow_late_original or correction is not None)
     if (mode == UNAVAILABLE_SESSION_MODE and not unavailable
             or TextTaskService._stale_copy_cursor(original) and not allow_late_original
             or original.get("_source") != "internal:listing"
@@ -787,7 +859,7 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
             or original.get("_operation", "text") != "text"
             or original.get("_forward_protocol") or original.get("_public_session_ref")
             or original.get("status") not in ({"unknown", "failed", "succeeded"}
-                if unavailable and allow_late_original else {"unknown", "failed"}
+                if unavailable and (allow_late_original or correction) else {"unknown", "failed"}
                 if unavailable else {"succeeded", "failed"})
             or not _idle(original, now) and not allow_late_original
             or original.get("upstream_unfinished") and not (allow_late_original
@@ -825,7 +897,7 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     if mode == UNAVAILABLE_SESSION_MODE:
         active = parent.get("active_session")
-        prior_sends = _prior_redo_sends(store, db, owner, original, parent, now)
+        prior_sends = _prior_redo_sends(store, db, owner, original, parent, now, historical=allow_late_original)
         if prior_sends is None or prior_sends >= 2:
             reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
         prior = db.execute("SELECT id FROM requests WHERE owner=? AND "
@@ -847,6 +919,10 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
             reject()
     except (OSError, ValueError, TypeError, KeyError):
         reject()
+    if correction:
+        if original.get(FIELD) != retained.get(FIELD):
+            reject()
+        original["_missing_copy_result"] = correction
     stale = original.get("_stale_parent_result")
     if stale and unavailable:
         if (not isinstance(stale, dict) or stale.get("product_version") != parent.get("version", 1)
@@ -971,6 +1047,12 @@ def body_from_source(original_id, digest, original, parent, payload,
     non_text = _non_text_recognition(original)
     unavailable = payload.get("mode") == UNAVAILABLE_SESSION_MODE
     refs = payload.get("context_refs")
+    correction = original.get("_missing_copy_result")
+    if (correction != payload.get("failed_copy_result") or correction and (
+            not isinstance(refs, list) or not any(isinstance(ref, dict)
+                and ref.get("request_id") == correction["attributes_request_id"]
+                and ref.get("result_sha256") == correction["attributes_result_sha256"] for ref in refs))):
+        reject()
     original_step = original["_product_work"].get("step_ref")
     next_step = metadata.get("step_ref") if metadata else None
     unavailable_step = _unavailable_step(
@@ -998,6 +1080,7 @@ def body_from_source(original_id, digest, original, parent, payload,
               "target_account_identity": target_identity,
               "child_client_conversation_id": client_conversation_id(original_id, child_id),
               "context_refs": deepcopy(payload["context_refs"]),
+              **({"failed_copy_result": correction} if correction else {}),
               "image_task_ids": deepcopy(payload.get("image_task_ids", [])),
               "product_work": metadata,
               **({"mode": UNAVAILABLE_SESSION_MODE,
@@ -1056,6 +1139,7 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
                "target_account_ref", "target_account_identity", "child_client_conversation_id",
                "context_refs", "image_task_ids", "product_work", "mode",
                "expected_product_work_version"})
+    marker_shapes += (marker_shapes[-1] | {"failed_copy_result"},)
     if (not isinstance(marker, dict) or set(marker) not in marker_shapes
             or any(not isinstance(marker[key], str) or not marker[key] for key in (
                 "protocol", "original_request_id", "original_input_hash", "child_request_id",
@@ -1077,6 +1161,7 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
         store, db, owner, original_id, child, now, closing_review=closing_review)
     digest, old, parent = source(store, db, owner, original_id, now,
         input_hash=marker.get("original_input_hash"), mode=marker.get("mode"),
+        failed_copy_result=marker.get("failed_copy_result"),
         allow_late_original=unavailable and not registering and (
             late_child_observed(child) or switched))
     non_text = _non_text_recognition(old)
@@ -1137,6 +1222,7 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     payload = {"client_request_id": child["request_id"],
                "target_account_ref": marker["target_account_ref"],
                "context_refs": marker["context_refs"],
+               "failed_copy_result": marker.get("failed_copy_result"),
                "image_task_ids": marker["image_task_ids"],
                "product_work": marker["product_work"],
                "messages": body.get("messages"),
