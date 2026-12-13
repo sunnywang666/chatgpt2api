@@ -344,11 +344,15 @@ def test_automatic_unsent_wait_respects_original_work_state(runtime, monkeypatch
     assert 'event: result_ready' not in result.text
 
 
-def test_queued_text_notifies_only_the_safe_predecessor_reason(runtime, monkeypatch):
+@pytest.mark.parametrize('expected', [
+    ['earlier_group_request_unfinished'], ['bound_account_unavailable'],
+    ['earlier_group_request_unfinished', 'bound_account_unavailable'],
+])
+def test_queued_text_notifies_only_safe_reasons(runtime, monkeypatch, expected):
     client, put, _, _ = runtime
     monkeypatch.setattr(events, 'STREAM_SECONDS', 0)
-    reason = 'earlier_group_request_unfinished'
-    put('text', status='queued', waiting={'reasons': ['resource_full', reason, 'private', reason],
+    reason = expected[0]
+    put('text', status='queued', waiting={'reasons': ['resource_full', *reversed(expected), 'private', reason],
                                           'next_check_at': 123, 'detail': 'private'})
     response = client.get('/api/chat-requests/original/events')
     first = response.text.split('\n\n', 1)[0]
@@ -356,7 +360,7 @@ def test_queued_text_notifies_only_the_safe_predecessor_reason(runtime, monkeypa
     assert json.loads(first.split('data: ', 1)[1]) == {
         'protocol': 'task-notification-v1', 'kind': 'text', 'request_id': 'original',
         'status': 'queued', 'result_ready': False, 'result_count': 0,
-        'retrying_unsent': False, 'recovering_original': False, 'waiting_reasons': [reason],
+        'retrying_unsent': False, 'recovering_original': False, 'waiting_reasons': expected,
     }
     assert 'private' not in response.text and 'resource_full' not in response.text
     put('text', rid='hidden', owner='other', status='queued', waiting={'reasons': [reason]})
@@ -369,7 +373,8 @@ def test_queued_text_notifies_only_the_safe_predecessor_reason(runtime, monkeypa
     ('text', 'queued', [{'earlier_group_request_unfinished': True}]),
     ('text', 'running', ['earlier_group_request_unfinished']),
     ('text', 'succeeded', ['earlier_group_request_unfinished']),
-    ('image', 'queued', ['earlier_group_request_unfinished']),
+    ('image', 'queued', ['earlier_group_request_unfinished', 'bound_account_unavailable']),
+    ('text', 'running', ['bound_account_unavailable']),
 ])
 def test_notification_omits_unrelated_or_stale_waiting_reasons(runtime, kind, status, reasons):
     client, put, identity, _ = runtime

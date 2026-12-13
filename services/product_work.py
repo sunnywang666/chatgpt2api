@@ -141,6 +141,16 @@ def _cancel_unsent_eligible(receipt):
         "_execution_wait_ended_at"))
 
 
+def record_unsent_cancellation(store, db, parent, receipt, digest, now):
+    """Called under the writer transaction after validating the unsent step."""
+    receipt.update(status="cancelled", error_code="PRODUCT_WORK_STEP_CANCELLED",
+                   upstream_outcome="not_sent", upstream_unfinished=False,
+                   **{_CANCELLED_UNSENT_STEP: {"parent_key": parent["key"],
+                       "parent_version": parent.get("version", 1), "request_hash": digest,
+                       "cancelled_at": float(now)}})
+    store.write_receipt(db, "text", parent["owner"], receipt["request_id"], receipt)
+
+
 def _input_matches_cancelled_member(store, owner, member, receipt, request_hash, *, body=None):
     """Check only fields that the immutable original actually supplied."""
     try:
@@ -4000,11 +4010,7 @@ class ProductWorkService:
                              (member["owner"], member["request_id"])).fetchone()
             if not row or not _input_matches_cancelled_member(self.store, member["owner"], member, receipt, row[0]):
                 raise WorkLifecycleError("PRODUCT_WORK_CANCEL_STEP_INPUT_INVALID") from None
-            receipt.update(status="cancelled", error_code="PRODUCT_WORK_STEP_CANCELLED",
-                           upstream_outcome="not_sent", upstream_unfinished=False,
-                           **{_CANCELLED_UNSENT_STEP: {"parent_key": parent["key"], "parent_version": version,
-                                                       "request_hash": row[0], "cancelled_at": float(self.clock())}})
-            self.store.write_receipt(db, "text", member["owner"], member["request_id"], receipt)
+            record_unsent_cancellation(self.store, db, parent, receipt, row[0], self.clock())
             result = self._projection(db, parent)
             result["cancelled_unsent"] = cancelled_unsent_public(self.store, db, member["owner"], row[0], receipt)
             return result

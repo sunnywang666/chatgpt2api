@@ -205,13 +205,13 @@ class AccountHandoffRequest(BaseModel):
     client_request_id: str = Field(min_length=1, max_length=200)
     original_input_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     target_account_ref: str = Field(pattern=r"^car_[A-Za-z0-9_-]{43}$")
-    messages: list[dict[str, object]] = Field(min_length=1)
+    messages: list[dict[str, object]]
     failed_copy_result: FailedCopyResult | None = None
     context_refs: list[WorkbenchContextReference] = Field(max_length=8)
     image_task_ids: list[str] = Field(default_factory=list, max_length=8)
     product_work: dict[str, object]
     thinking_effort: str | None = Field(default=None, min_length=1, max_length=100)
-    mode: Literal["unavailable_new_session"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    mode: Literal["unavailable_new_session", "queued_unsent"] | None = Field(default=None, exclude_if=lambda value: value is None)
     expected_product_work_version: int | None = Field(default=None, strict=True, ge=1,
         exclude_if=lambda value: value is None)
 
@@ -224,7 +224,12 @@ class AccountHandoffRequest(BaseModel):
 
     @model_validator(mode="after")
     def versioned_unavailable_session(self):
-        if (self.mode == "unavailable_new_session") != (self.expected_product_work_version is not None):
+        if self.mode == "queued_unsent":
+            if self.messages or self.context_refs or self.thinking_effort or self.image_task_ids or self.failed_copy_result:
+                raise ValueError("queued handoff uses only frozen source input")
+        elif not self.messages:
+            raise ValueError("handoff messages required")
+        if (self.mode is not None) != (self.expected_product_work_version is not None):
             raise ValueError("new session requires the original product version")
         return self
 
@@ -995,15 +1000,21 @@ def create_router() -> APIRouter:
         response.headers["Cache-Control"] = "private, no-store"
         try:
             owner = str(identity.get("id") or "anonymous")
-            original = await run_in_threadpool(text_task_service.read_account_handoff,
-                                               owner, request_id, source=source)
-            preview = request_text(body.messages)
+            payload = body.model_dump(mode="python", exclude_none=True)
+            checked = {}
+            if body.mode == "queued_unsent":
+                model, checked["filtered_messages"] = await run_in_threadpool(
+                    text_task_service.queued_handoff_messages, owner, request_id, payload, source=source)
+            else:
+                original = await run_in_threadpool(text_task_service.read_account_handoff,
+                                                   owner, request_id, source=source)
+                model = original["model"]
+            preview = request_text(checked.get("filtered_messages", body.messages))
             await filter_or_log(LoggedCall(identity,
-                "/api/conversation-bindings/text-requests/account-handoff", original["model"],
+                "/api/conversation-bindings/text-requests/account-handoff", model,
                 "绑定会话文本", request_text=preview), preview)
             return await run_in_threadpool(text_task_service.submit_account_handoff,
-                owner, request_id,
-                body.model_dump(mode="python", exclude_none=True), source=source)
+                owner, request_id, payload, source=source, **checked)
         except WorkLifecycleError as exc:
             raise HTTPException(exc.status, detail={"code": exc.code}) from None
         except ConversationBindingError as exc:

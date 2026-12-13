@@ -3266,3 +3266,294 @@ def test_last_copy_redo_from_saved_or_stopped_session(h, monkeypatch, case):
     assert product.close(identity, "one-product", outcome=outcome, results_saved=True, expected_version=1)["state"] == "closing"
     assert WorkLifecycleService(service, None, clock=service.clock).process_one()
     assert product.get(identity, "one-product")["state"] == outcome
+
+
+def _queued_bound(h):
+    service, store, target, _, context = h
+    step = "direct-listing.content.copy:old"
+    messages = [{"role": "user", "content": "write the listing"}]
+    service.submit("owner", {"client_request_id": "old", "client_conversation_id": "old-client",
+        "model": "fixture-model", "provider_binding_id": "old-binding",
+        "provider_account_identity": "old-account", "conversation_id": "old-chat",
+        "parent_message_id": "old-answer", "messages": messages,
+        "product_work": {"product_ref": "one-product", "step_ref": step}}, source="internal:listing")
+    with store.transaction() as db:
+        row = store.read_receipt(db, "text", "owner", "old")
+        row["waiting"] = {"reasons": ["bound_account_unavailable"]}
+        store.write_receipt(db, "text", "owner", "old", row)
+        digest = db.execute("SELECT request_hash FROM requests WHERE id='old'").fetchone()[0]
+    request = payload(target, digest, context, step=step)
+    request.update(mode="queued_unsent", expected_product_work_version=1, messages=[], context_refs=[])
+    return request
+
+
+@pytest.mark.parametrize("h", ["recognition", "direct-listing.gallery.review:first"], indirect=True)
+def test_queued_bound_http_handoff_and_lost_ack(h, monkeypatch):
+    service, store, target, _, _ = h
+    request = _queued_bound(h)
+    monkeypatch.setattr(ai, "text_task_service", service)
+    monkeypatch.setattr(ai, "require_identity", lambda *_a, **_k: {"role": "admin", "id": "owner"})
+    monkeypatch.setattr(ai, "trusted_source", lambda *_a: "internal:listing")
+    app = FastAPI()
+    app.include_router(ai.create_router())
+    with TestClient(app) as client:
+        url = "/api/conversation-bindings/text-requests/old/account-handoff"
+        pre = client.get(url)
+        assert pre.status_code == 200, pre.text
+        assert pre.json()["targets"][0]["target_account_ref"] == target
+        assert pre.json()["original_status"] == "queued"
+        post = client.post(url, json=request)
+        assert post.status_code == 200, post.text
+        assert client.get(url).json()["existing"]["request_id"] == "child"
+        assert client.post(url, json=request).json()["existing"] is True
+        assert client.post(url, json={**request, "client_request_id": "fork"}).status_code == 409
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == "child"
+    service.admission.execute(claim)
+    assert service.admission.claim_next() is None
+    with store.connect() as db:
+        old = store.read_receipt(db, "text", "owner", "old")
+        assert old["status"] == "cancelled" and old["upstream_outcome"] == "not_sent"
+        assert store.read_receipt(db, "text", "owner", "first")["content"] == "saved recognition"
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert child["status"] == "succeeded", child
+        saved = store.load_input(child["_input_ref"])
+        assert saved["messages"] == [{"role": "user", "content": "source facts"},
+                                     {"role": "assistant", "content": "saved recognition"},
+                                     {"role": "user", "content": "write the listing"}]
+        assert saved["_text_account_handoff"]["context_refs"] == [h[4]]
+    product = ProductWorkService(service, None, clock=service.clock)
+    user = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    view = product.get(user, "one-product")
+    assert product.close(user, "one-product", expected_version=view["version"])["archive"]["total"] == 2
+
+
+@pytest.mark.parametrize("change", [
+    "missing_catalog", "listed", "no_target", "wrong_account", "paused", "send_hold",
+    "late", "claimed", "sent", "changed_model", "changed_input", "wrong_context",
+    "wrong_message", "wrong_step", "forked", "no_parent", "supersedes", "write_failed",
+])
+def test_queued_bound_rechecks_at_registration(h, monkeypatch, change):
+    service, store, _, _, _ = h
+    req = _queued_bound(h)
+    def submit():
+        service.submit_account_handoff("owner", "old", req, source="internal:listing")
+    assert service.read_account_handoff("owner", "old", source="internal:listing")["targets"]
+    if change in {"missing_catalog", "listed", "no_target"}:
+        state = {"missing_catalog": "catalog_unavailable", "listed": "listed", "no_target": "model_not_listed"}[change]
+        monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                            lambda identity, model: (state if identity == "old-account" or change == "no_target"
+                                                      else "listed", 1000, None))
+        assert not service.read_account_handoff("owner", "old", source="internal:listing")["targets"]
+    elif change == "wrong_context":
+        req["context_refs"] = [h[4]]
+    elif change == "wrong_message":
+        req["messages"] = [{"role": "user", "content": "different request"}]
+    elif change == "wrong_step":
+        req["product_work"]["step_ref"] = "different"
+    elif change == "write_failed":
+        write = store.write_receipt
+        def interrupt(db, kind, owner, rid, receipt):
+            write(db, kind, owner, rid, receipt)
+            if rid == "old" and receipt["status"] == "cancelled":
+                raise OSError("simulated storage failure after withdrawal")
+        monkeypatch.setattr(service.store, "write_receipt", interrupt)
+    else:
+        with store.transaction() as db:
+            old = store.read_receipt(db, "text", "owner", "old")
+            if change in {"paused", "forked"}:
+                parent = store.runtime(db, old["_product_work_key"])
+                if change == "paused":
+                    parent["admission_control"]["state"] = "paused"
+                else:
+                    parent["members"].append({**parent["members"][-1], "request_id": "other"})
+                store.set_runtime(db, parent["key"], parent)
+            else:
+                old.update({
+                    "wrong_account": {"provider_account_identity": "other"},
+                    "send_hold": {"_send_hold": True},
+                    "late": {"status": "succeeded", "content": "late result", "_submission_started": True},
+                    "claimed": {"_claim_id": "active", "_claim_until": 1200},
+                    "sent": {"_last_sent_sequence": 1},
+                    "changed_model": {"model": "other"},
+                    "changed_input": {"_input_ref": "missing"},
+                    "no_parent": {"parent_message_id": None},
+                    "supersedes": {"_supersedes_request_id": "first"},
+                }[change])
+                store.write_receipt(db, "text", "owner", "old", old)
+    with store.connect() as db:
+        before = store.read_receipt(db, "text", "owner", "old")
+        parent = store.runtime(db, before["_product_work_key"])
+    with pytest.raises(OSError if change == "write_failed" else ConversationBindingError):
+        submit()
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "old") == before
+        assert store.runtime(db, before["_product_work_key"]) == parent
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("race", ["claim", "recovered", "two_submits"])
+def test_queued_bound_atomic_transfer(h, monkeypatch, race):
+    from threading import Barrier, Event
+    service, store, _, _, _ = h
+    req = _queued_bound(h)
+    ready, proceed = Event(), Event()
+    barrier = Barrier(2)
+    original = service._submit_prepared
+    def intercept(*args, **kwargs):
+        if race == "two_submits":
+            barrier.wait(timeout=10)
+        else:
+            ready.set()
+            assert proceed.wait(10)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(service, "_submit_prepared", intercept)
+    def submit(child):
+        try:
+            return service.submit_account_handoff("owner", "old", {**req, "client_request_id": child},
+                                                  source="internal:listing")["request_id"]
+        except ConversationBindingError as exc:
+            return exc.code
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(submit, "child")
+        if race == "two_submits":
+            second = pool.submit(submit, "fork")
+            results = [first.result(), second.result()]
+            assert len(set(results) & {"child", "fork"}) == 1, results
+            claim = service.admission.claim_next()
+            assert claim and claim.request_id in results
+            service.admission.execute(claim)
+            assert service.admission.claim_next() is None
+        else:
+            assert ready.wait(10)
+            try:
+                if race == "claim":
+                    claim = service.admission.claim_next()
+                    assert claim and claim.request_id == "old"
+                else:
+                    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                                        lambda identity, model: ("listed", 1001, None))
+            finally:
+                proceed.set()
+            assert first.result().startswith("CHAT_ACCOUNT_HANDOFF")
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == (3 if race == "two_submits" else 2)
+        old = store.read_receipt(db, "text", "owner", "old")
+        assert old["status"] == {"claim": "running", "recovered": "queued", "two_submits": "cancelled"}[race]
+
+
+@pytest.mark.parametrize("change", ["ok", "stale_version", "wrong_cursor", "new_context", "late_source",
+                                    "claimed_predecessor", "missing_context", "malformed_evidence"])
+def test_queued_bound_full_history_rebuilt_locally(h, monkeypatch, change):
+    service, store, target, _, context = h
+    second = {"client_request_id": "second", "client_conversation_id": "old-client",
+              "model": "fixture-model", "provider_binding_id": "old-binding",
+              "provider_account_identity": "old-account", "conversation_id": "old-chat",
+              "parent_message_id": "old-answer",
+              "messages": [{"role": "user", "content": "more facts"}],
+              "product_work": {"product_ref": "one-product", "step_ref": "attributes"}}
+    service.submit("owner", second, source="internal:listing")
+    with store.transaction() as db:
+        prior = store.read_receipt(db, "text", "owner", "second")
+        prior.update(status="succeeded", upstream_outcome="completed", content="saved attributes",
+                     parent_message_id="answer-two", _submission_started=True, _upstream_terminal=True,
+                     _executing=False, _turn_reserved=False)
+        store.write_receipt(db, "text", "owner", "second", prior)
+    step = "direct-listing.generic.recovery:old"
+    service.submit("owner", {**second, "client_request_id": "old",
+        "parent_message_id": "old-answer" if change == "wrong_cursor" else "answer-two",
+        "messages": [{"role": "user", "content": "continue"}],
+        "product_work": {"product_ref": "one-product", "step_ref": step}}, source="internal:listing")
+    with store.connect() as db:
+        digest = db.execute("SELECT request_hash FROM requests WHERE id='old'").fetchone()[0]
+    req = payload(target, digest, context, step=step)
+    req.update(mode="queued_unsent", expected_product_work_version=1, messages=[], context_refs=[])
+    source = "internal:listing"
+    if change == "wrong_cursor":
+        with pytest.raises(ConversationBindingError):
+            service.read_account_handoff("owner", "old", source=source)
+        return
+    pre = service.read_account_handoff("owner", "old", source=source)
+    assert pre["mode"] == "queued_unsent" and pre["expected_product_work_version"] == 1
+    assert "saved recognition" not in json.dumps(pre)
+    _, messages = service.queued_handoff_messages("owner", "old", req, source=source)
+    assert [m["content"] for m in messages] == [
+        "source facts", "saved recognition", "more facts", "saved attributes", "continue"]
+    if change == "ok":
+        result = service.submit_account_handoff("owner", "old", req, source=source, filtered_messages=messages)
+        assert result["request_id"] == "child"
+        restarted = TextTaskService(store.path, admission=service.admission, clock=service.clock)
+        assert restarted.read_account_handoff("owner", "old", source=source)["existing"]["request_id"] == "child"
+        with store.connect() as db:
+            saved = store.read_receipt(db, "text", "owner", "child")
+            assert saved["model"] == "fixture-model"
+            assert [r["request_id"] for r in saved["_text_account_handoff"]["context_refs"]] == ["first", "second"]
+        return
+    if change == "stale_version":
+        req["expected_product_work_version"] += 1
+    else:
+        rid = "old" if change in {"late_source", "malformed_evidence"} else "second"
+        with store.transaction() as db:
+            row = store.read_receipt(db, "text", "owner", rid)
+            row.update({"new_context": {"content": "changed"}, "claimed_predecessor": {"recovery_claim_id": "lease"},
+                        "late_source": {"content": "new answer"}, "missing_context": {"_input_ref": "gone"},
+                        "malformed_evidence": {"upstream_submission_started": 1}}[change])
+            store.write_receipt(db, "text", "owner", rid, row)
+    with pytest.raises(ConversationBindingError):
+        service.submit_account_handoff("owner", "old", req, source=source, filtered_messages=messages)
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "old")["status"] == "queued"
+        assert not store.read_receipt(db, "text", "owner", "child")
+
+
+@pytest.mark.parametrize("h", ["direct-listing.generic.recovery:first"], indirect=True)
+def test_queued_directory_correction_keeps_invalid_second_answer_as_history(h, monkeypatch):
+    service, store, target, _, context = h
+    source = "internal:listing"
+    def submit_stage(rid, cursor, prompt):
+        step = "direct-listing.generic.recovery:" + rid
+        service.submit("owner", {"client_request_id": rid, "client_conversation_id": "old-client",
+            "model": "fixture-model", "provider_binding_id": "old-binding",
+            "provider_account_identity": "old-account", "conversation_id": "old-chat",
+            "parent_message_id": cursor, "messages": [{"role": "user", "content": prompt}],
+            "product_work": {"product_ref": "one-product", "step_ref": step}}, source=source)
+        return step
+
+    submit_stage("second", "old-answer", "select from the frozen subtree")
+    with store.transaction() as db:
+        prior = store.read_receipt(db, "text", "owner", "second")
+        prior.update(status="succeeded", upstream_outcome="completed", content="outside the allowed subtree",
+                     parent_message_id="answer-two", _submission_started=True, _upstream_terminal=True,
+                     _executing=False, _turn_reserved=False)
+        store.write_receipt(db, "text", "owner", "second", prior)
+    step = submit_stage("old", "answer-two", "correct the previous selection")
+    with store.connect() as db:
+        digest = db.execute("SELECT request_hash FROM requests WHERE id='old'").fetchone()[0]
+    req = payload(target, digest, context, step=step)
+    req.update(mode="queued_unsent", expected_product_work_version=1, messages=[], context_refs=[])
+    assert service.read_account_handoff("owner", "old", source=source)["mode"] == "queued_unsent"
+    _, messages = service.queued_handoff_messages("owner", "old", req, source=source)
+    assert [m["role"] for m in messages] == ["user", "assistant", "user", "assistant", "user"]
+    assert [m["content"] for m in messages] == ["source facts", "saved recognition",
+        "select from the frozen subtree", "outside the allowed subtree", "correct the previous selection"]
+    calls = []
+    runner = service.runner
+    def observe(body, on_cursor):
+        calls.append(body["messages"])
+        return runner(body, on_cursor)
+    monkeypatch.setattr(service, "runner", observe)
+    assert service.submit_account_handoff("owner", "old", req, source=source,
+                                          filtered_messages=messages)["request_id"] == "child"
+    assert service.read_account_handoff("owner", "old", source=source)["existing"]["request_id"] == "child"
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == "child"
+    service.admission.execute(claim)
+    assert calls == [messages] and service.admission.claim_next() is None
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "second") == prior
+        assert store.read_receipt(db, "text", "owner", "old")["status"] == "cancelled"
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert child["status"] == "succeeded" and child["_product_work"]["step_ref"] == step
+        refs = child["_text_account_handoff"]["context_refs"]
+        assert [ref["request_id"] for ref in refs] == ["first", "second"]
+        assert refs[1]["result_sha256"] == hashlib.sha256(prior["content"].encode()).hexdigest()

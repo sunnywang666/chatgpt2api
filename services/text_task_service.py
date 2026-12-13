@@ -6536,7 +6536,8 @@ class TextTaskService:
                 else:
                     try:
                         digest, original, _parent = handoff_source(self.store, db, owner, original_id, self._now(),
-                            prepare_copy=child is None)
+                            prepare_copy=child is None, allow_queued=True,
+                            registered_child=child and child["request_id"])
                         unavailable = bool(original.get("_missing_copy_result"))
                     except ConversationBindingError:
                         digest, original, _parent = handoff_source(self.store, db, owner, original_id,
@@ -6573,7 +6574,11 @@ class TextTaskService:
                     mode=UNAVAILABLE_SESSION_MODE, input_hash=digest, gallery_preview=current)
                 if fresh != (digest, original, _parent) or current != gallery:
                     raise ConversationBindingError("gallery changed", code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+        queued = bool(original.get("_queued_transfer"))
+        blocked = queued and not migration_allowed(eligibility, non_text=False)
         return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
+                **({"mode": "queued_unsent", "expected_product_work_version": _parent.get("version", 1)}
+                   if queued else {}),
                 "original_input_hash": digest, "original_status": original["status"],
                 **({"reason": "missing_attributes_context"} if original.get("_missing_copy_result") else {}),
                 **({"reason": "stale_result_after_recovery"}
@@ -6593,18 +6598,36 @@ class TextTaskService:
                              "account_binding": {"provider_binding_id": child["provider_binding_id"],
                                                  "provider_account_identity": child["provider_account_identity"]}}
                              if child else None,
-                "targets": [] if child else ([{"target_account_ref": same_ref,
+                "targets": [] if child or blocked else ([{"target_account_ref": same_ref,
                     "eligibility": "eligible", "observed_at": eligibility["observed_at"]}] if same_ref else
                     account_service.text_successor_targets(original["model"],
                         original["provider_account_identity"]) if
                         (not unavailable and (not _non_text_recognition(original)
                             or migration_allowed(eligibility, non_text=True))) else [])}
 
-    def submit_account_handoff(self, owner, original_id, payload, *, source):
+    def queued_handoff_messages(self, owner, original_id, payload, *, source):
+        """The API must filter the actual frozen text, not the empty wire placeholder."""
+        from services.text_account_handoff import source as handoff_source, reject
+        if source != "internal:listing":
+            reject()
+        with self._db() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN DEFERRED")
+            _, old, _ = handoff_source(self.store, db, owner, original_id, self._now(),
+                input_hash=payload["original_input_hash"], allow_queued=True,
+                registered_child=payload["client_request_id"] if db.execute(
+                    "SELECT 1 FROM requests WHERE owner=? AND id=? AND json_extract(receipt,"
+                    "'$._supersedes_request_id')=?", (owner, payload["client_request_id"], original_id)
+                ).fetchone() else None)
+            if not old.get("_queued_transfer"):
+                reject()
+            return old["model"], old["_queued_transfer"]["messages"]
+
+    def submit_account_handoff(self, owner, original_id, payload, *, source, filtered_messages=None):
         """Register one new physical session for the next workbench message."""
         from services.text_account_handoff import (source as handoff_source, _context, _image_context,
             body_from_source, FIELD, validate, _non_text_recognition, original_bound_model_eligibility,
-            original_account_target, migration_allowed, UNAVAILABLE_SESSION_MODE,
+            original_account_target, migration_allowed, UNAVAILABLE_SESSION_MODE, QUEUED_MODE,
             exhausted_prior_child, registered_new_session, resumable_failed_handoff, review_handoff)
         from services.account_service import account_service
         from services.product_work import locking_product_conversations
@@ -6614,12 +6637,13 @@ class TextTaskService:
                 or not required <= set(payload)
                 or set(payload) - required - {"thinking_effort", "image_task_ids", "mode",
                                             "expected_product_work_version", "failed_copy_result"}
-                or (payload.get("mode") == UNAVAILABLE_SESSION_MODE) !=
+                or (payload.get("mode") in {UNAVAILABLE_SESSION_MODE, QUEUED_MODE}) !=
                     (type(payload.get("expected_product_work_version")) is int)
-                or payload.get("mode") not in {None, UNAVAILABLE_SESSION_MODE}):
+                or payload.get("mode") not in {None, UNAVAILABLE_SESSION_MODE, QUEUED_MODE}):
             raise ConversationBindingError("listing handoff input invalid", code="CHAT_ACCOUNT_HANDOFF_INVALID")
         with self._db() as db:
             unavailable = payload.get("mode") == UNAVAILABLE_SESSION_MODE
+            queued = payload.get("mode") == QUEUED_MODE
             existing_rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
                 "json_extract(receipt,'$._supersedes_request_id')=?",
                 (owner, original_id)).fetchall()
@@ -6629,16 +6653,25 @@ class TextTaskService:
             historical = bool(unavailable and existing_child and registered_new_session(
                 self.store, db, owner, original_id, existing_child, self._now()))
             digest, old, parent = handoff_source(self.store, db, owner, original_id, self._now(),
-                input_hash=payload["original_input_hash"], mode=payload.get("mode"),
-                gallery_child_id=payload["client_request_id"], failed_copy_result=payload.get("failed_copy_result"),
-                allow_late_original=historical)
-            if unavailable and parent.get("version", 1) != payload["expected_product_work_version"]:
+                input_hash=payload["original_input_hash"], mode=None if queued else payload.get("mode"),
+                gallery_child_id=payload["client_request_id"],
+                failed_copy_result=payload.get("failed_copy_result"), allow_late_original=historical,
+                allow_queued=queued, registered_child=existing_child and existing_child["request_id"])
+            if queued:
+                prepared = old.get("_queued_transfer")
+                if (not prepared or payload["messages"] != [] or payload["context_refs"] != []
+                        or payload.get("image_task_ids", []) != [] or "thinking_effort" in payload
+                        or filtered_messages is not None and filtered_messages != prepared["messages"]):
+                    raise ConversationBindingError("invalid queued transfer", code="CHAT_ACCOUNT_HANDOFF_INVALID")
+                payload = {**payload, **prepared}
+            if (unavailable or queued) and parent.get("version", 1) != payload["expected_product_work_version"]:
                 raise ConversationBindingError("product version changed",
                     code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
-            if payload["context_refs"] or not (_non_text_recognition(old) or unavailable):
-                _context(self.store, db, owner, parent, payload["context_refs"],
-                         allow_codex_fallback=unavailable)
-            _image_context(self.store, db, owner, parent, payload.get("image_task_ids", []))
+            if not queued:
+                if payload["context_refs"] or not (_non_text_recognition(old) or unavailable):
+                    _context(self.store, db, owner, parent, payload["context_refs"],
+                             allow_codex_fallback=unavailable)
+                _image_context(self.store, db, owner, parent, payload.get("image_task_ids", []))
             rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
                               "json_extract(receipt,'$._supersedes_request_id')=?",
                               (owner, original_id)).fetchall()
@@ -6703,6 +6736,9 @@ class TextTaskService:
         target_ref = payload["target_account_ref"]
         eligibility = original_bound_model_eligibility(old)
         same_ref = original_account_target(old) if (_non_text_recognition(old) or unavailable) and eligibility["state"] == "eligible" else None
+        if old.get("_queued_transfer") and not migration_allowed(eligibility, non_text=False):
+            raise ConversationBindingError("original model loss unconfirmed",
+                                           code="CHAT_ACCOUNT_HANDOFF_ORIGINAL_NOT_BLOCKED")
         targets = ([{"target_account_ref": same_ref}] if same_ref else
             account_service.text_successor_targets(old["model"], old["provider_account_identity"])
             if (not unavailable and (not _non_text_recognition(old)
@@ -7061,6 +7097,10 @@ class TextTaskService:
                         raise WorkLifecycleError("PRODUCT_WORK_UNAVAILABLE", 503)
                 parent = ensure_product_work(self.store, db, "text", owner, request_id, receipt,
                                              product, source=receipt["_source"])
+                if (receipt.get("_text_account_handoff") or {}).get("mode") == "queued_unsent":
+                    from services.product_work import record_unsent_cancellation
+                    record_unsent_cancellation(self.store, db, parent, original,
+                                               receipt["_supersedes_input_hash"], self._now())
                 if parent is None:
                     ensure_work(self.store, db, "text", owner, request_id, receipt,
                                 source=receipt["_source"], scheduling=receipt.get("_scheduling"))
