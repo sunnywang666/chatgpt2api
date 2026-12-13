@@ -888,6 +888,86 @@ def test_parent_read_does_not_stop_live_or_unverified_turn(h, change):
         assert not _unavailable_session(store.read_receipt(db, "text", "owner", "first"), service._now())
 
 
+def _review_thought(mapping, user):
+    mapping["thought"] = {"parent": user, "message": {
+        "id": "thought", "author": {"role": "assistant"}, "status": "in_progress",
+        "end_turn": False, "content": {"content_type": "thoughts", "thoughts": []}}}
+    mapping["reply"]["parent"] = "thought"
+
+
+@pytest.mark.parametrize("change", ["completed", "live_final", "tool", "fork", "later_user",
+                                    "not_current", "no_proof", "partial", "other_step", "duplicate_user", "duplicate_final"])
+def test_mismatched_review_stale_ancestor_needs_unique_finished_current_turn(h, change):
+    from services.text_account_handoff import _unavailable_session
+    service, store, *_ = h
+    calls, mapping, user = _parent_read(h)
+    service.runner = lambda *_a, **_k: pytest.fail("must never generate")
+    assert service.read("owner", "first")["recovery_stop_reason"] == "REQUEST_PARENT_MISMATCH"
+    _review_thought(mapping, user)
+    if change == "live_final":
+        mapping["reply"]["message"].update(status="in_progress", end_turn=False)
+    elif change == "tool":
+        mapping["thought"]["message"]["author"]["role"] = "tool"
+    elif change == "fork":
+        mapping["fork"] = {"parent": user, "message": {**mapping["thought"]["message"], "id": "fork"}}
+    elif change == "later_user":
+        mapping["next"] = {"parent": "reply", "message": {"id": "next", "author": {"role": "user"}}}
+    elif change == "not_current":
+        def read(row):
+            calls.append(row["request_id"])
+            return ConversationBindingService._read_text_request_result(None, row, document={
+                "conversation_id": "old-chat", "current_node": "thought", "mapping": mapping})
+        service.recovery_reader = read
+    elif change == "no_proof":
+        mapping["reply"]["message"].pop("end_turn")
+    elif change == "partial":
+        mapping["reply"]["message"].update(status="finished_partial_completion", end_turn=False, recipient="all")
+    elif change in {"duplicate_user", "duplicate_final"}:
+        mapping["alias"] = {"message": mapping[user if change == "duplicate_user" else "reply"]["message"]}
+    elif change == "other_step":
+        service._update("owner", "first", _product_work={"step_ref": "direct-listing.content.copy:first"})
+    result = service.recover("owner", "first", explicit_ended_recheck=True)
+    assert calls == ["first", "first"]
+    assert result["status"] == "unknown" and result["recovery_no_result_reads"] == 0
+    assert not result.get("content") and result["recovery_reason"] == "REQUEST_PARENT_MISMATCH"
+    with store.connect() as db:
+        saved = store.read_receipt(db, "text", "owner", "first")
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+    assert not saved.get("_upstream_terminal") and not saved.get("_turn_end_evidence")
+    assert _unavailable_session(saved, service._now()) is (change == "completed")
+    if change == "completed":
+        assert result["recovery_stop_reason"] == "REQUEST_PARENT_MISMATCH"
+        assert result["recovery_last_read_error"]["expected_parent_present"] is False
+    else:
+        assert not result.get("recovery_automatic_stopped") and not saved.get("recovery_last_read_error")
+        assert saved["recovery_phase"] == "read_text_request"
+
+
+def test_missing_review_original_explicit_read_only_recovers_late_exact_reply(h):
+    service, store, *_ = h
+    calls, mapping, user = _parent_read(h)
+    service.runner = lambda *_a, **_kw: pytest.fail("must never generate")
+    service._update("owner", "first", status="failed", error_code="RESULT_UNRECOVERABLE",
+                    upstream_outcome="unknown", _submission_started=False,
+                    _attempt_reason="ORIGINAL_REQUEST_MESSAGE_NOT_FOUND", _attempt_finished_at=service._now(),
+                    recovery_reason=None, recovery_error_code="RECOVERY_READ_FAILED", recovery_attempt=4)
+    original = mapping.pop(user)
+    assert service.read("owner", "first")["recovery_stop_reason"] == "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
+    assert calls == []
+    missing = service.recover("owner", "first", explicit_ended_recheck=True)
+    assert missing["recovery_reason"] == "REQUEST_MESSAGE_NOT_FOUND" and calls == ["first"]
+    assert missing["upstream_outcome"] == "unknown" and not missing.get("content")
+    with pytest.raises(ConversationBindingError):
+        service.read_account_handoff("owner", "first", source="internal:listing")
+    mapping[user] = {**original, "parent": "expected"}
+    service.clock.now += 3600
+    late = service.recover("owner", "first", explicit_ended_recheck=True)
+    assert late["status"] == "succeeded" and late["content"] == "answer"
+    assert calls == ["first", "first"]
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+
+
 def test_mismatch_recheck_cannot_use_old_empty_budget_or_authorize_a_live_branch(h):
     service, store, *_ = h
     calls, mapping, user = _parent_read(h)
@@ -996,6 +1076,34 @@ def _twice_refused_review(h, monkeypatch):
     assert eligible not in after and submit()["status"] == "failed"
     assert service.admission.claim_next() is None
     return service, store, child, before, after, resumed_at
+
+
+def test_registered_review_rechecks_original_without_creating_another_child(h, monkeypatch):
+    service, store, calls, mapping, user, body, submit = _parent_handoff(h, monkeypatch)
+    assert submit()["existing"] is False
+    claim = service.admission.claim_next()
+    assert claim.request_id == "child"
+    service.runner = lambda *_a, **_kw: pytest.fail("must never generate")
+    mapping["reply"]["message"].update(status="in_progress", end_turn=False)
+    live = service.recover("owner", "first", explicit_ended_recheck=True)
+    assert not live.get("recovery_automatic_stopped")
+    service.admission.execute(claim)
+    with store.connect() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+    assert child["error_code"] == "CHAT_ACCOUNT_HANDOFF_INVALID"
+    assert child["upstream_outcome"] == "not_sent" and child["_submission_started"] is False
+    service.clock.now += 3600
+    assert not service.read_snapshot("owner", "child").get("handoff_unsent_resume_eligible")
+    _review_thought(mapping, user)
+    mapping["reply"]["message"].update(status="finished_successfully", end_turn=True)
+    assert service.read("owner", "first")["recovery_stop_reason"] == "REQUEST_PARENT_MISMATCH"
+    existing = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert existing["targets"] == [] and existing["existing"]["request_id"] == "child"
+    assert service.read_snapshot("owner", "child")["handoff_unsent_resume_eligible"] is True
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+        assert store.read_receipt(db, "text", "owner", "child") == child
+    assert calls == ["first"] * 3
 
 
 def test_unsent_handoff_snapshot_distinguishes_rejection_after_actual_requeue(h, monkeypatch):
@@ -2869,7 +2977,7 @@ def test_failed_review_close_archives_exact_late_original_without_adopting_it(h,
 @pytest.mark.parametrize("change", [
     "exact", "other_text", "other_asset", "file_unreadable", "wrong_order", "other_hash", "other_binding",
     "unsigned_url", "unsubmitted", "duplicate_user", "other_final", "in_progress", "missing_final_proof",
-    "missing_parent", "paused",
+    "missing_parent", "paused", "stale_thought",
 ])
 def test_explicit_mismatched_review_requires_the_original_user_and_every_sent_image(h, monkeypatch, change):
     import base64
@@ -2882,6 +2990,8 @@ def test_explicit_mismatched_review_requires_the_original_user_and_every_sent_im
     service, store, *_ = h
     _, mapping, user = _parent_read(h, parent_present=True)
     mapping["other"] = {"message": None}
+    if change == "stale_thought":
+        _review_thought(mapping, user)
     images = []
     for color in ("red", "blue"):
         buf = BytesIO()
@@ -2977,7 +3087,7 @@ def test_explicit_mismatched_review_requires_the_original_user_and_every_sent_im
     assert mapping[user]["parent"] == "other" and saved["request_parent_message_id"] == "expected"
     assert saved["_input_ref"] == original["_input_ref"] and "_review_recheck" not in saved
     assert reads == ["old-chat"] * (1 if change == "paused" else 2)
-    if change == "exact":
+    if change in {"exact", "stale_thought"}:
         assert downloads == ["file-0", "file-1"]
         assert result["status"] == "succeeded" and result["content"] == "answer"
         assert saved["_turn_end_evidence"]["final_message_id"] == "reply"
