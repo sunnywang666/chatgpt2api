@@ -869,6 +869,81 @@ def remove_legacy_outcome(service, stored_outcome):
             service.store.write_receipt(db, "text", "owner", "old-0", receipt)
 
 
+@pytest.mark.parametrize("unchanged", [4145, 3628])
+def test_missing_outcome_stops_existing_stalled_original_and_accepts_late_answer(tmp_path, unchanged):
+    service, admission, backend, _ = migration(tmp_path)
+    remove_legacy_outcome(service, False)
+    patch(service, _submission_started=True, _turn_reserved=False, _executing=False)
+    # Seed a legacy observation just before the local stop, then restore the
+    # old persisted counters. The next scheduled read must not hit upstream.
+    service.recovery_reader = incomplete_reader(backend)
+    service.read("owner", "old-0")
+    admission.clock.now += 5000000
+    now = admission.clock.now
+    patch(service, _result_wait_ended_at=now - 4000000, _result_last_checked_at=now - 600,
+          _result_no_progress_reads=unchanged, recovery_next_at=now - 300)
+    before = saved(service)
+    assert TextTaskService._incomplete_compact_successor_source(before, now)
+    reader = Mock(side_effect=AssertionError("unexpected original read"))
+    restarted = TextTaskService(service.path, admission=admission, clock=admission.clock, recovery_reader=reader)
+    result = restarted.read("owner", "old-0")
+    reader.assert_not_called()
+    row = saved(restarted)
+    assert row == {**before, "_attempt_reason": "ORIGINAL_RESULT_INCOMPLETE", "_attempt_finished_at": now,
+                   "recovery_next_at": None, "updated_at": now}
+    assert not TextTaskService._manual_recovery_eligible(row)
+    assert TextTaskService._incomplete_compact_successor_source(row, now)
+    assert result["status"] == "unknown" and "upstream_outcome" not in result
+    assert result["recovery_automatic_stopped"] and result["recovery_control"]["state"] == "stopped"
+    public, answer, ready = task_results._text_projection(row)
+    assert not ready and answer is None and public["execution"]["attempt_state"] == "ended"
+    assert public["execution"]["resources"]["conversation"] == "protected"
+    assert public["recovery"]["stop_reason"] == "ORIGINAL_RESULT_INCOMPLETE"
+    assert public["recovery"]["control"]["state"] == "stopped"
+    admission.recoveries["text"] = reader
+    admission.recover_one()
+    restarted.read("owner", "old-0")
+    reader.assert_not_called()
+
+    def late_answer(receipt):
+        doc = document(receipt)
+        doc["mapping"][doc["current_node"]]["message"]["content"]["parts"] = ["late original result"]
+        return ConversationBindingService._read_text_request_result(backend, receipt, document=doc)
+
+    reader.side_effect = late_answer
+    result = restarted.recover("owner", "old-0", explicit_ended_recheck=True)
+    reader.assert_called_once()
+    assert result["status"] == "succeeded" and result["content"] == "late original result"
+    assert "recovery_automatic_stopped" not in result
+    assert saved(restarted)["request_message_id"] == before["request_message_id"]
+
+
+def test_missing_outcome_stop_requires_exact_idle_stalled_original(tmp_path):
+    service, admission, backend, _ = migration(tmp_path)
+    patch(service, _submission_started=True, _turn_reserved=False, _executing=False)
+    stalled(service, admission, backend)
+    original = saved(service)
+    for key in ("upstream_outcome", "_attempt_reason", "_attempt_finished_at"):
+        original.pop(key)
+    now = admission.clock.now
+    assert TextTaskService._end_stalled_incomplete_recovery(dict(original), now)
+    for change in (
+        *({"upstream_outcome": value} for value in (None, False, 1, {}, "not_sent", "completed")),
+        {"_submission_started": False}, {"_submission_started": 1}, {"error_code": "other"},
+        {"_original_result_observation": None}, {"_result_no_progress_reads": 2},
+        {"_result_last_progress_at": now - 1}, {"content": "late"}, {"_upstream_terminal": True},
+        {"_recovery_paused": True}, {"_recovery_suppressed": True}, {"_send_hold": True},
+        {"_executing": True}, {"_turn_reserved": True}, {"_claim_id": "active", "_claim_until": now + 1},
+        {"recovery_claim_id": "active", "recovery_claimed_at": now, "recovery_lease_until": now + 1},
+        {"_supersedes_request_id": "previous"}, {"_derived_input": {"mode": "incomplete"}},
+        {"_superseded_by_request_id": "next"}, {"manual_result": {"content": "late"}},
+        {"_completed_successor_evidence": {"successor_request_id": "next"}},
+    ):
+        row = {**original, **change}
+        assert not TextTaskService._end_stalled_incomplete_recovery(row, now), change
+        assert row == {**original, **change}
+
+
 def test_actual_submitted_exception_without_outcome_can_finish_stalled_local_wait(tmp_path):
     service, admission, backend, _ = migration(tmp_path, count=0)
     service.submit("owner", {"client_request_id": "old-0", "client_conversation_id": "client-0",
