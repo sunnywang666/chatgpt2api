@@ -433,6 +433,13 @@ def test_paged_proof_stops_on_plan_change_before_later_members(h, monkeypatch):
     assert sum(watch.read("owner", rid, source="internal:listing")["state"] == "watching"
                for rid in ids) == 2
 
+    # Free is eligible on its own observed directory, without rechecking
+    # members that already received their original proof.
+    assert watch.observe_due(max_groups=1) == 2
+    assert len(calls) == 2
+    assert all(watch.read("owner", rid, source="internal:listing")["ready_version"] == 1
+               for rid in ids)
+
 
 def test_account_change_during_directory_read_cannot_create_ready_proof(h, monkeypatch):
     service, _store, body, calls, catalog = _watch(h, monkeypatch)

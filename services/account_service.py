@@ -1028,6 +1028,7 @@ class AccountService:
                 return {"reason": "account_identity_changed", "revision": None, "restore_at": None}
             reason = self.inspect_bound_text_model_account(binding_id, account_identity, model)
             return {"reason": reason, "revision": self._authorization_revision(account),
+                    "account_type": self._normalize_account_type(account.get("type")),
                     "restore_at": account.get("restore_at")}
 
     def _bound_chat_token_for_watch(self, binding_id: str, account_identity: str,
