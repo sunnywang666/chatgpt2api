@@ -1692,7 +1692,7 @@ def test_non_text_restart_send_edge_stops_after_original_account_changes(h, monk
     assert child.get("_submission_started") is not True
 
 
-def test_non_text_restart_moves_from_free_only_when_same_model_is_listed(h, monkeypatch):
+def test_non_text_restart_moves_from_free_only_when_original_lacks_model(h, monkeypatch):
     service, store, target, digest, _context = h
     path = store.path.parent / "accounts.json"
     rows = json.loads(path.read_text())
@@ -1703,8 +1703,14 @@ def test_non_text_restart_moves_from_free_only_when_same_model_is_listed(h, monk
     monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
                         lambda identity, model: ("listed", 1002.0, None))
     before = service.read_account_handoff("owner", "first", source="internal:listing")
+    assert before["original_bound_model_eligibility"]["state"] == "eligible"
+    assert len(before["targets"]) == 1
+    assert account_service.resolve_public_chat_account(before["targets"][0]["target_account_ref"]) == "old-account"
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                        lambda identity, model: ("model_not_listed" if identity == "old-account" else "listed", 1002.0, None))
+    before = service.read_account_handoff("owner", "first", source="internal:listing")
     assert before["original_bound_model_eligibility"] == {
-        "state": "blocked", "reason": "paid_account_required", "observed_at": 1002.0}
+        "state": "blocked", "reason": "model_not_listed", "observed_at": 1002.0}
     assert before["targets"][0]["target_account_ref"] == target
     body = {"client_request_id": "child", "original_input_hash": digest,
         "target_account_ref": target, "context_refs": [],

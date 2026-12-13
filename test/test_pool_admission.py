@@ -101,6 +101,49 @@ class AdmissionTests(unittest.TestCase):
         return self.images.submit_generation({"id": owner, "role": "user", "external_image_client": True},
                                              client_task_id=name, prompt="private image input", model="gpt-image-2", size=None)
 
+    def test_free_chat_summary_claim_and_send_use_observed_model(self):
+        self.accounts.update_account("fixture-token-0", {"type": "Free"})
+        self.admission.model_types = lambda _: ModelRoute(
+            account_types=frozenset({"free"}), account_identities=frozenset({"account-0"}))
+        row = self.admission.resource_snapshot()["accounts"][0]
+        self.assertTrue(row["chat_eligible"])
+        self.assertEqual(row["image"]["dispatchable_now"], 1)
+        self.submit("free-text")
+        context = self.admission.claim_next()
+        self.assertIsNotNone(context)
+        self.admission.execute(context)
+        self.assertEqual([item[1] for item in self.calls], ["free-text"])
+
+    def test_free_image_uses_live_model_evidence_and_respects_chat_concurrency(self):
+        from services.model_service import ModelCatalogService
+        self.accounts.update_account("fixture-token-0", {"type": "Free", "limits_progress": [
+            {"feature_name": "image_gen", "remaining": 5}]})
+        catalog = ModelCatalogService(self.accounts)
+        self.assertEqual(len(catalog.image_capability_rows()), 1)
+        self.image("first")
+        self.image("second")
+        context = self.admission.claim_next()
+        self.assertIsNotNone(context)
+        context.before_send()
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(self.admission.resource_snapshot()["image"]["dispatchable_now"], 0)
+
+    def test_free_image_generic_quota_alone_cannot_enable_generation(self):
+        self.accounts.update_account("fixture-token-0", {"type": "Free", "limits_progress": []})
+        self.image("no-observation")
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(self.admission.resource_snapshot()["image"]["dispatchable_now"], 0)
+
+    def test_unrecognized_plan_image_claim_requires_live_capacity(self):
+        self.accounts.update_account("fixture-token-0", {"type": "Pro Max"})
+        self.image("image-with-capability")
+        context = self.admission.claim_next()
+        self.assertIsNotNone(context)
+        self.accounts.update_account("fixture-token-0", {"limits_progress": [
+            {"feature_name": "image_gen", "remaining": 0}]})
+        with self.assertRaises(AdmissionLost):
+            context.before_send()
+
     def test_inactive_text_work_does_not_refresh_catalog_and_resume_keeps_id(self):
         self.submit("paused-catalog")
         with self.store.transaction() as db:
@@ -3676,7 +3719,7 @@ class AdmissionTests(unittest.TestCase):
         cases = (
             ("disabled", lambda: self.rows[0].update(managed_disabled=True), "account_disabled"),
             ("source", lambda: self.rows[0].update(source_type="codex"), "source_not_authorized"),
-            ("plan", lambda: self.rows[0].update(type="Free"), "paid_plan_required"),
+            ("plan", lambda: self.rows[0].update(type="Free"), "model_plan_not_allowed"),
             ("identity", lambda: self.rows.append({**self.rows[0], "account_id": "duplicate-upstream",
                                                      "access_token": "fixture-token-duplicate"}), "identity_not_unique"),
             ("model-plan", lambda: setattr(self.admission, "model_types", lambda _model: ModelRoute(

@@ -278,5 +278,5 @@ def test_selected_binding_ambiguity_keeps_distinct_error(accounts, monkeypatch):
     with accounts._lock:
         accounts._accounts['duplicate']={**accounts._accounts['fixture-B'],'access_token':'duplicate'}
         accounts._save_accounts()
-    with pytest.raises(RuntimeError, match='no unique paid account supports text model'):
+    with pytest.raises(RuntimeError, match='no unique account supports text model'):
         accounts.create_text_conversation_binding(text_model='gpt-text', requested_account_identity='account-B')

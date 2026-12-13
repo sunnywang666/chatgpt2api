@@ -1797,12 +1797,6 @@ class AccountService:
 
     def create_conversation_binding(self, *, image_model: str, text_model: str = "auto", excluded_account_identities: set[str] | None = None, requested_account_identity: str | None = None) -> tuple[str, str, str]:
         plan_type, source_type, plan_types = self._image_route(image_model)
-        # Product conversations must never fall back to a Free account.
-        paid_types = {"Plus", "Pro", "ProLite", "Team", "Enterprise"}
-        plan_types = ({self._normalize_account_type(value) for value in plan_types}
-                      if plan_types else paid_types) & paid_types
-        if not plan_types or (plan_type and self._normalize_account_type(plan_type) not in plan_types):
-            raise RuntimeError("conversation binding unavailable: paid account required")
         text_identities = None
         if text_model and text_model != "auto":
             from services.model_service import model_catalog_service
@@ -1830,7 +1824,7 @@ class AccountService:
                     raise RuntimeError("selected image account is unavailable")
                 access_token = matches[0]
             selected = self.require_image_account(access_token, image_model, expected_identity=requested_account_identity)
-            if (self._normalize_account_type(selected.get("type")) not in plan_types
+            if ((plan_types and self._normalize_account_type(selected.get("type")) not in plan_types)
                     or (text_identities is not None and requested_account_identity not in text_identities)):
                 raise RuntimeError("selected image account model is unavailable")
             with self._lock:
@@ -1844,7 +1838,7 @@ class AccountService:
         return binding_id, account_identity, access_token
 
     def create_text_conversation_binding(self, *, text_model: str, requested_account_identity: str | None = None) -> tuple[str, str]:
-        """Bind an ordinary text conversation to the existing paid account pool.
+        """Bind an ordinary text conversation to the existing Chat account pool.
 
         Text-only callers must not consume or depend on image quota. Model
         support still comes from the same observed catalog used by all other
@@ -1857,14 +1851,12 @@ class AccountService:
         from services.model_service import model_catalog_service
 
         route = model_catalog_service.route_for_model(requested_model)
-        supported_types = {
+        allowed_types = {
             self._normalize_account_type(value)
             for value in route.account_types
         }
-        paid_types = {"Plus", "Pro", "ProLite", "Team", "Enterprise"}
-        allowed_types = supported_types & paid_types
         if not allowed_types:
-            raise RuntimeError("conversation binding unavailable: no paid account supports text model")
+            raise RuntimeError("conversation binding unavailable: no account supports text model")
 
         with self._lock:
             candidates = [
@@ -1876,15 +1868,15 @@ class AccountService:
                 and self._normalize_account_type(account.get("type")) in allowed_types
                 and (getattr(route, "account_identities", None) is None
                      or self._stable_account_identity(account) in route.account_identities)
-                and str(account.get("access_token") or "")
-                and (not requested_account_identity or not any(
+                and self._chat_authorization_saved(account)
+                and not any(
                     isinstance(limit, dict) and limit.get("feature_name") == requested_model and limit.get("remaining") == 0
-                    for limit in account.get("limits_progress") or []))
+                    for limit in account.get("limits_progress") or [])
             ]
             if not candidates:
-                raise RuntimeError("conversation binding unavailable: no paid account supports text model")
+                raise RuntimeError("conversation binding unavailable: no account supports text model")
             if requested_account_identity and len(candidates) != 1:
-                raise RuntimeError("conversation binding unavailable: no unique paid account supports text model")
+                raise RuntimeError("conversation binding unavailable: no unique account supports text model")
             access_token = candidates[self._index % len(candidates)]
             self._index += 1
 
@@ -1898,7 +1890,10 @@ class AccountService:
                 (requested_account_identity and self._stable_account_identity(account) != requested_account_identity)
                 or account.get("status") in {"禁用", "异常", "限流"}
                 or account.get("managed_disabled")
+                or not self._chat_authorization_saved(account)
                 or self._normalize_account_type(account.get("type")) not in allowed_types
+                or any(isinstance(limit, dict) and limit.get("feature_name") == requested_model
+                       and limit.get("remaining") == 0 for limit in account.get("limits_progress") or [])
                 or (getattr(route, "account_identities", None) is not None
                     and self._stable_account_identity(account) not in route.account_identities)
             ):
@@ -1942,21 +1937,20 @@ class AccountService:
                 return "rate_limited"
             if account.get("status") != "正常":
                 return "account_refresh_required"
-            if self._normalize_account_type(account.get("type")) not in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}:
-                return "paid_account_required"
+            if not self._chat_authorization_saved(account):
+                return "account_refresh_required"
             if any(isinstance(limit, dict) and limit.get("feature_name") == model
                    and limit.get("remaining") == 0 for limit in account.get("limits_progress") or []):
                 return "model_quota_exhausted"
             return "ready"
 
     def text_successor_targets(self, model: str, excluded_identity: str) -> list[dict]:
-        """Local, secret-free choices for a fresh paid Chat binding.
+        """Local, secret-free choices for a fresh Chat binding.
 
         This is only an observation. Binding creation and the send edge repeat
         the account and model checks after any intervening change.
         """
         from services.model_service import model_catalog_service
-        paid = {"Plus", "Pro", "ProLite", "Team", "Enterprise"}
         with bounded_lock(self._lock):
             identities = [self._stable_account_identity(account) for account in self._accounts.values()]
             candidates = [
@@ -1964,11 +1958,10 @@ class AccountService:
                 for account in self._accounts.values()
                 if self._stable_account_identity(account) != excluded_identity
                 and identities.count(self._stable_account_identity(account)) == 1
-                and self._normalize_account_type(account.get("type")) in paid
+                and self._chat_authorization_saved(account)
                 and account.get("status") == "正常"
                 and not account.get("managed_disabled")
                 and not account.get("refresh_token_invalidated")
-                and bool(account.get("access_token"))
                 and not any(isinstance(limit, dict) and limit.get("feature_name") == model
                             and limit.get("remaining") == 0 for limit in account.get("limits_progress") or [])
             ]
@@ -1995,7 +1988,6 @@ class AccountService:
                 account = self._accounts.get(access_token) or {}
                 if (
                         self.image_account_capacity(account, image_model) <= 0
-                        or self._normalize_account_type(account.get("type")) not in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}
                         or not self._account_matches_plan_type(account, plan_type)
                         or not self._account_matches_any_plan_type(account, plan_types)
                         or not self._account_matches_source_type(account, source_type)
@@ -2030,8 +2022,8 @@ class AccountService:
         with bounded_lock(self._lock):
             access_token = self._bound_token_locked(binding_id)
             account = self._accounts.get(access_token) or {}
-            if for_message and self._normalize_account_type(account.get("type")) not in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}:
-                raise RuntimeError("conversation binding unavailable: paid account required")
+            if for_message and not self._chat_authorization_saved(account):
+                raise RuntimeError("conversation binding unavailable: Chat authorization required")
             if account.get("managed_disabled") or account.get("status") in {"禁用", "异常"}:
                 raise RuntimeError("conversation binding unavailable: bound account cannot serve text")
             if for_message and account.get("status") == "限流":
@@ -2039,7 +2031,7 @@ class AccountService:
             if requested_account_identity and (self._stable_account_identity(account) != requested_account_identity
                     or sum(self._stable_account_identity(a) == requested_account_identity for a in self._accounts.values()) != 1):
                 raise RuntimeError("conversation binding unavailable: selected account changed")
-            if requested_account_identity and any(isinstance(limit, dict) and limit.get("feature_name") == model
+            if (for_message or requested_account_identity) and any(isinstance(limit, dict) and limit.get("feature_name") == model
                                    and limit.get("remaining") == 0 for limit in account.get("limits_progress") or []):
                 raise RuntimeError("conversation binding unavailable: bound model quota exhausted")
             if route is not None:
@@ -2058,7 +2050,7 @@ class AccountService:
                 if (self._stable_account_identity(selected) != requested_account_identity
                         or sum(self._stable_account_identity(a) == requested_account_identity for a in self._accounts.values()) != 1
                         or selected.get("managed_disabled") or selected.get("status") in {"禁用", "异常", "限流"}
-                        or self._normalize_account_type(selected.get("type")) not in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}
+                        or not self._chat_authorization_saved(selected)
                         or (route is not None and (self._normalize_account_type(selected.get("type")) not in route.account_types
                             or (getattr(route, "account_identities", None) is not None
                                 and requested_account_identity not in route.account_identities)))

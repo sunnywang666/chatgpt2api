@@ -110,7 +110,7 @@ class TextAccountRoutingTests(unittest.TestCase):
             self.service.update_account("pro", {"managed_disabled": False, "status": "限流"})
             with self.assertRaisesRegex(ModelUnavailableError, "observed-pro"):
                 self.service.get_text_access_token(model="observed-pro")
-            with self.assertRaisesRegex(RuntimeError, "no paid account supports text model"):
+            with self.assertRaisesRegex(RuntimeError, "no account supports text model"):
                 self.service.create_text_conversation_binding(text_model="observed-pro")
 
     def test_admitted_send_rechecks_current_managed_and_rate_limited_state(self) -> None:

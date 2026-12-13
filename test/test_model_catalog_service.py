@@ -354,7 +354,7 @@ class ModelCatalogServiceTests(unittest.TestCase):
         free_identity = self.accounts._stable_account_identity(free)
         free_binding = self.accounts.admission_binding(free_identity)
         self.assertEqual(self.accounts.inspect_bound_text_model_account(free_binding, free_identity, "wanted"),
-                         "paid_account_required")
+                         "ready")
 
     def test_bound_send_observation_does_not_validate_a_changed_peer_cache(self) -> None:
         self.catalog.list_models()
@@ -773,7 +773,7 @@ class ModelCatalogServiceTests(unittest.TestCase):
         self.assertNotIn("pro-only", {item["id"] for item in self.catalog.list_models()["data"]})
         self.assertEqual(self.catalog.known_account_types_for_model("pro-only"), frozenset())
 
-    def test_initial_paid_catalog_failure_is_unknown_not_unsupported(self) -> None:
+    def test_partial_catalog_recovers_only_after_free_models_observed_too(self) -> None:
         self.outcomes.update({
             "": RuntimeError("anonymous unavailable"),
             "free-bad": RuntimeError("unavailable"),
@@ -791,8 +791,26 @@ class ModelCatalogServiceTests(unittest.TestCase):
         self.outcomes["pro"] = model_list("pro-only")
         self.now += 301
         recovered = self.catalog.list_models()
-        self.assertNotIn("model_catalog", recovered)
+        self.assertEqual(recovered["model_catalog"], {"state": "partial"})
         self.assertIn("plus-only", {item["id"] for item in recovered["data"]})
+        self.outcomes["free-bad"] = model_list()
+        self.outcomes["free-good"] = model_list("free-only")
+        self.now += 301
+        complete = self.catalog.list_models()
+        self.assertNotIn("model_catalog", complete)
+        self.assertIn("free-only", {item["id"] for item in complete["data"]})
+
+    def test_free_only_model_is_public_and_routes_to_its_exact_account(self):
+        from services import public_chat_service
+        self.catalog.list_models()
+        with mock.patch.object(public_chat_service, "model_catalog_service", self.catalog):
+            self.assertTrue(public_chat_service.is_public_text_model("free-only"))
+            self.assertFalse(public_chat_service.is_public_text_model("anon"))
+        with mock.patch("services.model_service.model_catalog_service", self.catalog):
+            binding, identity = self.accounts.create_text_conversation_binding(text_model="free-only")
+            self.assertEqual(identity, self.accounts._stable_account_identity(self.accounts.get_account("free-good")))
+            self.assertEqual(self.accounts.get_bound_text_access_token(
+                binding, model="free-only", for_message=True), "free-good")
 
     def test_removed_account_type_drops_its_stale_capabilities(self) -> None:
         self.catalog.list_models()
