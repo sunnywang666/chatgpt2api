@@ -258,18 +258,20 @@ def _request_parent_matches_receipt(
     )
 
 
-def _matches_rechecked_review(backend, receipt, mapping, user_message, answer_id):
-    comparison = receipt.get("_review_recheck")
-    if not comparison:
-        return False
+def _unique_review_ids(mapping, request_id, answer_id):
     # The mapping key alone is insufficient if the same message id appears
-    # elsewhere. A file pointer, size or name alone cannot prove image identity.
+    # elsewhere in this conversation.
     for key, node in mapping.items():
         message = node.get("message") if isinstance(node, dict) else None
-        if (isinstance(message, dict) and message.get("id") in (receipt["request_message_id"], answer_id)
+        if (isinstance(message, dict) and message.get("id") in (request_id, answer_id)
                 and message["id"] != key):
             return False
-    text, images = comparison
+    return True
+
+
+def _matches_rechecked_review(backend, receipt, user_message):
+    # A file pointer, size or name alone cannot prove image identity.
+    text, images = receipt["_review_recheck"]
     content = user_message.get("content")
     parts = content.get("parts") if isinstance(content, dict) else None
     if (not isinstance(parts, list) or content.get("content_type") != "multimodal_text"
@@ -2448,15 +2450,29 @@ class ConversationBindingService:
         request_parent = str(request_node.get("parent") or "").strip()
         parent_matches = _request_parent_matches_receipt(receipt, request_parent, mapping)
         ended = None
-        if (not parent_matches and receipt.get("_review_recheck")
-                and len(candidates) == 1 and not incomplete_result_seen
-                and document.get("conversation_id") == conversation_id
-                and receipt.get("request_parent_message_id") in mapping and request_parent in mapping):
-            ended = _completed_request_turn(mapping, children, request_message_id, conversation_id,
-                                            allow_completed_tool_call=True)
-            if (not ended or ended["final_message_id"] != candidates[0][0]
-                    or not _matches_rechecked_review(backend, receipt, mapping, request_message, candidates[0][0])):
-                ended = None
+        if not parent_matches and len(candidates) == 1 and document.get("conversation_id") == conversation_id:
+            final_id = candidates[0][0]
+            work = receipt.get("_product_work")
+            # A finished review may retain an in_progress thought or paired
+            # tool call. Only the exact, unbranched current final can disprove
+            # that activity. It cannot by itself authenticate an answer.
+            check_activity = (
+                incomplete_result_seen and not partial_result_seen
+                and receipt.get("_source") == "internal:listing" and receipt.get("_submission_started") is True
+                and receipt.get("_product_work_key") and isinstance(work, dict)
+                and work.get("step_ref") == f"direct-listing.content.main-image-review:{receipt.get('request_id')}"
+                and document.get("current_node") == final_id and not children.get(final_id)
+            )
+            recheck = (receipt.get("_review_recheck") and receipt.get("request_parent_message_id") in mapping
+                       and request_parent in mapping)
+            if check_activity or (recheck and not incomplete_result_seen):
+                proof = _completed_request_turn(mapping, children, request_message_id, conversation_id,
+                                                allow_completed_tool_call=True)
+                if (proof and proof["final_message_id"] == final_id
+                        and _unique_review_ids(mapping, request_message_id, final_id)):
+                    incomplete_result_seen = False
+                    if recheck and _matches_rechecked_review(backend, receipt, request_message):
+                        ended = proof
         if not parent_matches and not ended:
             raise ConversationBindingError(
                 "original request parent changed",
