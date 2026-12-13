@@ -370,6 +370,14 @@ class ModelCatalogService:
             future_info = account_futures.get(identity)
             if future_info is not None:
                 future, is_new = future_info
+                # A probe retained after timeout has no reusable observation
+                # unless an exact read has since supplied one for this credential.
+                # A pending/failed probe has no newer directory to publish.
+                if (not is_new and self._reusable_observation(observation, account_type, state, fingerprint, now)
+                        and (not future.done() or future.cancelled() or future.exception() is not None)):
+                    self._inflight_accounts.pop(identity, None)
+                    models_by_account[identity] = observation["models"]
+                    continue
                 if future.done():
                     self._inflight_accounts.pop(identity, None)
                     try:
@@ -489,14 +497,6 @@ class ModelCatalogService:
                 retry_after = None
             return {"state": "unknown", "reason": "catalog_rate_limited" if retry_after is not None
                     else "catalog_unavailable", "retry_after": retry_after}
-        now = self._clock()
-        if read_at + self._cache_ttl_seconds <= now:
-            return {"state": "unknown", "reason": "catalog_stale", "retry_after": None}
-        # Recheck the physical binding after the read; a refresh/login change
-        # must never lend its capability evidence to the former account.
-        current = self._active_accounts()
-        if current.get(identity) != account:
-            return {"state": "unknown", "reason": "account_identity_changed", "retry_after": None}
         account_type = account[1]
         observation = {
             "models": models,
@@ -512,6 +512,17 @@ class ModelCatalogService:
             "last_seen_account_state": "active",
         }
         with self._lock:
+            # Recheck the binding and TTL after waiting for concurrent catalog writers.
+            if self._active_accounts().get(identity) != account:
+                return {"state": "unknown", "reason": "account_identity_changed", "retry_after": None}
+            now = self._clock()
+            if observation["refresh_after"] <= now:
+                return {"state": "unknown", "reason": "catalog_stale", "retry_after": None}
+            latest = self._model_observations.get(identity)
+            if (self._reusable_observation(latest, account_type, account[2], account[3], now)
+                    and latest["refresh_after"] > observation["refresh_after"]):
+                state = "listed" if requested in latest["models"] else "model_not_listed"
+                return {"state": state, "reason": state, "observed_at": latest["observed_at"], "retry_after": None}
             self._model_observations = {**self._model_observations, identity: observation}
             self._models_by_account = {**self._models_by_account, identity: models}
             self._account_types = {**self._account_types, identity: account_type}
