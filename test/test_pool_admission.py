@@ -2486,6 +2486,86 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.admission.claim_next().request_id, "other")
         self.assertIsNone(self.admission.claim_next())
 
+    def _bound_directory(self, first):
+        from test.test_model_catalog_service import FakeBackend, model_list
+        from services.model_service import ModelCatalogService
+
+        self.write_accounts(2)
+        self.accounts.update_account("fixture-token-0", {"type": "Free"})
+        self.accounts.refresh_access_token = lambda token, **kwargs: token
+        outcomes = {"": model_list(), "fixture-token-0": first, "fixture-token-1": model_list("peer-model")}
+        probes = []
+        catalog = ModelCatalogService(self.accounts, clock=self.clock, observed_clock=self.clock,
+            backend_factory=lambda access_token="": FakeBackend(access_token, outcomes, probes, []))
+        self.addCleanup(catalog._executor.shutdown)
+        self.admission.model_types = catalog.route_for_model
+        self.submit("bound-cold", provider_binding_id="binding-0", provider_account_identity="account-0")
+        return catalog, outcomes, probes
+
+    def _bound_directory_checks(self):
+        receipt = self.read("text", "happy", "bound-cold")
+        self.assertEqual(receipt["status"], "queued")
+        details = receipt["waiting"]["admission_diagnostics"]["account_eligibility"]
+        self.assertNotIn("account-0", json.dumps(details))
+        return {check for row in details for check in row["failed_checks"]}
+
+    def test_bound_catalog_retry_not_postponed_by_peer_watch(self):
+        from test.test_model_catalog_service import model_list
+        catalog, outcomes, probes = self._bound_directory(TimeoutError())
+        self.submit("later-peer", model="peer-model")
+        peer = self.admission.claim_next()
+        self.assertEqual(peer.request_id, "later-peer")
+        self.assertEqual(peer.receipt()["provider_account_identity"], "account-1")
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(probes.count("fixture-token-0"), 1)
+        outcomes["fixture-token-0"] = model_list("fixture-text")
+        self.clock.now += catalog.DISCOVERY_RETRY_SECONDS
+        self.assertTrue(catalog.observe_bound_model_at_send("fixture-token-1", "account-1", "peer-model"))
+        resumed = self.admission.claim_next()
+        self.assertIsNotNone(resumed)
+        self.assertEqual((resumed.request_id, resumed.receipt()["provider_account_identity"]), ("bound-cold", "account-0"))
+        self.assertEqual(probes.count("fixture-token-0"), 2)
+        self.assertEqual(self.calls, [])
+
+    def test_bound_catalog_failure_and_missing_model_are_distinct(self):
+        from test.test_model_catalog_service import model_list
+        catalog, outcomes, probes = self._bound_directory(TimeoutError())
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(self._bound_directory_checks(), {"catalog_unavailable"})
+        outcomes["fixture-token-0"] = model_list("different-model")
+        outcomes["fixture-token-1"] = model_list("fixture-text")
+        self.clock.now += catalog.DISCOVERY_RETRY_SECONDS
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(self._bound_directory_checks(), {"model_not_listed"})
+        self.clock.now += 1
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(probes.count("fixture-token-0"), 2)
+        self.assertEqual(self.calls, [])
+
+    def test_catalog_exception_does_not_reject_later_independent_model(self):
+        self.submit("bound-cold", provider_binding_id="binding-0", provider_account_identity="account-0")
+        self.submit("independent", model="available")
+        def route(model):
+            if model == "fixture-text":
+                raise TimeoutError()
+            return {"Plus"}
+        self.admission.model_types = route
+        self.assertEqual(self.admission.claim_next().request_id, "independent")
+        self.assertEqual(self._bound_directory_checks(), {"catalog_unavailable"})
+        self.assertEqual(self.calls, [])
+
+    def test_bound_catalog_peer_refresh_cannot_extend_expired_positive(self):
+        from test.test_model_catalog_service import model_list
+        catalog, outcomes, probes = self._bound_directory(model_list("fixture-text"))
+        self.assertEqual(catalog.route_for_model("fixture-text").account_identities, {"account-0"})
+        outcomes["fixture-token-0"] = TimeoutError()
+        self.clock.now += 300
+        self.assertTrue(catalog.observe_bound_model_at_send("fixture-token-1", "account-1", "peer-model"))
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(probes.count("fixture-token-0"), 2)
+        self.assertEqual(self._bound_directory_checks(), {"catalog_unavailable"})
+        self.assertEqual(self.calls, [])
+
     def test_durable_model_route_never_claims_same_plan_unobserved_account(self):
         self.accounts.add_account_items([{
             "access_token": "fixture-token-observed", "account_id": "upstream-observed",

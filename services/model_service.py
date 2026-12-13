@@ -23,6 +23,8 @@ class ModelRoute:
     # set, including an empty one, and must therefore select only observed
     # physical accounts.
     account_identities: frozenset[str] | None = None
+    # Diagnostic evidence only. A listed model still needs exact account membership above.
+    observed_account_identities: frozenset[str] | None = None
 
 
 class ModelUnavailableError(RuntimeError):
@@ -508,7 +510,9 @@ class ModelCatalogService:
             self._models_by_account = {**self._models_by_account, identity: models}
             self._account_types = {**self._account_types, identity: account_type}
             expires = read_at + self._cache_ttl_seconds
-            self._expires_at = expires if self._expires_at <= now else min(self._expires_at, expires)
+            # A single-account read must not renew an already due pool refresh.
+            # Other accounts may be awaiting a failed or in-flight catalog read.
+            self._expires_at = min(self._expires_at, expires)
         return {"state": "listed" if requested in models else "model_not_listed",
                 "reason": "listed" if requested in models else "model_not_listed",
                 "observed_at": observed_at, "retry_after": None}
@@ -741,6 +745,7 @@ class ModelCatalogService:
                 allow_anonymous=(model in self._anonymous_models
                                  and self._at(self._anonymous_observation.get("refresh_after")) > self._clock()),
                 account_identities=identities,
+                observed_account_identities=frozenset(self._models_by_account),
             )
 
     def known_account_types_for_model(self, model: str) -> frozenset[str]:
