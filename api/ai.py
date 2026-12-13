@@ -1,6 +1,7 @@
 from __future__ import annotations
 import hashlib
 import json
+import sqlite3
 from typing import Literal
 
 from api.product_works import ProductWorkInput, product_identity
@@ -346,6 +347,8 @@ class ReconcileQueuedSuccessorRequest(ConversationArchiveRequest):
     dry_run: bool = Field(default=True, strict=True)
     continue_after_no_final: bool = Field(default=False, strict=True)
     reconcile_attempt_step: bool = Field(default=False, strict=True)
+    accepted_request_id: str | None = Field(default=None, strict=True, min_length=1, max_length=200)
+    accepted_content_sha256: str | None = Field(default=None, strict=True, pattern=r"^[0-9a-f]{64}$")
 
     @field_validator("client_request_id", "original_request_id")
     @classmethod
@@ -1075,8 +1078,16 @@ def create_router() -> APIRouter:
                 str(identity.get("id") or "anonymous"), request_id, body.original_request_id, cursor,
                 source=source, dry_run=body.dry_run, continue_after_no_final=body.continue_after_no_final,
                 reconcile_attempt_step=body.reconcile_attempt_step,
+                accepted_request_id=body.accepted_request_id, accepted_content_sha256=body.accepted_content_sha256,
             )
+        except sqlite3.OperationalError as exc:
+            if (not body.accepted_request_id
+                    or getattr(exc, "sqlite_errorcode", 0) & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+                raise
+            raise HTTPException(503, detail={"code": "CHAT_SUPERSEDE_READ_UNAVAILABLE"}) from None
         except ConversationBindingError as exc:
+            if body.accepted_request_id and exc.code == "CHAT_SUPERSEDE_READ_UNAVAILABLE":
+                raise HTTPException(503, detail={"code": exc.code}) from None
             raise HTTPException(409, detail={"code": exc.code}) from None
 
     @router.post("/api/conversation-bindings/text")

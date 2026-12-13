@@ -115,7 +115,7 @@ _CANCELLED_UNSENT_STEP = "_product_unsent_cancelled"
 
 def _cancel_unsent_eligible(receipt):
     """Keep this narrow: it is a local withdrawal before any model turn."""
-    if not _unsent(receipt):
+    if not _unsent(receipt) or "_gallery_recognition" in receipt:
         return False
     if receipt.get("_submission_started") is not False or receipt.get("_turn_reserved") is not False:
         return False
@@ -1371,7 +1371,7 @@ def _unresolved(receipt, members):
     return _blocked(receipt, members=members)
 
 
-def _failed_reconciled_no_final_waivers(store, db, parent, members, now):
+def _failed_reconciled_no_final_waivers(store, db, parent, members, now, *, registration=False):
     """Keep one saved recognition and close its two exhausted sent retries as failed."""
     from services.conversation_binding_service import ConversationBindingError
     from services.text_task_service import TextTaskService
@@ -1458,10 +1458,129 @@ def _failed_reconciled_no_final_waivers(store, db, parent, members, now):
         try:
             root_body = store.load_input(original["_input_ref"])
             TextTaskService._validate_reconciled_queued_successor(
-                store, db, parent["owner"], child, original, root_row[0], root_body, now)
-        except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+                store, db, parent["owner"], child, original, root_row[0], root_body, now,
+                propagate_input_io=registration)
+        except (ConversationBindingError, OSError, ValueError, TypeError, KeyError) as exc:
+            if registration and isinstance(exc, OSError):
+                raise ConversationBindingError("input read unavailable", code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from None
             continue
         waived.update((original_id, child["request_id"]))
+    return waived
+
+
+def gallery_recognition_chain(store, db, owner, gallery, now, *, receipts=None, acknowledge=False, registration=False):
+    """One adopted first answer, its stopped pair and the original, distinct review."""
+    from services.pool_admission import unfinished
+    from services.conversation_binding_service import ConversationBindingError
+    from services.text_task_service import TextTaskService
+    proof = gallery.get("_gallery_recognition")
+    key = gallery.get("_product_work_key")
+    parent = store.runtime(db, key) if isinstance(key, str) else None
+    if (not isinstance(proof, dict) or not isinstance(parent, dict) or parent.get("owner") != owner
+            or not isinstance(parent.get("members"), list) or parent.get("key") != key
+            or parent.get("source") != "internal:listing" or gallery.get("_supersedes_request_id")
+            or gallery.get("_completion_of") or gallery.get("_retry_unsent_of")):
+        return
+    saved = _saved_current_session_result(gallery)
+    # A lost registration acknowledgement during a submitted wait grants
+    # neither another send nor an exemption for completion or scheduling.
+    sent_ack = acknowledge and gallery.get("_submission_started") is True
+    if not saved and not sent_ack:
+        if (parent.get("state") not in {"queued", "active"} or admission_control(parent)["state"] != "active"
+                or gallery.get("status") not in {"queued", "running"} or gallery.get("_submission_started") is not False
+                or gallery.get("_last_sent_sequence") is not None or gallery.get("send_count", 0) != 0
+                or any(gallery.get(k) for k in ("content", "result", "data", "upstream_submission_started",
+                                                "recovery_claim_id", "_recovery_claim_id", "recovery_lease_until"))
+                or gallery.get("status") == "queued" and not _unsent(gallery)):
+            return
+    first_id, third_id, review_id = proof.get("accepted_request_id"), proof.get("original_request_id"), gallery.get("request_id")
+    if not all(isinstance(rid, str) and rid for rid in (first_id, third_id, review_id)):
+        return
+    third = store.read_receipt(db, "text", owner, third_id) or {}
+    second_id = third.get("_supersedes_request_id")
+    ids = (first_id, second_id, third_id, review_id)
+    if not isinstance(second_id, str) or not second_id or len(set(ids)) != 4:
+        return
+    first = store.read_receipt(db, "text", owner, first_id) or {}
+    second = store.read_receipt(db, "text", owner, second_id) or {}
+    chain = first, second, third
+    recognition = "direct-listing.accessory.recognition:"
+    if any(isinstance(m, dict) and str(m.get("step_ref")).startswith(recognition)
+           and m.get("request_id") not in (first_id, second_id, third_id) for m in parent["members"]):
+        return
+    members = []
+    for rid, r in zip(ids, (*chain, gallery)):
+        step = ("direct-listing.gallery.review:" if r is gallery else recognition) + rid
+        member = {"owner": owner, "request_id": rid, "step_ref": step, "kind": "text"}
+        if (parent["members"].count(member) != 1 or r.get("request_id") != rid or r.get("_product_work_key") != key
+                or r.get("_product_work") != _metadata(parent, step) or r.get("_source") != "internal:listing"
+                or r.get("_route", "chat") != "chat" or r.get("_operation", "text") != "text"
+                or any(r.get(k) for k in ("_send_hold", "_recovery_paused", "_recovery_suppressed", "_forward_protocol",
+                                          "_completion", "_completion_of", "_work_key", "_manual_result", "manual_result"))
+                or any(not r.get(k) or r[k] != gallery.get(k) for k in ("provider_binding_id", "provider_account_identity",
+                                                                          "client_conversation_id", "conversation_id"))
+                or not isinstance(r.get("request_message_id"), str) or not r["request_message_id"]):
+            return
+        members.append((member, r))
+    # Only a live recovery read is retryable here. Missing or inconsistent
+    # evidence cannot authorize reconciliation, cancellation or a new send.
+    if registration and any(type(until) in (int, float) and math.isfinite(until) and until > now
+                            for r in chain for until in (r.get("recovery_lease_until"), r.get("_recovery_claim_until"))):
+        raise ConversationBindingError("recognition read in progress", code="CHAT_SUPERSEDE_READ_UNAVAILABLE")
+    anchor = first.get("parent_message_id")
+    if (not all(isinstance(value, str) and value.strip() for value in (
+            anchor, second.get("request_parent_message_id"), third.get("_submission_parent_message_id"),
+            third.get("request_parent_message_id")))
+            or second["request_parent_message_id"] != anchor or third["_submission_parent_message_id"] != anchor
+            or third["request_parent_message_id"] == anchor
+            or not TextTaskService._strict_successor_sequence(third, gallery)
+            or len({r["request_message_id"] for r in (*chain, gallery)}) != 4
+            or _failed_reconciled_no_final_waivers(store, db, parent, members, now,
+                                                   registration=registration) != {second_id, third_id}
+            or not isinstance(first.get("content"), str)
+            or hashlib.sha256(first["content"].encode()).hexdigest() != proof.get("accepted_content_sha256")):
+        return
+    if any(_advanced_session_original_live(item, now) for item in chain):
+        return
+    if saved or sent_ack:
+        if (gallery.get("_last_sent_sequence") is None or not gallery.get("request_parent_message_id")
+                or not gallery.get("_submission_parent_message_id") or gallery["_submission_parent_message_id"] == anchor):
+            return
+    elif gallery.get("parent_message_id") != anchor:
+        return
+    try:
+        original = store.load_input(gallery["_input_ref"])
+        stored = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, review_id)).fetchone()
+        if (not stored or not isinstance(original, dict)
+                or TextTaskService._submission_identity(owner, original) != (review_id, stored[0])
+                or original.get("product_work") != gallery["_product_work"] or original.get("parent_message_id") != anchor
+                or any(original.get(k) != gallery[k] for k in ("provider_binding_id", "provider_account_identity",
+                                                               "client_conversation_id", "conversation_id"))):
+            return
+    except (ConversationBindingError, OSError, ValueError, TypeError, KeyError) as exc:
+        if registration and isinstance(exc, OSError):
+            raise ConversationBindingError("input read unavailable", code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from None
+        return
+    if not saved and not sent_ack:
+        if receipts is None:
+            receipts = store.successor_conflict_receipts(db, owner, third_id, gallery, ())
+        for kind, who, rid, other in receipts:
+            if kind == "text" and who == owner and rid in ids:
+                continue
+            if (_same_conversation(other, gallery) and (unfinished(kind, other) or _claims(other))
+                    or who == owner and (other.get("_supersedes_request_id") in (third_id, second_id)
+                                         or other.get("_codex_fallback_of") in (third_id, second_id))):
+                return
+    return chain
+
+
+def _completed_gallery_waivers(store, db, parent, members, now):
+    waived = set()
+    for member, r in members:
+        if member["kind"] == "text" and r.get("_gallery_recognition") and _saved_current_session_result(r):
+            chain = gallery_recognition_chain(store, db, parent["owner"], r, now)
+            if chain:
+                waived.update(t["request_id"] for t in chain[1:])
     return waived
 
 
@@ -3353,6 +3472,7 @@ class ProductWorkService:
         waived.update(_adopted_recognition_waivers(self.store, db, parent, owned))
         waived.update(self._advanced_session_waivers(db, parent, owned))
         waived.update(_manual_followup_waivers(self.store, db, parent, owned))
+        waived.update(_completed_gallery_waivers(self.store, db, parent, owned, float(self.clock())))
         waived.update(_retired_session_waivers(self.store, db, parent, owned, float(self.clock()),
                                               parent.get("outcome")))
         if parent.get("outcome") == "failed":
@@ -3390,6 +3510,7 @@ class ProductWorkService:
         waived.update(_adopted_recognition_waivers(self.store, db, parent, members))
         waived.update(self._advanced_session_waivers(db, parent, members))
         waived.update(_manual_followup_waivers(self.store, db, parent, members))
+        waived.update(_completed_gallery_waivers(self.store, db, parent, members, float(self.clock())))
         waived.update(_retired_session_waivers(self.store, db, parent, members,
                                               float(self.clock()), outcome))
         from services.text_account_handoff import exhausted_listing_handoff_failure

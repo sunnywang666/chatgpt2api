@@ -4985,7 +4985,8 @@ class TextTaskService:
             return False
 
     @classmethod
-    def _validate_reconciled_queued_successor(cls, store, db, owner, successor, previous, previous_hash, original_body, now):
+    def _validate_reconciled_queued_successor(cls, store, db, owner, successor, previous, previous_hash, original_body, now,
+                                              *, propagate_input_io=False):
         """Revalidate the frozen, pre-accepted queued child at both send guards."""
         def reject():
             raise ConversationBindingError("queued successor reconciliation is no longer valid",
@@ -4998,7 +4999,11 @@ class TextTaskService:
         try:
             stored = json.loads(row[1])
             body = store.load_input(successor.get("_input_ref"))
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            if propagate_input_io and isinstance(exc, OSError):
+                raise
+            reject()
+        if not isinstance(body, dict) or not isinstance(original_body, dict):
             reject()
         no_final = successor.get("_supersedes_no_final") is True
         if ((successor.get("_supersedes_no_final") is not None
@@ -5312,7 +5317,8 @@ class TextTaskService:
         return previous
 
     def reconcile_queued_successor(self, owner, request_id, original_request_id, cursor, *, source, dry_run=True,
-                                   continue_after_no_final=False, reconcile_attempt_step=False):
+                                   continue_after_no_final=False, reconcile_attempt_step=False,
+                                   accepted_request_id=None, accepted_content_sha256=None):
         """Attach one proven, accepted-but-unsent listing receipt to its original.
 
         The retained child input is never rebuilt.  This narrow repair exists for
@@ -5331,6 +5337,40 @@ class TextTaskService:
                 or original_request_id == request_id or set(cursor) != set(fields)
                 or any(not isinstance(cursor.get(key), str) or not cursor[key].strip() for key in fields)):
             reject()
+        if accepted_request_id is not None or accepted_content_sha256 is not None:
+            # This is a distinct, already accepted review. Never give it a
+            # recognition supersession edge or alter the frozen input.
+            from services.product_work import gallery_recognition_chain, _cancel_unsent_eligible
+            from services.task_store import _send_hold_eligible
+            if not accepted_request_id or not accepted_content_sha256 or continue_after_no_final or reconcile_attempt_step:
+                reject()
+            proof = {"accepted_request_id": accepted_request_id, "accepted_content_sha256": accepted_content_sha256,
+                     "original_request_id": original_request_id}
+            with self._db() as db:
+                db.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+                child = self.store.read_receipt(db, "text", owner, request_id) or {}
+                existing = "_gallery_recognition" in child
+                if child.get("request_id") != request_id:
+                    reject()
+                if existing:
+                    if child["_gallery_recognition"] != proof:
+                        reject("CHAT_QUEUED_SUCCESSOR_CONFLICT")
+                elif (not _cancel_unsent_eligible(child) or not _send_hold_eligible(child)
+                      or [item["stage"] for item in child.get("_execution_timeline") or []] != ["accepted"]):
+                    reject()
+                candidate = {**child, "_gallery_recognition": proof}
+                chain = gallery_recognition_chain(self.store, db, owner, candidate, self._now(),
+                                                  acknowledge=existing, registration=True)
+                if not chain or any(chain[0].get(k) != cursor[k] for k in fields):
+                    reject()
+                if not dry_run and not existing:
+                    candidate["updated_at"] = self._now()
+                    self.store.write_receipt(db, "text", owner, request_id, candidate)
+            if not dry_run and not existing and self.admission is not None:
+                self.admission.wake()
+            return {"request_id": request_id, "original_request_id": original_request_id,
+                    "type": "queued_successor_reconciliation", "eligible": True,
+                    "reconciled": existing or not dry_run, "dry_run": dry_run}
         with self._db() as db:
             if dry_run:
                 db.execute("BEGIN")
@@ -5345,6 +5385,8 @@ class TextTaskService:
                     reject()
                 child = json.loads(child_row[1])
                 parent = json.loads(parent_row[1])
+                if "_gallery_recognition" in child:
+                    reject("CHAT_QUEUED_SUCCESSOR_CONFLICT")
                 existing = child.get(self._RECONCILED_QUEUED_SUCCESSOR)
                 if existing is True:
                     # A lost HTTP acknowledgement may be retried after this
@@ -7341,6 +7383,14 @@ class TextTaskService:
             from services.durable_forward import run
             return run(self, owner, request_id, body)
         try:
+            if "_gallery_recognition" in receipt:
+                from services.product_work import gallery_recognition_chain
+                with self._db() as db:
+                    chain = gallery_recognition_chain(self.store, db, owner, receipt, self._now())
+                context = current_request.get()
+                if not chain or not claim or context is None or context.claim != claim:
+                    raise ConversationBindingError("recognition chain changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                context.gallery_recognition_chain = chain
             if receipt.get("_advanced_session"):
                 from services.advanced_session_successor import reuse_allocated_child_binding
                 # Validate outside the initial write transaction so a rejected
