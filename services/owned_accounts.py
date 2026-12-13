@@ -232,8 +232,7 @@ def image_dispatch_capacity(account: dict, model: str = "gpt-image-2") -> int:
         return 0
     from services.account_service import AccountService
     account_type = AccountService._normalize_account_type(account.get("type"))
-    if (account_type not in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}
-            or (plan and account_type != AccountService._normalize_account_type(plan))
+    if ((plan and account_type != AccountService._normalize_account_type(plan))
             or account.get("managed_disabled") or account.get("status") in {"禁用", "异常", "限流"}
             or not account.get("access_token")):
         return 0

@@ -1697,7 +1697,9 @@ class PoolAdmission:
         if self.model_types:
             return self.model_types(model)
         if model == "auto":
-            return {"Plus", "Pro", "ProLite", "Team", "Enterprise"}
+            return {self.accounts._normalize_account_type(row.get("type")) for row in self._rows()
+                    if row.get("type") and row.get("access_token")
+                    and str(row.get("source_type") or "web") in {"web", "oauth_login", "password"}}
         from services.model_service import model_catalog_service
         return model_catalog_service.route_for_model(model)
 
@@ -1879,9 +1881,7 @@ class PoolAdmission:
             if (not identity or identities.get(identity) != 1 or account.get("managed_disabled")
                     or account.get("status") in {"禁用", "异常", "限流"}
                     or str(account.get("source_type") or "web") not in {"web", "oauth_login", "password"}
-                    or not account.get("access_token")
-                    or self.accounts._normalize_account_type(account.get("type"))
-                    not in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}):
+                    or not account.get("access_token")):
                 continue
             keys.add(account_clock_key(account))
         # Compatibility hint for ProductWork clients, never a dispatch limit.
@@ -2467,7 +2467,6 @@ class PoolAdmission:
             disabled = bool(account.get("managed_disabled") or account.get("status") in {"禁用", "异常", "限流"})
             chat_saved = str(account.get("source_type") or "web") in {"web", "oauth_login", "password"} and bool(account.get("access_token"))
             plan = self.accounts._normalize_account_type(account.get("type"))
-            paid = plan in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}
             image_slots = image_capacity(account, settings)
             turn_key, image_key = "chat_turn:" + key, "image:" + key
             # Account activity and send pacing are separate controls. The
@@ -2476,7 +2475,7 @@ class PoolAdmission:
             chat_capacity = max(1, int(settings.get("chat_account_concurrency", 1)))
             if (trial_active and identity == trial.get("account_identity")
                     and identity_counts.get(identity) == 1
-                    and not disabled and chat_saved and paid
+                    and not disabled and chat_saved
                     and occupied.get(turn_key, 0) == 1 and live_turns.get(turn_key, 0) == 1):
                 candidates = [request for request in requests
                               if request.ref.kind == "text" and request.ref.request_id == trial.get("request_id")
@@ -2524,11 +2523,9 @@ class PoolAdmission:
                     ineligible.append("account_disabled")
                 if not chat_saved:
                     ineligible.append("source_not_authorized")
-                if not paid:
-                    ineligible.append("paid_plan_required")
                 if identity_counts.get(identity) != 1:
                     ineligible.append("identity_not_unique")
-                enabled = not disabled and chat_saved and paid and identity_counts.get(identity) == 1
+                enabled = not disabled and chat_saved and identity_counts.get(identity) == 1
                 if image_operation:
                     from utils.helper import is_codex_image_model, split_image_model
                     required_plan, _ = split_image_model(model)
@@ -2575,8 +2572,7 @@ class PoolAdmission:
             for account in rows:
                 if (not account.get("managed_disabled") and account.get("status") not in {"禁用", "异常", "限流"}
                         and str(account.get("source_type") or "web") in {"web", "oauth_login", "password"}
-                        and account.get("access_token") and account.get("provider_account_identity")
-                        and self.accounts._normalize_account_type(account.get("type")) in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}):
+                        and account.get("access_token") and account.get("provider_account_identity")):
                     enabled_turns.add("chat_turn:" + account_clock_key(account))
             resources["chat_executor"] = Resource("chat_executor", sum(resources[key].capacity for key in enabled_turns), active_text, now)
         # Leave room for confirmed images to save while new generation runs,
@@ -2587,8 +2583,7 @@ class PoolAdmission:
         usable_chat_keys = {"image:" + account_clock_key(account) for account in rows
                             if account.get("provider_account_identity") and account.get("access_token")
                             and not account.get("managed_disabled") and account.get("status") not in {"禁用", "异常", "限流"}
-                            and str(account.get("source_type") or "web") in {"web", "oauth_login", "password"}
-                            and self.accounts._normalize_account_type(account.get("type")) in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}}
+                            and str(account.get("source_type") or "web") in {"web", "oauth_login", "password"}}
         image_keys.update(usable_chat_keys)
         if self.codex is not None:
             image_keys.update("codex_turn:" + account_clock_key(account) for account in rows
@@ -2702,7 +2697,7 @@ class PoolAdmission:
             seen.add(key)
             identity = account.get("provider_account_identity")
             enabled = not account.get("managed_disabled") and account.get("status") not in {"禁用", "异常", "限流"}
-            chat_ok = enabled and str(account.get("source_type") or "web") in {"web", "oauth_login", "password"} and bool(account.get("access_token")) and self.accounts._normalize_account_type(account.get("type")) in {"Plus", "Pro", "ProLite", "Team", "Enterprise"}
+            chat_ok = enabled and str(account.get("source_type") or "web") in {"web", "oauth_login", "password"} and bool(account.get("access_token"))
             native_ok = self.codex is not None and self.codex._eligible_account(account, allow_probe=False) is not None
             item = {"provider_account_identity": identity, "account_ref": self.accounts.pool_account_ref(account),
                     "enabled": bool(enabled), "status": str(account.get("status") or ""),
@@ -3768,6 +3763,9 @@ class PoolAdmission:
                     raise AdmissionLost("selected Chat model or binding changed before send")
             if selected is None or selected.get("managed_disabled") or selected.get("status") in {"禁用", "异常", "限流"}:
                 raise AdmissionLost("original account is unavailable before send")
+            if (r.get("_route", "chat") == "chat" and (not selected.get("access_token")
+                    or str(selected.get("source_type") or "web") not in {"web", "oauth_login", "password"})):
+                raise AdmissionLost("original Chat authorization unavailable before send")
             if context.kind == "image" or r.get("_operation") == "image":
                 if image_capacity(selected, self._settings(), r.get("model", "gpt-image-2")) <= 0:
                     raise AdmissionLost("original image capability is unavailable before send")

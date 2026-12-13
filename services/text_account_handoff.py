@@ -227,8 +227,8 @@ def original_bound_model_eligibility(original):
             original["provider_account_identity"], original["model"])
     except (KeyError, RuntimeError, ValueError, TypeError):
         return {"state": "unknown", "reason": "inspection_unavailable", "observed_at": None}
-    # A verified missing model is more precise than a Free account's general
-    # paid-account restriction. Account identity failures still take priority.
+    # Retain the legacy paid_account_required reason for older readers.
+    # Exact account and model failures take priority.
     if account_reason not in {"ready", "paid_account_required", "model_quota_exhausted"}:
         return {"state": "blocked", "reason": account_reason, "observed_at": observed_at}
     if account_reason == "model_quota_exhausted":

@@ -1620,11 +1620,6 @@ def pace_account_session(session, account: dict, access_token: str) -> None:
                 if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
                     kwargs["timeout"] = min(float(timeout), remaining)
             return send(method, url, **kwargs)
-        path = urlparse(str(url)).path.rstrip("/")
-        if (str(method).upper() == "POST"
-                and (path.endswith("/conversation") or path.endswith("/conversation/prepare") or path.endswith("/responses"))
-                and str(account.get("type") or "").strip().lower() == "free"):
-            raise RuntimeError("Free account messages are disabled")
         return clock.request(send, method, url,
                              _account_request_io_cleanup=close_read_transport, **kwargs)
 

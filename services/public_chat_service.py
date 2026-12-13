@@ -9,7 +9,6 @@ from services.model_service import model_catalog_service
 from utils.helper import is_supported_image_model
 
 
-PAID_ACCOUNT_TYPES = frozenset({"Plus", "Pro", "ProLite", "Team", "Enterprise"})
 CHAT_IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp"]
 # Only the model whose native thinking transport supports this public setting.
 PUBLIC_CHAT_REASONING_EFFORTS = {"gpt-5-6-thinking": ("high",)}
@@ -45,12 +44,12 @@ def is_public_text_model(model: object) -> bool:
     known_types = getattr(model_catalog_service, "known_account_types_for_model", None)
     if callable(known_types):
         result = known_types(model_id)
-        if isinstance(result, frozenset) and result & PAID_ACCOUNT_TYPES:
+        if isinstance(result, frozenset) and result:
             return True
     # Compatibility doubles used by local callers before observation history
     # existed still model only the current executable route.
     route = model_catalog_service.route_for_model(model_id)
-    return bool(route.account_types & PAID_ACCOUNT_TYPES)
+    return bool(route.account_types)
 
 
 def public_reasoning_efforts(model: object) -> list[str]:
@@ -153,7 +152,7 @@ def project_public_models(result: object) -> dict[str, Any]:
             if efforts:
                 item["reasoning_efforts"] = efforts
             data.append(item)
-    # A partial paid catalog still has useful, per-account historical and
+    # A partial catalog still has useful, per-account historical and
     # healthy-model rows.  Do not turn those models into an empty directory;
     # only fail when no observed image or known text model can be advertised.
     if catalog_unknown and not has_known_model:
