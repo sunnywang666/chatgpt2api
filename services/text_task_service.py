@@ -3422,11 +3422,15 @@ class TextTaskService:
         cursor.  The input is tied to the submitted cursor instead, so never
         use that mutable field as the retained-input proof.
         """
-        fields = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
-                  "conversation_id")
         submitted_parent = receipt.get("_submission_parent_message_id")
         if submitted_parent is None:
             submitted_parent = receipt.get("request_parent_message_id")
+        return cls._workbench_input_at_parent(owner, request_id, request_hash, receipt, body, submitted_parent)
+
+    @classmethod
+    def _workbench_input_at_parent(cls, owner, request_id, request_hash, receipt, body, submitted_parent):
+        fields = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
+                  "conversation_id")
         return bool(
             isinstance(receipt, dict) and receipt.get("request_id") == request_id
             and cls._submission_identity(owner, body) == (request_id, request_hash)
@@ -3834,6 +3838,7 @@ class TextTaskService:
         """Return one exact owner-scoped durable input for trusted Workbench use."""
         self._require_workbench_derived_source(source)
         with self._db() as db:
+            db.execute("BEGIN")  # Keep the review and its recognition receipts in one read snapshot.
             row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
                              (owner, request_id)).fetchone()
             if not row:
@@ -3842,7 +3847,12 @@ class TextTaskService:
                 receipt = json.loads(row[1])
                 body = self.store.load_input(receipt["_input_ref"])
                 from services.advanced_session_successor import retained_context_input
-                if (not self._bound_workbench_retained_input(owner, request_id, row[0], receipt, body)
+                if receipt.get("error_code") == "CHAT_SUPERSEDE_CURSOR_CHANGED" and "_gallery_recognition" in receipt:
+                    from services.product_work import _gallery_evidence
+                    if not _gallery_evidence(self.store, db, owner, receipt, self._now(),
+                                             retained=(request_id, row[0], body)):
+                        raise ValueError
+                elif (not self._bound_workbench_retained_input(owner, request_id, row[0], receipt, body)
                         and not retained_context_input(owner, request_id, row[0], receipt, body)
                         and not self._first_turn_terminal_retained_input(
                             owner, request_id, row[0], receipt, body, self._now())

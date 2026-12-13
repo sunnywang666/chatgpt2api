@@ -679,3 +679,116 @@ def test_registered_gallery_pre_send_refusal_projection(gallery, monkeypatch, ph
     # Slot zero is not a recorded send. A sent slot zero (_last_sent_sequence) is rejected above.
     for flags in ({}, {"upstream_unfinished": False, "upstream_submission_started": False}):
         assert h.service._public({**g, "_send_sequence": 0, **flags}).get("upstream_submission_started") is False
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+def test_ordinary_gallery_cursor_refusal_keeps_bound_input(gallery):
+    h = gallery
+    # This original never went through reconciliation. Only its ordinary bound cursor is evidence.
+    update(h.service, h.g, status="failed", error_code="CHAT_SUPERSEDE_CURSOR_CHANGED",
+           upstream_outcome="not_sent", request_parent_message_id=h.body["parent_message_id"])
+    g = row(h.service, h.g)
+    assert "_gallery_recognition" not in g
+    digest = h.service._submission_identity("owner", h.body)[1]
+    assert h.service._bound_workbench_retained_input("owner", h.g, digest, g, h.body)
+    prefix = h.url.rsplit("/", 1)[0]
+    response = h.client.get(prefix + "/retained-input")
+    assert response.status_code == 200
+    assert response.json()["input"] == h.body and response.json()["input_hash"] == digest
+    assert "upstream_submission_started" not in h.service._public(g)
+    assert h.client.get(prefix + "/account-handoff").status_code == 409
+    assert row(h.service, h.g) == g and not h.reads and not h.sends
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+@pytest.mark.parametrize("phase", ["first", "second"])
+def test_registered_gallery_retained_input(gallery, phase, monkeypatch):
+    from services.product_work import gallery_recognition_chain
+
+    h = gallery
+    store = h.service.store
+    path = h.url.rsplit("/", 1)[0] + "/retained-input"
+    assert h.client.post(h.url, json={**h.envelope, "dry_run": False}).json()["reconciled"]
+    claim = h.admission.claim_next()
+    if phase == "first":
+        h.doc["current_node"] = h.ids[2]
+    else:
+        h.preflight = lambda: h.doc.update(current_node=h.ids[2])
+    h.admission.execute(claim)
+    original = {rid: row(h.service, rid) for rid in (h.first, h.original, h.queued, h.g)}
+    g = original[h.g]
+    assert g["error_code"] == "CHAT_SUPERSEDE_CURSOR_CHANGED" and not h.sends
+    assert g["request_parent_message_id"] == (h.ids[1] if phase == "first" else h.ids[3])
+    assert g["parent_message_id"] == h.body["parent_message_id"] == h.ids[1]
+    count = len(h.reads)
+    digest = h.service._submission_identity("owner", h.body)[1]
+    expected = {"protocol": "task-input-v1", "kind": "text", "request_id": h.g,
+                "input_hash": digest, "input": h.body}
+    response = h.client.get(path)
+    assert response.json() == expected and response.headers["cache-control"] == "private, no-store"
+    with monkeypatch.context() as scoped:
+        scoped.setattr(api, "require_identity", lambda *a, **kw: {"id": "owner", "role": "user"})
+        assert h.client.get(path).status_code == 404
+        scoped.setattr(api, "require_identity", lambda *a, **kw: {"id": "foreign", "role": "admin"})
+        assert h.client.get(path).status_code == 404
+    with store.connect() as db:
+        assert not gallery_recognition_chain(store, db, "owner", g, h.service._now(), acknowledge=True)
+    assert h.service._bound_workbench_retained_input("owner", h.g, digest, g, h.body) is (phase == "first")
+
+    def denied():
+        response = h.client.get(path)
+        assert response.status_code == 409
+        assert response.json() == {"detail": {"code": "CHAT_WORKBENCH_DERIVED_INPUT_UNAVAILABLE"}}
+
+    proof = g["_gallery_recognition"]
+    # Loss of the entire key is indistinguishable from an ordinary receipt. It cannot
+    # justify a prepared parent different from the frozen one, or grant a new send.
+    unmarked = {k: v for k, v in g.items() if k != "_gallery_recognition"}
+    with store.transaction() as db:
+        store.write_receipt(db, "text", "owner", h.g, unmarked)
+    if phase == "first":
+        assert h.client.get(path).json() == expected
+    else:
+        denied()
+    assert "upstream_submission_started" not in h.service._public(unmarked)
+    assert h.client.get(h.url.rsplit("/", 1)[0] + "/account-handoff").status_code == 409
+    assert row(h.service, h.g) == unmarked and h.admission.claim_next() is None
+    with store.transaction() as db:
+        store.write_receipt(db, "text", "owner", h.g, g)
+    for rid, change in (
+        (h.g, {"_gallery_recognition": None}), (h.g, {"_gallery_recognition": {}}),
+        (h.g, {"_gallery_recognition": False}), (h.g, {"_gallery_recognition": "invalid"}),
+        (h.g, {"_gallery_recognition": {**proof, "accepted_content_sha256": "0" * 64}}),
+        (h.g, {"_gallery_recognition": {**proof, "original_request_id": h.original}}),
+        (h.g, {"request_parent_message_id": h.ids[2], "_submission_parent_message_id": h.ids[2]}),
+        (h.g, {"request_parent_message_id": "other"}), (h.g, {"_submission_parent_message_id": "other"}),
+        (h.g, {"parent_message_id": "other"}), (h.g, {"_input_ref": original[h.first]["_input_ref"]}),
+        (h.g, {"provider_account_identity": "other"}), (h.g, {"conversation_id": "other"}),
+        (h.g, {"model": "other"}), (h.g, {"_expected_sends": 2}), (h.g, {"send_count": 1}),
+        (h.g, {"_last_sent_sequence": 0}), (h.g, {"_submission_started": True}),
+        (h.g, {"_claim_id": "writer", "_claim_until": h.service._now() + 1}),
+        (h.g, {"_text_account_handoff": {"mode": "unavailable_new_session"}}),
+        (h.g, {"_send_hold": {"active": True}}), (h.g, {"_expected_sends": True}),
+        (h.first, {"content": "different"}), (h.first, {"parent_message_id": "other"}),
+        (h.first, {"_input_ref": g["_input_ref"]}), (h.queued, {"send_count": 2}),
+        (h.original, {"send_count": 2}), (h.queued, {"status": "succeeded", "content": "late"}),
+        *((rid, {"recovery_claim_id": "reader", "recovery_lease_until": h.service._now() + 1})
+          for rid in original),
+    ):
+        update(h.service, rid, **change)
+        denied()
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "owner", rid, original[rid])
+    for rid in (h.first, h.g):
+        with store.transaction() as db:
+            args = "owner", rid
+            old_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", args).fetchone()[0]
+            db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?", ("0" * 64, *args))
+        denied()
+        with store.transaction() as db:
+            db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?", (old_hash, *args))
+    assert h.client.get(path).json() == expected
+    assert {rid: row(h.service, rid) for rid in original} == original
+    assert len(h.reads) == count and not h.sends and h.admission.claim_next() is None
+    h.product.admission_control(h.ident, "same-product", True, 0)
+    denied()
