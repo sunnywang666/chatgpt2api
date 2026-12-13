@@ -46,7 +46,7 @@ from services.conversation_binding_service import (
 )
 
 
-from services.task_store import TaskStore, recovery_control, send_hold_control
+from services.task_store import TaskStore, incomplete_recovery_stopped, recovery_control, send_hold_control
 from services.request_context import current_request, AdmissionLost, safe_account_ref
 from services.account_service import account_service
 from utils.log import logger
@@ -751,12 +751,7 @@ class TextTaskService:
                          and receipt.get("status") == "failed"
                          and receipt.get("upstream_outcome") == "unknown"
                          and not receipt.get("_completion"))
-        incomplete_stop = (receipt.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
-                           and type(receipt.get("_attempt_finished_at")) in (int, float)
-                           and math.isfinite(receipt["_attempt_finished_at"])
-                           and receipt.get("status") == "unknown"
-                           and receipt.get("upstream_outcome") == "unknown"
-                           and not receipt.get("_completion"))
+        incomplete_stop = incomplete_recovery_stopped(receipt) and not receipt.get("_completion")
         parent_stop = (receipt.get("_attempt_reason") == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value
                        and receipt.get("_attempt_finished_at") and receipt.get("status") == "unknown")
         from services.text_account_handoff import stopped_gallery_send
@@ -1976,8 +1971,14 @@ class TextTaskService:
         every work/result identity. An explicit ended recheck can still make
         one exact original-result read later.
         """
-        if (receipt.get("upstream_outcome") != "unknown"
-                or any(receipt.get(key) for key in (
+        # Old sent originals may lack the key. Reuse the strict original
+        # context check without accepting explicit null or an unsent label.
+        if receipt.get("upstream_outcome") != "unknown":
+            if ("upstream_outcome" in receipt or not cls._incomplete_compact_successor_context(receipt)
+                    or receipt.get("_send_hold") or receipt.get("manual_result")
+                    or receipt.get("_superseded_by_request_id") or receipt.get(COMPLETED_SUCCESSOR_EVIDENCE_FIELD)):
+                return False
+        if (any(receipt.get(key) for key in (
                 "_completion", "_completion_of", "_work_key", "_missing_successor_resume",
                 "_recovery_paused", "_recovery_suppressed"))
                 or "_missing_successor_resume" in receipt
