@@ -96,9 +96,17 @@ def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
 def image_failure_has_no_send_evidence(receipt):
     """Check for contradictory send/output evidence before clearing a failed image turn."""
     timeline = receipt.get("_execution_timeline", [])
-    if not isinstance(timeline, list) or (receipt.get("_turn_reserved") and not any(
-            isinstance(item, dict) and item.get("stage") == "execution_claimed" for item in timeline)):
+    if not isinstance(timeline, list):
         return False
+    # An account-bound preparation has a claim even before it reserves a
+    # model turn. Missing claim evidence must never authorize a second send.
+    claim = receipt.get("_claim_id")
+    if (receipt.get("_turn_reserved") or receipt.get("provider_binding_id")
+            or receipt.get("_account_resource") or claim is not None):
+        if (not isinstance(claim, str) or not claim.strip() or receipt.get("_executing") is not False
+                or not any(isinstance(item, dict) and item.get("stage") == "execution_claimed"
+                           for item in timeline)):
+            return False
     # Reuse the existing send-evidence guard, excluding only this terminal
     # failure's empty data and local failure observation (neither is a send).
     probe = dict(receipt)

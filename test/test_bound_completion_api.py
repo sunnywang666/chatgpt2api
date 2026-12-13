@@ -523,15 +523,27 @@ def test_bound_edit_observation_and_one_same_id_retry(failed_bound_edit, phase):
     assert receipt["image_session_parent_id"] == "parent-1" and "_claim_until" not in receipt
     path = "/api/image-tasks/bound-edit/completion"
     assert client.get(path + "?action=retry").status_code == 404
-    assert saved() == before and before["_turn_reserved"] is True
+    assert saved() == before and before["_turn_reserved"] is False
+    assert before["_claim_id"] and before["_submission_started"] is False
     attempt = client.post(path, json={"action": "retry"}).json()
     assert attempt["attempt_id"] == "bound-edit" and attempt["status"] == "queued"
     assert client.post(path, json={"action": "retry"}).json()["existing"]
     assert saved()["_turn_reserved"] is False and saved()["_input_ref"] == before["_input_ref"]
     context = service.text.admission.claim_next()
     assert context and context.request_id == "bound-edit"
+    assert saved()["_turn_reserved"] is False
     context.before_send()
+    assert saved()["_turn_reserved"] is True and saved()["_submission_started"] is True
     assert service.text.admission.claim_next() is None
+
+
+def test_legacy_bound_edit_can_retry_with_expired_claim_and_reservation(failed_bound_edit):
+    client, _, saved = failed_bound_edit
+    saved(_turn_reserved=True)
+    response = client.post("/api/image-tasks/bound-edit/completion", json={"action": "retry"})
+    assert response.status_code == 200
+    assert response.json()["attempt_id"] == "bound-edit"
+    assert saved()["status"] == "queued" and saved()["_turn_reserved"] is False
 
 
 @pytest.mark.parametrize("change", [
@@ -542,6 +554,10 @@ def test_bound_edit_observation_and_one_same_id_retry(failed_bound_edit, phase):
     {"_pending_image_result_ids": {"file_ids": ["observed"]}}, {"_pending_image_output": {"output_ref": "saved"}},
     {"upstream_outcome": "unknown", "upstream_submission_started": True}, {"_recovery_paused": True},
     {"result_file_ids": ["observed"]}, {"_first_qualified_image_assets_observed_at": 2984},
+    {"_claim_id": "  "}, {"_executing": None},
+    {"_turn_reserved": True, "_claim_id": None, "_claim_until": None},
+    {"_turn_reserved": True, "_execution_timeline": []},
+    {"_account_resource": None, "_claim_id": None, "_claim_until": None, "_execution_timeline": []},
 ])
 def test_bound_edit_never_discards_live_or_ambiguous_receipt(failed_bound_edit, change):
     client, _, saved = failed_bound_edit

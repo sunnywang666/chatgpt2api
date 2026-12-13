@@ -937,10 +937,6 @@ class GenerationCompletionService:
 
         if original_image_read_blocked(root, now):
             return False
-        # A legacy reservation is not an idle claim by itself. Do not clear
-        # it without its original, expired owner and recorded claim.
-        if root.get("_turn_reserved") and (not root.get("_claim_id") or root.get("_executing") is not False):
-            return False
         not_sent = (
             root.get("status") == "error"
             and root.get("upstream_outcome") in {"not_sent", "not_submitted"}
