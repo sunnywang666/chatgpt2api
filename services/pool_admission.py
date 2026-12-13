@@ -958,6 +958,14 @@ def image_generation_active(kind, receipt, active):
     return not (generated or ended) and (receipt.get("upstream_unfinished") is True or active)
 
 
+class PreparedCapacityBusy(AdmissionLost):
+    """A known-unsent prepared request lost the final capacity race."""
+
+
+class PreparedCapacityDeferred(AdmissionLost):
+    """A single prepared request retains its claim while waiting."""
+
+
 class ExecutionContext:
     def __init__(self, admission, kind, owner, request_id, claim, *, claimed_at=None):
         self.admission, self.kind, self.owner = admission, kind, owner
@@ -980,12 +988,17 @@ class ExecutionContext:
     def before_send(self):
         self.admission.before_send(self)
 
-    def before_send_with_marker(self):
+    def before_send_with_marker(self, *, defer_prepared_capacity=False, prepared_message_id=None):
         """Commit the final send fence and its pre-transport intent together."""
-        entry = self.admission.before_send(self, send_call_started=True)
+        entry = self.admission.before_send(self, send_call_started=True,
+                                           defer_prepared_capacity=defer_prepared_capacity,
+                                           prepared_message_id=prepared_message_id)
         if entry is not None:
             logger.info({"event": "pool_execution_stage", **entry})
         return entry
+
+    def expire_prepared_capacity(self):
+        self.admission.before_send(self, force_prepared_timeout=True)
 
     def image_capability_refresh(self):
         return self.admission.image_capability_refresh(self)
@@ -1161,6 +1174,8 @@ class PoolAdmission:
         # the current-vs-history priority again.
         self._recovery_fifo_scan = threading.local()
         self._event = threading.Event()
+        self._capacity_condition = threading.Condition()
+        self._capacity_generation = 0
         self._stop = threading.Event()
         self._thread = None
         self._next_codex_probe = 0.0
@@ -1175,6 +1190,18 @@ class PoolAdmission:
 
     def wake(self):
         self._event.set()
+        with self._capacity_condition:
+            self._capacity_generation += 1
+            self._capacity_condition.notify_all()
+
+    def capacity_generation(self):
+        with self._capacity_condition:
+            return self._capacity_generation
+
+    def wait_capacity(self, generation, timeout):
+        with self._capacity_condition:
+            self._capacity_condition.wait_for(
+                lambda: self._capacity_generation != generation or self._stop.is_set(), timeout)
 
     def start(self):
         if self._thread is None:
@@ -3459,14 +3486,26 @@ class PoolAdmission:
             still_original()
         return run
 
-    def before_send(self, context, *, send_call_started=False):
+    def before_send(self, context, *, send_call_started=False, defer_prepared_capacity=False,
+                    prepared_message_id=None, force_prepared_timeout=False):
         while True:
             try:
+                if force_prepared_timeout:
+                    raise PreparedCapacityBusy("original Chat account capacity changed before send")
                 guarded = self._before_send_guard(context, send_call_started=send_call_started)
                 if guarded is _EXPIRED_UNSENT_BEFORE_SEND:
                     raise AdmissionLost("WAIT_DEADLINE_EXCEEDED")
                 return guarded
             except AdmissionLost as exc:
+                if defer_prepared_capacity and isinstance(exc, PreparedCapacityBusy):
+                    with self.store.connect() as db:
+                        r = self.store.read_receipt(db, context.kind, context.owner, context.request_id) or {}
+                        if (r.get("_claim_id") == context.claim and r.get("status") == "running"
+                                and not r.get("_submission_started")
+                                and prepared_message_id and r.get("request_message_id") == prepared_message_id
+                                and int(r.get("_expected_sends") or 1) == 1
+                                and r.get("_route", "chat") == "chat"):
+                            raise PreparedCapacityDeferred(str(exc)) from None
                 # A different account in this workflow may have sent after a
                 # partial n-image request waited, but before its final guard.
                 # Retry only this known-unsent next slot, without rerunning the
@@ -3848,7 +3887,7 @@ class PoolAdmission:
                                    and other.get("_account_resource") == r.get("_account_resource")
                                    and image_generation_active(kind, other, other.get("status") == "running" or unresolved_result(kind, other)))
                     if capacity < occupied:
-                        raise AdmissionLost("original image capacity decreased before send")
+                        raise PreparedCapacityBusy("original image capacity decreased before send")
                     send_observation = {"image_capacity_at_send": capacity,
                                         "image_occupied_at_send_including_current": occupied}
                 if any(isinstance(limit, dict) and limit.get("feature_name") == execution_model and limit.get("remaining") == 0
@@ -3889,8 +3928,10 @@ class PoolAdmission:
                 # original that would make the account exceed that allowance.
                 if marker is not None:
                     capacity = max(capacity, 2)
-                if turn is None or turn.occupied is None or turn.occupied > capacity:
+                if turn is None or turn.occupied is None:
                     raise AdmissionLost("original Chat account capacity changed before send")
+                if turn.occupied > capacity:
+                    raise PreparedCapacityBusy("original Chat account capacity changed before send")
             # A parent always needs its durable product guard. A legacy
             # receipt can conflict with a product parent only when it has a
             # proven physical conversation identity; do not decode unrelated
