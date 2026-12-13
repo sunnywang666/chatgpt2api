@@ -592,10 +592,52 @@ class TextTaskService:
 
         This is deliberately narrower than a false private flag: a claim can be
         queued or in flight before its send guard runs, and a previously sent
-        request retains its send sequence. Only the terminal parent-mismatch
-        failure that occurred before that guard may be published as known not
-        submitted.
+        request retains its send sequence. This projection grants no retry.
         """
+        if receipt.get("error_code") == "CHAT_SUPERSEDE_CURSOR_CHANGED":
+            from services.product_work import _no_saved_result
+            from services.task_store import _has_send_evidence
+
+            proof = receipt.get("_gallery_recognition")
+            work = receipt.get("_product_work")
+            if (not isinstance(proof, dict) or not isinstance(work, dict)
+                    or set(proof) != {"accepted_request_id", "accepted_content_sha256", "original_request_id"}):
+                return False
+            ids = receipt.get("request_id"), proof["accepted_request_id"], proof["original_request_id"]
+            digest = proof["accepted_content_sha256"]
+            timeline = receipt.get("_execution_timeline")
+            finished = receipt.get("finished_at")
+            # Both rejection sites clear the claim and finish without crossing the send guard.
+            return bool(
+                receipt.get("_source") == receipt.get("_scheduling_owner") == "internal:listing"
+                and receipt.get("_route") == "chat" and receipt.get("_operation") == "text"
+                and all(isinstance(value, str) and value.strip() for value in (
+                    *ids, work.get("product_ref"), receipt.get("_product_work_key"), receipt.get("_input_ref"),
+                    receipt.get("request_message_id"), receipt.get("client_conversation_id"),
+                    receipt.get("provider_binding_id"), receipt.get("provider_account_identity"),
+                    receipt.get("conversation_id"), receipt.get("parent_message_id")))
+                and len(set(ids)) == 3 and work.get("step_ref") == "direct-listing.gallery.review:" + ids[0]
+                and isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+                and receipt.get("status") == "failed" and receipt.get("upstream_outcome") == "not_sent"
+                and all(receipt.get(k) is False for k in ("_submission_started", "_executing", "_turn_reserved"))
+                and all(type(receipt[k]) is bool for k in ("upstream_submission_started", "upstream_unfinished")
+                        if receipt.get(k) is not None)
+                and type(finished) in (int, float) and math.isfinite(finished) and finished > 0
+                and _no_saved_result("text", receipt)
+                and all(receipt.get(k) is None for k in (
+                    "_claim_id", "_claim_until", "recovery_claim_id", "recovery_lease_until",
+                    "_recovery_claim_id", "_recovery_claim_until", "original_http_status",
+                    "original_upstream_response_ids", "response_id", "_attempt_finished_at", "_execution_wait_ended_at"))
+                and not any(receipt.get(k) for k in ("_send_hold", "_recovery_paused", "_recovery_suppressed",
+                    "_forward_protocol", "_forward", "_public_session_ref", "_same_session_retry_of",
+                    "_supersedes_request_id", "_retry_unsent_of",
+                    "_completion", "_completion_of", "_work_key", "_upstream_terminal", "recovery_retryable",
+                    "recovery_next_at", "_derived_input", "_text_account_handoff", "_retry_cursor"))
+                and isinstance(timeline, list) and len(timeline) >= 2
+                and all(isinstance(item, dict) and item.get("stage") == ("execution_claimed" if i else "accepted")
+                        for i, item in enumerate(timeline))
+                and not _has_send_evidence(receipt)
+            )
         if receipt.get("error_code") == "INVALID_IMAGE_INPUT":
             timeline = receipt.get("_execution_timeline", [])
             return (
@@ -3380,11 +3422,15 @@ class TextTaskService:
         cursor.  The input is tied to the submitted cursor instead, so never
         use that mutable field as the retained-input proof.
         """
-        fields = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
-                  "conversation_id")
         submitted_parent = receipt.get("_submission_parent_message_id")
         if submitted_parent is None:
             submitted_parent = receipt.get("request_parent_message_id")
+        return cls._workbench_input_at_parent(owner, request_id, request_hash, receipt, body, submitted_parent)
+
+    @classmethod
+    def _workbench_input_at_parent(cls, owner, request_id, request_hash, receipt, body, submitted_parent):
+        fields = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
+                  "conversation_id")
         return bool(
             isinstance(receipt, dict) and receipt.get("request_id") == request_id
             and cls._submission_identity(owner, body) == (request_id, request_hash)
@@ -3792,6 +3838,7 @@ class TextTaskService:
         """Return one exact owner-scoped durable input for trusted Workbench use."""
         self._require_workbench_derived_source(source)
         with self._db() as db:
+            db.execute("BEGIN")  # Keep the review and its recognition receipts in one read snapshot.
             row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
                              (owner, request_id)).fetchone()
             if not row:
@@ -3800,7 +3847,12 @@ class TextTaskService:
                 receipt = json.loads(row[1])
                 body = self.store.load_input(receipt["_input_ref"])
                 from services.advanced_session_successor import retained_context_input
-                if (not self._bound_workbench_retained_input(owner, request_id, row[0], receipt, body)
+                if receipt.get("error_code") == "CHAT_SUPERSEDE_CURSOR_CHANGED" and "_gallery_recognition" in receipt:
+                    from services.product_work import _gallery_evidence
+                    if not _gallery_evidence(self.store, db, owner, receipt, self._now(),
+                                             retained=(request_id, row[0], body)):
+                        raise ValueError
+                elif (not self._bound_workbench_retained_input(owner, request_id, row[0], receipt, body)
                         and not retained_context_input(owner, request_id, row[0], receipt, body)
                         and not self._first_turn_terminal_retained_input(
                             owner, request_id, row[0], receipt, body, self._now())

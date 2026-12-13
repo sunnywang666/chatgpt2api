@@ -1470,6 +1470,13 @@ def _failed_reconciled_no_final_waivers(store, db, parent, members, now, *, regi
 
 def gallery_recognition_chain(store, db, owner, gallery, now, *, receipts=None, acknowledge=False, registration=False):
     """One adopted first answer, its stopped pair and the original, distinct review."""
+    return _gallery_evidence(store, db, owner, gallery, now, receipts=receipts,
+                             acknowledge=acknowledge, registration=registration)
+
+
+def _gallery_evidence(store, db, owner, gallery, now, *, receipts=None, acknowledge=False, registration=False,
+                      retained=None):
+    """The private retained-input read shares evidence, never admission or acknowledgement."""
     from services.pool_admission import unfinished
     from services.conversation_binding_service import ConversationBindingError
     from services.text_task_service import TextTaskService
@@ -1485,9 +1492,16 @@ def gallery_recognition_chain(store, db, owner, gallery, now, *, receipts=None, 
     # A lost registration acknowledgement during a submitted wait grants
     # neither another send nor an exemption for completion or scheduling.
     sent_ack = acknowledge and gallery.get("_submission_started") is True
+    if retained is not None:
+        if (gallery.get("error_code") != "CHAT_SUPERSEDE_CURSOR_CHANGED"
+                or not TextTaskService._public_not_submitted(gallery)
+                or type(gallery.get("_expected_sends")) is not int or gallery["_expected_sends"] != 1
+                or gallery.get("_advanced_session") or gallery.get("_attempt_started_at") is not None):
+            return
     if not saved and not sent_ack:
         if (parent.get("state") not in {"queued", "active"} or admission_control(parent)["state"] != "active"
-                or gallery.get("status") not in {"queued", "running"} or gallery.get("_submission_started") is not False
+                or (retained is None and gallery.get("status") not in {"queued", "running"})
+                or gallery.get("_submission_started") is not False
                 or gallery.get("_last_sent_sequence") is not None or gallery.get("send_count", 0) != 0
                 or any(gallery.get(k) for k in ("content", "result", "data", "upstream_submission_started",
                                                 "recovery_claim_id", "_recovery_claim_id", "recovery_lease_until"))
@@ -1549,11 +1563,29 @@ def gallery_recognition_chain(store, db, owner, gallery, now, *, receipts=None, 
     elif gallery.get("parent_message_id") != anchor:
         return
     try:
-        original = store.load_input(gallery["_input_ref"])
-        stored = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, review_id)).fetchone()
-        if (not stored or not isinstance(original, dict)
-                or TextTaskService._submission_identity(owner, original) != (review_id, stored[0])
-                or original.get("product_work") != gallery["_product_work"] or original.get("parent_message_id") != anchor
+        if retained is not None:
+            from services.advanced_session_successor import retained_context_input
+            request_id, digest, original = retained
+            # First check: only the frozen answer. Second: both prepared cursors must name C itself.
+            prepared = gallery.get("_submission_parent_message_id"), gallery.get("request_parent_message_id")
+            tail = third["request_message_id"]
+            source = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, first_id)).fetchone()
+            if (prepared not in ((None, anchor), (tail, tail)) or tail == anchor
+                    or not isinstance(original, dict) or not gallery.get("model")
+                    or original.get("model") != gallery["model"]
+                    or not TextTaskService._workbench_input_at_parent(owner, request_id, digest, gallery, original, anchor)):
+                return
+            first_input = store.load_input(first["_input_ref"])
+            if (not source or not isinstance(first_input, dict)
+                    or not retained_context_input(owner, first_id, source[0], first, first_input)):
+                return
+        else:
+            original = store.load_input(gallery["_input_ref"])
+            stored = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, review_id)).fetchone()
+            if (not stored or not isinstance(original, dict)
+                    or TextTaskService._submission_identity(owner, original) != (review_id, stored[0])):
+                return
+        if (original.get("product_work") != gallery["_product_work"] or original.get("parent_message_id") != anchor
                 or any(original.get(k) != gallery[k] for k in ("provider_binding_id", "provider_account_identity",
                                                                "client_conversation_id", "conversation_id"))):
             return
