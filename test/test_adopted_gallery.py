@@ -56,7 +56,7 @@ def gallery(attempt_steps, bound_chat, monkeypatch):
 
     def read(backend, cid, **kw):
         h.reads.append(cid)
-        return deepcopy(h.doc)
+        return deepcopy(h.sessions[cid] if getattr(h, "sessions", None) and cid in h.sessions else h.doc)
 
     def events(backend, **kwargs):
         assert kwargs["parent_message_id"] == h.tail and kwargs["messages"] == h.body["messages"]
@@ -641,7 +641,9 @@ def test_registered_gallery_pre_send_refusal_projection(gallery, monkeypatch, ph
     assert not h.service._known_unsent_incomplete_successor(g, h.service._now())
     assert not h.service._known_unsent_no_final_successor(g, h.service._now())
     assert not resumable_failed_handoff(g, h.service._now())
-    assert h.client.get(h.url.rsplit("/", 1)[0] + "/account-handoff").status_code == 409
+    # No ready account directory in this fixture. Never infer a permanent branch rejection.
+    response = h.client.get(h.url.rsplit("/", 1)[0] + "/account-handoff")
+    assert response.status_code == 503 and response.json()["detail"]["code"] == "CHAT_SUPERSEDE_READ_UNAVAILABLE"
     assert h.admission.claim_next() is None and row(h.service, h.g) == g and not h.sends
 
     proof, timeline = g["_gallery_recognition"], g["_execution_timeline"]
@@ -792,3 +794,806 @@ def test_registered_gallery_retained_input(gallery, phase, monkeypatch):
     assert len(h.reads) == count and not h.sends and h.admission.claim_next() is None
     h.product.admission_control(h.ident, "same-product", True, 0)
     denied()
+
+
+def refused_gallery(h, phase):
+    assert h.client.post(h.url, json={**h.envelope, "dry_run": False}).json()["reconciled"]
+    claim = h.admission.claim_next()
+    if phase == "first":
+        h.doc["current_node"] = h.ids[2]
+    else:
+        h.preflight = lambda: h.doc.update(current_node=h.ids[2])
+    h.admission.execute(claim)
+    g = row(h.service, h.g)
+    assert not h.sends and g["error_code"] == "CHAT_SUPERSEDE_CURSOR_CHANGED"
+    return h.url.rsplit("/", 1)[0], g
+
+
+def late_answer(doc, user, answer):
+    mapping = doc["mapping"]
+    mapping[user]["children"] = [answer]
+    mapping[answer] = {"parent": user, "children": [], "message": {
+        "id": answer, "author": {"role": "assistant"}, "status": "finished_successfully",
+        "end_turn": True, "content": {"content_type": "text", "parts": [answer]}}}
+    doc["current_node"] = answer
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+@pytest.mark.parametrize("phase", ["first", "second"])
+@pytest.mark.parametrize("both", [False, True])
+def test_retained_after_original_recovery(gallery, monkeypatch, phase, both):
+    from services.product_work import gallery_recognition_chain, _failed_reconciled_no_final_waivers
+
+    h = gallery
+    prefix, g = refused_gallery(h, phase)
+    path = prefix + "/retained-input"
+    before = h.client.get(path)
+    assert before.status_code == 200
+    first = row(h.service, h.first)
+    doc = deepcopy(h.doc)
+    monkeypatch.setattr(h.service, "recovery_reader", lambda r:
+                        binding.ConversationBindingService._read_text_request_result(None, r, document=doc))
+
+    def recover(rid):
+        assert h.client.post(prefix.rsplit("/", 1)[0] + "/" + rid + "/recover", json={}).status_code == 200
+        receipt = row(h.service, rid)
+        assert receipt["status"] == "succeeded" and receipt["_turn_end_evidence"]
+        return receipt
+
+    if both:
+        # B can be observed on a branch without C. This alone cannot vouch for C.
+        del doc["mapping"][h.ids[3]]
+        late_answer(doc, h.ids[2], "B-final")
+        recover(h.original)
+        assert h.client.get(path).status_code == 409
+        doc = deepcopy(h.doc)
+    late_answer(doc, h.ids[3], "C-final")
+    c = recover(h.queued)
+    assert h.client.get(path).json() == before.json()
+    assert row(h.service, h.first) == first and row(h.service, h.g) == g
+    store = h.service.store
+    with store.connect() as db:
+        parent = store.runtime(db, g["_product_work_key"])
+        members = [(m, store.read_receipt(db, "text", "owner", m["request_id"])) for m in parent["members"]]
+        assert not _failed_reconciled_no_final_waivers(store, db, parent, members, h.service._now())
+        assert not gallery_recognition_chain(store, db, "owner", g, h.service._now())
+    for rid in ([h.original, h.queued] if both else [h.queued]):
+        saved = row(h.service, rid)
+        end = saved["_turn_end_evidence"]
+        for fields in ({"_turn_end_evidence": None}, {"_turn_end_evidence": {**end, "conversation_id": "other"}},
+                       {"_turn_end_evidence": {**end, "request_message_id": "other"}},
+                       {"_turn_end_evidence": {**end, "final_message_id": "other"}},
+                       {"_execution_timeline": []}, {"_last_sent_sequence": None}, {"send_count": 2},
+                       {"upstream_unfinished": True}, {"request_parent_message_id": "wrong"},
+                       {"_attempt_reason": None}, {"_executing": True}, {"recovery_claim_id": "reader"},
+                       {"_input_ref": g["_input_ref"]}, {"model": "wrong"}):
+            update(h.service, rid, **fields)
+            assert h.client.get(path).status_code == 409, tuple(fields)
+            with store.transaction() as db:
+                store.write_receipt(db, "text", "owner", rid, saved)
+    assert row(h.service, h.queued) == c and not h.sends
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+@pytest.mark.parametrize("phase", ["first", "second"])
+def test_gallery_handoff_preview_only(gallery, phase, monkeypatch):
+    from services import text_account_handoff as handoff
+    h = gallery
+    prefix, g = refused_gallery(h, phase)
+    url = prefix + "/account-handoff"
+    ids = (h.first, h.original, h.queued, h.g)
+    saved = [row(h.service, rid) for rid in ids]
+    parent = h.product.get(h.ident, "same-product")
+    accounts = binding.account_service
+    accounts.inspect_bound_chat_for_watch.return_value = {"reason": "ready", "revision": "v1"}
+    accounts._bound_chat_token_for_watch.return_value = "fixture-token"
+    eligibility = {"state": "eligible", "reason": "listed", "observed_at": 1000}
+    monkeypatch.setattr(handoff, "original_bound_model_eligibility", lambda r: eligibility)
+    monkeypatch.setattr(handoff, "original_account_target", lambda r: "car_0123456789abcdef")
+    assert h.client.get(url).status_code == 200  # B is idle. Its old branch does not own the new session.
+    user, anchor, b, c = h.ids
+    h.doc["current_node"] = c
+    pristine = deepcopy(h.doc)
+    count = len(h.reads)
+    response = h.client.get(url)
+    assert response.status_code == 200, response.json()
+    assert len(h.reads) == count + 1 and response.headers["cache-control"] == "private, no-store"
+    data = response.json()
+    assert data["protocol"] == "text-account-handoff-v1" and data["mode"] == "unavailable_new_session"
+    assert data["original_request_id"] == h.g and data["original_status"] == "failed"
+    assert data["original_input_hash"] == h.service._submission_identity("owner", h.body)[1]
+    assert data["product_work"] == h.body["product_work"] and data["model"] == h.body["model"]
+    assert data["expected_product_work_version"] == parent["version"]
+    assert data["existing"] is data["active_session"] is None
+    assert data["targets"] == [{"target_account_ref": "car_0123456789abcdef", "eligibility": "eligible", "observed_at": 1000}]
+    assert "_gallery_recognition" not in response.text and "messages" not in response.text
+    with h.service.store.connect() as db:
+        with pytest.raises(binding.ConversationBindingError):
+            handoff.source(h.service.store, db, "owner", h.g, h.service._now(), mode=handoff.UNAVAILABLE_SESSION_MODE)
+    gid = g["request_message_id"]
+    for change in ("missing", "parent", "A_body", "A_parent", "archived", "live", "dangling", "alias",
+                   "g_user", "g_answer", "g_active", "c_active", "duplicate", "fork", "unlinked"):
+        h.doc = deepcopy(pristine)
+        m = h.doc["mapping"]
+        if change == "missing":
+            del m[c]
+            m[b]["children"] = []
+            h.doc["current_node"] = b
+        elif change == "parent":
+            m[c]["parent"] = anchor
+        elif change == "A_body":
+            m[anchor]["message"]["content"]["parts"] = ["wrong"]
+        elif change == "A_parent":
+            m[user]["parent"] = "wrong"
+        elif change == "archived":
+            h.doc["is_archived"] = True
+        elif change == "live":
+            m[user]["message"]["status"] = "pending"
+        elif change == "dangling":
+            m[user]["children"].append(gid)
+        elif change in ("alias", "duplicate"):
+            m["alias"] = deepcopy(m[user])
+            m["alias"]["message"]["id"] = gid if change == "alias" else b
+        elif change in ("g_user", "g_answer", "g_active"):
+            m[gid] = deepcopy(m[c])
+            m[gid]["message"]["id"] = gid
+            m[gid]["parent"] = c
+            m[c]["children"] = [gid]
+            h.doc["current_node"] = gid
+            if change != "g_user":
+                late_answer(h.doc, gid, "G-answer")
+                if change == "g_active":
+                    m["G-answer"]["message"]["status"] = "in_progress"
+        elif change == "c_active":
+            late_answer(h.doc, c, "pending")
+            m["pending"]["message"]["status"] = "in_progress"
+        elif change == "fork":
+            late_answer(h.doc, b, "B-final")
+            m[b]["children"].append(c)
+        else:
+            m["outside"] = deepcopy(m[user])
+            m["outside"]["message"].update(id="outside", status="in_progress")
+        response = h.client.get(url)
+        if change in ("missing", "parent", "A_parent", "A_body", "fork", "archived"):
+            assert response.status_code == 200 and response.json() == data, change
+            continue
+        if change in ("live", "c_active", "unlinked"):
+            status, code = 503, "CHAT_SUPERSEDE_READ_UNAVAILABLE"
+        elif change in ("g_user", "g_answer", "g_active"):
+            status, code = 409, "CHAT_GALLERY_SOURCE_MESSAGE_PRESENT"
+        else:
+            status, code = 409, "CHAT_GALLERY_SOURCE_MESSAGE_AMBIGUOUS"
+        assert (response.status_code, response.json()["detail"]["code"]) == (status, code), change
+    h.doc = deepcopy(pristine)
+    late_answer(h.doc, c, "C-final")
+    assert h.client.get(url).json() == data
+    assert [row(h.service, rid) for rid in ids] == saved and h.product.get(h.ident, "same-product") == parent
+    h.doc = pristine
+    count = len(h.reads)
+    for rid, fields in ((h.g, {"_gallery_recognition": None}), (h.g, {"send_count": 1}),
+                        (h.g, {"content": "saved"}), (h.g, {"_submission_started": True}),
+                        (h.queued, {"_executing": True}), (h.original, {"_send_hold": True}),
+                        (h.first, {"content": "changed"}), (h.queued, {"request_parent_message_id": anchor})):
+        update(h.service, rid, **fields)
+        assert h.client.get(url).status_code == 409, tuple(fields)
+        with h.service.store.transaction() as db:
+            h.service.store.write_receipt(db, "text", "owner", rid, saved[ids.index(rid)])
+    eligibility["state"] = "unknown"
+    assert h.client.get(url).status_code == 503
+    eligibility["state"] = "eligible"
+    accounts._bound_chat_token_for_watch.return_value = None
+    assert h.client.get(url).status_code == 503
+    accounts._bound_chat_token_for_watch.return_value = "fixture-token"
+    assert len(h.reads) == count
+    accounts.inspect_bound_chat_for_watch.side_effect = [
+        {"reason": "ready", "revision": "v1"}, {"reason": "ready", "revision": "v2"}]
+    assert h.client.get(url).status_code == 503
+    accounts.inspect_bound_chat_for_watch.side_effect = binding.ConversationBindingError("not ready")
+    assert h.client.get(url).status_code == 503
+    accounts.inspect_bound_chat_for_watch.side_effect = None
+    with monkeypatch.context() as patch:
+        def unreadable(*args, **kwargs):
+            raise OSError("read failed")
+        patch.setattr(binding.OpenAIBackendAPI, "_get_conversation", unreadable)
+        assert h.client.get(url).status_code == 503
+    assert h.client.get(url).json() == data
+    for incomplete in ({}, {"mapping": {}}, {**pristine, "current_node": "not-loaded"}):
+        h.doc = incomplete
+        assert h.client.get(url).status_code == 503
+    h.doc = pristine
+    # A real pause may arrive while the upstream detail is being read.
+    def pause(*args, **kwargs):
+        h.product.admission_control(h.ident, "same-product", True, 0)
+        return deepcopy(h.doc)
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", pause)
+    assert h.client.get(url).status_code == 409
+    assert h.product.get(h.ident, "same-product")["admission_control"]["state"] == "paused"
+    assert not h.sends
+
+
+@pytest.fixture
+def gallery_switch(gallery, monkeypatch, request):
+    from services.account_service import account_service
+    from services.model_service import model_catalog_service
+    h = gallery
+    prefix, _ = refused_gallery(h, getattr(request, "param", "second"))
+    h.doc["current_node"] = h.ids[3]
+    h.preflight = lambda: None
+    h.path = prefix + "/account-handoff"
+    h.child = "00000000-0000-4000-8000-000000000004"
+    h.sessions = {}
+    h.created = []
+    accounts = h.admission.accounts
+    monkeypatch.setattr(account_service, "admission_accounts", accounts.admission_accounts)
+    monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", 1000, None))
+    def create(**kw):
+        assert kw == {"requested_account_identity": "account", "text_model": "fixture-text"}
+        h.created.append(kw)
+        return "binding", "account"
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", create)
+    binding.account_service.inspect_bound_chat_for_watch.return_value = {"reason": "ready", "revision": "v1"}
+    binding.account_service._bound_chat_token_for_watch.return_value = "fixture-token"
+    async def offline(*args, **kwargs):
+        pass
+    monkeypatch.setattr(api, "filter_or_log", offline)
+    h.prep = h.client.get(h.path).json()
+    first = row(h.service, h.first)
+    with h.service.store.connect() as db:
+        digest = db.execute("SELECT request_hash FROM requests WHERE id=?", (h.first,)).fetchone()[0]
+    h.payload = dict(client_request_id=h.child, original_input_hash=h.prep["original_input_hash"],
+        mode="unavailable_new_session", expected_product_work_version=h.prep["expected_product_work_version"],
+        product_work=dict(product_ref="same-product", step_ref="direct-listing.gallery.review:" + h.child),
+        target_account_ref=h.prep["targets"][0]["target_account_ref"], thinking_effort="standard",
+        context_refs=[dict(request_id=h.first, input_hash=digest, result_sha256=h.proof["accepted_content_sha256"])],
+        messages=[*h.body["messages"], {"role": "assistant", "content": first["content"]},
+                  {"role": "user", "content": "Continue this product's current gallery review in this new session using the source material above."}])
+    def events(backend, **kwargs):
+        assert kwargs["messages"] == h.payload["messages"] and not kwargs.get("conversation_id")
+        wire = backend._conversation_payload(kwargs["messages"], "fixture-text", "UTC")
+        h.preflight()
+        backend.text_pre_send_check(None)
+        h.local()
+        current_request.get().before_send()
+        h.sends.append(h.child)
+        mid = backend.text_request_message_id
+        cid = "new-chat" if not h.sessions else "next-chat"
+        h.new = h.sessions[cid] = {"conversation_id": cid, "current_node": mid, "is_archived": False, "mapping": {
+            mid: {"parent": backend.text_request_parent_message_id, "children": [],
+                  "message": {**wire["messages"][-1], "status": "finished_successfully"}}}}
+        if getattr(h, "stop_child", False):
+            yield {"type": "conversation.delta", "conversation_id": cid, "delta": ""}
+            raise TimeoutError("synthetic disconnect after submission")
+        late_answer(h.new, mid, "new-answer")
+        yield {"type": "conversation.delta", "conversation_id": cid, "delta": "review"}
+    monkeypatch.setattr(binding, "conversation_events", events)
+    h.submit = lambda: h.client.post(h.path, json=h.payload)
+    return h
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+def test_gallery_switch_rechecks_original_before_binding(gallery_switch):
+    h = gallery_switch
+    gid = row(h.service, h.g)["request_message_id"]
+    original = deepcopy(h.doc)
+    for case, status, code in (
+        ("present", 409, "CHAT_GALLERY_SOURCE_MESSAGE_PRESENT"),
+        ("alias", 409, "CHAT_GALLERY_SOURCE_MESSAGE_AMBIGUOUS"),
+        ("active", 503, "CHAT_SUPERSEDE_READ_UNAVAILABLE"),
+        ("unreadable", 503, "CHAT_SUPERSEDE_READ_UNAVAILABLE"),
+        ("incomplete", 503, "CHAT_SUPERSEDE_READ_UNAVAILABLE"),
+        ("busy", 503, "CHAT_SUPERSEDE_READ_UNAVAILABLE"),
+    ):
+        h.doc = deepcopy(original)
+        h.doc["is_archived"] = True
+        node = h.doc["mapping"][h.ids[3]]
+        if case == "present":
+            node["children"] = [gid]
+            h.doc["mapping"][gid] = {"parent": h.ids[3], "children": [], "message": {
+                "id": gid, "author": {"role": "user"}, "status": "finished_successfully"}}
+            h.doc["current_node"] = gid
+        elif case == "alias":
+            node["id"] = gid
+        elif case == "incomplete":
+            h.doc["mapping"]["partial"] = {"parent": h.ids[3]}
+        else:
+            node["message"]["status"] = {"active": "running", "busy": " In_Progress "}.get(case, "")
+        response = h.submit()
+        assert (response.status_code, response.json().get("detail", {}).get("code")) == (status, code), case
+        assert not h.created and not h.sends
+    h.doc = original
+    assert h.submit().status_code == 200 and len(h.created) == 1
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+@pytest.mark.parametrize("old_branch", ["unchanged", "changed", "missing", "archived"])
+def test_verified_gallery_switch(gallery_switch, monkeypatch, old_branch):
+    from services.work_lifecycle import WorkLifecycleError
+    h = gallery_switch
+    originals = [row(h.service, k) for k in (h.first, h.original, h.queued, h.g)]
+    if old_branch == "archived":
+        h.doc["is_archived"] = True
+    elif old_branch == "changed":
+        h.doc["mapping"][h.ids[3]]["parent"] = h.ids[1]
+    elif old_branch == "missing":
+        h.doc["mapping"].pop(h.ids[3])
+        h.doc["mapping"][h.ids[2]]["children"] = []
+        h.doc["current_node"] = h.ids[2]
+    accepted = h.submit()
+    assert accepted.status_code == 200, accepted.json()
+    assert not accepted.json()["existing"] and accepted.json()["request_id"] == h.child
+    readback = h.client.get(h.path).json()
+    assert readback["existing"]["request_id"] == h.child and not readback["targets"]
+    assert h.submit().json()["existing"] is True and len(h.created) == 1
+    assert h.client.post(h.path, json={**h.payload, "client_request_id": "another"}).status_code == 409
+    assert not h.sends
+    claim = h.admission.claim_next()
+    assert claim and claim.request_id == h.child
+    h.admission.execute(claim)
+    result = row(h.service, h.child)
+    assert result["status"] == "succeeded", (result.get("error_code"), h.sends)
+    assert h.sends == [h.child] and h.admission.claim_next() is None
+    assert h.client.get(h.path).json()["existing"]["status"] == "succeeded"
+    assert h.submit().json()["existing"] is True and len(h.created) == 1
+    archives = []
+    def patch(backend, url, **kw):
+        assert kw["json"] == {"is_archived": True}
+        cid = url.split("/")[-1]
+        archives.append(cid)
+        doc = h.doc if cid == "conversation" else h.new
+        doc["is_archived"] = True
+        if cid == "conversation":
+            raise TimeoutError("synthetic lost archive acknowledgement")
+        return SimpleNamespace(status_code=200)
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "patch", patch)
+    with pytest.raises(WorkLifecycleError):
+        h.product.close(h.ident, "same-product", results_saved=True, outcome="completed")
+    archive = lambda: h.product.archive_retired_session(h.ident, "same-product", h.g,
+                                                        h.payload["expected_product_work_version"])
+    prior = deepcopy(h.doc)
+    late_answer(h.doc, h.doc["current_node"], "pending")
+    h.doc["mapping"]["pending"]["message"]["status"] = "in_progress"
+    assert archive()["retired_sessions"][0]["archive_status"] == "pending" and not archives
+    h.doc = deepcopy(prior)
+    gid = row(h.service, h.g)["request_message_id"]
+    h.doc["mapping"][gid] = {"parent": h.doc["current_node"], "children": [], "message": {
+        "id": gid, "author": {"role": "user"}, "status": "finished_successfully"}}
+    assert archive()["retired_sessions"][0]["archive_status"] == "pending" and not archives
+    h.doc = prior
+    if old_branch != "archived":
+        assert archive()["retired_sessions"][0]["archive_status"] == "pending"
+        assert archives == ["conversation"]
+    for _ in range(2):
+        view = archive()
+        assert view["retired_sessions"] == [{"request_id": h.g, "archive_status": "confirmed"}]
+    expected = [] if old_branch == "archived" else ["conversation"]
+    assert archives == expected
+    assert h.product.close(h.ident, "same-product", results_saved=True, outcome="completed")["state"] == "closing"
+    lifecycle = WorkLifecycleService(h.service, SimpleNamespace(archive_product_work=lambda *_: None), clock=h.service.clock)
+    assert lifecycle.process_one()
+    closed = h.product.get(h.ident, "same-product")
+    assert closed["state"] == "completed" and closed["blocked_reasons"] == []
+    assert archives == expected + ["new-chat"]
+    assert [row(h.service, k) for k in (h.first, h.original, h.queued, h.g)] == originals
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+def test_gallery_switch_frozen_request(gallery_switch):
+    h = gallery_switch
+    for change in ("id", "input", "result", "empty", "extra", "G", "A", "user", "duplicate", "version", "target"):
+        wrong = deepcopy(h.payload)
+        ref = wrong["context_refs"][0]
+        if change in ("id", "input", "result"):
+            ref[{"id": "request_id", "input": "input_hash", "result": "result_sha256"}[change]] = (
+                h.original if change == "id" else "0" * 64)
+        elif change == "empty":
+            wrong["context_refs"] = []
+        elif change == "extra":
+            wrong["context_refs"].append(ref)
+        elif change == "version":
+            wrong["expected_product_work_version"] += 1
+        elif change == "target":
+            wrong["target_account_ref"] = "car_" + "b" * 43
+        elif change == "duplicate":
+            wrong["messages"].insert(-1, wrong["messages"][-2])
+        else:
+            wrong["messages"][{"G": 0, "A": 1, "user": 2}[change]]["content"] += "!"
+        response = h.client.post(h.path, json=wrong)
+        assert response.status_code == 409, (change, response.status_code)
+        assert not h.created and not h.sends
+    collision = deepcopy(h.payload)
+    collision["client_request_id"] = h.first
+    collision["product_work"]["step_ref"] = "direct-listing.gallery.review:" + h.first
+    assert h.client.post(h.path, json=collision).status_code == 409 and not h.created
+    assert h.submit().status_code == 200
+    h.payload["messages"][-2]["content"] += "!"
+    assert h.submit().status_code == 409
+    assert not h.sends and len(h.created) == 1
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+@pytest.mark.parametrize("change", ["G_answer", "active", "wrong_chat", "lease", "pause", "A_drift", "G_sent"])
+def test_gallery_switch_guards(gallery_switch, change):
+    h = gallery_switch
+    assert h.submit().status_code == 200
+    claim = h.admission.claim_next()
+    assert claim and claim.request_id == h.child
+    def mutate():
+        if change == "G_answer":
+            gid = row(h.service, h.g)["request_message_id"]
+            m = h.doc["mapping"]
+            m[gid] = deepcopy(m[h.ids[3]])
+            m[gid]["message"]["id"] = gid
+            m[gid]["parent"] = h.ids[3]
+            m[h.ids[3]]["children"] = [gid]
+            late_answer(h.doc, gid, "G-final")
+        elif change == "active":
+            late_answer(h.doc, h.ids[3], "pending")
+            h.doc["mapping"]["pending"]["message"]["status"] = "in_progress"
+        elif change == "wrong_chat":
+            h.doc["conversation_id"] = "foreign"
+        elif change == "lease":
+            update(h.service, h.queued, recovery_claim_id="reader", recovery_lease_until=h.service._now()+90)
+        elif change == "pause":
+            h.product.admission_control(h.ident, "same-product", True, 0)
+        elif change == "A_drift":
+            update(h.service, h.first, content="changed")
+        else:
+            update(h.service, h.g, _submission_started=True, send_count=1)
+        h.mutated = True
+    if change in {"G_answer", "active", "wrong_chat"}:
+        h.preflight = mutate
+    else:
+        h.local = mutate
+    h.admission.execute(claim)
+    assert h.mutated and not h.sends and not row(h.service, h.child)["_submission_started"]
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+@pytest.mark.parametrize("exhausted", [False, True, "read_back"])
+def test_gallery_switch_second_inherits_answer_once(gallery_switch, monkeypatch, exhausted):
+    h = gallery_switch
+    assert h.submit().status_code == 200
+    h.stop_child = True
+    h.admission.execute(h.admission.claim_next())
+    child = row(h.service, h.child)
+    assert h.sends == [h.child] and child["status"] == "unknown", child.get("error_code")
+    h.service.clock.now += h.admission.CLAIM_SECONDS + 1
+    assert h.client.get(h.path.replace(h.g, h.child)).status_code == 409
+
+    def stop_child():
+        if exhausted == "read_back":
+            h.service.recovery_reader = lambda r: binding.ConversationBindingService._read_text_request_result(
+                None, r, document=h.sessions[r["conversation_id"]])
+            h.service.recover("owner", h.child, explicit_ended_recheck=True)
+            return
+        # Legacy fixture: a stop marker alone does not prove the observed branch.
+        update(h.service, h.child, _attempt_reason="ORIGINAL_RESULT_NO_FINAL",
+               error_code="CONVERSATION_OUTCOME_UNKNOWN", recovery_attempt=3,
+               _result_last_checked_at=h.service._now(), _turn_reserved=False, _claim_id=None, _claim_until=None,
+               _attempt_finished_at=h.service._now(), recovery_next_at=None)
+    stop_child()
+    if exhausted == "read_back":
+        assert h.client.get(h.path).json()["existing"]["redo_sends_upper_bound"] == 1
+    path = h.path.replace(h.g, h.child)
+    reply = h.client.get(path)
+    assert reply.status_code == 200, reply.json()
+    prep = reply.json()
+    retained = h.client.get(path.replace("account-handoff", "retained-input"))
+    assert retained.status_code == 200 and retained.json()["input"]["messages"] == h.payload["messages"]
+    h.child = "00000000-0000-4000-8000-000000000005"
+    h.payload.update(client_request_id=h.child, original_input_hash=prep["original_input_hash"],
+                     expected_product_work_version=prep["expected_product_work_version"])
+    h.payload["product_work"]["step_ref"] = "direct-listing.gallery.review:" + h.child
+    h.path = path
+    messages = h.payload["messages"]
+    messages.extend(deepcopy(messages[-2:]))
+    assert h.submit().status_code == 409
+    messages.pop(-2)
+    response = h.submit()
+    assert response.status_code == 200, response.json()
+    assert h.submit().json()["existing"] and len(h.created) == 2
+    assert sum(m["role"] == "assistant" for m in messages) == 1
+    h.stop_child = bool(exhausted)
+    claim = h.admission.claim_next()
+    assert claim and claim.request_id == h.child
+    h.admission.execute(claim)
+    final = row(h.service, h.child)
+    assert len(h.sends) == 2 and len(set(h.sends)) == 2
+    if exhausted:
+        assert final["status"] == "unknown"
+        h.service.clock.now += h.admission.CLAIM_SECONDS + 1
+        stop_child()
+        assert h.client.get(h.path.replace(h.sends[0], h.child)).status_code == 409
+        assert len(h.created) == 2 and h.admission.claim_next() is None
+        from services.work_lifecycle import WorkLifecycleError
+        with pytest.raises(WorkLifecycleError):
+            h.product.close(h.ident, "same-product", results_saved=True, outcome="failed")
+        if exhausted is True:
+            assert "redo_sends_upper_bound" not in h.client.get(h.path).json()["existing"]
+            with pytest.raises(WorkLifecycleError):
+                h.product.archive_retired_session(h.ident, "same-product", h.g, h.payload["expected_product_work_version"])
+            return
+        assert h.client.get(h.path).json()["existing"]["redo_sends_upper_bound"] == 2
+        from services.text_account_handoff import exhausted_listing_handoff_failure
+        store = h.service.store
+        with store.transaction() as db:
+            parent = store.runtime(db, final["_product_work_key"])
+            def chain():
+                return exhausted_listing_handoff_failure(store, db, parent, h.service._now())
+            assert chain() == (h.g, *h.sends)
+            for rid in h.sends:
+                original = store.read_receipt(db, "text", "owner", rid)
+                for change in (dict(recovery_reason=None), dict(_result_last_checked_at=None),
+                               dict(recovery_claim_id="reader", recovery_lease_until=h.service._now() + 30),
+                               dict(_recovery_paused=True), dict(_submission_started=False),
+                               dict(upstream_unfinished=True), dict(send_count=2), dict(send_count=0),
+                               dict(status="succeeded", content="late"), dict(provider_account_identity="other"),
+                               dict(conversation_id="conversation")):
+                    store.write_receipt(db, "text", "owner", rid, {**original, **change})
+                    assert not chain(), change
+                store.write_receipt(db, "text", "owner", rid, original)
+        import api.task_results as results
+        monkeypatch.setattr(results, "require_identity", api.require_identity)
+        monkeypatch.setattr(results, "text_task_service", h.service)
+        h.client.app.include_router(results.create_router())
+        for rid in h.sends:
+            path = h.path.replace(h.sends[0], rid).replace("account-handoff", "snapshot")
+            for r in (h.client.get(path).json(), h.client.get("/api/task-results/text/" + rid).json()["receipt"]):
+                assert r["status"] == "unknown" and r["recovery_automatic_stopped"]
+                assert r["recovery_stop_reason"] == "ORIGINAL_RESULT_NO_FINAL"
+    else:
+        assert final["status"] == "succeeded", (final.get("error_code"), final.get("status"), len(h.sends))
+    assert h.client.get(h.path).json()["existing"]["request_id"] == h.child
+    archived = []
+    def patch(backend, url, **kw):
+        cid = url.split("/")[-1]
+        archived.append(cid)
+        (h.doc if cid == "conversation" else h.sessions[cid])["is_archived"] = True
+        return SimpleNamespace(status_code=200)
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "patch", patch)
+    for rid in (h.g, h.sends[0]):
+        if exhausted and rid == h.sends[0]:
+            saved = deepcopy(h.sessions["new-chat"])
+            late_answer(h.sessions["new-chat"], saved["current_node"], "late")
+            pending = h.product.archive_retired_session(h.ident, "same-product", rid, h.payload["expected_product_work_version"])
+            assert {"request_id": rid, "archive_status": "pending",
+                    "archive_error_code": "CHAT_SUPERSEDE_CURSOR_CHANGED"} in pending["retired_sessions"]
+            assert archived == ["conversation"]
+            h.sessions["new-chat"] = saved
+        view = h.product.archive_retired_session(h.ident, "same-product", rid, h.payload["expected_product_work_version"])
+        assert {"request_id": rid, "archive_status": "confirmed"} in view["retired_sessions"], view["retired_sessions"]
+    outcome = "failed" if exhausted else "completed"
+    if exhausted:
+        with pytest.raises(WorkLifecycleError):
+            h.product.close(h.ident, "same-product", results_saved=True, outcome="completed")
+    assert h.product.close(h.ident, "same-product", results_saved=True, outcome=outcome)["state"] == "closing"
+    lifecycle = WorkLifecycleService(h.service, SimpleNamespace(archive_product_work=lambda *_: None), clock=h.service.clock)
+    if exhausted:
+        saved = deepcopy(h.sessions["next-chat"])
+        late_answer(h.sessions["next-chat"], saved["current_node"], "stream")
+        h.sessions["next-chat"]["mapping"]["stream"]["message"].update(status="in_progress", end_turn=False)
+        assert lifecycle.process_one()
+        assert archived == ["conversation", "new-chat"]
+        waiting = h.product.get(h.ident, "same-product")
+        assert waiting["state"] == "closing" and waiting["slot_held"] and waiting["cleanup_pending"]
+        h.sessions["next-chat"] = saved
+        h.service.clock.now += 301
+    assert lifecycle.process_one()
+    from api import product_works
+    monkeypatch.setattr(product_works, "require_identity", api.require_identity)
+    monkeypatch.setattr(product_works, "trusted_source", api.trusted_source)
+    monkeypatch.setattr(product_works, "get_product_work_service", lambda: h.product)
+    h.client.app.include_router(product_works.create_router())
+    def read_closed():
+        result = h.client.get("/api/product-works", params={"product_ref": "same-product"})
+        assert result.status_code == 200
+        return result.json()
+    closed = read_closed()
+    assert closed["state"] == outcome and not closed["slot_held"] and not closed["cleanup_pending"]
+    assert closed["archive"] == {"total": 1, "confirmed": 1, "pending": 0}
+    assert closed["results_saved"] and closed["blocked_reasons"] == []
+    with h.service.store.transaction() as db:
+        parent = h.service.store.runtime(db, final["_product_work_key"])
+        key, = parent["archive_keys"]
+        saved = h.service.store.runtime(db, key)
+        h.service.store.set_runtime(db, key, {**saved, "last_request_id": h.sends[0]})
+    assert "PRODUCT_WORK_TURN_UNFINISHED" in read_closed()["blocked_reasons"]
+    with h.service.store.transaction() as db:
+        h.service.store.set_runtime(db, key, saved)
+        h.service.store.set_runtime(db, parent["key"], {**parent, "results_saved": False})
+    assert "PRODUCT_WORK_TURN_UNFINISHED" in read_closed()["blocked_reasons"]
+    with h.service.store.transaction() as db:
+        h.service.store.set_runtime(db, parent["key"], parent)
+    assert read_closed()["blocked_reasons"] == []
+    assert archived == ["conversation", "new-chat", "next-chat"]
+    if exhausted:
+        assert all(row(h.service, rid)["status"] == "unknown" for rid in h.sends)
+        assert len(h.sends) == 2 and h.admission.claim_next() is None
+        previous = row(h.service, h.sends[0])
+        for change in (dict(recovery_reason=None), dict(_supersedes_request_id="other"),
+                       dict(provider_account_identity="different"), dict(_recovery_paused=True)):
+            update(h.service, h.sends[0], **change)
+            assert "PRODUCT_WORK_TURN_UNFINISHED" in read_closed()["blocked_reasons"]
+            update(h.service, h.sends[0], **{key: previous.get(key) for key in change})
+        assert read_closed()["blocked_reasons"] == []
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+@pytest.mark.parametrize("change", ["answer", "pause", "lease", "A_digest"])
+def test_gallery_switch_source_changes_while_binding(gallery_switch, monkeypatch, change):
+    from services.account_service import account_service
+    h = gallery_switch
+    def bind(**kw):
+        if change == "answer":
+            update(h.service, h.g, status="succeeded", content="G late", upstream_outcome="completed",
+                   _submission_started=True, _upstream_terminal=True)
+        elif change == "pause":
+            h.product.admission_control(h.ident, "same-product", True, 0)
+        elif change == "lease":
+            update(h.service, h.queued, recovery_claim_id="reader", recovery_lease_until=h.service._now()+90)
+        else:
+            update(h.service, h.first, content="changed")
+        h.created.append(kw)
+        return "binding", "account"
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", bind)
+    assert h.submit().status_code == 409 and len(h.created) == 1
+    view = h.product.get(h.ident, "same-product")
+    assert not view.get("active_session") and len(view["members"]) == 4 and not h.sends
+    if change == "answer":
+        assert row(h.service, h.g)["content"] == "G late"
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+def test_original_gallery_recovery(gallery, monkeypatch):
+    from api import task_results
+    h = gallery
+    prefix, g = refused_gallery(h, "first")
+    assert g.get("_submission_parent_message_id") is None and g["request_parent_message_id"] == h.ids[1]
+    accounts = binding.account_service
+    accounts.inspect_bound_chat_for_watch.return_value = {"reason": "ready", "revision": "v1"}
+    accounts._bound_chat_token_for_watch.return_value = "fixture-token"
+    monkeypatch.setattr(task_results, "require_identity", api.require_identity)
+    monkeypatch.setattr(task_results, "text_task_service", h.service)
+    h.client.app.include_router(task_results.create_router())
+    key, anchor = g["request_message_id"], h.ids[1]
+    preserved = [row(h.service, rid) for rid in (h.first, h.original, h.queued)]
+    mapping = h.doc["mapping"]
+    mapping[anchor]["children"].append(key)
+    mapping[key] = {"parent": anchor, "children": [], "message": {
+        "id": key, "author": {"role": "user"}, "status": "finished_successfully",
+        "content": {"content_type": "text", "parts": ["gallery"]}}}
+    late_answer(h.doc, key, "original-G-answer")
+    pristine = deepcopy(h.doc)
+
+    def recover():
+        response = h.client.post(prefix + "/recover", json={})
+        assert response.status_code == 200
+        return response.json()
+
+    def query():
+        return h.client.get("/api/task-results/text/" + h.g).json()
+    reads = len(h.reads)
+    assert query()["status"] == "failed" and len(h.reads) == reads
+    assert h.service.read("owner", h.g)["status"] == "failed" and len(h.reads) == reads
+    for change in ("missing", "wrong_parent", "alias", "unfinished", "peer_active", "fork", "wrong_user",
+                   "wrong_account", "wrong_conversation", "wrong_message", "wrong_answer", "detached",
+                   "two_parents", "phantom_child", "A_drift"):
+        h.doc = deepcopy(pristine)
+        m = h.doc["mapping"]
+        if change == "missing":
+            del m[key]
+        elif change == "wrong_parent":
+            m[key]["parent"] = h.ids[3]
+            m[anchor]["children"].remove(key)
+            m[h.ids[3]]["children"].append(key)
+        elif change == "alias":
+            m["other"] = deepcopy(m[key])
+        elif change == "unfinished":
+            m["original-G-answer"]["message"].update(end_turn=False, status="in_progress")
+        elif change == "peer_active":
+            m[h.ids[3]]["message"]["status"] = "running"
+        elif change == "fork":
+            late_answer(h.doc, key, "another")
+            m[key]["children"].append("original-G-answer")
+        elif change == "wrong_user":
+            m[key]["message"]["content"]["parts"][-1] = "different"
+        elif change == "wrong_account":
+            accounts.inspect_bound_chat_for_watch.return_value = {"reason": "unavailable"}
+        elif change == "wrong_conversation":
+            h.doc["conversation_id"] = "different"
+        elif change == "wrong_message":
+            m[key]["message"]["id"] = "different"
+        elif change == "wrong_answer":
+            m["other"] = deepcopy(m["original-G-answer"])
+        elif change == "two_parents":
+            m[h.ids[3]]["children"].append(key)
+        elif change == "phantom_child":
+            m[key]["children"].append("missing-answer")
+        elif change == "A_drift":
+            m[anchor]["message"]["content"]["parts"] = ["changed"]
+        else:
+            m[anchor]["children"].remove(key)
+        assert recover()["status"] == "failed", change
+        assert row(h.service, h.g) == g and not h.sends
+        accounts.inspect_bound_chat_for_watch.return_value = {"reason": "ready", "revision": "v1"}
+    h.doc = pristine
+    assert recover()["status"] == "succeeded"
+    saved = row(h.service, h.g)
+    assert saved["content"] == "original-G-answer" and saved["request_message_id"] == key
+    assert saved["request_parent_message_id"] == anchor and saved["parent_message_id"] == "original-G-answer"
+    assert saved["_submission_started"] is False and saved.get("_last_sent_sequence") is None
+    reads = len(h.reads)
+    assert query()["status"] == recover()["status"] == "succeeded" and len(h.reads) == reads
+    assert row(h.service, h.g) == saved
+    handoff = h.client.get(prefix + "/account-handoff").json()
+    assert handoff["original_status"] == "succeeded" and not handoff.get("existing")
+    assert [row(h.service, rid) for rid in (h.first, h.original, h.queued)] == preserved
+    assert not h.sends and h.admission.claim_next() is None
+    archived = []
+    def patch(backend, url, **kw):
+        archived.append(url.split("/")[-1])
+        h.doc["is_archived"] = True
+        return SimpleNamespace(status_code=200)
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "patch", patch)
+    assert h.product.close(h.ident, "same-product", results_saved=True, outcome="completed")["state"] == "closing"
+    assert WorkLifecycleService(h.service, None, clock=h.service.clock).process_one()
+    closed = h.product.get(h.ident, "same-product")
+    assert closed["state"] == "completed" and not closed["slot_held"] and not closed["blocked_reasons"]
+    assert archived == ["conversation"] and not h.sends
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+@pytest.mark.parametrize("gallery_switch", ["first"], indirect=True)
+@pytest.mark.parametrize("winner", ["original", "handoff", "pause"])
+def test_gallery_recovery_registration_race(gallery_switch, monkeypatch, winner):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from services.account_service import account_service
+
+    h = gallery_switch
+    g = row(h.service, h.g)
+    key, anchor = g["request_message_id"], h.ids[1]
+    waiting, release = Event(), Event()
+    create = account_service.create_text_conversation_binding
+    def hold(**kw):
+        waiting.set()
+        assert release.wait(12)
+        return create(**kw)
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", hold)
+    read = h.service.recovery_reader
+    def race(target):
+        verified = read(target)
+        assert verified["status"] == "succeeded"
+        if winner == "handoff":
+            release.set()
+            assert pending.result(timeout=10).status_code == 200
+        if winner == "pause":
+            h.product.admission_control(h.ident, "same-product", True, 0)
+        return verified
+    monkeypatch.setattr(h.service, "recovery_reader", race)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        pending = workers.submit(h.submit)
+        try:
+            assert waiting.wait(10)
+            m = h.doc["mapping"]
+            m[anchor]["children"].append(key)
+            m[key] = {"parent": anchor, "children": [], "message": {
+                "id": key, "author": {"role": "user"}, "status": "finished_successfully",
+                "content": {"content_type": "text", "parts": ["gallery"]}}}
+            late_answer(h.doc, key, "original-G-answer")
+            result = h.client.post(h.path.replace("account-handoff", "recover"), json={})
+            assert result.status_code == 200
+        finally:
+            release.set()
+        ack = pending.result(timeout=10)
+    assert not h.sends and not h.sessions
+    if winner == "original":
+        assert ack.status_code == 409 and result.json()["status"] == "succeeded"
+        assert row(h.service, h.g)["content"] == "original-G-answer"
+    else:
+        assert ack.status_code == (200 if winner == "handoff" else 409)
+        assert result.json()["status"] == "failed" and row(h.service, h.g) == g
+    with h.service.store.connect() as db:
+        assert bool(h.service.store.read_receipt(db, "text", "owner", h.child)) == (winner == "handoff")

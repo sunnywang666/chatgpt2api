@@ -984,7 +984,8 @@ def create_router() -> APIRouter:
             return await run_in_threadpool(text_task_service.read_account_handoff,
                 str(identity.get("id") or "anonymous"), request_id, source=source)
         except ConversationBindingError as exc:
-            raise HTTPException(409, detail={"code": exc.code}) from None
+            status = 503 if exc.code == "CHAT_SUPERSEDE_READ_UNAVAILABLE" else 409
+            raise HTTPException(status, detail={"code": exc.code}) from None
 
     @router.post("/api/conversation-bindings/text-requests/{request_id}/account-handoff")
     async def submit_account_handoff(request_id: str, body: AccountHandoffRequest,
@@ -1006,7 +1007,8 @@ def create_router() -> APIRouter:
         except WorkLifecycleError as exc:
             raise HTTPException(exc.status, detail={"code": exc.code}) from None
         except ConversationBindingError as exc:
-            raise HTTPException(409, detail={"code": exc.code}) from None
+            status = 503 if exc.code == "CHAT_SUPERSEDE_READ_UNAVAILABLE" else 409
+            raise HTTPException(status, detail={"code": exc.code}) from None
 
     @router.post("/api/conversation-bindings/text-requests/{request_id}/derived-successor")
     async def submit_workbench_derived_successor(request_id: str, body: WorkbenchDerivedSuccessorRequest,

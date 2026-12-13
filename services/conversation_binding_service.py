@@ -274,6 +274,8 @@ def _matches_rechecked_review(backend, receipt, user_message):
     text, images = receipt["_review_recheck"]
     content = user_message.get("content")
     parts = content.get("parts") if isinstance(content, dict) else None
+    if not images:
+        return parts == [text] and content.get("content_type") == "text"
     if (not isinstance(parts, list) or content.get("content_type") != "multimodal_text"
             or len(parts) != len(images) + 1 or parts[-1] != text):
         return False
@@ -1270,7 +1272,7 @@ class ConversationBindingService:
         }
 
     @operation_budget(ARCHIVE_OPERATION_BUDGET_SECONDS)
-    def set_archived(self, body: dict[str, Any], archived: bool) -> dict[str, Any]:
+    def set_archived(self, body: dict[str, Any], archived: bool, *, gallery_chain=None) -> dict[str, Any]:
         binding = body["provider_binding_id"]
         if account_service.get_bound_account_identity(binding) != body["provider_account_identity"]:
             raise ConversationBindingError("provider account identity changed", code="CONVERSATION_BINDING_MISMATCH")
@@ -1283,7 +1285,22 @@ class ConversationBindingService:
                 # account read pressure without another mutation boundary.
                 validate_document = None
                 manual = body.get("manual_result")
-                if isinstance(manual, dict):
+                cursor = body["parent_message_id"] if gallery_chain is None else None
+                if gallery_chain is not None and archived is True:
+                    # The original gallery cursor can differ from the current physical tail.
+                    # Bind the archive to the verified tail and fence it again at PATCH.
+                    def validate_document(document):
+                        if type(document.get("is_archived")) is not bool:
+                            raise ConversationArchiveCursorMismatch()
+                        # Recheck the original source even after a lost archive acknowledgement.
+                        if gallery_chain:
+                            self._gallery_source_state(document, body)
+                        else:
+                            self._no_final_successor_tail(document, body, archive=True)
+                    fresh = backend._get_conversation(body["conversation_id"])
+                    validate_document(fresh)
+                    cursor = fresh["current_node"]
+                elif isinstance(manual, dict):
                     def validate_document(document):
                         observed = self._manual_followup_text_result(
                             body, document,
@@ -1297,7 +1314,7 @@ class ConversationBindingService:
                             raise ConversationArchiveCursorMismatch()
                 try:
                     result = backend.set_conversation_archived(
-                        body["conversation_id"], body["parent_message_id"], archived,
+                        body["conversation_id"], cursor, archived,
                         **({"validate_document": validate_document} if validate_document else {}),
                     )
                 except ConversationArchiveCursorMismatch:
@@ -1318,6 +1335,8 @@ class ConversationBindingService:
         # It covers account pacing before GET as well as the socket read; a
         # timeout therefore returns through TextTaskService recovery cleanup
         # instead of extending the durable lease without an HTTP attempt.
+        if "_gallery_recheck" in receipt:
+            return self.check_gallery_handoff(receipt, recover=True)
         deadline = current_operation_deadline.get()
         binding = receipt["provider_binding_id"]
         if account_service.get_bound_account_identity(binding) != receipt["provider_account_identity"]:
@@ -2448,6 +2467,27 @@ class ConversationBindingService:
         incomplete_result_seen = active_result_seen or partial_result_seen
 
         request_parent = str(request_node.get("parent") or "").strip()
+        if "_gallery_recheck" in receipt:
+            # A pre-send refusal has no sender proof. Authenticate both the
+            # frozen parent and the actual user message in this same mapping.
+            service = ConversationBindingService
+            service._gallery_source_state(document, receipt, recover=True)
+            first, comparison = receipt["_gallery_recheck"]
+            anchor = first["parent_message_id"]
+            if (request_parent != anchor or receipt.get("request_parent_message_id") != anchor
+                    or [k for k, node in mapping.items() for child in node.get("children", [])
+                        if child == request_message_id] != [anchor]
+                    or request_node.get("children") != children.get(request_message_id)
+                    or request_message.get("status") != "finished_successfully"
+                    or len(candidates) != 1 or incomplete_result_seen
+                    or candidates[0][0] != document["current_node"]
+                    or mapping[document["current_node"]].get("children") or children.get(document["current_node"])):
+                raise ConversationBindingError("gallery branch changed", code="CONVERSATION_BINDING_MISMATCH")
+            saved = service._read_text_request_result(backend, first, document=document)
+            if (saved.get("status") != "succeeded" or saved.get("parent_message_id") != anchor
+                    or saved.get("content") != first["content"]
+                    or not _matches_rechecked_review(backend, {"_review_recheck": comparison}, request_message)):
+                raise ConversationBindingError("gallery input changed", code="CONVERSATION_BINDING_MISMATCH")
         parent_matches = _request_parent_matches_receipt(receipt, request_parent, mapping)
         ended = None
         if not parent_matches and len(candidates) == 1 and document.get("conversation_id") == conversation_id:
@@ -2948,7 +2988,7 @@ class ConversationBindingService:
 
     @staticmethod
     def _no_final_successor_tail(document, original, *, phase=NoFinalGuardPhase.INITIAL_NO_FINAL_TAIL.value,
-                                 following=None):
+                                 following=None, archive=False):
         """Accept the unchanged original user leaf or completed code/tool context.
 
         The task service has already required a stopped no-final attempt and
@@ -2961,7 +3001,7 @@ class ConversationBindingService:
                                            no_final_guard={"phase": phase, "reason": reason})
         if not isinstance(document, dict) or document.get("conversation_id") != original.get("conversation_id"):
             reject(NoFinalGuardReason.CONVERSATION.value)
-        if document.get("is_archived") is not False:
+        if document.get("is_archived") is not False and not (archive and document.get("is_archived") is True):
             reject(NoFinalGuardReason.ARCHIVED.value)
         if not isinstance(document.get("mapping"), dict):
             reject(NoFinalGuardReason.MAPPING.value)
@@ -3021,8 +3061,8 @@ class ConversationBindingService:
             previous_role, node_id = role, next_nodes[0]
 
     @classmethod
-    def _gallery_recognition_tail(cls, backend, document, chain, outgoing):
-        """The accepted answer and both no-final attempts must form one unchanged branch."""
+    def _gallery_recognition_prefix(cls, backend, document, chain, outgoing):
+        """Verify the adopted answer and the exact edge from B to C."""
         first, second, third = chain
         anchor = first["parent_message_id"]
         mapping = document.get("mapping") if isinstance(document, dict) else None
@@ -3038,9 +3078,99 @@ class ConversationBindingService:
         if (saved.get("status") != "succeeded" or saved.get("parent_message_id") != anchor
                 or saved.get("content") != first["content"]):
             raise ConversationBindingError("recognition answer changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
-        _, prefix = cls._no_final_successor_tail(document, second, following=third)
-        head, tail = cls._no_final_successor_tail(document, third)
+        return cls._no_final_successor_tail(document, second, following=third)[1]
+
+    @classmethod
+    def _gallery_recognition_tail(cls, backend, document, chain, outgoing):
+        """The accepted answer and both no-final attempts must form one unchanged branch."""
+        prefix = cls._gallery_recognition_prefix(backend, document, chain, outgoing)
+        head, tail = cls._no_final_successor_tail(document, chain[2])
         return head, prefix, tail
+
+    @classmethod
+    def check_gallery_handoff(cls, original, *, recover=False):
+        """One read of the original binding. Never refresh, create a session or send."""
+        binding, identity = original["provider_binding_id"], original["provider_account_identity"]
+
+        def reject():
+            raise ConversationBindingError("gallery source unavailable", code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from None
+
+        try:
+            with bounded_lock(account_service.conversation_binding_lock(binding, original["client_conversation_id"])):
+                account = account_service.inspect_bound_chat_for_watch(binding, identity, original["model"])
+                if account["reason"] != "ready" or not account["revision"]:
+                    reject()
+                token = account_service._bound_chat_token_for_watch(binding, identity, account["revision"])
+                if not token:
+                    reject()
+                backend = OpenAIBackendAPI(access_token=token)
+                try:
+                    doc = backend._get_conversation(original["conversation_id"],
+                                                    deadline_monotonic=current_operation_deadline.get())
+                    if account_service.inspect_bound_chat_for_watch(binding, identity, original["model"]) != account:
+                        reject()
+                    if recover:
+                        result = cls._read_text_request_result(backend, original, document=doc)
+                        if account_service.inspect_bound_chat_for_watch(binding, identity, original["model"]) != account:
+                            reject()
+                        return result
+                    cls._gallery_source_state(doc, original)
+                finally:
+                    backend.close()
+        except ConversationBindingError as exc:
+            if exc.code in {"CHAT_GALLERY_SOURCE_MESSAGE_PRESENT", "CHAT_GALLERY_SOURCE_MESSAGE_AMBIGUOUS"}:
+                raise
+            reject()
+        except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError,
+                RequestException, UpstreamHTTPError):
+            reject()
+
+    @staticmethod
+    def _gallery_source_state(doc, original, *, recover=False):
+        """A is frozen locally. The old physical branch no longer selects the new turn."""
+        def pending():
+            raise ConversationBindingError("gallery read pending", code="CHAT_SUPERSEDE_READ_UNAVAILABLE")
+
+        def ambiguous():
+            raise ConversationBindingError("gallery message ambiguous", code="CHAT_GALLERY_SOURCE_MESSAGE_AMBIGUOUS")
+
+        mapping = doc.get("mapping") if isinstance(doc, dict) else None
+        if (not isinstance(mapping, dict) or not mapping or doc.get("conversation_id") != original["conversation_id"]
+                or not isinstance(doc.get("current_node"), str) or doc["current_node"] not in mapping
+                or type(doc.get("is_archived")) is not bool):
+            pending()
+        outgoing = original["request_message_id"]
+        present = active = referenced = False
+        for key, node in mapping.items():
+            if (not isinstance(key, str) or not key.strip() or not isinstance(node, dict)
+                    or "message" not in node or not isinstance(node.get("children", []), list)):
+                pending()
+            if node.get("id", key) != key:
+                ambiguous()
+            message = node.get("message")
+            referenced |= node.get("parent") == outgoing or outgoing in node.get("children", [])
+            if message is None and not node.get("parent") and key not in (outgoing, doc["current_node"]):
+                continue  # Structural root.
+            if (not isinstance(message, dict) or not isinstance(message.get("status"), str)
+                    or not message["status"].strip()):
+                pending()
+            if message.get("id") != key:
+                ambiguous()
+            if key == outgoing:
+                if not isinstance(message.get("author"), dict) or message["author"].get("role") != "user":
+                    ambiguous()
+                present = True
+            active |= message["status"].strip().lower() in _ACTIVE_TEXT_RESULT_STATUSES
+        if recover:
+            if not present or active:
+                pending()
+            return
+        if present:
+            raise ConversationBindingError("original gallery message present", code="CHAT_GALLERY_SOURCE_MESSAGE_PRESENT")
+        if referenced:
+            ambiguous()
+        if active:
+            pending()
 
     @staticmethod
     def _native_no_final_prefix(document, conversation_id, prefix):
@@ -3280,6 +3410,11 @@ class ConversationBindingService:
         with ExitStack() as binding_locks:
             lock_keys = {(binding_id, client_conversation_id)}
             advanced_original = body.get("_advanced_session_original")
+            gallery_source = getattr(context, "gallery_handoff_original", None)
+            if gallery_source:
+                if conversation_id or account_identity != gallery_source["provider_account_identity"]:
+                    raise ConversationBindingError("gallery target changed", code="CHAT_ACCOUNT_HANDOFF_INVALID")
+                lock_keys.add((gallery_source["provider_binding_id"], gallery_source["client_conversation_id"]))
             if advanced_original:
                 if account_identity != advanced_original.get("provider_account_identity"):
                     raise ConversationBindingError("advanced successor account changed",
@@ -3321,6 +3456,21 @@ class ConversationBindingService:
                         raise ConversationBindingError("advanced original read unavailable",
                                                        code="CHAT_ADVANCED_SESSION_READ_UNAVAILABLE") from exc
                 backend.text_pre_send_check = check_advanced_session
+            elif gallery_source:
+                def check_gallery_source(send=None, *, initial=False):
+                    if account_service.get_bound_account_identity(gallery_source["provider_binding_id"]) != account_identity:
+                        raise ConversationBindingError("gallery account changed", code="CHAT_ACCOUNT_HANDOFF_INVALID")
+                    try:
+                        fresh = backend._get_conversation(gallery_source["conversation_id"], _send=send)
+                    except (RuntimeError, OSError, ValueError, RequestException, UpstreamHTTPError) as exc:
+                        raise ConversationBindingError("gallery read unavailable",
+                                                       code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from exc
+                    if gallery_source.get("_gallery_continuation"):
+                        self._no_final_successor_tail(fresh, gallery_source)
+                    else:
+                        self._gallery_source_state(fresh, gallery_source)
+                    context.gallery_handoff_checked = not initial
+                backend.text_pre_send_check = check_gallery_source
             elif getattr(context, "gallery_recognition_chain", None):
                 def gallery_tail(document):
                     return self._gallery_recognition_tail(backend, document, context.gallery_recognition_chain,
@@ -3468,6 +3618,8 @@ class ConversationBindingService:
                     # The new conversation has no upstream cursor yet. Its
                     # source discussion must still match both here and at POST.
                     check_advanced_session()
+                elif gallery_source:
+                    check_gallery_source(initial=True)
                 # All bound text consumers can resume an archived Chat. The
                 # public-session flag describes a client protocol, not whether
                 # the original upstream conversation needs restoring.

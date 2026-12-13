@@ -757,7 +757,8 @@ class TextTaskService:
                            and not receipt.get("_completion"))
         parent_stop = (receipt.get("_attempt_reason") == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value
                        and receipt.get("_attempt_finished_at") and receipt.get("status") == "unknown")
-        if no_final_stop or incomplete_stop or parent_stop:
+        from services.text_account_handoff import stopped_gallery_send
+        if no_final_stop or incomplete_stop or parent_stop or stopped_gallery_send(receipt, time.time()):
             result.update(recovery_automatic_stopped=True, recovery_stop_reason=receipt["_attempt_reason"])
         if (receipt.get("_route", "chat") == "chat" and receipt.get("_operation", "text") == "text"
                 and not receipt.get("_forward_protocol")):
@@ -2541,8 +2542,17 @@ class TextTaskService:
         guard()
         with self._db() as db:
             receipt = self.store.read_receipt(db, "text", owner, request_id)
+            from services.text_account_handoff import stopped_gallery_send, exhausted_listing_handoff_failure
+            stopped = False
+            if receipt and stopped_gallery_send(receipt, self._now()):
+                parent = self.store.runtime(db, receipt.get("_product_work_key"))
+                if parent and parent.get("state") == "closing" and parent.get("outcome") == "failed":
+                    chain = exhausted_listing_handoff_failure(self.store, db, parent, self._now())
+                    stopped = bool(chain and chain[-1] == request_id)
+                if not stopped or not archived:
+                    raise WorkLifecycleError("PRODUCT_WORK_ARCHIVE_CURSOR_UNAVAILABLE")
         required = ("_product_work_key", "provider_binding_id", "provider_account_identity",
-                    "client_conversation_id", "conversation_id", "parent_message_id")
+                    "client_conversation_id", "conversation_id", "request_message_id" if stopped else "parent_message_id")
         if not receipt or any(not receipt.get(k) for k in required):
             raise WorkLifecycleError("PRODUCT_WORK_ARCHIVE_CURSOR_UNAVAILABLE")
         manual = self._manual_result(receipt)
@@ -2551,7 +2561,7 @@ class TextTaskService:
         # before the irreversible archive PATCH.
         cursor_receipt = ({**receipt, "parent_message_id": manual["parent_message_id"]}
                           if manual is not None else receipt)
-        conversation_binding_service.set_archived(cursor_receipt, archived)
+        conversation_binding_service.set_archived(cursor_receipt, archived, **({"gallery_chain": ()} if stopped else {}))
         return {"request_id": request_id, "conversation_id": receipt["conversation_id"], "archived": archived}
 
     def restore_public_session(self, owner: str, request_id: str) -> dict[str, object]:
@@ -2784,10 +2794,6 @@ class TextTaskService:
 
     def _review_recheck_input(self, owner, request_id, request_hash, receipt):
         """Build a transient comparison for an explicitly re-read, already sent review."""
-        from urllib.parse import urlsplit
-        import re
-        from services.protocol.conversation import message_text
-
         work = receipt.get("_product_work")
         if (receipt.get("_attempt_reason") != TextRecoveryReason.REQUEST_PARENT_MISMATCH.value
                 or receipt.get("_source") != "internal:listing" or not isinstance(work, dict)
@@ -2801,8 +2807,20 @@ class TextTaskService:
             body = self.store.load_input(receipt["_input_ref"])
             if not self._bound_workbench_retained_input(owner, request_id, request_hash, receipt, body):
                 return None
+            return self._review_message_identity(body)
+        except (ConversationBindingError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    def _review_message_identity(self, body, *, gallery=False):
+        from urllib.parse import urlsplit
+        import re
+        from services.protocol.conversation import message_text
+
+        try:
             message, = body["messages"]
             content = message["content"]
+            if gallery and message["role"] == "user" and isinstance(content, str) and content.strip():
+                return content, []
             if message["role"] != "user" or not isinstance(content, list):
                 return None
             text = message_text(content)
@@ -2850,6 +2868,10 @@ class TextTaskService:
                 ).fetchone()
         if snapshot:
             receipt = json.loads(snapshot[1])
+            if (_explicit_recovery and _explicit_ended_recheck and not allow_unrecoverable_retry
+                    and receipt.get("error_code") == "CHAT_SUPERSEDE_CURSOR_CHANGED"
+                    and self._public_not_submitted(receipt)):
+                return self._recover_registered_gallery(owner, request_id, snapshot[0], receipt)
             compatibility_recheck = self._completed_reserved_original_recheck(receipt, now)
             completed = (receipt.get("status") == "succeeded"
                          and isinstance(receipt.get("content"), str) and bool(receipt["content"].strip())
@@ -3087,6 +3109,44 @@ class TextTaskService:
             except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
                 pass
         return self._authorize_unrecoverable(owner, request_id, result) if allow_unrecoverable_retry else result
+
+    def _recover_registered_gallery(self, owner, request_id, digest, receipt):
+        """Only explicit recovery may replace a pre-send refusal with its exact original answer."""
+        from services.text_account_handoff import source, UNAVAILABLE_SESSION_MODE
+
+        def scope(db):
+            chain = []
+            _, _, parent = source(self.store, db, owner, request_id, self._now(),
+                                  mode=UNAVAILABLE_SESSION_MODE, input_hash=digest, gallery_preview=chain)
+            if (not chain or receipt.get("_submission_parent_message_id") is not None
+                    or receipt.get("request_parent_message_id") != chain[0]["parent_message_id"]
+                    or self.store.read_receipt(db, "text", owner, request_id) != receipt):
+                raise ConversationBindingError("gallery changed", code="CONVERSATION_BINDING_MISMATCH")
+            return chain, parent
+
+        try:
+            with self._db() as db:
+                db.execute("BEGIN DEFERRED")
+                chain, parent = scope(db)
+                comparison = self._review_message_identity(self.store.load_input(receipt["_input_ref"]), gallery=True)
+            if comparison:
+                read = self.recovery_reader({**receipt, "_gallery_recheck": (chain[0], comparison)})
+                verified, error, _, _ = self._safe_recovery_result(read, receipt)
+                if (not error and verified and read.get("status") == "succeeded"
+                        and verified.get("request_parent_message_id") == receipt.get("request_parent_message_id")
+                        and verified.get(TURN_END_EVIDENCE_FIELD)):
+                    with self.store.transaction() as db:
+                        # A child registered during the read wins. Conversely, a
+                        # saved answer invalidates any still-pending registration.
+                        if scope(db) == (chain, parent):
+                            updated = {**receipt, **verified, "status": "succeeded", "upstream_outcome": "completed",
+                                       "_upstream_terminal": True, "updated_at": self._now()}
+                            updated.pop("error_code", None)
+                            self.store.write_receipt(db, "text", owner, request_id, updated)
+        except (ConversationBindingError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            # Missing proof leaves the local refusal intact, including its send history.
+            pass
+        return self.read_snapshot(owner, request_id)
 
     def recover(self, owner: str, request_id: str, allow_unrecoverable_retry: bool = False,
                 *, explicit_ended_recheck: bool = False):
@@ -5037,9 +5097,9 @@ class TextTaskService:
             return False
 
     @classmethod
-    def _validate_reconciled_queued_successor(cls, store, db, owner, successor, previous, previous_hash, original_body, now,
-                                              *, propagate_input_io=False):
-        """Revalidate the frozen, pre-accepted queued child at both send guards."""
+    def _validate_reconciled_queued_inputs(cls, store, db, owner, successor, previous, previous_hash, original_body,
+                                           *, propagate_input_io=False):
+        """Check the frozen pair independently of the predecessor's current outcome."""
         def reject():
             raise ConversationBindingError("queued successor reconciliation is no longer valid",
                                            code="CHAT_QUEUED_SUCCESSOR_NOT_RECONCILABLE")
@@ -5057,7 +5117,6 @@ class TextTaskService:
             reject()
         if not isinstance(body, dict) or not isinstance(original_body, dict):
             reject()
-        no_final = successor.get("_supersedes_no_final") is True
         if ((successor.get("_supersedes_no_final") is not None
              and successor.get("_supersedes_no_final") is not True)
                 or stored.get("request_id") != request_id
@@ -5076,6 +5135,17 @@ class TextTaskService:
         if (any(type(value) is not int or value <= 0 for value in sequence)
                 or not sequence[0] < sequence[1]):
             reject()
+
+    @classmethod
+    def _validate_reconciled_queued_successor(cls, store, db, owner, successor, previous, previous_hash, original_body, now,
+                                              *, propagate_input_io=False):
+        """Revalidate the frozen, pre-accepted queued child at both send guards."""
+        def reject():
+            raise ConversationBindingError("queued successor reconciliation is no longer valid",
+                                           code="CHAT_QUEUED_SUCCESSOR_NOT_RECONCILABLE")
+        cls._validate_reconciled_queued_inputs(store, db, owner, successor, previous, previous_hash, original_body,
+                                               propagate_input_io=propagate_input_io)
+        no_final = successor.get("_supersedes_no_final") is True
         common_invalid = (previous.get("_route", "chat") != "chat" or previous.get("_operation", "text") != "text"
                 or previous.get("_forward_protocol") or previous.get("_public_session_ref")
                 or previous.get("_expected_sends") != 1
@@ -6336,6 +6406,7 @@ class TextTaskService:
         from services.account_service import account_service
         if source != "internal:listing":
             raise ConversationBindingError("listing owner required", code="CHAT_ACCOUNT_HANDOFF_INVALID")
+        gallery = []
         with self._db() as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN DEFERRED")
@@ -6357,7 +6428,7 @@ class TextTaskService:
                 if child_mode == UNAVAILABLE_SESSION_MODE:
                     digest, original, _parent = handoff_source(self.store, db, owner, original_id,
                         self._now(), mode=UNAVAILABLE_SESSION_MODE,
-                        failed_copy_result=child[FIELD].get("failed_copy_result"),
+                        gallery_child_id=child["request_id"], failed_copy_result=child[FIELD].get("failed_copy_result"),
                         allow_late_original=late_child_observed(child) or historical)
                     unavailable = True
                 else:
@@ -6367,18 +6438,39 @@ class TextTaskService:
                         unavailable = bool(original.get("_missing_copy_result"))
                     except ConversationBindingError:
                         digest, original, _parent = handoff_source(self.store, db, owner, original_id,
-                            self._now(), mode=UNAVAILABLE_SESSION_MODE)
+                            self._now(), mode=UNAVAILABLE_SESSION_MODE, gallery_preview=gallery if not children else None)
                         unavailable = True
                 redo_budget = {}
                 if child:
                     validate(self.store, db, owner, child, self._now(), require_target_current=False)
                     if unavailable and not exhausted:
                         redo_budget = saved_copy_redo_budget(self.store, db, _parent, child, self._now())
+                        from services.text_account_handoff import stopped_gallery_send, exhausted_listing_handoff_failure
+                        if stopped_gallery_send(child, self._now()):
+                            if original.get("_verified_gallery"):
+                                redo_budget = {"redo_sends_upper_bound": 1}
+                            elif original.get("_gallery_continuation") and exhausted_listing_handoff_failure(
+                                    self.store, db, _parent, self._now()):
+                                redo_budget = {"redo_sends_upper_bound": 2}
             finally:
                 if db.in_transaction:
                     db.rollback()
         eligibility = original_bound_model_eligibility(original)
         same_ref = original_account_target(original) if (_non_text_recognition(original) or unavailable) and eligibility["state"] == "eligible" else None
+        if gallery:
+            if not same_ref:
+                raise ConversationBindingError("original target unavailable", code="CHAT_SUPERSEDE_READ_UNAVAILABLE")
+            # Never hold the SQLite snapshot over the physical read. Recheck
+            # the complete source afterwards, including pauses and new children.
+            conversation_binding_service.check_gallery_handoff(original)
+            current = []
+            with self._db() as db:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN DEFERRED")
+                fresh = handoff_source(self.store, db, owner, original_id, self._now(),
+                    mode=UNAVAILABLE_SESSION_MODE, input_hash=digest, gallery_preview=current)
+                if fresh != (digest, original, _parent) or current != gallery:
+                    raise ConversationBindingError("gallery changed", code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
         return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
                 "original_input_hash": digest, "original_status": original["status"],
                 **({"reason": "missing_attributes_context"} if original.get("_missing_copy_result") else {}),
@@ -6436,7 +6528,8 @@ class TextTaskService:
                 self.store, db, owner, original_id, existing_child, self._now()))
             digest, old, parent = handoff_source(self.store, db, owner, original_id, self._now(),
                 input_hash=payload["original_input_hash"], mode=payload.get("mode"),
-                failed_copy_result=payload.get("failed_copy_result"), allow_late_original=historical)
+                gallery_child_id=payload["client_request_id"], failed_copy_result=payload.get("failed_copy_result"),
+                allow_late_original=historical)
             if unavailable and parent.get("version", 1) != payload["expected_product_work_version"]:
                 raise ConversationBindingError("product version changed",
                     code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
@@ -6469,7 +6562,8 @@ class TextTaskService:
                     if expected != retained:
                         raise ConversationBindingError("account handoff input changed",
                                                        code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
-                    if resumable_failed_handoff(child, self._now()):
+                    if (not old.get("_verified_gallery") and not old.get("_gallery_continuation")
+                            and resumable_failed_handoff(child, self._now())):
                         # Replay the same frozen request only after its old
                         # result read has settled. The original, child ID,
                         # binding and input hash remain unchanged.
@@ -6501,6 +6595,9 @@ class TextTaskService:
                             "result": self._public(child)}
                 raise ConversationBindingError("account handoff already exists",
                                                code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
+            if (old.get("_verified_gallery") or old.get("_gallery_continuation")) and db.execute(
+                    "SELECT 1 FROM requests WHERE owner=? AND id=?", (owner, payload["client_request_id"])).fetchone():
+                raise ConversationBindingError("gallery request already exists", code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
         target_ref = payload["target_account_ref"]
         eligibility = original_bound_model_eligibility(old)
         same_ref = original_account_target(old) if (_non_text_recognition(old) or unavailable) and eligibility["state"] == "eligible" else None
@@ -6520,6 +6617,8 @@ class TextTaskService:
         # The final prepared body is rebuilt with the real binding below.
         body_from_source(original_id, digest, old, parent, payload,
                          target_identity, "prebinding-validation")
+        if old.get("_verified_gallery"):
+            conversation_binding_service.check_gallery_handoff(old)
         try:
             binding_id, bound_identity = account_service.create_text_conversation_binding(
                 text_model=old["model"], requested_account_identity=target_identity)
@@ -7522,12 +7621,18 @@ class TextTaskService:
                     if self._missing_node_model_rejection_retry(self.store, db, owner, receipt, self._now()):
                         missing_node_original = self.store.read_receipt(
                             db, "text", owner, previous.get("_supersedes_request_id"))
+                if previous.get("_verified_gallery") or previous.get("_gallery_continuation"):
+                    context = current_request.get()
+                    if not context:
+                        raise ConversationBindingError("gallery admission missing", code="CHAT_ACCOUNT_HANDOFF_INVALID")
+                    context.gallery_handoff_original = previous
                 if receipt.get("_advanced_session"):
                     body = {**body, "_advanced_session_original": previous}
                 # A pre-conversation MODEL_NOT_FOUND retry has no upstream
                 # message to guard. It still revalidates the frozen original
                 # and bound identity above, then starts a new conversation.
-                if previous.get("conversation_id") and not receipt.get("_advanced_session"):
+                if (previous.get("conversation_id") and not receipt.get("_advanced_session")
+                        and not previous.get("_verified_gallery") and not previous.get("_gallery_continuation")):
                     # A missing-node resume must guard the current submitted
                     # successor, not its historical predecessor.
                     guard_message_id = (receipt["request_message_id"] if missing_attempt
