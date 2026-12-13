@@ -2497,9 +2497,16 @@ class TextTaskService:
                     and recovery_reason in self._BOUNDED_RECOVERY_STOPS
                     and (updated.get("_attempt_reason") != "ORIGINAL_RESULT_INCOMPLETE" or observed)):
                 updated["recovery_next_at"] = None
+            dependent = current.get("_dependent_original_read")
+            dependent_read = isinstance(dependent, dict) and dependent.get("claim_id") == claim_id
+            if dependent_read and updated.get("upstream_outcome") == "unknown":
+                # This one dependent-triggered GET must not restart the old
+                # automatic read loop even if it observed a running branch.
+                updated.update(_attempt_finished_at=dependent["attempt_finished_at"],
+                               _attempt_reason=dependent["attempt_reason"], recovery_next_at=None)
             # Empty-response recovery is part of the original logical task.
-            # Reserve at most one child, and never auto-retry that child again.
-            if (getattr(self.admission, "generation_completion", None) is not None and not updated.get("_completion_of")
+            # A dependent-triggered observational read never creates a child.
+            if (not dependent_read and getattr(self.admission, "generation_completion", None) is not None and not updated.get("_completion_of")
                     and not updated.get("_completion") and self._verified_retryable_empty(updated)
                     and not updated.get("_recovery_suppressed")):
                 updated["_completion"] = {"state": "checking_original", "started_at": now,
@@ -2863,7 +2870,7 @@ class TextTaskService:
 
     def read(self, owner: str, request_id: str, *, allow_unrecoverable_retry: bool = False,
              _explicit_ended_recheck: bool = False, _explicit_recovery: bool = False,
-             _initial_snapshot=None, _scheduled_recovery=False):
+             _initial_snapshot=None, _scheduled_recovery=False, _dependent_waiting_id=None):
         from services.pool_admission import unknown_text_result
         recovery_claim = None
         recovery_target = None
@@ -2909,6 +2916,10 @@ class TextTaskService:
             row = db.execute("SELECT receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             if row:
                 previous = json.loads(row[0])
+                if _dependent_waiting_id is not None:
+                    from services.pool_admission import dependent_waiting_child
+                    if dependent_waiting_child(self.store, db, owner, previous, now, _dependent_waiting_id) != _dependent_waiting_id:
+                        return self._public(previous)
                 corrected = self._correct_historical_model_not_found(previous, now)
                 if not corrected:
                     corrected = self._correct_historical_codex_request_rejection(previous, now)
@@ -2969,7 +2980,7 @@ class TextTaskService:
                 )
                 compatibility_final_recheck = self._completed_reserved_original_recheck(previous, now)
                 no_final_recheck = bool(
-                    _explicit_ended_recheck and previous.get("_attempt_finished_at")
+                    (_explicit_ended_recheck or _dependent_waiting_id is not None) and previous.get("_attempt_finished_at")
                     and (previous.get("_attempt_reason") in self._BOUNDED_RECOVERY_STOPS.values()
                          or previous.get("_attempt_reason") == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value)
                     and not previous.get("_completion") and not previous.get("_completion_of")
@@ -3007,6 +3018,13 @@ class TextTaskService:
                         ),
                         "updated_at": now,
                     }
+                    if _dependent_waiting_id is not None:
+                        recovery_claim[1]["_dependent_original_read"] = {
+                            "waiting_request_id": _dependent_waiting_id,
+                            "attempt_finished_at": previous["_attempt_finished_at"],
+                            "attempt_reason": previous["_attempt_reason"],
+                            "claim_id": claim_id,
+                        }
                     db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?",
                                (json.dumps(recovery_claim[1]), owner, request_id))
                     recovery_target = self._missing_successor_recovery_receipt(recovery_claim[1]) or recovery_claim[1]
@@ -7127,7 +7145,8 @@ class TextTaskService:
         return self.read(owner, request_id)
 
     @staticmethod
-    def _known_unsent_category_successor(receipt, now):
+    def _never_sent_bound_successor(receipt, now):
+        """Shared receipt, lease and identity checks for stopped cursor-change children."""
         timeline = receipt.get("_execution_timeline")
         if (not isinstance(timeline, list) or not timeline
                 or any(not isinstance(item, dict) or item.get("stage") not in {"accepted", "execution_claimed"} for item in timeline)
@@ -7147,10 +7166,14 @@ class TextTaskService:
             and receipt.get("upstream_outcome") == "not_sent"
             and all(receipt.get(key) is False for key in ("_submission_started", "_turn_reserved", "_executing"))
             and not any(receipt.get(key) for key in ("_recovery_paused", "_recovery_suppressed", "_execution_wait_ended_at", "_attempt_finished_at"))
-            and isinstance(receipt.get("_derived_input"), dict)
-            and receipt["_derived_input"].get("kind") == "category_directory_parent_v1"
             and all(isinstance(receipt.get(key), str) and receipt[key] for key in
                 ("_input_ref", "_supersedes_request_id", "request_id", "request_message_id")))
+
+    @staticmethod
+    def _known_unsent_category_successor(receipt, now):
+        return (TextTaskService._never_sent_bound_successor(receipt, now)
+            and isinstance(receipt.get("_derived_input"), dict)
+            and receipt["_derived_input"].get("kind") == "category_directory_parent_v1")
 
     @staticmethod
     def _known_unsent_no_final_successor(receipt, now):
@@ -7162,58 +7185,18 @@ class TextTaskService:
         then the normal runner repeats its live no-final tail check before
         any upstream send.
         """
-        timeline = receipt.get("_execution_timeline")
-        if (not isinstance(timeline, list) or not timeline
-                or any(not isinstance(item, dict) or item.get("stage") not in {"accepted", "execution_claimed"} for item in timeline)
-                or receipt.get("_last_sent_sequence") is not None
-                or type(receipt.get("send_count", 0)) is not int or receipt.get("send_count", 0) != 0
-                or type(receipt.get("_bound_successor_resume_count", 0)) is not int
-                or receipt.get("_bound_successor_resume_count", 0) != 0):
-            return False
-        for claim, until in (("_claim_id", "_claim_until"), ("recovery_claim_id", "recovery_lease_until")):
-            expires = receipt.get(until)
-            if (expires is not None and (type(expires) not in (int, float) or not math.isfinite(expires) or expires > now)
-                    or receipt.get(claim) and expires is None):
-                return False
-        return bool(receipt.get("_route", "chat") == "chat" and receipt.get("_operation", "text") == "text"
-            and not receipt.get("_public_session_ref") and not receipt.get("_forward_protocol")
-            and receipt.get("status") == "failed" and receipt.get("error_code") == "CHAT_SUPERSEDE_CURSOR_CHANGED"
-            and receipt.get("upstream_outcome") == "not_sent"
-            and all(receipt.get(key) is False for key in ("_submission_started", "_turn_reserved", "_executing"))
-            and not any(receipt.get(key) for key in ("_recovery_paused", "_recovery_suppressed", "_execution_wait_ended_at", "_attempt_finished_at"))
-            and receipt.get("_derived_input") is None and receipt.get("_supersedes_no_final") is True
-            and all(isinstance(receipt.get(key), str) and receipt[key] for key in
-                ("_input_ref", "_supersedes_request_id", "request_id", "request_message_id")))
+        return (TextTaskService._never_sent_bound_successor(receipt, now)
+            and receipt.get("_derived_input") is None and receipt.get("_supersedes_no_final") is True)
 
     @staticmethod
     def _known_unsent_incomplete_successor(receipt, now):
         """Permit only a stopped, never-sent compact incomplete child, once."""
-        timeline = receipt.get("_execution_timeline")
-        if (not isinstance(timeline, list) or not timeline
-                or any(not isinstance(item, dict) or item.get("stage") not in {"accepted", "execution_claimed"} for item in timeline)
-                or receipt.get("_last_sent_sequence") is not None
-                or type(receipt.get("send_count", 0)) is not int or receipt.get("send_count", 0) != 0
-                or type(receipt.get("_bound_successor_resume_count", 0)) is not int
-                or receipt.get("_bound_successor_resume_count", 0) != 0):
-            return False
-        for claim, until in (("_claim_id", "_claim_until"), ("recovery_claim_id", "recovery_lease_until")):
-            expires = receipt.get(until)
-            if (expires is not None and (type(expires) not in (int, float) or not math.isfinite(expires) or expires > now)
-                    or receipt.get(claim) and expires is None):
-                return False
-        return bool(receipt.get("_route", "chat") == "chat" and receipt.get("_operation", "text") == "text"
-            and not receipt.get("_public_session_ref") and not receipt.get("_forward_protocol")
-            and receipt.get("status") == "failed" and receipt.get("error_code") == "CHAT_SUPERSEDE_CURSOR_CHANGED"
-            and receipt.get("upstream_outcome") == "not_sent"
-            and all(receipt.get(key) is False for key in ("_submission_started", "_turn_reserved", "_executing"))
-            and not any(receipt.get(key) for key in ("_recovery_paused", "_recovery_suppressed", "_execution_wait_ended_at", "_attempt_finished_at"))
+        return (TextTaskService._never_sent_bound_successor(receipt, now)
             and receipt.get("_supersedes_incomplete") is True
             and not receipt.get("_supersedes_no_final")
             and not any(key in receipt for key in ("content", "result", "data", "_missing_successor_resume"))
             and isinstance(receipt.get("_derived_input"), dict)
-            and receipt["_derived_input"].get("kind") == "combined_copy_compact_v1"
-            and all(isinstance(receipt.get(key), str) and receipt[key] for key in
-                ("_input_ref", "_supersedes_request_id", "request_id", "request_message_id")))
+            and receipt["_derived_input"].get("kind") == "combined_copy_compact_v1")
 
     @staticmethod
     def _strict_successor_sequence(previous, successor):
