@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from api import company_requests, external_images, image_tasks, task_results
@@ -14,6 +14,7 @@ from api.company_requests import PREFIX, company_identity
 from services.public_chat_service import project_public_chat_receipt
 from services.auth_service import AuthService
 from services.image_task_service import ImageTaskService
+from services.image_task_service import _public_task, _request_hash
 from services.storage.json_storage import JSONStorageBackend
 from services.text_task_service import TextTaskService
 
@@ -253,6 +254,98 @@ def test_task_result_private_admin_bound_receipts_match_snapshot(result_api):
         headers={"Authorization": "Bearer " + result_api.admin, "X-Workbench-Image-Client": "1"},
     )
     assert external_admin.status_code == 403
+
+
+def test_unbound_image_request_identity_is_trusted_only_and_survives_result_states(result_api):
+    owner = result_api.admin_item["id"]
+    task_id = "first-image-original"
+    original = _put_image(
+        result_api.images, owner, task_id, status="queued",
+        provider_binding_id="", provider_account_identity="", client_conversation_id="",
+        _requested_account_ref="car_" + "a" * 43,
+        _requested_account_identity="account-selected",
+        _source="internal:listing", request_hash="b" * 64,
+        _product_work={"product_ref": "product-original", "step_ref": "main-image"},
+    )
+    listing_headers = {"Authorization": "Bearer " + result_api.admin,
+                       "X-Workbench-Consumer": "listing"}
+    # POST image-tasks/edits uses this same projection helper for its accepted receipt.
+    accepted_request = Request({"type": "http", "method": "POST", "path": "/api/image-tasks/edits",
+                                "headers": [(b"x-workbench-consumer", b"listing")]})
+    accepted = external_images.client_task(_public_task(original), accepted_request, result_api.admin_item)
+    assert accepted["request_hash"] == "b" * 64
+    assert accepted["account_ref"] == "car_" + "a" * 43
+    assert accepted["selected_account_identity"] == "account-selected"
+    assert accepted["request_source"] == "internal:listing"
+    assert accepted["product_work"] == {"protocol": "product-work-v1",
+                                         "product_ref": "product-original", "step_ref": "main-image"}
+    assert "provider_account_identity" not in accepted  # No binding before execution.
+
+    def get():
+        return result_api.client.get(f"/api/task-results/image/{task_id}", headers=listing_headers)
+
+    queued = get()
+    assert queued.status_code == 200
+    assert queued.json()["status"] == "queued" and queued.json()["result_ready"] is False
+    assert queued.json()["receipt"]["request_hash"] == accepted["request_hash"]
+    assert queued.json()["receipt"]["selected_account_identity"] == "account-selected"
+
+    with result_api.text.store.transaction() as db:
+        current = result_api.text.store.read_receipt(db, "image", owner, task_id)
+        current.update(status="running", provider_account_identity="account-selected",
+                       provider_binding_id="real-binding", client_conversation_id="real-client")
+        result_api.text.store.write_receipt(db, "image", owner, task_id, current)
+    bound = get().json()["receipt"]
+    assert bound["request_hash"] == accepted["request_hash"]
+    assert bound["provider_account_identity"] == bound["selected_account_identity"]
+    assert bound["provider_binding_id"] == "real-binding"
+
+    with result_api.text.store.transaction() as db:
+        current = result_api.text.store.read_receipt(db, "image", owner, task_id)
+        current.update(status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                       upstream_outcome="unknown", data=None)
+        result_api.text.store.write_receipt(db, "image", owner, task_id, current)
+    unknown = get().json()
+    assert unknown["status"] == "unknown" and unknown["result_ready"] is False
+    assert unknown["receipt"]["request_hash"] == accepted["request_hash"]
+    assert result_api.client.get("/api/task-results/image/missing-image", headers=listing_headers).status_code == 404
+
+    ordinary_admin = result_api.client.get(
+        f"/api/task-results/image/{task_id}", headers={"Authorization": "Bearer " + result_api.admin})
+    for field in ("request_hash", "selected_account_identity", "request_source"):
+        assert field not in ordinary_admin.json()["receipt"]
+    user_owner = _put_image(result_api.images, result_api.owner_a["id"], "user-image",
+                            request_hash="c" * 64, _requested_account_identity="private-selected",
+                            _source="internal:listing")
+    public = result_api.client.get("/api/task-results/image/user-image", headers=result_api.headers())
+    assert public.status_code == 200
+    for field in ("request_hash", "selected_account_identity", "request_source"):
+        assert field not in public.json()["receipt"]
+    assert result_api.client.get(f"/api/task-results/image/{task_id}", headers=result_api.headers()).status_code == 404
+
+
+def test_unbound_image_request_hash_has_fixed_input_vectors():
+    # Source names, MIME labels and base_url do not identify an image request;
+    # decoded bytes, prompt, selected account and ProductWork do.
+    payload = {
+        "prompt": "blue bow on white", "images": [(b"PNG-A", "a.png", "image/png")],
+        "mask": [], "model": "gpt-image-2", "n": 1, "size": "1024x1024",
+        "quality": "auto", "response_format": "url", "base_url": "https://invalid.example",
+        "provider_binding_id": "", "provider_account_identity": "", "client_conversation_id": "",
+        "conversation_id": "", "parent_message_id": "", "retain_conversation": True,
+        "upstream_model": "", "_requested_account_ref": "car_" + "a" * 43,
+        "_product_work": {"product_ref": "product-work-v1:demo183", "step_ref": "main-image"},
+    }
+    assert _request_hash("edit", payload) == "56231216d29b8a73e6448918830e9c981fe34f362408e8446535e68cf3ffa3dd"
+    with_fairness = {
+        **payload, "prompt": "two red clips", "size": None,
+        "images": [(b"PNG-A", "a.png", "image/png"), (b"PNG-B", "b.png", "image/png")],
+        "_product_work": {"product_ref": "product-work-v1:demo183", "step_ref": "main-image",
+                          "fairness": {"organization_id": "org-demo", "subject_id": "subject-demo",
+                                       "root_workflow_id": "root-demo"}},
+    }
+    assert _request_hash("edit", with_fairness) == "ec979b3803716f26d41df99f7e51d307ec999bf549f089fb5355e9e2243cfde9"
+    assert _request_hash("edit", {**payload, "prompt": "different"}) != _request_hash("edit", payload)
 
 
 def test_task_result_is_read_only_and_survives_restart(result_api, monkeypatch):

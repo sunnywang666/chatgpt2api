@@ -212,12 +212,14 @@ def client_task(task: dict, request: Request, identity: dict | None = None) -> d
                        and identity.get("role") == "admin"
                        and trusted_source(identity, request) == "internal:listing")
     if not is_external(request):
-        return task if trusted_handoff or "image_account_handoff_v1" not in task else {
-            key: value for key, value in task.items() if key != "image_account_handoff_v1"}
+        if trusted_handoff:
+            return task
+        return {key: value for key, value in task.items() if key not in {
+            "image_account_handoff_v1", "request_hash", "selected_account_identity", "request_source"}}
     result = {key: value for key, value in task.items() if key not in {
         "provider_binding_id", "provider_account_identity", "client_conversation_id",
         "image_session_id", "image_session_parent_id", "upstream_model",
-        "image_account_handoff_v1",
+        "image_account_handoff_v1", "request_hash", "selected_account_identity", "request_source",
         "adopted_from_error",
     }}
     if isinstance(result.get("data"), list):
