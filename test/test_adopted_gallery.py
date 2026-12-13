@@ -1445,10 +1445,8 @@ def test_gallery_switch_source_changes_while_binding(gallery_switch, monkeypatch
         assert row(h.service, h.g)["content"] == "G late"
 
 
-@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
-def test_original_gallery_recovery(gallery, monkeypatch):
+def _original_gallery_branch(h, monkeypatch):
     from api import task_results
-    h = gallery
     prefix, g = refused_gallery(h, "first")
     assert g.get("_submission_parent_message_id") is None and g["request_parent_message_id"] == h.ids[1]
     accounts = binding.account_service
@@ -1458,14 +1456,12 @@ def test_original_gallery_recovery(gallery, monkeypatch):
     monkeypatch.setattr(task_results, "text_task_service", h.service)
     h.client.app.include_router(task_results.create_router())
     key, anchor = g["request_message_id"], h.ids[1]
-    preserved = [row(h.service, rid) for rid in (h.first, h.original, h.queued)]
     mapping = h.doc["mapping"]
     mapping[anchor]["children"].append(key)
     mapping[key] = {"parent": anchor, "children": [], "message": {
         "id": key, "author": {"role": "user"}, "status": "finished_successfully",
         "content": {"content_type": "text", "parts": ["gallery"]}}}
     late_answer(h.doc, key, "original-G-answer")
-    pristine = deepcopy(h.doc)
 
     def recover():
         response = h.client.post(prefix + "/recover", json={})
@@ -1474,14 +1470,118 @@ def test_original_gallery_recovery(gallery, monkeypatch):
 
     def query():
         return h.client.get("/api/task-results/text/" + h.g).json()
+    return g, prefix, recover, query
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+@pytest.mark.parametrize("fault", ["first", "later", "persistent", "changed", "invalid", "missing", "throttled",
+                                   "pre_http", "wrong_account", "persistent_after_active", "not_received"])
+def test_gallery_original_interrupted(gallery, monkeypatch, fault):
+    h = gallery
+    g, _, recover, query = _original_gallery_branch(h, monkeypatch)
+    clock = h.service.clock
+    answer = h.doc["mapping"]["original-G-answer"]["message"]
+    h.admission.recoveries["text"] = lambda owner, rid: h.service.read(owner, rid, _scheduled_recovery=True)
+    prior = fault in ("later", "changed", "persistent_after_active")
+    if prior:
+        answer.update(status="in_progress", end_turn=False)
+        recover()
+        observed = row(h.service, h.g)
+        assert observed["recovery_next_at"] == clock.now + 30
+        clock.now += 30
+        answer.update(status="finished_successfully", end_turn=True)
+    get = binding.OpenAIBackendAPI._get_conversation
+    attempts = []
+    def interrupt(backend, cid, **kw):
+        assert cid == g["conversation_id"]
+        attempts.append(clock.now)
+        if fault == "pre_http":
+            raise binding.AccountRequestDeadlineExceeded()
+        if fault == "wrong_account":
+            binding.account_service.inspect_bound_chat_for_watch.return_value = {"reason": "ready", "revision": "v2"}
+        if fault == "invalid":
+            raise ValueError("not a readable mapping")
+        if fault == "missing":
+            raise binding.UpstreamHTTPError("fixture", 404, {})
+        if fault == "throttled" and len(attempts) == 1:
+            raise binding.UpstreamHTTPError("fixture", 429, {}, retry_after=80)
+        if len(attempts) == 1 or fault.startswith("persistent"):
+            raise TimeoutError("sensitive upstream detail")
+        return get(backend, cid, **kw)
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", interrupt)
+    if fault == "not_received":
+        clock.now += 900
+        h.admission.recover_one()
+        assert query()["status"] == "failed" and not attempts and row(h.service, h.g) == g
+        return
+    if prior:
+        h.admission.recover_one()
+    else:
+        recover()
+    pending = row(h.service, h.g)
+    assert len(attempts) == 1 and not h.sends
+    if fault in ("invalid", "missing", "pre_http", "wrong_account"):
+        assert pending == g
+        return
+    delay = 80 if fault == "throttled" else 60 if prior else 30
+    assert pending.get("recovery_next_at") == clock.now + delay
+    assert pending["recovery_attempt"] == (2 if prior else 1)
+    assert not h.service._public_not_submitted(pending)
+    assert "sensitive upstream detail" not in str(pending)
+    for field in ("_original_result_observation", "_result_last_checked_at", "_result_no_progress_reads",
+                  "_result_last_progress_at", "_result_observation_started_at", "recovery_reason"):
+        assert pending.get(field) == (observed if prior else g).get(field)
+    for _ in range(8):
+        assert query()["status"] == "failed"
+    clock.now += delay - 1
+    h.admission.recover_one()
+    assert len(attempts) == 1
+    clock.now += 1
+    if fault == "changed":
+        del h.doc["mapping"]["original-G-answer"]
+        late_answer(h.doc, g["request_message_id"], "different")
+    h.admission.recover_one()
+    saved = row(h.service, h.g)
+    assert len(attempts) == 2 and not h.sends
+    if fault.startswith("persistent"):
+        for delay in ((120, 240, 300, 300) if prior else (60, 120, 240, 300, 300)):
+            assert saved["recovery_next_at"] == clock.now + delay
+            clock.now += delay
+            h.admission.recover_one()
+            saved = row(h.service, h.g)
+        assert saved.get("_original_result_observation") == (observed if prior else g).get("_original_result_observation")
+        assert not saved.get("_result_no_progress_reads")
+    if fault == "changed" or fault.startswith("persistent"):
+        assert saved["status"] == "failed" and not saved.get("recovery_next_at")
+        assert not h.service._public_not_submitted(saved)
+        clock.now += 900
+        h.admission.recover_one()
+        assert row(h.service, h.g) == saved and not h.sends
+        return
+    assert saved["status"] == "succeeded" and saved["content"] == "original-G-answer"
+    assert not saved.get("recovery_last_read_error") and not saved.get("recovery_next_at")
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+@pytest.mark.parametrize("delivery", ["direct", "delayed", "stalled", "changed"])
+def test_original_gallery_recovery(gallery, monkeypatch, delivery):
+    h = gallery
+    g, prefix, recover, query = _original_gallery_branch(h, monkeypatch)
+    accounts = binding.account_service
+    key, anchor = g["request_message_id"], h.ids[1]
+    pristine = deepcopy(h.doc)
+    preserved = [row(h.service, rid) for rid in (h.first, h.original, h.queued)]
     reads = len(h.reads)
     assert query()["status"] == "failed" and len(h.reads) == reads
     assert h.service.read("owner", h.g)["status"] == "failed" and len(h.reads) == reads
-    for change in ("missing", "wrong_parent", "alias", "unfinished", "peer_active", "fork", "wrong_user",
-                   "wrong_account", "wrong_conversation", "wrong_message", "wrong_answer", "detached",
-                   "two_parents", "phantom_child", "A_drift"):
+    invalid = ("missing", "wrong_parent", "alias", "unproven", "peer_active", "fork", "wrong_user",
+               "wrong_account", "wrong_conversation", "wrong_message", "wrong_answer", "detached",
+               "two_parents", "two_answer_parents", "phantom_child", "A_drift")
+    for change in invalid if delivery in ("direct", "delayed") else ():
         h.doc = deepcopy(pristine)
         m = h.doc["mapping"]
+        if delivery == "delayed":
+            m["original-G-answer"]["message"].update(end_turn=False, status="in_progress")
         if change == "missing":
             del m[key]
         elif change == "wrong_parent":
@@ -1490,8 +1590,9 @@ def test_original_gallery_recovery(gallery, monkeypatch):
             m[h.ids[3]]["children"].append(key)
         elif change == "alias":
             m["other"] = deepcopy(m[key])
-        elif change == "unfinished":
+        elif change == "unproven":
             m["original-G-answer"]["message"].update(end_turn=False, status="in_progress")
+            m["original-G-answer"]["message"].pop("end_turn")
         elif change == "peer_active":
             m[h.ids[3]]["message"]["status"] = "running"
         elif change == "fork":
@@ -1509,6 +1610,8 @@ def test_original_gallery_recovery(gallery, monkeypatch):
             m["other"] = deepcopy(m["original-G-answer"])
         elif change == "two_parents":
             m[h.ids[3]]["children"].append(key)
+        elif change == "two_answer_parents":
+            m[h.ids[3]]["children"].append("original-G-answer")
         elif change == "phantom_child":
             m[key]["children"].append("missing-answer")
         elif change == "A_drift":
@@ -1519,6 +1622,62 @@ def test_original_gallery_recovery(gallery, monkeypatch):
         assert row(h.service, h.g) == g and not h.sends
         accounts.inspect_bound_chat_for_watch.return_value = {"reason": "ready", "revision": "v1"}
     h.doc = pristine
+    if delivery != "direct":
+        answer = h.doc["mapping"]["original-G-answer"]["message"]
+        answer.update(end_turn=False, status="in_progress")
+        h.admission.recoveries["text"] = lambda owner, rid: h.service.read(owner, rid, _scheduled_recovery=True)
+        recover()
+        pending = row(h.service, h.g)
+        clock = h.service.clock
+        assert pending.get("recovery_next_at") == clock.now + 30
+        assert not h.service._public_not_submitted(pending)
+        assert pending["_submission_started"] is False and not h.sends
+        reads = len(h.reads)
+        for _ in range(8):
+            assert query()["status"] == "failed"
+            h.service.read("owner", h.g)
+        recover()
+        h.admission.recover_one()
+        assert len(h.reads) == reads and not h.sends
+        if delivery == "stalled":
+            for delay in (30, 60, 120, 240, 300, 300):
+                assert row(h.service, h.g)["recovery_next_at"] == clock.now + delay
+                clock.now += delay
+                h.admission.recover_one()
+            stopped = row(h.service, h.g)
+            assert not stopped.get("recovery_next_at") and not stopped.get("content")
+            assert not h.service._public_not_submitted(stopped)
+            clock.now += 900
+            h.admission.recover_one()
+            assert row(h.service, h.g) == stopped and not h.sends
+            recover()
+            assert row(h.service, h.g) == stopped and not h.sends
+            answer.update(end_turn=True, status="finished_successfully")
+            assert recover()["status"] == "succeeded" and not h.sends
+            return
+        clock.now += 30
+        if delivery == "changed":
+            del h.doc["mapping"]["original-G-answer"]
+            late_answer(h.doc, key, "another-answer")
+            h.admission.recover_one()
+            assert not row(h.service, h.g).get("content") and not h.sends
+            assert not h.service._public_not_submitted(row(h.service, h.g))
+            return
+        h.product.admission_control(h.ident, "same-product", True, 0)
+        h.admission.recover_one()
+        assert row(h.service, h.g) == pending and len(h.reads) == reads
+        h.product.admission_control(h.ident, "same-product", False, 1)
+        from threading import Event
+        answered = Event()
+        def scheduled(owner, rid):
+            h.service.read(owner, rid, _scheduled_recovery=True)
+            if rid == h.g:
+                answered.set()
+        h.admission.recoveries["text"] = scheduled
+        answer.update(end_turn=True, status="finished_successfully")
+        h.admission.recover_one(background=True)
+        assert answered.wait(5)
+        assert query()["status"] == "succeeded"
     assert recover()["status"] == "succeeded"
     saved = row(h.service, h.g)
     assert saved["content"] == "original-G-answer" and saved["request_message_id"] == key

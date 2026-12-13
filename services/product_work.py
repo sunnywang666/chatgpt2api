@@ -1511,7 +1511,7 @@ def gallery_recognition_chain(store, db, owner, gallery, now, *, receipts=None, 
 
 
 def _gallery_evidence(store, db, owner, gallery, now, *, receipts=None, acknowledge=False, registration=False,
-                      retained=None, retired=False):
+                      retained=None, retired=False, gallery_read=False):
     """The private retained-input read shares evidence, never admission or acknowledgement."""
     from services.pool_admission import unfinished
     from services.conversation_binding_service import ConversationBindingError
@@ -1539,7 +1539,7 @@ def _gallery_evidence(store, db, owner, gallery, now, *, receipts=None, acknowle
     sent_ack = acknowledge and gallery.get("_submission_started") is True
     if retained is not None:
         if (gallery.get("error_code") != "CHAT_SUPERSEDE_CURSOR_CHANGED"
-                or not TextTaskService._public_not_submitted(gallery)
+                or not TextTaskService._public_not_submitted(gallery, gallery_read=gallery_read)
                 or type(gallery.get("_expected_sends")) is not int or gallery["_expected_sends"] != 1
                 or gallery.get("_advanced_session") or gallery.get("_attempt_started_at") is not None):
             return

@@ -587,7 +587,7 @@ class TextTaskService:
         return True
 
     @staticmethod
-    def _public_not_submitted(receipt):
+    def _public_not_submitted(receipt, *, gallery_read=False):
         """Whether this terminal receipt proves the upstream text turn was not sent.
 
         This is deliberately narrower than a false private flag: a claim can be
@@ -632,7 +632,9 @@ class TextTaskService:
                     "_forward_protocol", "_forward", "_public_session_ref", "_same_session_retry_of",
                     "_supersedes_request_id", "_retry_unsent_of",
                     "_completion", "_completion_of", "_work_key", "_upstream_terminal", "recovery_retryable",
-                    "recovery_next_at", "_derived_input", "_text_account_handoff", "_retry_cursor"))
+                    "_derived_input", "_text_account_handoff", "_retry_cursor"))
+                and (gallery_read or not receipt.get("recovery_next_at") and "_original_result_observation" not in receipt
+                     and "_gallery_read_interrupted_at" not in receipt)
                 and isinstance(timeline, list) and len(timeline) >= 2
                 and all(isinstance(item, dict) and item.get("stage") == ("execution_claimed" if i else "accepted")
                         for i, item in enumerate(timeline))
@@ -1022,7 +1024,8 @@ class TextTaskService:
     @classmethod
     def _result_recovery_backoff(cls, receipt, attempt):
         delay = cls._recovery_backoff(attempt)
-        return min(delay, 300.0) if cls._normal_sent_chat_result_recovery(receipt) else delay
+        return min(delay, 300.0) if (cls._normal_sent_chat_result_recovery(receipt)
+                                     or cls._gallery_read_pending(receipt)) else delay
 
     @staticmethod
     def _provably_expired_execution_claim(receipt, now):
@@ -1942,6 +1945,29 @@ class TextTaskService:
         return True
 
     @classmethod
+    def _record_result_observation(cls, current, recovery_view, observation, now, changes):
+        previous = cls._safe_result_observation(
+            current.get("_original_result_observation"), recovery_view,
+        )
+        started = current.get("_result_observation_started_at")
+        progress = current.get("_result_last_progress_at")
+        initial = previous is None or type(started) not in (int, float) or not math.isfinite(started)
+        changed = previous is not None and previous["nodes"] != observation["nodes"]
+        count = current.get("_result_no_progress_reads")
+        meaningful_observation = initial or changed
+        changes.update(_original_result_observation=observation, _result_last_checked_at=now,
+                       _result_observation_started_at=now if initial else started,
+                       _result_last_progress_at=now if changed else None if initial else progress,
+                       _result_no_progress_reads=0 if initial or changed else (count if type(count) is int and count >= 0 else 0) + 1)
+        return meaningful_observation
+
+    @classmethod
+    def _observation_stalled(cls, receipt):
+        progress = receipt.get("_result_last_progress_at") or receipt["_result_observation_started_at"]
+        return (receipt["_result_no_progress_reads"] >= cls.UNRECOVERABLE_QUALIFIED_READS
+                and receipt["_result_last_checked_at"] - progress >= cls.UNRECOVERABLE_MIN_AGE_SECONDS)
+
+    @classmethod
     def _end_stalled_incomplete_recovery(cls, receipt, now):
         """Stop automatic reads only after a qualified unchanged incomplete result.
 
@@ -1966,9 +1992,7 @@ class TextTaskService:
                     or type(recovery_until) not in (int, float) or not math.isfinite(recovery_until)
                     or recovery_at > recovery_until or recovery_until > now):
                 return False
-        progress = receipt.get("_result_last_progress_at") or receipt["_result_observation_started_at"]
-        if (receipt["_result_no_progress_reads"] < cls.UNRECOVERABLE_QUALIFIED_READS
-                or receipt["_result_last_checked_at"] - progress < cls.UNRECOVERABLE_MIN_AGE_SECONDS):
+        if not cls._observation_stalled(receipt):
             return False
         receipt.update(_attempt_finished_at=now,
                        _attempt_reason="ORIGINAL_RESULT_INCOMPLETE",
@@ -2298,19 +2322,8 @@ class TextTaskService:
                             and observation is not None)
             meaningful_observation = False
             if observed:
-                previous = self._safe_result_observation(
-                    current.get("_original_result_observation"), recovery_view,
-                )
-                started = current.get("_result_observation_started_at")
-                progress = current.get("_result_last_progress_at")
-                initial = previous is None or type(started) not in (int, float) or not math.isfinite(started)
-                changed = previous is not None and previous["nodes"] != observation["nodes"]
-                count = current.get("_result_no_progress_reads")
-                meaningful_observation = initial or changed
-                changes.update(_original_result_observation=observation, _result_last_checked_at=now,
-                               _result_observation_started_at=now if initial else started,
-                               _result_last_progress_at=now if changed else None if initial else progress,
-                               _result_no_progress_reads=0 if initial or changed else (count if type(count) is int and count >= 0 else 0) + 1)
+                meaningful_observation = self._record_result_observation(
+                    current, recovery_view, observation, now, changes)
             if error_code == "UPSTREAM_OUTCOME_UNKNOWN" and recovery_reason == TextRecoveryReason.REQUEST_CONVERSATION_ADVANCED.value:
                 # A completed external successor ends our foreground wait;
                 # it does not authorize old-cursor continuation, archive,
@@ -2850,7 +2863,7 @@ class TextTaskService:
 
     def read(self, owner: str, request_id: str, *, allow_unrecoverable_retry: bool = False,
              _explicit_ended_recheck: bool = False, _explicit_recovery: bool = False,
-             _initial_snapshot=None):
+             _initial_snapshot=None, _scheduled_recovery=False):
         from services.pool_admission import unknown_text_result
         recovery_claim = None
         recovery_target = None
@@ -2868,9 +2881,11 @@ class TextTaskService:
                 ).fetchone()
         if snapshot:
             receipt = json.loads(snapshot[1])
+            if _scheduled_recovery and self._gallery_read_pending(receipt) and self._recovery_due(receipt, now):
+                return self._recover_registered_gallery(owner, request_id, snapshot[0], receipt)
             if (_explicit_recovery and _explicit_ended_recheck and not allow_unrecoverable_retry
                     and receipt.get("error_code") == "CHAT_SUPERSEDE_CURSOR_CHANGED"
-                    and self._public_not_submitted(receipt)):
+                    and (self._public_not_submitted(receipt) or self._gallery_read_pending(receipt, stopped=True))):
                 return self._recover_registered_gallery(owner, request_id, snapshot[0], receipt)
             compatibility_recheck = self._completed_reserved_original_recheck(receipt, now)
             completed = (receipt.get("status") == "succeeded"
@@ -3110,14 +3125,44 @@ class TextTaskService:
                 pass
         return self._authorize_unrecoverable(owner, request_id, result) if allow_unrecoverable_retry else result
 
+    @staticmethod
+    def _gallery_read_interruption(evidence):
+        failure = safe_recovery_read_error(evidence)
+        if (failure and failure["phase"] == "conversation_detail" and failure["candidate_ref"] is None
+                and (failure["category"] in {"timeout", "transport"} and failure["http_status"] is None
+                     or failure["category"] == "http" and failure["http_status"] in {429, 502, 503, 504})):
+            return failure
+
+    @classmethod
+    def _gallery_read_pending(cls, receipt, *, stopped=False):
+        due = receipt.get("recovery_next_at")
+        if (receipt.get("error_code") != "CHAT_SUPERSEDE_CURSOR_CHANGED"
+                or stopped and due is not None
+                or not stopped and (type(due) not in (int, float) or not math.isfinite(due))
+                or not cls._public_not_submitted(receipt, gallery_read=True)):
+            return False
+        if "_original_result_observation" not in receipt:
+            start = receipt.get("_gallery_read_interrupted_at")
+            return (type(start) in (int, float) and math.isfinite(start) and start > 0
+                    and not receipt.get("recovery_reason")
+                    and cls._gallery_read_interruption(receipt.get("recovery_last_read_error")) is not None)
+        observed = cls._safe_result_observation(receipt.get("_original_result_observation"), receipt)
+        if (receipt.get("recovery_reason") != TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value
+                or not observed or len(observed["nodes"]) != 1):
+            return False
+        node = observed["nodes"][0]
+        return (node["role"] == "assistant" and node["status"] == "in_progress" and not node["end_turn"]
+                and node["content_type"] == "text" and observed.get("phase", {}).get("current_node_id") == node["id"])
+
     def _recover_registered_gallery(self, owner, request_id, digest, receipt):
-        """Only explicit recovery may replace a pre-send refusal with its exact original answer."""
+        """Explicit recovery can arm bounded reads of the same verified assistant, never a send."""
         from services.text_account_handoff import source, UNAVAILABLE_SESSION_MODE
 
         def scope(db):
             chain = []
             _, _, parent = source(self.store, db, owner, request_id, self._now(),
-                                  mode=UNAVAILABLE_SESSION_MODE, input_hash=digest, gallery_preview=chain)
+                                  mode=UNAVAILABLE_SESSION_MODE, input_hash=digest, gallery_preview=chain,
+                                  gallery_read=True)
             if (not chain or receipt.get("_submission_parent_message_id") is not None
                     or receipt.get("request_parent_message_id") != chain[0]["parent_message_id"]
                     or self.store.read_receipt(db, "text", owner, request_id) != receipt):
@@ -3129,23 +3174,76 @@ class TextTaskService:
                 db.execute("BEGIN DEFERRED")
                 chain, parent = scope(db)
                 comparison = self._review_message_identity(self.store.load_input(receipt["_input_ref"]), gallery=True)
-            if comparison:
+            if not comparison:
+                raise ConversationBindingError("missing gallery input", code="CONVERSATION_BINDING_MISMATCH")
+            failure = None
+            try:
                 read = self.recovery_reader({**receipt, "_gallery_recheck": (chain[0], comparison)})
-                verified, error, _, _ = self._safe_recovery_result(read, receipt)
-                if (not error and verified and read.get("status") == "succeeded"
-                        and verified.get("request_parent_message_id") == receipt.get("request_parent_message_id")
-                        and verified.get(TURN_END_EVIDENCE_FIELD)):
-                    with self.store.transaction() as db:
-                        # A child registered during the read wins. Conversely, a
-                        # saved answer invalidates any still-pending registration.
-                        if scope(db) == (chain, parent):
-                            updated = {**receipt, **verified, "status": "succeeded", "upstream_outcome": "completed",
-                                       "_upstream_terminal": True, "updated_at": self._now()}
-                            updated.pop("error_code", None)
-                            self.store.write_receipt(db, "text", owner, request_id, updated)
+            except ConversationBindingError as exc:
+                failure = self._gallery_read_interruption(exc.recovery_read_error)
+                if exc.code != "RECOVERY_READ_FAILED" or not failure:
+                    raise
+                read = None
+            verified, error, _, reason = self._safe_recovery_result(read, receipt)
+            now = self._now()
+            previous = receipt.get("_original_result_observation")
+            answer = previous["nodes"][0]["id"] if previous else None
+            updated = dict(receipt)
+            updated.pop("recovery_last_read_error", None)
+            updated.pop("_gallery_read_interrupted_at", None)
+            if (not error and verified and read.get("status") == "succeeded"
+                    and verified.get("request_parent_message_id") == receipt.get("request_parent_message_id")
+                    and (not answer or verified["parent_message_id"] == answer)
+                    and verified.get(TURN_END_EVIDENCE_FIELD)):
+                updated.update(verified, status="succeeded", upstream_outcome="completed",
+                               _upstream_terminal=True, updated_at=now)
+                for key in ("error_code", "recovery_next_at", "recovery_reason", "_original_result_observation"):
+                    updated.pop(key, None)
+            elif self._gallery_read_pending(receipt, stopped=True):
+                # An explicit recheck after stopping may recover a final, not reset the budget.
+                return self.read_snapshot(owner, request_id)
+            else:
+                attempt = int(receipt.get("recovery_attempt") or 0) + 1
+                delay = self._result_recovery_backoff(receipt, attempt)
+                if failure:
+                    # Never count an unavailable GET as progress or a qualified empty read.
+                    # Before the first observation the original may be months old, so
+                    # time this interruption from its own first read, not task creation.
+                    if previous:
+                        start = receipt.get("_result_last_progress_at") or receipt["_result_observation_started_at"]
+                    else:
+                        start = updated["_gallery_read_interrupted_at"] = receipt.get("_gallery_read_interrupted_at", now)
+                    updated["recovery_last_read_error"] = failure
+                    delay = max(delay, failure["retry_after_seconds"] or 0)
+                    stop = now - start >= self.UNRECOVERABLE_MIN_AGE_SECONDS
+                elif (error == "UPSTREAM_OUTCOME_UNKNOWN" and read.get("status") == "running"
+                      and reason == TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value
+                      and verified and (observation := verified.get("_original_result_observation"))
+                      and (not answer or observation["nodes"][0]["id"] == answer)):
+                    self._record_result_observation(receipt, receipt, observation, now, updated)
+                    updated["recovery_reason"] = reason
+                    stop = self._observation_stalled(updated)
+                else:
+                    raise ConversationBindingError("unverified gallery result", code="CONVERSATION_BINDING_MISMATCH")
+                updated.update(recovery_attempt=attempt, updated_at=now, recovery_next_at=now + delay)
+                if not self._gallery_read_pending(updated):
+                    raise ConversationBindingError("invalid gallery observation", code="CONVERSATION_BINDING_MISMATCH")
+                if stop:
+                    updated["recovery_next_at"] = None
+            with self.store.transaction() as db:
+                # A child registered during the read wins. Conversely, a
+                # saved answer invalidates any still-pending registration.
+                if scope(db) == (chain, parent):
+                    self.store.write_receipt(db, "text", owner, request_id, updated)
         except (ConversationBindingError, OSError, ValueError, KeyError, TypeError, AttributeError):
-            # Missing proof leaves the local refusal intact, including its send history.
-            pass
+            # A changed or unprovable branch is not another observation of generation.
+            if self._gallery_read_pending(receipt):
+                from services.product_work import admission_control
+                with self.store.transaction() as db:
+                    parent = self.store.runtime(db, receipt["_product_work_key"])
+                    if (parent and admission_control(parent)["state"] == "active"
+                            and self.store.read_receipt(db, "text", owner, request_id) == receipt):
+                        self.store.write_receipt(db, "text", owner, request_id, {**receipt, "recovery_next_at": None})
         return self.read_snapshot(owner, request_id)
 
     def recover(self, owner: str, request_id: str, allow_unrecoverable_retry: bool = False,

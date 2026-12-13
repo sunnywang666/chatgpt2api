@@ -2474,13 +2474,21 @@ class ConversationBindingService:
             service._gallery_source_state(document, receipt, recover=True)
             first, comparison = receipt["_gallery_recheck"]
             anchor = first["parent_message_id"]
+            current = document["current_node"]
+            waiting = (not candidates and active_result_seen and observation
+                       and len(observation["nodes"]) == 1 and observation["nodes"][0]["content_type"] == "text"
+                       and request_node.get("children") == [current])
+            # A conflicting second forward edge cannot be detected from the
+            # reverse parent index alone, even for the same assistant id.
+            def parents(target):
+                return [k for k, node in mapping.items() for child in node.get("children", []) if child == target]
+
             if (request_parent != anchor or receipt.get("request_parent_message_id") != anchor
-                    or [k for k, node in mapping.items() for child in node.get("children", [])
-                        if child == request_message_id] != [anchor]
+                    or parents(request_message_id) != [anchor] or parents(current) != [mapping[current].get("parent")]
+                    or receipt.get(RESULT_OBSERVATION_FIELD) and request_node.get("children") != [current]
                     or request_node.get("children") != children.get(request_message_id)
                     or request_message.get("status") != "finished_successfully"
-                    or len(candidates) != 1 or incomplete_result_seen
-                    or candidates[0][0] != document["current_node"]
+                    or not waiting and (len(candidates) != 1 or incomplete_result_seen or candidates[0][0] != current)
                     or mapping[document["current_node"]].get("children") or children.get(document["current_node"])):
                 raise ConversationBindingError("gallery branch changed", code="CONVERSATION_BINDING_MISMATCH")
             saved = service._read_text_request_result(backend, first, document=document)
@@ -3091,6 +3099,7 @@ class ConversationBindingService:
     def check_gallery_handoff(cls, original, *, recover=False):
         """One read of the original binding. Never refresh, create a session or send."""
         binding, identity = original["provider_binding_id"], original["provider_account_identity"]
+        interrupted = None
 
         def reject():
             raise ConversationBindingError("gallery source unavailable", code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from None
@@ -3105,8 +3114,17 @@ class ConversationBindingService:
                     reject()
                 backend = OpenAIBackendAPI(access_token=token)
                 try:
-                    doc = backend._get_conversation(original["conversation_id"],
-                                                    deadline_monotonic=current_operation_deadline.get())
+                    try:
+                        doc = backend._get_conversation(original["conversation_id"],
+                                                        deadline_monotonic=current_operation_deadline.get())
+                    except (TimeoutError, ConnectionError, RequestException, UpstreamHTTPError) as exc:
+                        # Only an interrupted original conversation GET can arm a retry.
+                        # Verification, credentials and attachment errors remain refusals.
+                        if (not recover or isinstance(exc, AccountRequestDeadlineExceeded)
+                                or account_service.inspect_bound_chat_for_watch(binding, identity, original["model"]) != account):
+                            reject()
+                        interrupted = cls._scan_read_failed(cause=exc)
+                        raise interrupted from None
                     if account_service.inspect_bound_chat_for_watch(binding, identity, original["model"]) != account:
                         reject()
                     if recover:
@@ -3118,7 +3136,7 @@ class ConversationBindingService:
                 finally:
                     backend.close()
         except ConversationBindingError as exc:
-            if exc.code in {"CHAT_GALLERY_SOURCE_MESSAGE_PRESENT", "CHAT_GALLERY_SOURCE_MESSAGE_AMBIGUOUS"}:
+            if exc is interrupted or exc.code in {"CHAT_GALLERY_SOURCE_MESSAGE_PRESENT", "CHAT_GALLERY_SOURCE_MESSAGE_AMBIGUOUS"}:
                 raise
             reject()
         except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError,
@@ -3160,7 +3178,12 @@ class ConversationBindingService:
                 if not isinstance(message.get("author"), dict) or message["author"].get("role") != "user":
                     ambiguous()
                 present = True
-            active |= message["status"].strip().lower() in _ACTIVE_TEXT_RESULT_STATUSES
+            if message["status"].strip().lower() in _ACTIVE_TEXT_RESULT_STATUSES:
+                # Only the direct current assistant can be the original under observation.
+                active |= not (recover and key == doc["current_node"] and node.get("parent") == outgoing
+                               and message["status"] == "in_progress" and message.get("end_turn") is False
+                               and isinstance(message.get("author"), dict)
+                               and message["author"].get("role") == "assistant")
         if recover:
             if not present or active:
                 pending()

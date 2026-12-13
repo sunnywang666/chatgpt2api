@@ -885,7 +885,7 @@ def _missing_copy_correction(store, db, owner, child, now, *, historical=False):
 
 def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
            allow_late_original=False, prepare_copy=False, failed_copy_result=None, gallery_preview=None,
-           gallery_child_id=None):
+           gallery_child_id=None, gallery_read=False):
     from services.advanced_session_successor import _idle
     from services.product_work import admission_control
     from services.text_task_service import TextTaskService
@@ -989,7 +989,8 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
             original["_gallery_continuation"] = retained["messages"]
     if gallery:
         from services.product_work import _gallery_evidence
-        chain = _gallery_evidence(store, db, owner, original, now, retained=(original_id, row[0], retained))
+        chain = _gallery_evidence(store, db, owner, original, now, retained=(original_id, row[0], retained),
+                                  gallery_read=gallery_read)
         if (not chain or original.get(FIELD) or prior_sends != 0
                 or not prior and (len(parent["members"]) != 4 or parent.get("results_saved") is not False or active)
                 or prior and (prior != [(gallery_child_id,)] or not active
