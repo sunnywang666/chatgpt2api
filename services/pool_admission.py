@@ -2159,10 +2159,22 @@ class PoolAdmission:
                             and TextTaskService._incomplete_compact_successor_source(previous, now)
                             and type(previous.get("_sequence")) is int):
                         continuation_sequences[(key[0], request_id)] = previous["_sequence"]
+        advanced_blocked = set()
         missing_node_image_links = {}
         if db is not None and not capacity_only:
             from services.text_task_service import TextTaskService
             for (owner, request_id), receipt in text_receipts.items():
+                if "_gallery_recognition" in receipt and receipt.get("status") in {"queued", "succeeded"}:
+                    # Never revisit archived products or release unrelated UNKNOWNs.
+                    parent = product_works.get(receipt.get("_product_work_key"))
+                    if not parent or parent.get("state") not in {"queued", "active"}:
+                        advanced_blocked.add((owner, request_id))
+                    else:
+                        chain = product_work.gallery_recognition_chain(self.store, db, owner, receipt, now, receipts=receipts)
+                        if chain:
+                            released_order_heads.update((owner, item["request_id"]) for item in chain[1:])
+                        else:
+                            advanced_blocked.add((owner, request_id))
                 image_id = receipt.get(TextTaskService.MISSING_NODE_RETRY_FIELD)
                 live_link = (receipt.get("status") in {"queued", "running", "unknown"}
                              and isinstance(image_id, str) and image_id
@@ -2191,7 +2203,7 @@ class PoolAdmission:
         # leaf's queued/sent transition. Only the original slot transfers;
         # the leaf's own running/UNKNOWN occupancy remains counted below.
         # This projection also runs at the final send snapshot; no receipt ends.
-        advanced_released, advanced_blocked = set(), set()
+        advanced_released = set()
         advanced_products, compact_proofs, session_proofs = set(), set(), set()
         for _, _, _, item in receipts:
             product_key = item.get("_product_work_key")
@@ -3950,6 +3962,12 @@ class PoolAdmission:
                     product_work.before_send(self.store, db, r)
                 except WorkLifecycleError as exc:
                     raise AdmissionLost(exc.code) from None
+            if "_gallery_recognition" in r or getattr(context, "gallery_preflight", None):
+                chain = product_work.gallery_recognition_chain(self.store, db, context.owner, r, now)
+                if not chain or getattr(context, "gallery_preflight", None) != (
+                        chain, r.get("_submission_parent_message_id"), r.get("request_parent_message_id"),
+                        r.get("request_message_id")):
+                    raise AdmissionLost("adopted recognition changed before review")
             workflow_scheduling.before_send(self.store, db, r, now)
             if r.get("_supersedes_request_id"):
                 r.update(upstream_outcome="unknown", error_code=None, waiting=None)

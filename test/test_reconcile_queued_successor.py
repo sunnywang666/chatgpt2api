@@ -438,7 +438,7 @@ def attempt_steps(tmp_path, request):
             "parent_message_id": "parent", "model": "fixture-text", "image_model": "gpt-image-2",
             "thinking_effort": "standard", "messages": [{"role": "user", "content": "frozen recognition"}]}
     first_id = None
-    if getattr(request, "param", None) == "with_first":
+    if getattr(request, "param", None) in ("with_first", "gallery"):
         first_id = "00000000-0000-4000-8000-000000000000"
         first_body = {**base, "client_request_id": first_id,
             "messages": [{"role": "user", "content": "earlier distinct recognition"}],
@@ -449,6 +449,8 @@ def attempt_steps(tmp_path, request):
         assert first_claim and first_claim.request_id == first_id
         admission.execute(first_claim)
         assert row(service, first_id)["status"] == "succeeded"
+        if request.param == "gallery":
+            base["parent_message_id"] = row(service, first_id)["parent_message_id"]
     bodies = []
     for rid in (original_id, queued_id):
         body = {**base, "client_request_id": rid, "product_work": {

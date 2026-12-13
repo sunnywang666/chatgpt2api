@@ -2947,7 +2947,8 @@ class ConversationBindingService:
                                            code="CHAT_SUPERSEDE_READ_UNAVAILABLE")
 
     @staticmethod
-    def _no_final_successor_tail(document, original, *, phase=NoFinalGuardPhase.INITIAL_NO_FINAL_TAIL.value):
+    def _no_final_successor_tail(document, original, *, phase=NoFinalGuardPhase.INITIAL_NO_FINAL_TAIL.value,
+                                 following=None):
         """Accept the unchanged original user leaf or completed code/tool context.
 
         The task service has already required a stopped no-final attempt and
@@ -3008,12 +3009,38 @@ class ConversationBindingService:
             next_nodes = children.get(node_id, [])
             if len(next_nodes) > 1 or (node.get("children") or []) != next_nodes:
                 reject(NoFinalGuardReason.BRANCH.value)
+            if following is not None and node_id == following.get("request_parent_message_id"):
+                if role not in {"user", "tool"} or next_nodes != [following["request_message_id"]]:
+                    reject(NoFinalGuardReason.BRANCH.value)
+                return node_id, context
             if not next_nodes:
-                if (node_id != user and role != "tool") or document.get("current_node") != node_id:
+                if following is not None or (node_id != user and role != "tool") or document.get("current_node") != node_id:
                     reject(NoFinalGuardReason.ROLE.value if node_id != user and role != "tool"
                            else NoFinalGuardReason.CURRENT_NODE.value)
                 return node_id, context
             previous_role, node_id = role, next_nodes[0]
+
+    @classmethod
+    def _gallery_recognition_tail(cls, backend, document, chain, outgoing):
+        """The accepted answer and both no-final attempts must form one unchanged branch."""
+        first, second, third = chain
+        anchor = first["parent_message_id"]
+        mapping = document.get("mapping") if isinstance(document, dict) else None
+        if (not cls._missing_successor_node_absent(mapping, outgoing)
+                or not _unique_review_ids(mapping, first["request_message_id"], anchor)
+                or not _unique_review_ids(mapping, second["request_message_id"], third["request_message_id"])
+                or not isinstance(mapping.get(anchor), dict)
+                or mapping[anchor].get("children") != [second["request_message_id"]]
+                or [k for k, v in mapping.items() if isinstance(v, dict) and v.get("parent") == anchor]
+                    != [second["request_message_id"]]):
+            raise ConversationBindingError("recognition branch changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+        saved = cls._read_text_request_result(backend, first, document=document)
+        if (saved.get("status") != "succeeded" or saved.get("parent_message_id") != anchor
+                or saved.get("content") != first["content"]):
+            raise ConversationBindingError("recognition answer changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+        _, prefix = cls._no_final_successor_tail(document, second, following=third)
+        head, tail = cls._no_final_successor_tail(document, third)
+        return head, prefix, tail
 
     @staticmethod
     def _native_no_final_prefix(document, conversation_id, prefix):
@@ -3294,6 +3321,22 @@ class ConversationBindingService:
                         raise ConversationBindingError("advanced original read unavailable",
                                                        code="CHAT_ADVANCED_SESSION_READ_UNAVAILABLE") from exc
                 backend.text_pre_send_check = check_advanced_session
+            elif getattr(context, "gallery_recognition_chain", None):
+                def gallery_tail(document):
+                    return self._gallery_recognition_tail(backend, document, context.gallery_recognition_chain,
+                                                          backend.text_request_message_id)
+
+                def check_gallery(send):
+                    try:
+                        fresh = backend._get_conversation(conversation_id, _send=send)
+                    except Exception as exc:
+                        raise ConversationBindingError("recognition read unavailable",
+                                                       code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from exc
+                    if gallery_tail(fresh) != gallery_context:
+                        raise ConversationBindingError("recognition branch changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                    context.gallery_preflight = (context.gallery_recognition_chain, gallery_context[0],
+                                                 backend.text_request_parent_message_id, backend.text_request_message_id)
+                backend.text_pre_send_check = check_gallery
             elif body.get("_supersedes_request_message_id"):
                 def check_original(send):
                     nonlocal missing_node_context
@@ -3435,7 +3478,12 @@ class ConversationBindingService:
                         raise ConversationBindingError("original conversation read is temporarily unavailable",
                                                        code=("CHAT_SUPERSEDE_READ_UNAVAILABLE" if body.get("_supersedes_request_message_id")
                                                              else "CHAT_ARCHIVE_RESTORE_UNCONFIRMED")) from exc
-                    if body.get("_supersedes_request_message_id"):
+                    if getattr(context, "gallery_recognition_chain", None):
+                        gallery_context = gallery_tail(document)
+                        parent_message_id = gallery_context[0]
+                        if on_cursor:
+                            on_cursor({"request_parent_message_id": parent_message_id})
+                    elif body.get("_supersedes_request_message_id"):
                         prior = body.get("_missing_successor_original_receipt")
                         if prior:
                             # A late result for the original submitted

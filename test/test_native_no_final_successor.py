@@ -109,7 +109,7 @@ def setup_bound_runner(task, bound_chat, monkeypatch, *, drift=None):
 
     monkeypatch.setattr(binding, "conversation_events", events)
     monkeypatch.setattr(ConversationBindingService, "_read_text_request_result", staticmethod(
-        lambda backend, receipt: {"status": "succeeded", "content": "C answer", "parent_message_id": "C-tail"}))
+        lambda backend, receipt, *, deadline_monotonic: {"status": "succeeded", "content": "C answer", "parent_message_id": "C-tail"}))
     task.service.runner = bound_chat.service.complete_text
     return root, rejected, native, envelope, sent
 
