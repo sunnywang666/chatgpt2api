@@ -141,12 +141,13 @@ def _cancel_unsent_eligible(receipt):
         "_execution_wait_ended_at"))
 
 
-def _input_matches_cancelled_member(store, owner, member, receipt, request_hash):
+def _input_matches_cancelled_member(store, owner, member, receipt, request_hash, *, body=None):
     """Check only fields that the immutable original actually supplied."""
     try:
         from services.conversation_binding_service import ConversationBindingError
         from services.text_task_service import TextTaskService
-        body = store.load_input(receipt["_input_ref"])
+        if body is None:
+            body = store.load_input(receipt["_input_ref"])
         if TextTaskService._submission_identity(owner, body) != (member["request_id"], request_hash):
             return False
     except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
@@ -204,7 +205,7 @@ def _closed_cancellation_cycle(store, db, parent, member, version):
     return True
 
 
-def _cancelled_unsent_step(store, db, parent, member, receipt, *, allow_historical=True):
+def _cancelled_unsent_step(store, db, parent, member, receipt, *, allow_historical=True, body=None):
     """Revalidate the one durable local cancellation proof before consuming it."""
     proof = receipt.get(_CANCELLED_UNSENT_STEP)
     if not isinstance(proof, dict) or set(proof) != {"parent_key", "parent_version", "request_hash", "cancelled_at"}:
@@ -234,7 +235,7 @@ def _cancelled_unsent_step(store, db, parent, member, receipt, *, allow_historic
                      (member["owner"], member["request_id"])).fetchone()
     if not row or row[0] != proof["request_hash"]:
         return False
-    if not _input_matches_cancelled_member(store, member["owner"], member, receipt, row[0]):
+    if not _input_matches_cancelled_member(store, member["owner"], member, receipt, row[0], body=body):
         return False
     original = dict(receipt)
     original.pop(_CANCELLED_UNSENT_STEP, None)
@@ -1383,7 +1384,8 @@ def _failed_reconciled_no_final_waivers(store, db, parent, members, now, *, regi
     return _recognition_pair(store, db, parent, members, now, registration=registration)
 
 
-def _recognition_pair(store, db, parent, members, now, *, registration=False, retained_history=False):
+def _recognition_pair(store, db, parent, members, now, *, registration=False, retained_history=False,
+                      withdrawn=False):
     from services.conversation_binding_service import ConversationBindingError
     from services.text_task_service import TextTaskService
 
@@ -1397,13 +1399,24 @@ def _recognition_pair(store, db, parent, members, now, *, registration=False, re
         timeline = receipt.get("_execution_timeline")
         stages = [item.get("stage") for item in timeline] if isinstance(timeline, list) and all(
             isinstance(item, dict) for item in timeline) else []
-        sent = (receipt.get("upstream_unfinished") is not True
+        finished = stages.count("task_finished") == 1
+        if withdrawn and "task_finished" not in stages:
+            # execute() retires the sender before best-effort outcome logging.
+            # Only the withdrawn-C path can use B's two persisted local stops.
+            # The original result remains unknown and must pass the live guard.
+            wait, attempt = receipt.get("_execution_wait_ended_at"), receipt.get("_attempt_finished_at")
+            finished = (receipt.get("_executing") is False and receipt.get("_turn_reserved") is False
+                        and receipt.get("_claim_id") is None and receipt.get("_claim_until") is None
+                        and receipt.get("recovery_reason") == "REQUEST_RESULT_NOT_FOUND"
+                        and type(wait) in (int, float) and type(attempt) in (int, float)
+                        and 0 < wait <= attempt <= now)
+        sent = (finished and receipt.get("upstream_unfinished") is not True
             and receipt.get("_submission_started") is True
             and receipt.get("_expected_sends") == 1
             and receipt.get("_last_sent_sequence") is not None
             and receipt.get("send_count") in (None, 1)
             and all(stages.count(stage) == 1 for stage in (
-                "send_call_started", "response_headers_received", "first_output", "task_finished"))
+                "send_call_started", "response_headers_received", "first_output"))
             and not _claims(receipt))
         if retained_history and receipt.get("status") == "succeeded":
             from services.text_account_handoff import _recovered_review_final
@@ -1426,6 +1439,48 @@ def _recognition_pair(store, db, parent, members, now, *, registration=False, re
             and receipt.get("_upstream_terminal") is not True
             and not any(key in receipt for key in ("content", "result", "data"))
             and TextTaskService._no_final_successor_source(receipt, now))
+
+    if withdrawn:
+        # This is not a sent successor pair. Only the registered gallery
+        # caller supplies this ordered, identity-checked A/B/C/G group.
+        from services.task_store import send_hold_control
+        (_, first), (_, second), (member, third), _ = members
+        hold_at = third.get("_send_hold_updated_at")
+        anchor = first.get("parent_message_id")
+        ended = second.get("_execution_wait_ended_at")
+        if (send_hold_control(third) != {"state": "held", "version": 1}
+                or type(hold_at) not in (int, float) or not 0 < hold_at <= now
+                or third.get("_submission_parent_message_id") is not None
+                or type(ended) not in (int, float) or not 0 < ended <= now
+                or type(second.get("_last_sent_sequence")) is not int or second["_last_sent_sequence"] != 0
+                or third.get("_reconciled_queued_successor") or third.get("_reconciled_attempt_step")
+                or third.get("parent_message_id") != anchor or third.get("request_parent_message_id") != anchor
+                or first.get("_supersedes_request_id") or not _saved_current_session_result(first)
+                or first.get("_expected_sends") != 1 or first.get("_last_sent_sequence") is None
+                or first.get("send_count") not in (None, 1)
+                or second.get("_supersedes_request_id") or not stopped(second)
+                or second.get("parent_message_id") != anchor or second.get("_submission_parent_message_id") not in (None, anchor)
+                or second.get("recovery_next_at") is not None or second.get("_public_session_ref")
+                or second.get("model") != third.get("model") or not second.get("model")
+                or not TextTaskService._strict_successor_sequence(first, second)
+                or not TextTaskService._strict_successor_sequence(second, third)):
+            return set()
+        row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                         (parent["owner"], second["request_id"])).fetchone()
+        try:
+            body = store.load_input(second["_input_ref"])
+            other = store.load_input(third["_input_ref"])
+            if (row and isinstance(body, dict) and isinstance(other, dict)
+                    and _cancelled_unsent_step(store, db, parent, member, third, allow_historical=False, body=other)
+                    and hold_at <= third[_CANCELLED_UNSENT_STEP]["cancelled_at"] <= now
+                    and TextTaskService._submission_identity(parent["owner"], body) == (second["request_id"], row[0])
+                    and body.get("parent_message_id") == anchor and body.get("model") == second["model"]
+                    and TextTaskService._same_recognition_inputs(store, db, parent["owner"], third, second, other, body)):
+                return {second["request_id"]}
+        except (ConversationBindingError, OSError, ValueError, TypeError, KeyError) as exc:
+            if registration and isinstance(exc, OSError):
+                raise ConversationBindingError("input read unavailable", code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from None
+        return set()
 
     waived = set()
     for member, child in members:
@@ -1563,13 +1618,21 @@ def _gallery_evidence(store, db, owner, gallery, now, *, receipts=None, acknowle
         return
     third = store.read_receipt(db, "text", owner, third_id) or {}
     second_id = third.get("_supersedes_request_id")
+    recognition = "direct-listing.accessory.recognition:"
+    withdrawn = third.get("status") == "cancelled"
+    if withdrawn:
+        prior = [m.get("request_id") for m in parent["members"]
+                 if isinstance(m, dict) and str(m.get("step_ref")).startswith(recognition)
+                 and m.get("request_id") not in (first_id, third_id)]
+        if retained is not None or len(prior) != 1 or second_id is not None:
+            return
+        second_id = prior[0]
     ids = (first_id, second_id, third_id, review_id)
     if not isinstance(second_id, str) or not second_id or len(set(ids)) != 4:
         return
     first = store.read_receipt(db, "text", owner, first_id) or {}
     second = store.read_receipt(db, "text", owner, second_id) or {}
     chain = first, second, third
-    recognition = "direct-listing.accessory.recognition:"
     if any(isinstance(m, dict) and str(m.get("step_ref")).startswith(recognition)
            and m.get("request_id") not in (first_id, second_id, third_id) for m in parent["members"]):
         return
@@ -1580,7 +1643,8 @@ def _gallery_evidence(store, db, owner, gallery, now, *, receipts=None, acknowle
         if (parent["members"].count(member) != 1 or r.get("request_id") != rid or r.get("_product_work_key") != key
                 or r.get("_product_work") != _metadata(parent, step) or r.get("_source") != "internal:listing"
                 or r.get("_route", "chat") != "chat" or r.get("_operation", "text") != "text"
-                or any(r.get(k) for k in ("_send_hold", "_recovery_paused", "_recovery_suppressed", "_forward_protocol",
+                or r.get("_send_hold") and not (r is third and withdrawn)
+                or any(r.get(k) for k in ("_recovery_paused", "_recovery_suppressed", "_forward_protocol",
                                           "_completion", "_completion_of", "_work_key", "_manual_result", "manual_result"))
                 or any(not r.get(k) or r[k] != gallery.get(k) for k in ("provider_binding_id", "provider_account_identity",
                                                                           "client_conversation_id", "conversation_id"))
@@ -1603,15 +1667,16 @@ def _gallery_evidence(store, db, owner, gallery, now, *, receipts=None, acknowle
                 or len(set(finals)) != len(finals) or anchor in finals
                 or any(r["request_message_id"] in finals for r in (*chain, gallery))):
             return
-    if (not all(isinstance(value, str) and value.strip() for value in (
-            anchor, second.get("request_parent_message_id"), third.get("_submission_parent_message_id"),
-            third.get("request_parent_message_id")))
-            or second["request_parent_message_id"] != anchor or third["_submission_parent_message_id"] != anchor
-            or third["request_parent_message_id"] == anchor
+    if (not isinstance(anchor, str) or not anchor.strip() or second.get("request_parent_message_id") != anchor
+            or not withdrawn and (third.get("_submission_parent_message_id") != anchor
+                                  or not isinstance(third.get("request_parent_message_id"), str)
+                                  or not third["request_parent_message_id"].strip()
+                                  or third["request_parent_message_id"] == anchor)
             or not TextTaskService._strict_successor_sequence(third, gallery)
             or len({r["request_message_id"] for r in (*chain, gallery)}) != 4
             or _recognition_pair(store, db, parent, members, now, registration=registration,
-                                 retained_history=history) != {second_id, third_id}
+                                 retained_history=history, withdrawn=withdrawn) != (
+                                     {second_id} if withdrawn else {second_id, third_id})
             or not isinstance(first.get("content"), str)
             or hashlib.sha256(first["content"].encode()).hexdigest() != proof.get("accepted_content_sha256")):
         return
@@ -1676,7 +1741,7 @@ def _completed_gallery_waivers(store, db, parent, members, now):
         if member["kind"] == "text" and r.get("_gallery_recognition") and r.get("status") == "succeeded":
             chain = gallery_recognition_chain(store, db, parent["owner"], r, now)
             if chain:
-                waived.update(t["request_id"] for t in chain[1:])
+                waived.update(t["request_id"] for t in chain[1:] if t.get("status") != "cancelled")
     return waived
 
 
