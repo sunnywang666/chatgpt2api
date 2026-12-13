@@ -654,6 +654,15 @@ class TaskStore:
                 cls._dashboard_rows(db, sql, (pattern,), "rid,name,value")}
 
     @staticmethod
+    def has_text_dependent(db, owner, original_id):
+        # Even multiple conflicting children must block a withdrawal.
+        links = ("_supersedes_request_id", "_retry_unsent_of", "_previous_request_id",
+                 "_codex_fallback_of", "_completion_of", "_same_session_retry_of")
+        refs = ",".join(f"json_extract({_CLAIM_METADATA},'$.{field}')" for field in links)
+        return db.execute("SELECT 1 FROM requests INDEXED BY requests_claim_receipt_projection "
+                          f"WHERE owner=? AND ? IN ({refs}) LIMIT 1", (owner, original_id)).fetchone() is not None
+
+    @staticmethod
     def sole_text_successor(db, owner, original_id):
         # Check for competing children in the covering index. Fetch full text
         # only for the one matching child, never for unrelated receipts.

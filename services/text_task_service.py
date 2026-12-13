@@ -696,6 +696,8 @@ class TextTaskService:
         # A cancellation proof is always recomputed from the request hash and
         # durable ProductWork parent below. Never echo a persisted projection.
         result.pop("cancelled_unsent", None)
+        result.pop("cancel_unsent_context", None)
+        result.pop("cancel_unsent", None)
         # Revalidate owner-scoped HTTP diagnostics on every read.  Receipts can
         # outlive code versions and must never turn arbitrary stored content
         # into a public error message.
@@ -2581,8 +2583,101 @@ class TextTaskService:
     def restore_public_session(self, owner: str, request_id: str) -> dict[str, object]:
         return self.set_public_session_archived(owner, request_id, False)
 
+    def _ordinary_cancellation(self, db, owner, request_id, digest, receipt):
+        """Derive the opt-in context or revalidate an already committed withdrawal."""
+        from services.durable_forward import dispatch_model
+        from services.product_work import _cancel_unsent_eligible
+        from services.task_store import _send_hold_eligible
+
+        if (receipt.get("_source") != "internal:listing"
+                or receipt.get("_scheduling_owner", "internal:listing") != "internal:listing"
+                or receipt.get("request_id") != request_id
+                or not isinstance(receipt.get("request_message_id"), str) or not receipt["request_message_id"].strip()
+                or receipt.get("_executing", False) is not False
+                or receipt.get("upstream_submission_started", False) is not False
+                or receipt.get("_upstream_terminal", False) is not False
+                or any(receipt.get(k) for k in ("_send_hold", "_product_work", "_product_work_key",
+                    "_product_unsent_cancelled", "_work_key", "_retry_unsent_of", "_derived_input",
+                    "_text_account_handoff", "_text_account_successor", "_superseded_by_request_id",
+                    "_account_resource", "_editable_task_id", "_public_route",
+                    "manual_result", COMPLETED_SUCCESSOR_EVIDENCE_FIELD))):
+            return {}
+        cancelled = receipt.get("status") == "cancelled"
+        proof = receipt.get("_ordinary_cancelled_unsent")
+        original = receipt
+        if cancelled:
+            if (not isinstance(proof, dict) or receipt.get("error_code") != "TEXT_REQUEST_CANCELLED_UNSENT"
+                    or receipt.get("upstream_outcome") != "not_sent" or receipt.get("upstream_unfinished") is not False):
+                return {}
+            original = {**receipt, "status": "queued", "error_code": None}
+        elif "_ordinary_cancelled_unsent" in receipt:
+            return {}
+        try:
+            if (not _send_hold_eligible(original) or not _cancel_unsent_eligible(original)
+                    or len(original["_execution_timeline"]) != 1):
+                return {}
+            body = self.store.load_input(original["_input_ref"])
+            if (not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]
+                    or any(body.get(k) for k in ("product_work", "supersedes_request_id", "derived_input",
+                                                 "retry_unsent_request_id", "_work_key", "_previous_request_id"))
+                    or not self._bound_workbench_retained_input(owner, request_id, digest, original, body)
+                    or original.get("model") != dispatch_model(body)
+                    or any(original.get(k) != body["parent_message_id"] for k in
+                           ("parent_message_id", "request_parent_message_id"))):
+                return {}
+        except (OSError, ValueError, KeyError, TypeError, ConversationBindingError):
+            return {}
+        if self.store.has_text_dependent(db, owner, request_id):
+            return {}
+        binding = {key: body[key] for key in ("provider_binding_id", "provider_account_identity",
+                    "client_conversation_id", "conversation_id", "parent_message_id")}
+        common = {"request_hash": digest, "source": original["_source"], "reason": "independent_stage_replacement"}
+        if not cancelled:
+            return {"cancel_unsent_context": {**common, "expected_binding": binding}}
+        at = proof.get("cancelled_at")
+        if (type(at) not in (float, int) or not math.isfinite(at) or at <= 0
+                or proof != {**common, "request_id": request_id, "binding": binding, "cancelled_at": at,
+                             "code": "TEXT_REQUEST_CANCELLED_UNSENT", "upstream_outcome": "not_sent"}):
+            return {}
+        return {"cancelled_unsent": proof}
+
+    def cancel_ordinary_unsent(self, owner, request_id, *, source, mode, expected_request_hash, expected_binding, reason):
+        """Serialize with the original claim. A lost acknowledgement reuses the same receipt."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE" if mode == "apply" else "BEGIN")
+            row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                             (owner, request_id)).fetchone()
+            if not row or source != "internal:listing":
+                raise ConversationBindingError("request not found", code="TASK_NOT_FOUND")
+            digest, raw = row
+            receipt = json.loads(raw)
+            state = self._ordinary_cancellation(db, owner, request_id, digest, receipt)
+            proof = state.get("cancelled_unsent")
+            context = proof or state.get("cancel_unsent_context")
+            if (not context or mode not in ("dry-run", "apply") or context["reason"] != reason
+                    or context["request_hash"] != expected_request_hash
+                    or context["binding" if proof else "expected_binding"] != expected_binding):
+                raise ConversationBindingError("ordinary request changed or ineligible",
+                                               code="TEXT_REQUEST_NOT_CANCELLABLE")
+            if not proof and mode == "dry-run":
+                return {"request_id": request_id, "status": receipt["status"], "cancel_unsent": {
+                    "mode": mode, "eligible": True, "expected_request_hash": digest,
+                    "expected_binding": expected_binding, "reason": reason}}
+            if not proof:
+                now = self._now()
+                if type(now) not in (int, float) or not math.isfinite(now) or now <= 0:
+                    raise ConversationBindingError("invalid cancellation time", code="TEXT_REQUEST_NOT_CANCELLABLE")
+                proof = {"request_id": request_id, "request_hash": digest, "source": source,
+                         "binding": expected_binding, "reason": reason, "cancelled_at": now,
+                         "code": "TEXT_REQUEST_CANCELLED_UNSENT", "upstream_outcome": "not_sent"}
+                receipt.pop("waiting", None)
+                receipt.update(status="cancelled", error_code=proof["code"], upstream_outcome="not_sent",
+                               upstream_unfinished=False, updated_at=now, _ordinary_cancelled_unsent=proof)
+                self.store.write_receipt(db, "text", owner, request_id, receipt)
+            return {"request_id": request_id, "status": "cancelled", "cancelled_unsent": proof}
+
     def read_snapshot(self, owner: str, request_id: str, *, _deferred_original_read=False,
-                      _deferred_diagnostic=None, include_manual_result=False):
+                      _deferred_diagnostic=None, include_manual_result=False, include_cancel_unsent_context=False):
         """Return the persisted original without joining its recovery work.
 
         PoolAdmission owns automatic original-result recovery independently of
@@ -2604,6 +2699,8 @@ class TextTaskService:
             now = self._now()
             self._correct_historical_codex_request_rejection(receipt, now)
             result = self._local_read_projection(db, owner, row[0], receipt, now)
+            if include_cancel_unsent_context and include_manual_result:
+                result.update(self._ordinary_cancellation(db, owner, request_id, row[0], receipt))
             if include_manual_result:
                 result["manual_result"] = self._manual_result(receipt)
             if (_deferred_original_read and self._normal_sent_chat_result_recovery(receipt)
