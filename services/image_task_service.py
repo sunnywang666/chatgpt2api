@@ -2248,6 +2248,7 @@ class ImageTaskService:
 
     def _update_task(self, key: str, **updates: Any) -> None:
         saved_count = None
+        wake_image_generation = False
         nested = getattr(self._transaction_local, "db", None) is not None
         with self._transaction(task_key=key):
             task = self._tasks.get(key)
@@ -2279,12 +2280,21 @@ class ImageTaskService:
                     task["_execution_timeline"] = [*(task.get("_execution_timeline") or []),
                         {"stage": "qualified_image_assets_observed", "at": observed_at,
                          "image_count": len(asset_ids)}][-32:]
+                    # The native single-image slot is free once the original
+                    # request and its result IDs are durable, before download.
+                    wake_image_generation = (task.get("_route", "chat") == "chat"
+                                             and task.get("_expected_sends", 1) == 1)
+                    if (wake_image_generation and task.get("_submission_started") is True
+                            and task.get("upstream_outcome") == "generated"):
+                        task["_turn_reserved"] = False
             task["updated_at"] = _now_iso()
             task["updated_ts"] = time.time()
             # Existing nested callers may have changed other receipts in their
             # outer transaction; preserve that transaction's save behavior.
             self._save_locked(task_key=None if nested else key)
             self._slot_condition.notify_all()
+        if wake_image_generation and not nested and self.admission is not None:
+            self.admission.wake()
         # Normal dispatch and original-result recovery both persist here. Emit
         # after commit, never on merely receiving an ID or downloading bytes.
         if (saved_count is not None and getattr(self._transaction_local, "db", None) is None
@@ -2562,10 +2572,15 @@ class ImageTaskService:
             model = task.get("model", "gpt-image-2")
             recovery_context = None
             if self.admission is not None:
-                from services.pool_admission import ExecutionContext
+                from services.pool_admission import ExecutionContext, unresolved_result
                 claim = uuid.uuid4().hex
+                # The exact-ID read changes "error" to "running". Preserve
+                # the unknown turn already counted by the scheduler until
+                # the read produces evidence, without reserving a new turn.
+                held = (task.get("_route", "chat") == "chat" and not task.get("_attempt_finished_at")
+                        and not task.get("_upstream_terminal") and unresolved_result("image", task))
                 task.update(_claim_id=claim, _claim_until=self.admission.clock() + self.admission.CLAIM_SECONDS,
-                            _submission_started=True, _executing=True, _turn_reserved=False)
+                            _submission_started=True, _executing=True, _turn_reserved=held)
                 recovery_context = ExecutionContext(self.admission, "image", owner, _clean(task_id), claim)
             # 将任务状态重置为 running
             self._update_task(
