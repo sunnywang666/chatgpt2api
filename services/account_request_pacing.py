@@ -68,6 +68,38 @@ def _transport_snapshot(response):
     return result
 
 
+def _prepared_message_id(kwargs):
+    """Recognize only the constructed Chat payload carrying an uploaded file."""
+    body = kwargs.get("json")
+    if body is None and isinstance(kwargs.get("data"), (str, bytes)):
+        try:
+            body = json.loads(kwargs["data"])
+        except (ValueError, TypeError):
+            return None
+    if not isinstance(body, dict) or body.get("action") != "next":
+        return None
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return None
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        author = message.get("author")
+        if not isinstance(author, dict) or author.get("role") != "user":
+            continue
+        content = message.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            return None
+        if any(isinstance(part, dict) and part.get("content_type") == "image_asset_pointer"
+               and isinstance(part.get("asset_pointer"), str)
+               and part["asset_pointer"].startswith("file-service://")
+               and len(part["asset_pointer"]) > len("file-service://") for part in parts):
+            return message.get("id") if isinstance(message.get("id"), str) else None
+        return None
+    return None
+
+
 class ProcessMutex:
     """The existing pacing clock/turn lock, shared by workers on this data root."""
     def __init__(self, path=None, on_acquire=None):
@@ -192,6 +224,7 @@ class AccountRequestClock:
         self.last_conversation_read_rate_limit = 0.0
         self.last_rate_limit_evidence = None
         self.last_turn_started = None
+        self._persisted_turn = (None, None)
         self._load()
 
     def _load(self):
@@ -234,6 +267,7 @@ class AccountRequestClock:
         started = saved.get("last_turn_started")
         if started is not None:
             self.last_turn_started = float(started) - offset
+            self._persisted_turn = (self.last_turn_started, float(started))
 
     def _save(self):
         if self.state_path is None:
@@ -252,7 +286,12 @@ class AccountRequestClock:
         saved["ordinary_read_queue"] = [
             {"owner": entry["owner"], "until": entry["until"] + offset}
             for entry in self.ordinary_read_queue]
-        saved["last_turn_started"] = None if self.last_turn_started is None else self.last_turn_started + offset
+        # A late response may save rate-limit state after a newer turn.
+        # Keep that turn's exact wall time across offset resampling.
+        prior_start, prior_wall = self._persisted_turn
+        saved["last_turn_started"] = (prior_wall if self.last_turn_started == prior_start
+                                      else None if self.last_turn_started is None
+                                      else self.last_turn_started + offset)
         if self.conversation_read_bucket is not None:
             saved["conversation_read_bucket"] = {**self.conversation_read_bucket,
                                                   "at": self.conversation_read_bucket["at"] + offset}
@@ -263,6 +302,7 @@ class AccountRequestClock:
             handle.flush()
             os.fsync(handle.fileno())
         temporary.replace(self.state_path)
+        self._persisted_turn = (self.last_turn_started, saved["last_turn_started"])
 
     def _ordinary_read_turn(self, owner, now, delay, *, deadline=None):
         # Sleeping outside the send lock is essential, but waking readers must
@@ -888,73 +928,108 @@ class AccountRequestClock:
             marker_persisted = False
             post_guard_started = None
             try:
-                self._expire_backoff()
-                wait_for_send_edge("account request deadline elapsed during cooldown wait")
-                refresh = (getattr(context, "image_capability_refresh", lambda: None)()
-                           if context is not None and is_turn else None)
-                if refresh is not None:
-                    # Prepared images must not loop through uploads because
-                    # their capacity observation expired during local pacing.
-                    # Metadata uses this same clock: release it before reading,
-                    # retain the original turn, then apply its new pace and all
-                    # ordinary claim/binding/capacity guards again.
-                    self.lock.release()
-                    clock_held = False
-                    refresh_deadline = time.monotonic() + 240
-                    if deadline_at is not None:
-                        refresh_deadline = min(refresh_deadline, deadline_at)
-                    refresh(refresh_deadline)
-                    acquire_with_budget(self.lock)
-                    clock_held = True
-                    self._expire_backoff()
-                    wait_for_send_edge("account request deadline elapsed after capability read")
-                if preflight is not None:
-                    # A superseded original may arrive during the cooldown.
-                    # Keep the raw, non-credit preflight path. Its send edge
-                    # also yields to eligible ordinary reads without recursively
-                    # entering the paced session or retaining their clock.
-                    def read_original(read_method, read_url, **read_kwargs):
-                        if str(read_method).upper() != "GET":
-                            raise ValueError("submission preflight must be read-only")
-                        wait_for_send_edge("preflight deadline elapsed")
-                        remaining = remaining_budget()
-                        if remaining is not None:
-                            if remaining <= 0:
-                                raise AccountRequestDeadlineExceeded("preflight deadline elapsed")
-                            read_kwargs["timeout"] = min(float(read_kwargs.get("timeout", 60)), remaining)
-                        self.next_request = time.monotonic() + min(60.0, config.account_request_interval_secs * 2 ** min(self.rate_failures, 4))
-                        self._save()
-                        sent_at = time.monotonic()
-                        try:
-                            response = observed_send(read_method, read_url, "conversation_preflight", **read_kwargs)
-                        finally:
-                            # Persisting the reservation can itself take time.
-                            # Correct its floor from the actual transport edge
-                            # before another caller can acquire this clock.
-                            self.next_request = max(self.next_request, sent_at + min(60.0, config.account_request_interval_secs * 2 ** min(self.rate_failures, 4)))
-                            self._save()
-                        if response.status_code == 429:
-                            request_id = (response.headers.get("x-request-id") or response.headers.get("openai-request-id"))
-                            safe_id = request_id if isinstance(request_id, str) and len(request_id) <= 160 and request_id.isascii() and not any(c.isspace() for c in request_id) else None
-                            self.limited(retry_after, received_at=received_at,
-                                         retry_after_present="Retry-After" in response.headers,
-                                         evidence={"phase": "conversation_preflight", "model": model, "origin": "http_429", "upstream_request_id": safe_id})
-                        return response
-                    preflight(read_original)
-                    # The metadata GET does not bypass the account request pace.
-                    wait_for_send_edge("deadline elapsed after preflight")
-                if context is not None and is_turn:
-                    started_guard = time.monotonic()
+                from services.pool_admission import ExecutionContext, PreparedCapacityDeferred
+                prepared_message_id = (_prepared_message_id(kwargs)
+                    if isinstance(context, ExecutionContext) and is_turn
+                    and path.endswith("/conversation") else None)
+                capacity_deadline = None
+                while True:
+                    generation = context.admission.capacity_generation() if prepared_message_id else None
                     try:
-                        commit_marker = getattr(context, "before_send_with_marker", None)
-                        if callable(commit_marker):
-                            commit_marker()
-                            marker_persisted = True
-                        else:
-                            context.before_send()
-                    finally:
-                        local_seconds["send_guard_secs"] += max(0.0, time.monotonic() - started_guard)
-                    post_guard_started = time.monotonic()
+                        self._expire_backoff()
+                        wait_for_send_edge("account request deadline elapsed during cooldown wait")
+                        refresh = (getattr(context, "image_capability_refresh", lambda: None)()
+                                   if context is not None and is_turn else None)
+                        if refresh is not None:
+                            # Prepared images must not loop through uploads because
+                            # their capacity observation expired during local pacing.
+                            # Metadata uses this same clock: release it before reading,
+                            # retain the original turn, then apply its new pace and all
+                            # ordinary claim/binding/capacity guards again.
+                            self.lock.release()
+                            clock_held = False
+                            refresh_deadline = time.monotonic() + 240
+                            if deadline_at is not None:
+                                refresh_deadline = min(refresh_deadline, deadline_at)
+                            refresh(refresh_deadline)
+                            acquire_with_budget(self.lock)
+                            clock_held = True
+                            self._expire_backoff()
+                            wait_for_send_edge("account request deadline elapsed after capability read")
+                        if preflight is not None:
+                            # A superseded original may arrive during the cooldown.
+                            # Keep the raw, non-credit preflight path. Its send edge
+                            # also yields to eligible ordinary reads without recursively
+                            # entering the paced session or retaining their clock.
+                            def read_original(read_method, read_url, **read_kwargs):
+                                if str(read_method).upper() != "GET":
+                                    raise ValueError("submission preflight must be read-only")
+                                wait_for_send_edge("preflight deadline elapsed")
+                                remaining = remaining_budget()
+                                if remaining is not None:
+                                    if remaining <= 0:
+                                        raise AccountRequestDeadlineExceeded("preflight deadline elapsed")
+                                    read_kwargs["timeout"] = min(float(read_kwargs.get("timeout", 60)), remaining)
+                                self.next_request = time.monotonic() + min(60.0, config.account_request_interval_secs * 2 ** min(self.rate_failures, 4))
+                                self._save()
+                                sent_at = time.monotonic()
+                                try:
+                                    response = observed_send(read_method, read_url, "conversation_preflight", **read_kwargs)
+                                finally:
+                                    # Persisting the reservation can itself take time.
+                                    # Correct its floor from the actual transport edge
+                                    # before another caller can acquire this clock.
+                                    self.next_request = max(self.next_request, sent_at + min(60.0, config.account_request_interval_secs * 2 ** min(self.rate_failures, 4)))
+                                    self._save()
+                                if response.status_code == 429:
+                                    request_id = (response.headers.get("x-request-id") or response.headers.get("openai-request-id"))
+                                    safe_id = request_id if isinstance(request_id, str) and len(request_id) <= 160 and request_id.isascii() and not any(c.isspace() for c in request_id) else None
+                                    self.limited(retry_after, received_at=received_at,
+                                                 retry_after_present="Retry-After" in response.headers,
+                                                 evidence={"phase": "conversation_preflight", "model": model, "origin": "http_429", "upstream_request_id": safe_id})
+                                return response
+                            preflight(read_original)
+                            # The metadata GET does not bypass the account request pace.
+                            wait_for_send_edge("deadline elapsed after preflight")
+                        if context is not None and is_turn:
+                            started_guard = time.monotonic()
+                            try:
+                                commit_marker = getattr(context, "before_send_with_marker", None)
+                                if callable(commit_marker):
+                                    if prepared_message_id:
+                                        commit_marker(defer_prepared_capacity=True,
+                                                      prepared_message_id=prepared_message_id)
+                                    else:
+                                        commit_marker()
+                                    marker_persisted = True
+                                else:
+                                    context.before_send()
+                            finally:
+                                local_seconds["send_guard_secs"] += max(0.0, time.monotonic() - started_guard)
+                            post_guard_started = time.monotonic()
+                    except PreparedCapacityDeferred:
+                        if not prepared_message_id:
+                            raise
+                        now = time.monotonic()
+                        if capacity_deadline is None:
+                            capacity_deadline = now + 3.0
+                            if deadline_at is not None:
+                                capacity_deadline = min(capacity_deadline, deadline_at)
+                        if now >= capacity_deadline:
+                            context.expire_prepared_capacity()
+                            raise AssertionError("capacity timeout did not reject")
+                        self.lock.release()
+                        clock_held = False
+                        release_pacing()
+                        # In-process releases signal a generation; the bounded
+                        # timeout also covers releases from another process.
+                        context.admission.wait_capacity(generation, min(.25, capacity_deadline - now))
+                        acquire_with_budget(self.turn_lock)
+                        pacing_held = True
+                        acquire_with_budget(self.lock)
+                        clock_held = True
+                        continue
+                    break
                 if callable(before_send):
                     before_send()
                 if archive_guard is not None:

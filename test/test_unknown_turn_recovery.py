@@ -106,7 +106,8 @@ def test_original_result_reader_uses_shared_final_phase_resolution(tmp_path, cha
     assert (result.get("content") == "complete original result") is succeeded
 
 
-def test_nine_legacy_unknowns_keep_results_and_order_but_release_proven_ended_turns(tmp_path):
+@pytest.mark.parametrize("send_started", [False, True], ids=["claimed-not-sent", "send-boundary-unknown"])
+def test_nine_legacy_unknowns_keep_results_and_order_but_release_proven_ended_turns(tmp_path, send_started):
     service, admission, backend, legacy = migration(tmp_path, 9)
     assert admission.resource_snapshot()["chat_turn"]["inflight"] == 9
     assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 0
@@ -129,10 +130,25 @@ def test_nine_legacy_unknowns_keep_results_and_order_but_release_proven_ended_tu
     assert admission.claim_next() is None
     service.submit("other", {"client_request_id": "waiting", "client_conversation_id": "new-client",
                              "model": "fixture-text", "messages": [{"role": "user", "content": "original new input"}]})
-    assert admission.claim_next().request_id == "waiting"
-    # Independent restart sees the evidence; it cannot reopen the nine turns.
+    waiting = admission.claim_next()
+    assert waiting.request_id == "waiting"
+    # An execution claim is preparation; the send boundary reserves a turn.
+    if send_started:
+        waiting.before_send()
+    with service.store.connect() as db:
+        waiting_receipt = service.store.read_receipt(db, "text", "other", "waiting")
+    assert waiting_receipt["_submission_started"] is send_started
+    assert waiting_receipt["_turn_reserved"] is send_started
+    # Independent restart must retain all nine original terminal proofs. A turn past
+    # the send boundary occupies capacity while its outcome remains unknown.
     _, _, restarted = build(tmp_path, admission.clock)
-    assert restarted.resource_snapshot()["chat_turn"]["inflight"] == 1
+    assert restarted.resource_snapshot()["chat_turn"]["inflight"] == int(send_started)
+    assert restarted.claim_next() is None
+    with service.store.connect() as db:
+        for original in legacy:
+            receipt = service.store.read_receipt(db, "text", "owner", original["request_id"])
+            assert receipt["status"] == "unknown"
+            assert receipt["request_message_id"] == original["request_message_id"]
 
 
 @pytest.mark.parametrize("recovery", ["transport", "ended_empty", "completed"])

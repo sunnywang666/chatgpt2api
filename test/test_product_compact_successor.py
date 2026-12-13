@@ -1097,7 +1097,7 @@ def test_owned_chain_capacity_does_not_rebound_when_tail_starts_or_finishes(prod
     capture("product_closing")
     lifecycle.process_one()
     capture("product_archived")
-    assert observations == {"child_completed": 0, "tail_queued": 0, "tail_claimed": 1,
+    assert observations == {"child_completed": 0, "tail_queued": 0, "tail_claimed": 0,
                             "tail_sent": 1, "tail_completed_before_original_read": 0,
                             "tail_completed_after_original_read": 0, "next_tail_queued": 0,
                             "product_closing": 0, "product_archived": 0}

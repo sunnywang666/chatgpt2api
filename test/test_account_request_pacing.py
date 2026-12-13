@@ -1156,6 +1156,31 @@ class AccountRequestPacingTests(unittest.TestCase):
                     sender.join(4)
                 self.assertEqual(errors, [])
 
+    def test_unrelated_clock_save_preserves_exact_previous_turn_timestamp(self):
+        from services import account_request_pacing as pacing
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(pacing.time, "monotonic", return_value=100.0),
+              patch.object(pacing.time, "time", return_value=1100.0) as wall):
+            state = Path(tmp) / "clock.json"
+            clock = AccountRequestClock("account", state)
+            clock.last_turn_started = 99.0
+            clock._save()
+            first = json.loads(state.read_text())["last_turn_started"]
+            self.assertEqual(first, 1099.0)
+            clock = AccountRequestClock("account", state)
+            # The offset samples can differ across unrelated HTTP completions.
+            wall.return_value += .000020
+            clock.cooldown_until = 200.0
+            clock._save()
+            self.assertEqual(json.loads(state.read_text())["last_turn_started"], first)
+            clock.last_turn_started = 101.0
+            clock._save()
+            second = json.loads(state.read_text())["last_turn_started"]
+            self.assertEqual(second, 1101.000020)
+            wall.return_value += .000030
+            clock._save()
+            self.assertEqual(json.loads(state.read_text())["last_turn_started"], second)
+
     def test_next_text_turn_uses_actual_interval_while_previous_headers_are_pending(self):
         from concurrent.futures import ThreadPoolExecutor
         from services import account_request_pacing as pacing

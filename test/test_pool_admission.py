@@ -1258,6 +1258,200 @@ class AdmissionTests(unittest.TestCase):
             self.assertFalse(_image_follows_terminal_missing_message_successor(
                 store, None, "happy", image, old, self.clock()))
 
+    def test_preparation_holds_worker_and_order_but_not_the_shared_send_slot(self):
+        self.admission.settings = lambda: {"chat_account_concurrency": 1, "image_account_concurrency": 1, "codex_max_concurrency": 4}
+        self.image("slow-prepare")
+        preparing = self.admission.claim_next()
+        view = self.admission.resource_snapshot()
+        self.assertEqual((view["chat_turn"]["inflight"], view["image"]["inflight"]), (0, 0))
+        self.assertEqual(view["queue"]["saving_images"], 0)
+        self.assertEqual(view["execution"]["image_workers_active"], 1)
+        self.assertGreater(view["execution"]["active_input_bytes"], 0)
+        self.assertFalse(preparing.receipt()["_turn_reserved"])
+        self.submit("ready-copy")
+        ready = self.admission.claim_next()
+        self.assertEqual(ready.request_id, "ready-copy")
+        ready.before_send()
+        self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 1)
+        with self.assertRaisesRegex(AdmissionLost, "Chat account capacity"):
+            preparing.before_send()
+        self.assertEqual(preparing.receipt()["status"], "queued")
+        self.assertFalse(preparing.receipt()["_submission_started"])
+        ready.terminal(True)
+        self.clock.now += 1
+        retry = self.admission.claim_next()
+        self.assertEqual(retry.request_id, "slow-prepare")
+        retry.before_send()
+        self.assertEqual(self.admission.resource_snapshot()["image"]["inflight"], 1)
+        with self.assertRaises(AdmissionLost):
+            preparing.before_send()
+        self.assertEqual(retry.receipt()["_claim_id"], retry.claim)
+
+    def test_text_preparation_keeps_session_exclusive_but_can_yield_to_a_ready_image(self):
+        self.admission.settings = lambda: {"chat_account_concurrency": 1, "image_account_concurrency": 1, "codex_max_concurrency": 4}
+        self.submit("first", client_conversation_id="one-thread")
+        preparing = self.admission.claim_next()
+        self.submit("blocked", client_conversation_id="one-thread")
+        self.image("unrelated")
+        self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 0)
+        image = self.admission.claim_next()
+        self.assertEqual(image.request_id, "unrelated")
+        image.before_send()
+        self.assertIsNone(self.admission.claim_next())
+        with self.assertRaisesRegex(AdmissionLost, "Chat account capacity"):
+            preparing.before_send()
+        self.assertFalse(preparing.receipt()["_submission_started"])
+        self.assertEqual(self.read("text", "happy", "blocked")["status"], "queued")
+
+    def test_prepared_image_and_text_compete_for_one_last_turn_inside_send_fence(self):
+        self.admission.settings = lambda: {"chat_account_concurrency": 1, "image_account_concurrency": 1, "codex_max_concurrency": 4}
+        self.image("img")
+        image = self.admission.claim_next()
+        self.submit("copy")
+        text = self.admission.claim_next()
+        self.assertIsNotNone(text)
+        barrier = threading.Barrier(2)
+        def compete(ctx):
+            barrier.wait(timeout=5)
+            try:
+                ctx.before_send_with_marker()
+                return True
+            except AdmissionLost:
+                return False
+        with ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(compete, (image, text)))
+        self.assertCountEqual(outcomes, (True, False))
+        self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 1)
+        for ctx, sent in zip((image, text), outcomes):
+            receipt = ctx.receipt()
+            self.assertIs(receipt["_submission_started"], sent)
+            self.assertIs(receipt["_turn_reserved"], sent)
+            if not sent:
+                self.assertEqual(receipt["status"], "queued")
+                self.assertFalse(receipt["_executing"])
+                self.assertFalse(any(e["stage"] == "send_call_started" for e in receipt["_execution_timeline"]))
+
+    def test_image_result_releases_the_last_shared_turn_before_local_save(self):
+        self.admission.settings = lambda: {"chat_account_concurrency": 1, "image_account_concurrency": 1, "codex_max_concurrency": 4}
+        self.image("slow-save")
+        first = self.admission.claim_next()
+        first.before_send()
+        self.submit("ready")
+        self.assertIsNone(self.admission.claim_next())
+        self.images._update_task("happy:slow-save", request_message_id="original-message",
+                                 upstream_outcome="generated", upstream_unfinished=False,
+                                 result_file_ids=["original-file"])
+        view = self.admission.resource_snapshot()
+        self.assertEqual((view["chat_turn"]["inflight"], view["image"]["inflight"]), (0, 0))
+        self.assertEqual(view["execution"]["image_workers_active"], 1)
+        next_turn = self.admission.claim_next()
+        self.assertEqual(next_turn.request_id, "ready")
+        next_turn.before_send()
+        self.assertEqual(first.receipt()["status"], "running")
+
+    def test_original_image_read_does_not_temporarily_free_an_unknown_turn(self):
+        self.admission.settings = lambda: {"chat_account_concurrency": 1, "image_account_concurrency": 1, "codex_max_concurrency": 4}
+        self.image("pending")
+        first = self.admission.claim_next()
+        first.before_send()
+        first.release_turn()
+        self.admission.update_claim(first, status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                                    upstream_outcome="unknown", upstream_unfinished=True, _executing=False,
+                                    conversation_id="original", request_message_id="original-message")
+        self.submit("waiting")
+        self.assertIsNone(self.admission.claim_next())
+        with patch("services.image_task_service.threading.Thread.start") as launch:
+            self.images.resume_poll({"id": "happy", "role": "user", "external_image_client": True}, "pending")
+        launch.assert_called_once()
+        self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 1)
+        self.assertIsNone(self.admission.claim_next())
+
+    def test_two_images_can_prepare_but_only_one_can_use_last_generation_slot(self):
+        self.admission.settings = lambda: {"chat_account_concurrency": 2, "image_account_concurrency": 1, "codex_max_concurrency": 4}
+        self.image("older")
+        first = self.admission.claim_next()
+        self.clock.now += 1
+        self.image("ready")
+        later = self.admission.claim_next()
+        self.assertEqual(later.request_id, "ready")
+        later.before_send()
+        with self.assertRaisesRegex(AdmissionLost, "image capacity"):
+            first.before_send()
+        self.assertFalse(first.receipt()["_submission_started"])
+        view = self.admission.resource_snapshot()
+        self.assertEqual((view["chat_turn"]["inflight"], view["image"]["inflight"]), (1, 1))
+        self.assertEqual(first.receipt()["status"], "queued")
+
+    def test_three_accounts_slow_preparation_never_books_eighteen_unsent_turns(self):
+        self.write_accounts(3)
+        self.admission.settings = lambda: {"chat_account_concurrency": 6, "image_account_concurrency": 2,
+                                           "codex_max_concurrency": 4}
+        for i in range(6):
+            self.image(f"img-{i}")
+        images = [self.admission.claim_next() for _ in range(6)]
+        for i in range(13):
+            self.submit(f"text-{i:02}")
+        texts = [self.admission.claim_next() for _ in range(13)]
+        self.assertTrue(all(images + texts))
+        before = self.admission.resource_snapshot()
+        self.assertEqual((before["chat_turn"]["inflight"], before["image"]["inflight"]), (0, 0))
+        self.assertEqual((before["execution"]["chat_workers_active"], before["execution"]["image_workers_active"]), (13, 6))
+        for ctx in images + texts[:12]:
+            ctx.before_send()
+        with self.assertRaisesRegex(AdmissionLost, "Chat account capacity"):
+            texts[-1].before_send()
+        full = self.admission.resource_snapshot()
+        self.assertEqual([(r["chat_turn"]["occupied"], r["image"]["occupied"]) for r in full["accounts"]], [(6, 2)] * 3)
+        self.assertEqual(texts[-1].receipt()["status"], "queued")
+        self.assertFalse(texts[-1].receipt()["_submission_started"])
+
+    def test_stalled_setup_yields_one_extra_local_worker_per_account_only_when_due(self):
+        self.admission.settings = lambda: {"chat_account_concurrency": 6, "image_account_concurrency": 2, "codex_max_concurrency": 4}
+        for i in range(5):
+            self.submit(f"sent-{i}")
+            self.admission.claim_next().before_send()
+        self.submit("slow")
+        slow = self.admission.claim_next()
+        self.submit("other")
+        self.submit("excess")
+        self.assertIsNone(self.admission.claim_next())
+        self.clock.now += 1
+        self.admission.pacing = lambda account, now: {"next_at": now + 10, "cooldown_until": 0}
+        self.assertIsNone(self.admission.claim_next())
+        self.admission.pacing = lambda account, now: {"next_at": now}
+        with patch.object(self.admission, "text_workers", 6):
+            self.assertIsNone(self.admission.claim_next())
+        other = self.admission.claim_next()
+        self.assertIsNotNone(other)
+        self.assertEqual(other.request_id, "other")
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 5)
+        other.before_send()
+        self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 6)
+        order = slow.receipt()["_sequence"]
+        with self.assertRaises(AdmissionLost):
+            slow.before_send()
+        self.assertEqual(slow.receipt()["_sequence"], order)
+        self.assertFalse(slow.receipt()["_submission_started"])
+        self.assertIsNone(self.admission.claim_next())
+        self.clock.now += 1
+        other.terminal(True)
+        self.assertEqual(self.admission.claim_next().request_id, "slow")
+
+    def test_image_setup_cannot_claim_two_extra_workers_for_one_free_turn(self):
+        self.admission.settings = lambda: {"chat_account_concurrency": 1, "image_account_concurrency": 2, "codex_max_concurrency": 4}
+        for i in range(3):
+            self.image(f"im-{i}")
+        first = self.admission.claim_next()
+        self.clock.now += 1
+        second = self.admission.claim_next()
+        self.assertEqual(second.request_id, "im-1")
+        self.assertIsNone(self.admission.claim_next())
+        second.before_send()
+        self.clock.now += 1
+        self.assertIsNone(self.admission.claim_next())
+        self.assertFalse(first.receipt()["_submission_started"])
+
     def test_independent_image_preparation_uses_capacity_before_next_send_clock(self):
         self.admission.settings = lambda: {"chat_account_concurrency": 2, "image_account_concurrency": 2}
         self.admission.pacing = lambda account, now: {"next_at": now + 30, "cooldown_until": 0}
@@ -1767,8 +1961,9 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.read("text", "happy", "later-same-account")["status"], "queued")
         self.assertEqual(self.read("text", "other", "ordinary-wait")["status"], "queued")
         self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["slots_total"], 4)
-        self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 5)
+        self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 4)
         extra.before_send()
+        self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 5)
         self.assertEqual(self.read("text", "wb", "chosen-original")["status"], "running")
 
     def test_scoped_second_slot_expires_without_restarting_or_resending(self):
@@ -2499,6 +2694,9 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual({context.request_id for context in claimed}, {"queued-1", "queued-2"})
         self.assertIsNone(self.admission.claim_next())
         self.assertEqual(self.read("text", "happy", "queued-3")["status"], "queued")
+        self.assertEqual(self.admission.resource_snapshot()["chat_turn"]["inflight"], 1)
+        for prepared in claimed:
+            prepared.before_send()
         account = self.admission.resource_snapshot()["accounts"][0]["chat_turn"]
         self.assertEqual((account["capacity"], account["occupied"]), (3, 3))
 
@@ -3276,6 +3474,98 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.text.read("happy", "original")["error_code"], "TASK_INPUT_UNAVAILABLE")
 
+    def test_verified_terminal_wakes_nineteenth_text_while_first_sender_drains(self):
+        self.write_accounts(3)
+        admission = self.admission
+        admission.settings = lambda: {"chat_account_concurrency": 6, "image_account_concurrency": 2,
+                                      "codex_max_concurrency": 4}
+        for i in range(19):
+            self.submit(f"message-{i}")
+        claims = [admission.claim_next() for _ in range(18)]
+        for claim in claims:
+            claim.before_send()
+        first = claims[0]
+        first.release_turn()  # Closing an SSE stream alone is not a final answer.
+        self.assertIsNone(admission.claim_next())
+        self.assertEqual(admission.resource_snapshot()["chat_turn"]["inflight"], 18)
+
+        sent, finished = [], threading.Event()
+        execute = admission.execute
+
+        def run(body, on_cursor):
+            current = current_request.get()
+            current.before_send()
+            sent.append((current.request_id, admission.resource_snapshot()))
+            return {"content": "done"}
+
+        def tracked(context):
+            try:
+                execute(context)
+            finally:
+                finished.set()
+
+        self.text.runner = run
+        admission.execute = tracked
+        waiting, wait = threading.Event(), admission._event.wait
+
+        def wait_for_wake(timeout):
+            waiting.set()
+            return wait(10)  # Do not let the one-second fallback satisfy the test.
+
+        admission._event.wait = wait_for_wake
+        admission.start()
+        try:
+            self.assertTrue(waiting.wait(2))
+            first.terminal(True)
+            first.terminal(True)  # Duplicate notification is not additional capacity.
+            self.assertTrue(finished.wait(2), "the released Chat turn must admit the 19th request")
+        finally:
+            admission.stop()
+            if admission._recovery_thread is not None:
+                admission._recovery_thread.join(2)
+            admission._event.wait = wait
+        self.assertEqual([name for name, _ in sent], ["message-18"])
+        snapshot = sent[0][1]
+        self.assertEqual([a["chat_turn"]["occupied"] for a in snapshot["accounts"]], [6, 6, 6])
+        self.assertEqual(snapshot["image"]["slots_total"], 6)
+        self.assertEqual(snapshot["execution"]["chat_workers_active"], 19)
+        self.assertEqual(snapshot["execution"]["chat_workers_limit"], 19)
+        self.assertTrue(first.receipt()["_executing"])
+        self.assertEqual(self.read("text", "happy", "message-18")["status"], "succeeded")
+        self.assertIsNone(admission.claim_next())
+
+    def test_terminal_text_cleanup_is_bounded_and_keeps_input_and_explicit_worker_limits(self):
+        admission = self.admission
+        for name in ("old", "next", "last"):
+            self.submit(name)
+        first = admission.claim_next()
+        first.before_send()
+        first.terminal(False)
+        self.assertIsNone(admission.claim_next())
+        admission.update_claim(first, _upstream_terminal=True)  # Still reserved.
+        self.assertIsNone(admission.claim_next())
+        admission.update_claim(first, _turn_reserved=False, _submission_started=False)
+        self.assertIsNone(admission.claim_next())  # No sent turn to retire.
+        admission.update_claim(first, _submission_started=True)
+        first.terminal(True)
+        with patch.object(admission, "text_workers", 1):
+            self.assertIsNone(admission.claim_next())
+        with patch.object(admission, "MAX_ACTIVE_INPUT_BYTES", first.receipt()["_input_bytes"]):
+            self.assertIsNone(admission.claim_next())
+        second = admission.claim_next()
+        self.assertIsNotNone(second)
+        self.assertEqual(second.request_id, "next")
+        second.before_send()
+        self.assertIsNone(admission.claim_next())
+        second.terminal(True)
+        snapshot = admission.resource_snapshot()
+        self.assertEqual(snapshot["chat_turn"]["inflight"], 0)
+        self.assertEqual(snapshot["execution"]["chat_workers_active"], 2)
+        self.assertEqual(snapshot["execution"]["chat_workers_limit"], 2)
+        self.assertIsNone(admission.claim_next(), "slow local cleanup cannot grow without bound")
+        admission.update_claim(first, status="succeeded", _executing=False)
+        self.assertEqual(admission.claim_next().request_id, "last")
+
     def test_workers_scale_with_usable_physical_accounts_beyond_four(self):
         self.write_accounts(3)
         self.admission.settings = lambda: {"chat_account_concurrency": 2, "image_account_concurrency": 4, "codex_max_concurrency": 4}
@@ -3336,6 +3626,11 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.read("text", "happy", "ordinary-6")["status"], "running")
         snapshot = self.admission.resource_snapshot()
         self.assertEqual(snapshot["execution"]["chat_workers_limit"], 6)
+        self.assertEqual(snapshot["execution"]["chat_workers_active"], 6)
+        self.assertEqual(snapshot["chat_turn"]["inflight"], 0)
+        for prepared in [*claimed[1:], released_slot_claim]:
+            prepared.before_send()
+        snapshot = self.admission.resource_snapshot()
         self.assertEqual([account["chat_turn"]["occupied"] for account in snapshot["accounts"]], [6])
         with self.store.connect() as db:
             claim_view = {(kind, owner, request_id): receipt

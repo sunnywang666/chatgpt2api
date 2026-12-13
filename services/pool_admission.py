@@ -928,6 +928,15 @@ def image_capacity(account, settings, model="gpt-image-2"):
     return min(max(0, int(settings["image_account_concurrency"])), image_dispatch_capacity(account, model))
 
 
+def _preparing_chat(receipt):
+    """A live, fenced local preparation, before any committed send intent."""
+    return (receipt.get("_route", "chat") == "chat" and receipt.get("status") == "running"
+            and receipt.get("_executing") is True and bool(receipt.get("_claim_id"))
+            and receipt.get("_submission_started") is False and receipt.get("_turn_reserved") is False
+            and receipt.get("upstream_submission_started") is not True
+            and receipt.get("upstream_outcome") in (None, "not_sent", "not_submitted"))
+
+
 def image_generation_active(kind, receipt, active):
     """Count generation only; confirmed output download/save has its own work.
 
@@ -939,12 +948,22 @@ def image_generation_active(kind, receipt, active):
         return False
     if kind != "image" and receipt.get("_operation") != "image":
         return False
+    if _preparing_chat(receipt):
+        return False
     single = int(receipt.get("_expected_sends") or 1) <= 1
     generated = (single and kind == "image" and receipt.get("upstream_unfinished") is False
                  and bool(receipt.get("result_file_ids") or receipt.get("result_sediment_ids"))
                  and bool(receipt.get("request_message_id")))
     ended = original_turn_ended(kind, receipt) and single
     return not (generated or ended) and (receipt.get("upstream_unfinished") is True or active)
+
+
+class PreparedCapacityBusy(AdmissionLost):
+    """A known-unsent prepared request lost the final capacity race."""
+
+
+class PreparedCapacityDeferred(AdmissionLost):
+    """A single prepared request retains its claim while waiting."""
 
 
 class ExecutionContext:
@@ -969,12 +988,17 @@ class ExecutionContext:
     def before_send(self):
         self.admission.before_send(self)
 
-    def before_send_with_marker(self):
+    def before_send_with_marker(self, *, defer_prepared_capacity=False, prepared_message_id=None):
         """Commit the final send fence and its pre-transport intent together."""
-        entry = self.admission.before_send(self, send_call_started=True)
+        entry = self.admission.before_send(self, send_call_started=True,
+                                           defer_prepared_capacity=defer_prepared_capacity,
+                                           prepared_message_id=prepared_message_id)
         if entry is not None:
             logger.info({"event": "pool_execution_stage", **entry})
         return entry
+
+    def expire_prepared_capacity(self):
+        self.admission.before_send(self, force_prepared_timeout=True)
 
     def image_capability_refresh(self):
         return self.admission.image_capability_refresh(self)
@@ -1150,6 +1174,8 @@ class PoolAdmission:
         # the current-vs-history priority again.
         self._recovery_fifo_scan = threading.local()
         self._event = threading.Event()
+        self._capacity_condition = threading.Condition()
+        self._capacity_generation = 0
         self._stop = threading.Event()
         self._thread = None
         self._next_codex_probe = 0.0
@@ -1164,6 +1190,18 @@ class PoolAdmission:
 
     def wake(self):
         self._event.set()
+        with self._capacity_condition:
+            self._capacity_generation += 1
+            self._capacity_condition.notify_all()
+
+    def capacity_generation(self):
+        with self._capacity_condition:
+            return self._capacity_generation
+
+    def wait_capacity(self, generation, timeout):
+        with self._capacity_condition:
+            self._capacity_condition.wait_for(
+                lambda: self._capacity_generation != generation or self._stop.is_set(), timeout)
 
     def start(self):
         if self._thread is None:
@@ -2206,9 +2244,13 @@ class PoolAdmission:
             if identity:
                 identity_counts[identity] = identity_counts.get(identity, 0) + 1
         occupied = {}
+        preparing = {}
+        slow_setup = set()
+        setup_overlap = set()
         unknown_unbound = False
         active_bytes = 0
         active_text = 0
+        finishing_text = 0
         active_images = 0
         live_turns = {}
         requests = []
@@ -2263,6 +2305,19 @@ class PoolAdmission:
                     active_images += 1
                 if kind == "text" and r.get("_route", "chat") == "chat" and r.get("_operation") != "image":
                     active_text += 1
+                    if (r.get("_submission_started") is True and r.get("_upstream_terminal") is True
+                            and r.get("_turn_reserved") is False):
+                        finishing_text += 1
+            if resource and (not capacity_only or dashboard) and _preparing_chat(r):
+                family = "image" if kind == "image" or r.get("_operation") == "image" else "text"
+                preparing[family, resource] = preparing.get((family, resource), 0) + 1
+                if float(r.get("_claim_until") or 0) > now:
+                    # Only the current claim counts. A fresh wave, or a stale
+                    # attempt for this same request, must not grow the budget.
+                    claimed = next((e.get("at") for e in reversed(r.get("_execution_timeline") or [])
+                                    if isinstance(e, dict) and e.get("stage") == "execution_claimed"), None)
+                    if type(claimed) in (int, float) and now - claimed >= 1.0:
+                        slow_setup.add((family, resource))
             if turn_active and not resource:
                 unknown_unbound = True
             route = r.get("_route", "chat")
@@ -2501,8 +2556,23 @@ class PoolAdmission:
             native_pending = any(isinstance(v, dict) and v.get("state") in {"pending", "unknown"}
                                  for v in (account.get("codex_affinities") or {}).values())
             resources[codex_key] = Resource(codex_key, 1, max(occupied.get(codex_key, 0), int(native_pending)), now)
+            # If a preparation outlives a dispatch cycle, one other
+            # worker can prepare for the same free turn. Send checks remain
+            # serialized. The budget closes as soon as all turns are taken.
+            available = max(0, chat_capacity - occupied.get(turn_key, 0))
+            can_overlap = bool(available and not unknown_unbound and pace.get("next_at") is not None
+                               and pace["next_at"] <= now and ready is not None and ready <= now)
+            if can_overlap and ("text", key) in slow_setup:
+                setup_overlap.add(key)
             if capacity_only:
                 continue
+            text_setup, image_setup = "text_setup:" + key, "image_setup:" + key
+            resources[text_setup] = Resource(text_setup, available + int(key in setup_overlap),
+                                             preparing.get(("text", key), 0), now)
+            image_prefetch = min(available, max(0, image_slots - occupied.get(image_key, 0)))
+            if can_overlap and image_prefetch and ("image", key) in slow_setup:
+                image_prefetch += 1
+            resources[image_setup] = Resource(image_setup, image_prefetch, preparing.get(("image", key), 0), now)
             for route, model, operation in offer_variants:
                 image_operation = operation == "image" or operation.startswith("image-quota-failover:")
                 excluded = quota_failover_exclusions.get(operation)
@@ -2540,7 +2610,7 @@ class PoolAdmission:
                         ineligible.append("model_plan_not_allowed")
                     if not model_account_allowed:
                         ineligible.append("model_account_not_allowed")
-                    needs = (Need(turn_key), Need(image_key))
+                    needs = (Need(turn_key), Need(image_key), Need(image_setup))
                 else:
                     route = types.get(model, set())
                     model_plan_allowed = plan in getattr(route, "account_types", route)
@@ -2550,7 +2620,7 @@ class PoolAdmission:
                         ineligible.append("model_plan_not_allowed")
                     if not model_account_allowed:
                         ineligible.append("model_account_not_allowed")
-                    needs = (Need(turn_key),)
+                    needs = (Need(turn_key), Need(text_setup))
                 # Explicit per-model exhausted observations apply only to that
                 # model. Unknown limits are not invented as an extra balance.
                 for limit in account.get("limits_progress") or []:
@@ -2574,7 +2644,10 @@ class PoolAdmission:
                         and str(account.get("source_type") or "web") in {"web", "oauth_login", "password"}
                         and account.get("access_token") and account.get("provider_account_identity")):
                     enabled_turns.add("chat_turn:" + account_clock_key(account))
-            resources["chat_executor"] = Resource("chat_executor", sum(resources[key].capacity for key in enabled_turns), active_text, now)
+            # Keep all input bytes and workers charged. Slow setup and
+            # confirmed local cleanup share a single bounded overflow budget.
+            turns = sum(resources[key].capacity for key in enabled_turns)
+            resources["chat_executor"] = Resource("chat_executor", turns + min(turns, finishing_text + len(setup_overlap)), active_text, now)
         # Leave room for confirmed images to save while new generation runs,
         # but never allow slow downloads to create an unbounded thread backlog.
         # This is a local retained-work ceiling, separate from upstream slots.
@@ -2757,7 +2830,7 @@ class PoolAdmission:
                         and r.get("status") in {"error", "unknown"}))
         saving = sum(1 for kind, _, _, r in receipts if r.get("status") == "running"
                      and (kind == "image" or r.get("_operation") == "image")
-                     and not image_generation_active(kind, r, True))
+                     and not _preparing_chat(r) and not image_generation_active(kind, r, True))
         product_parents = [parent for parent in product_state.values() if isinstance(parent, dict)]
         # Keep the historical marker count for operators, outside the planner.
         product_members = {}
@@ -3258,7 +3331,8 @@ class PoolAdmission:
                 firstsend_trial_marker = {**firstsend_target, "expires_at": firstsend_trial["expires_at"],
                                           "revision": settings.get("revision", 0)}
             r.update(status="running", _claim_id=claim, _claim_until=now + self.CLAIM_SECONDS,
-                     _turn_reserved=True, _submission_started=False, _executing=True,
+                     _turn_reserved=(r.get("_route", "chat") != "chat" or int(r.get("_expected_sends") or 1) > 1),
+                     _submission_started=False, _executing=True,
                      _account_resource=account_clock_key(rows[pick.account]),
                      _temporary_chat_second_slot=trial_marker,
                      _temporary_firstsend_model_trial=firstsend_trial_marker,
@@ -3412,14 +3486,26 @@ class PoolAdmission:
             still_original()
         return run
 
-    def before_send(self, context, *, send_call_started=False):
+    def before_send(self, context, *, send_call_started=False, defer_prepared_capacity=False,
+                    prepared_message_id=None, force_prepared_timeout=False):
         while True:
             try:
+                if force_prepared_timeout:
+                    raise PreparedCapacityBusy("original Chat account capacity changed before send")
                 guarded = self._before_send_guard(context, send_call_started=send_call_started)
                 if guarded is _EXPIRED_UNSENT_BEFORE_SEND:
                     raise AdmissionLost("WAIT_DEADLINE_EXCEEDED")
                 return guarded
             except AdmissionLost as exc:
+                if defer_prepared_capacity and isinstance(exc, PreparedCapacityBusy):
+                    with self.store.connect() as db:
+                        r = self.store.read_receipt(db, context.kind, context.owner, context.request_id) or {}
+                        if (r.get("_claim_id") == context.claim and r.get("status") == "running"
+                                and not r.get("_submission_started")
+                                and prepared_message_id and r.get("request_message_id") == prepared_message_id
+                                and int(r.get("_expected_sends") or 1) == 1
+                                and r.get("_route", "chat") == "chat"):
+                            raise PreparedCapacityDeferred(str(exc)) from None
                 # A different account in this workflow may have sent after a
                 # partial n-image request waited, but before its final guard.
                 # Retry only this known-unsent next slot, without rerunning the
@@ -3715,6 +3801,16 @@ class PoolAdmission:
                 db, statuses=active_statuses, include_pending_completion=True,
                 include_upstream_unfinished=True,
             ) if r.get("_route", "chat") == "chat" else None)
+            if capacity_receipts is not None and r.get("_submission_started") is False:
+                # Count this candidate in both capacity checks under the same
+                # writer transaction as the send marker. Other preparations
+                # keep their local worker and conversation, not a model turn.
+                for kind, owner, request_id, row in capacity_receipts:
+                    if (kind, owner, request_id) == (context.kind, context.owner, context.request_id):
+                        row["_turn_reserved"] = True
+                        break
+                else:
+                    raise AdmissionLost("original task claim changed")
             if physical or needs_image_capacity:
                 occupancy = ([(kind, owner, request_id, other)
                               for kind, owner, request_id, other in capacity_receipts
@@ -3791,7 +3887,7 @@ class PoolAdmission:
                                    and other.get("_account_resource") == r.get("_account_resource")
                                    and image_generation_active(kind, other, other.get("status") == "running" or unresolved_result(kind, other)))
                     if capacity < occupied:
-                        raise AdmissionLost("original image capacity decreased before send")
+                        raise PreparedCapacityBusy("original image capacity decreased before send")
                     send_observation = {"image_capacity_at_send": capacity,
                                         "image_occupied_at_send_including_current": occupied}
                 if any(isinstance(limit, dict) and limit.get("feature_name") == execution_model and limit.get("remaining") == 0
@@ -3832,8 +3928,10 @@ class PoolAdmission:
                 # original that would make the account exceed that allowance.
                 if marker is not None:
                     capacity = max(capacity, 2)
-                if turn is None or turn.occupied is None or turn.occupied > capacity:
+                if turn is None or turn.occupied is None:
                     raise AdmissionLost("original Chat account capacity changed before send")
+                if turn.occupied > capacity:
+                    raise PreparedCapacityBusy("original Chat account capacity changed before send")
             # A parent always needs its durable product guard. A legacy
             # receipt can conflict with a product parent only when it has a
             # proven physical conversation identity; do not decode unrelated
