@@ -914,3 +914,67 @@ def test_background_dependent_read_reserves_account_once_and_recovers_after_rest
     restarted.recover_one()
     assert calls == [('reserve', 'account-0'), ('read', 'old')]
     assert receipt(runtime, 'text', 'owner-a', 'later')['status'] == 'queued'
+
+
+def test_dependent_poll_and_scheduler_reuse_single_text_scan(runtime, monkeypatch):
+    import threading
+    seed_dependent_turn(runtime)
+    update_receipt(runtime, 'text', 'owner-a', 'later', waiting={'reasons':['resource_full']})
+    _, _, store, admission, text, _ = runtime
+    scans=[]; original=store.claim_receipts
+    def counted(*args, **kwargs):
+        scans.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(store, 'claim_receipts', counted)
+    finished=threading.Event(); reads=[]
+    monkeypatch.setattr('services.account_request_pacing.reserve_account_original_read',lambda *a, **k: True)
+    monkeypatch.setattr('services.account_request_pacing.release_account_original_read',lambda *a, **k: finished.set())
+    text.recovery_reader = lambda original: reads.append(original['request_id']) or {
+        'status':'succeeded', 'content':'original result', 'binding_status':'bound',
+        'conversation_id':'exact-physical', 'parent_message_id':'original-final'}
+    for _ in range(3):
+        assert text.read_snapshot('owner-a','later')['status'] == 'queued'
+    assert not reads
+    admission.recover_one(background=True)
+    assert finished.wait(3)
+    assert reads == ['old']
+    assert scans == [], 'must reuse already-loaded text rows and only read relevant image rows'
+    assert receipt(runtime,'text','owner-a','old')['status'] == 'succeeded'
+    claimed = admission.claim_next()
+    assert claimed and claimed.request_id == 'later'
+    assert not receipt(runtime,'text','owner-a','later').get('waiting')
+    from services.request_context import current_request
+    sent=[]
+    def runner(body, on_cursor):
+        current_request.get().before_send()
+        sent.append(body['client_request_id'])
+        return {'content':'synthetic next answer'}
+    text.runner = runner
+    admission.register('text', lambda context, body: text._run(context.owner, context.request_id, body))
+    admission.execute(claimed)
+    assert sent == ['later']
+    assert receipt(runtime,'text','owner-a','later')['status'] == 'succeeded'
+
+
+@pytest.mark.parametrize('image_status,unfinished_flag', [
+    ('queued',False), ('running',False), ('error',True), ('success',True)])
+def test_dependent_scan_retains_unfinished_image_conversation_blocker(runtime, monkeypatch, image_status, unfinished_flag):
+    seed_dependent_turn(runtime)
+    image_submit(runtime, 'third', product='exact', step='third')
+    update_receipt(runtime, 'image', 'owner-a', 'third',
+                   provider_binding_id='binding-0', provider_account_identity='account-0',
+                   conversation_id='exact-physical', status=image_status,
+                   upstream_unfinished=unfinished_flag)
+    _, _, store, admission, text, _ = runtime
+    with store.connect() as db:
+        assert list(store.unfinished_image_turns(db, {"unrelated"})) == []
+        candidates = {"exact-physical"} | {f"unrelated-{i}" for i in range(1200)}
+        rows = list(store.unfinished_image_turns(db, candidates))
+        assert [entry[2] for entry in rows] == ['third']
+        assert not {"content", "data"}.intersection(rows[0][3])
+    calls=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id'])
+    monkeypatch.setattr(admission, '_acquire_original_read', lambda *args, **kwargs: (None, lambda: None))
+    admission.recover_one(background=False)
+    assert calls == []
+    assert '_dependent_original_read' not in receipt(runtime, 'text', 'owner-a', 'old')
