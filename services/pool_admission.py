@@ -1626,14 +1626,18 @@ class PoolAdmission:
                            and receipt.get('_dependent_original_read') is None
                            and isinstance(receipt.get("_product_work_key"), str)
                            and receipt.get("_product_work_key") in queued_keys]
-                # One scheduling projection per scan, not one full scan per old receipt.
-                projected = (self.store.claim_receipts(db, statuses=("queued", "running", "not_started", "unknown", "failed", "error"),
-                                                       include_upstream_unfinished=True) if stopped else ())
+                # Text lineage is already in memory. Read only image metadata
+                # that can occupy one of the same physical conversations.
+                conversations = {row.get("conversation_id") for _, _, row in stopped
+                                 if isinstance(row.get("conversation_id"), str) and row["conversation_id"]}
                 by_conversation = {}
-                for entry in projected:
-                    key = physical_conversation_key(entry[3])
-                    if key:
-                        by_conversation.setdefault(key, []).append(entry)
+                if conversations:
+                    for entry in text_receipts:
+                        conversation = entry[3].get("conversation_id")
+                        if isinstance(conversation, str) and conversation in conversations:
+                            by_conversation.setdefault(physical_conversation_key(entry[3]), []).append(entry)
+                    for entry in self.store.unfinished_image_turns(db, conversations):
+                        by_conversation.setdefault(physical_conversation_key(entry[3]), []).append(entry)
                 for owner, request_id, receipt in stopped:
                     try:
                         child = dependent_waiting_child(self.store, db, owner, receipt, now,
