@@ -46,6 +46,15 @@ def _projection(marker: dict | None) -> dict | None:
         "request_id", "state", "version", "ready_version", "reason", "next_observe_at")}
 
 
+def _same_observed_account(snapshot: dict, proof: dict) -> bool:
+    # A change of account type invalidates a directory observation, even
+    # when both types are eligible. Re-read it under the current type.
+    return (snapshot["revision"] == proof["credential_revision"]
+            and (proof["state"] not in {"listed", "model_not_listed"}
+                 or (proof.get("account_type") is not None
+                     and proof["account_type"] == snapshot.get("account_type"))))
+
+
 def _eligibility_from_proof(account_reason: str, proof: dict) -> tuple[str, str]:
     """Apply one fresh persisted model result to current local account facts.
 
@@ -270,6 +279,7 @@ class TextEligibilityWatch:
         result = model_catalog_service.observe_bound_model_for_watch(
             token, marker["account_identity"], marker["model"])
         return {**result, "credential_revision": snapshot["revision"],
+                "account_type": snapshot.get("account_type"),
                 "account_reason": reason}
 
     def _finish(self, marker, observation):
@@ -285,11 +295,11 @@ class TextEligibilityWatch:
                 marker["binding_id"], marker["account_identity"], marker["model"])
             proof = {key: observation.get(key) for key in
                      ("state", "reason", "retry_after", "observed_at",
-                      "credential_revision", "account_reason")}
+                      "credential_revision", "account_reason", "account_type")}
             if proof["reason"] == "observation_failed":
                 proof.update(credential_revision=snapshot["revision"],
                              account_reason=snapshot["reason"])
-            if (proof["credential_revision"] != snapshot["revision"]
+            if (not _same_observed_account(snapshot, proof)
                     or proof["account_reason"] != snapshot["reason"]):
                 group["seed_key"] = _key(marker["owner"], marker["request_id"])
                 self._end_proof(db, marker["group_key"], group, retry_seed=True)
@@ -324,7 +334,7 @@ class TextEligibilityWatch:
             observation = group["observation"]
             snapshot = account_service.inspect_bound_chat_for_watch(
                 group["binding_id"], group["account_identity"], group["model"])
-            if (snapshot["revision"] != observation["credential_revision"]
+            if (not _same_observed_account(snapshot, observation)
                     or snapshot["reason"] != observation["account_reason"]):
                 self._end_proof(db, group_key, group, retry_seed=True)
                 return 0, False
@@ -369,7 +379,7 @@ class TextEligibilityWatch:
                             current["binding_id"], current["account_identity"], current["model"])
                         if snapshot["reason"] in _OWNER_REASONS:
                             state, reason, due = "owner_required", snapshot["reason"], None
-                        elif snapshot["revision"] != observation["credential_revision"]:
+                        elif not _same_observed_account(snapshot, observation):
                             state, reason, due = "watching", "credential_changed", now + TECHNICAL_BACKOFF_SECONDS
                         elif (name != seed_key and observation["reason"] in
                               {"binding_unavailable", "account_identity_changed"}):

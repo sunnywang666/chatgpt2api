@@ -624,7 +624,7 @@ _WAITING_RESOURCE_FAMILIES = frozenset({
 _WAITING_ELIGIBILITY_CODES = frozenset({
     "account_disabled", "source_not_authorized", "paid_plan_required",
     "identity_not_unique", "model_plan_not_allowed", "model_account_not_allowed",
-    "model_limit_zero", "matching_offer_missing",
+    "model_limit_zero", "matching_offer_missing", "catalog_unavailable", "model_not_listed",
 })
 _WAITING_RESOURCE_BLOCKERS = frozenset({
     "occupancy_unknown", "resource_full", "availability_time_unknown",
@@ -2612,14 +2612,20 @@ class PoolAdmission:
                         ineligible.append("model_account_not_allowed")
                     needs = (Need(turn_key), Need(image_key), Need(image_setup))
                 else:
-                    route = types.get(model, set())
-                    model_plan_allowed = plan in getattr(route, "account_types", route)
-                    model_account_allowed = self._model_account_matches(account, route)
+                    route = types.get(model)
+                    model_plan_allowed = route is not None and plan in getattr(route, "account_types", route)
+                    model_account_allowed = route is not None and self._model_account_matches(account, route)
+                    observed = getattr(route, "observed_account_identities", None)
+                    if route is None or (observed is not None and not model_account_allowed):
+                        if enabled:
+                            ineligible.append("model_not_listed" if observed is not None and identity in observed
+                                              else "catalog_unavailable")
+                    else:
+                        if not model_plan_allowed:
+                            ineligible.append("model_plan_not_allowed")
+                        if not model_account_allowed:
+                            ineligible.append("model_account_not_allowed")
                     enabled = enabled and model_plan_allowed and model_account_allowed
-                    if not model_plan_allowed:
-                        ineligible.append("model_plan_not_allowed")
-                    if not model_account_allowed:
-                        ineligible.append("model_account_not_allowed")
                     needs = (Need(turn_key), Need(text_setup))
                 # Explicit per-model exhausted observations apply only to that
                 # model. Unknown limits are not invented as an extra balance.
@@ -3102,7 +3108,7 @@ class PoolAdmission:
             try:
                 types[model] = self._types(model)
             except Exception:
-                types[model] = set()
+                types[model] = None
         if self.codex is not None:
             with self.store.connect() as db:
                 native_queued = [(owner, r) for _, owner, _, r in self._metadata_receipts(db, ("queued",))

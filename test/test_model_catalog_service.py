@@ -451,7 +451,7 @@ class ModelCatalogServiceTests(unittest.TestCase):
         finally:
             release.set()
 
-    def _start_late_catalog_read(self, token: str):
+    def _start_late_catalog_read(self, token: str, *, fail=False):
         release = Event()
         self.addCleanup(release.set)
         self.catalog.DISCOVERY_BUDGET_SECONDS = 0.01
@@ -459,6 +459,8 @@ class ModelCatalogServiceTests(unittest.TestCase):
         def slow_models():
             if not release.wait(2):
                 raise RuntimeError("test did not release catalog")
+            if fail:
+                raise RuntimeError("late failure")
             return model_list("late-model")
 
         self.outcomes[token] = slow_models
@@ -476,6 +478,82 @@ class ModelCatalogServiceTests(unittest.TestCase):
         self.assertIn("late-model", {m['id'] for m in self.catalog.list_models()['data']})
         self.assertEqual(self.calls.count(""), 1)
         self.assertTrue(self.catalog.route_for_model("late-model").allow_anonymous)
+
+    def test_newer_exact_watch_supersedes_completed_uncollected_directory(self) -> None:
+        release, future, identity = self._start_late_catalog_read("plus")
+        release.set()
+        future.result(timeout=1)
+        self.now += 2
+        self.outcomes["plus"] = model_list("new-model")
+        watch = self.catalog.observe_bound_model_for_watch("plus", identity, "late-model")
+        self.assertEqual(watch["state"], "model_not_listed")
+        self.assertEqual(self.catalog.inspect_prepared_bound_model(identity, "new-model")[:2], ("listed", self.now))
+
+        # Let the pool collect the earlier probe. It must neither restore the
+        # removed model nor lose the new one, even at the next regular retry.
+        self.now += 2
+        self.assertNotIn(identity, self.catalog.route_for_model("late-model").account_identities)
+        self.assertIn(identity, self.catalog.route_for_model("new-model").account_identities)
+        self.assertEqual(self.catalog.inspect_prepared_bound_model(identity, "late-model")[:2],
+                         ("model_not_listed", watch["observed_at"]))
+        self.assertEqual(self.calls.count("plus"), 2)
+
+    def test_exact_watch_survives_completed_uncollected_failure(self) -> None:
+        release, future, identity = self._start_late_catalog_read("plus", fail=True)
+        release.set()
+        with self.assertRaisesRegex(RuntimeError, "late failure"):
+            future.result(timeout=1)
+        self.now += 2
+        self.outcomes["plus"] = model_list("new-model")
+        self.assertTrue(self.catalog.observe_bound_model_at_send("plus", identity, "new-model"))
+        self.assertIn(identity, self.catalog.route_for_model("new-model").account_identities)
+        self.assertEqual(self.calls.count("plus"), 2)
+
+    def test_exact_watch_survives_unfinished_older_probe_until_its_own_expiry(self) -> None:
+        release, future, identity = self._start_late_catalog_read("plus")
+        self.now += 2
+        self.outcomes["plus"] = model_list("new-model")
+        self.assertTrue(self.catalog.observe_bound_model_at_send("plus", identity, "new-model"))
+        self.assertIn(identity, self.catalog.route_for_model("new-model").account_identities)
+        release.set()
+        future.result(timeout=1)
+        self.now += 2
+        self.assertNotIn(identity, self.catalog.route_for_model("late-model").account_identities)
+        self.assertEqual(self.calls.count("plus"), 2)
+        self.outcomes["plus"] = TimeoutError()
+        self.now += 300
+        self.assertNotIn(identity, self.catalog.route_for_model("new-model").account_identities)
+        self.assertEqual(self.calls.count("plus"), 3)
+
+    def test_slower_watch_commit_cannot_restore_a_removed_model(self) -> None:
+        identity = self.accounts._stable_account_identity(self.accounts.get_account("plus"))
+        read, release = Event(), Event()
+        fetch = self.catalog._fetch_models
+
+        def delay_first(token):
+            result = fetch(token)
+            if not read.is_set():
+                read.set()
+                self.assertTrue(release.wait(2))
+            return result
+
+        watch = self.catalog.observe_bound_model_for_watch
+        self.catalog._fetch_models = delay_first
+        self.outcomes["plus"] = model_list("old-model")
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(watch, "plus", identity, "old-model")
+            try:
+                self.assertTrue(read.wait(1))
+                self.now += 2
+                self.outcomes["plus"] = model_list("new-model")
+                latest = watch("plus", identity, "old-model")
+                self.assertEqual(latest["state"], "model_not_listed")
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=1), latest)
+        self.assertEqual(self.catalog.inspect_prepared_bound_model(identity, "new-model")[:2], ("listed", self.now))
+        self.assertEqual(self.catalog.inspect_prepared_bound_model(identity, "old-model")[:2], ("model_not_listed", self.now))
+        self.assertEqual(self.calls.count("plus"), 2)
 
     def test_late_read_from_replaced_credential_is_not_published(self) -> None:
         release, future, identity = self._start_late_catalog_read("plus")
