@@ -9,6 +9,7 @@ from __future__ import annotations
 from services.image_thread import bind_waiting_threads, predecessor_state
 
 from collections import deque
+from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, nullcontext
 import copy
 import hashlib
@@ -1118,6 +1119,8 @@ class PoolAdmission:
         # A local I/O bound, not an upstream concurrency or rate limit. Waiting
         # originals stay in the existing store, never in an executor queue.
         self._original_read_slots = threading.BoundedSemaphore(4)
+        self._dashboard_lock = threading.Lock()
+        self._dashboard_read = None
         self._original_read_lock = threading.Lock()
         self._original_reads = set()
         # In-process only: two simultaneous API calls for one original must
@@ -2638,7 +2641,7 @@ class PoolAdmission:
                          _claim_until=None, _executing=False, upstream_unfinished=False)
             self.store.write_receipt(db, kind, owner, request_id, r)
 
-    def _dashboard_snapshot(self, now):
+    def _dashboard_snapshot(self, *, models=False):
         # Freeze nested account/config values in the same order as admission,
         # then release both locks before reading history or running the planner.
         # This is an observation, not authority to claim or send; those paths
@@ -2646,6 +2649,33 @@ class PoolAdmission:
         with self._settings_guard(), self._account_guard():
             rows = copy.deepcopy(self._rows())
             settings = copy.deepcopy(self._settings())
+        # The account page requests models and resources together. Pair only
+        # overlapping, opposite views of identical account/config data. A
+        # refresh starts a new read; never wait under either service guard.
+        with self._dashboard_lock:
+            pending = self._dashboard_read
+            if pending and pending[:3] == (not models, rows, settings) and not pending[3].done():
+                self._dashboard_read = None
+                join = pending[3]
+            else:
+                join = None
+                future = Future()
+                self._dashboard_read = (models, rows, settings, future)
+        if join is not None:
+            return join.result()
+        try:
+            result = self._read_dashboard_history(rows, settings, float(self.clock()))
+            future.set_result(result)
+            return result
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self._dashboard_lock:
+                if self._dashboard_read and self._dashboard_read[3] is future:
+                    self._dashboard_read = None
+
+    def _read_dashboard_history(self, rows, settings, now):
         with self.store.connect() as db:
             receipts = self.store.claim_receipts(db, dashboard=True)
             workflow_state = (self.store.dashboard_runtime(db, "work:%"),
@@ -2653,7 +2683,7 @@ class PoolAdmission:
             product_state = self.store.dashboard_runtime(db, "product_work:%")
             snapshot = self._snapshot(rows, receipts, settings, {}, now, {}, workflow_state, product_state,
                                       db=db, dashboard=True)
-        return rows, settings, receipts, workflow_state, product_state, snapshot
+        return now, rows, settings, receipts, workflow_state, product_state, snapshot
 
     def resource_snapshot(self):
         """Read-only projection of the same persisted occupancy used to claim.
@@ -2661,8 +2691,7 @@ class PoolAdmission:
         Null means unresolved occupancy; zero is a known empty/closed resource.
         Session counts are intentionally absent from execution capacity.
         """
-        now = float(self.clock())
-        rows, settings, receipts, workflow_state, product_state, snapshot = self._dashboard_snapshot(now)
+        now, rows, settings, receipts, workflow_state, product_state, snapshot = self._dashboard_snapshot()
         resources = {r.key: r for r in snapshot.resources}
         result = []
         seen = set()
@@ -2770,8 +2799,7 @@ class PoolAdmission:
     def model_resources(self, model_ids):
         """Exact-model readback of original physical turns, no additional pool."""
         from services.owned_accounts import public_pool_account
-        now = float(self.clock())
-        rows, _, _, _, _, snapshot = self._dashboard_snapshot(now)
+        now, rows, _, _, _, _, snapshot = self._dashboard_snapshot(models=True)
         resources = {resource.key: resource for resource in snapshot.resources}
         server = resources["codex_server"]
         server_free = None if server.occupied is None else max(0, server.capacity - server.occupied)
