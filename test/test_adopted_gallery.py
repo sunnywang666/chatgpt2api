@@ -601,3 +601,81 @@ def test_gallery_frozen_input_failure(gallery, monkeypatch, target, fault):
         assert h.client.post(h.url, json=h.envelope).json()["reconciled"] is True
         h.admission.execute(h.admission.claim_next())
         assert h.sends == [before[h.g]["request_message_id"]] and h.admission.claim_next() is None
+
+
+@pytest.mark.parametrize("attempt_steps", ["gallery"], indirect=True)
+@pytest.mark.parametrize("phase", ["first", "second", "fork"])
+def test_registered_gallery_pre_send_refusal_projection(gallery, monkeypatch, phase):
+    import api.task_results as results
+    from services.text_account_handoff import resumable_failed_handoff
+
+    h = gallery
+    monkeypatch.setattr(results, "require_identity", api.require_identity)
+    monkeypatch.setattr(results, "text_task_service", h.service)
+    h.client.app.include_router(results.create_router())
+    assert h.client.post(h.url, json={**h.envelope, "dry_run": False}).json()["reconciled"]
+    claim = h.admission.claim_next()
+    assert claim and claim.request_id == h.g
+    if phase == "first":
+        h.doc["current_node"] = h.ids[2]
+    elif phase == "second":
+        h.preflight = lambda: h.doc.update(current_node=h.ids[2])
+    else:
+        h.preflight = lambda: h.doc["mapping"][h.ids[1]]["children"].append("other")
+    h.admission.execute(claim)
+    g = row(h.service, h.g)
+    assert g["status"] == "failed" and g["error_code"] == "CHAT_SUPERSEDE_CURSOR_CHANGED"
+    assert len(h.reads) == (1 if phase == "first" else 2) and not h.sends
+    task = h.client.get("/api/task-results/text/" + h.g).json()
+    snapshot = h.client.get(h.url.rsplit("/", 1)[0] + "/snapshot").json()
+    assert task["status"] == "failed" and not task["result_ready"]
+    for view in (task["receipt"], snapshot):
+        assert view["upstream_outcome"] == view["execution"]["send_state"] == "not_sent"
+        assert view.get("upstream_submission_started") is False
+        assert not {"_gallery_recognition", "accepted_request_id", "accepted_content_sha256",
+                    "bound_successor_resume_retryable", "handoff_unsent_resume_eligible"}.intersection(view)
+    assert "upstream_submission_started" not in results._text_projection(g)[0]
+    assert not h.service._invalid_image_input_successor_source(g)
+    assert not h.service._known_unsent_binding_retry_source(g, h.service._now())
+    assert not h.service._known_unsent_category_successor(g, h.service._now())
+    assert not h.service._known_unsent_incomplete_successor(g, h.service._now())
+    assert not h.service._known_unsent_no_final_successor(g, h.service._now())
+    assert not resumable_failed_handoff(g, h.service._now())
+    assert h.client.get(h.url.rsplit("/", 1)[0] + "/account-handoff").status_code == 409
+    assert h.admission.claim_next() is None and row(h.service, h.g) == g and not h.sends
+
+    proof, timeline = g["_gallery_recognition"], g["_execution_timeline"]
+    for missing in ("_gallery_recognition", "_submission_started", "_executing", "_turn_reserved",
+                    "_product_work_key", "_input_ref", "request_message_id", "_execution_timeline", "finished_at"):
+        assert "upstream_submission_started" not in h.service._public(
+            {key: value for key, value in g.items() if key != missing} | {"upstream_submission_started": False})
+    for change in (
+        {"_gallery_recognition": {}}, {"_gallery_recognition": {**proof, "extra": 1}},
+        {"_gallery_recognition": {**proof, "accepted_content_sha256": "x" * 64}},
+        {"_gallery_recognition": {**proof, "accepted_request_id": h.g}},
+        {"_gallery_recognition": {**proof, "original_request_id": h.first}},
+        {"_gallery_recognition": {**proof, "original_request_id": ""}},
+        {"_product_work": {**g["_product_work"], "step_ref": "direct-listing.gallery.review:other"}},
+        {"_source": "external"}, {"_scheduling_owner": "other"}, {"_route": "codex"}, {"_operation": "image"},
+        {"_supersedes_request_id": h.queued}, {"_submission_started": True}, {"_last_sent_sequence": 0},
+        {"_send_sequence": 1}, {"send_count": 1}, {"upstream_submission_started": True},
+        {"upstream_submission_started": 1}, {"upstream_unfinished": "true"},
+        {"upstream_submission_started": 0}, {"upstream_unfinished": 0},
+        {"_send_sequence": False}, {"_send_sequence": "0"}, {"_send_sequence": -1},
+        {"_same_session_retry_of": h.first}, {"_forward": True},
+        {"_turn_reserved": True}, {"_executing": True}, {"_claim_id": "writer"}, {"_claim_until": 1200},
+        {"recovery_claim_id": "reader"}, {"_recovery_claim_id": "reader"},
+        {"recovery_lease_until": 1200}, {"_recovery_claim_until": 1200},
+        {"_recovery_paused": True}, {"_send_hold": True}, {"_upstream_terminal": True},
+        {"upstream_unfinished": True}, {"upstream_outcome": "unknown"}, {"status": "queued"},
+        {"_completion": {"active": True}}, {"_attempt_finished_at": 900}, {"_retry_cursor": {"id": "old"}},
+        {"content": ""}, {"result": {}}, {"data": []}, {"original_http_status": 200},
+        {"_execution_timeline": []}, {"_execution_timeline": timeline + [{"stage": "send_guard_passed"}]},
+        {"_execution_timeline": timeline + [{"stage": "response_headers_received"}]},
+    ):
+        assert "upstream_submission_started" not in h.service._public(
+            {**g, "upstream_submission_started": False, **change}), change
+
+    # Slot zero is not a recorded send. A sent slot zero (_last_sent_sequence) is rejected above.
+    for flags in ({}, {"upstream_unfinished": False, "upstream_submission_started": False}):
+        assert h.service._public({**g, "_send_sequence": 0, **flags}).get("upstream_submission_started") is False
