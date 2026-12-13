@@ -381,6 +381,12 @@ class ModelCatalogService:
                         )
                         logger.warning({"event": "model_catalog_account_failed", "error_type": type(exc).__name__})
                     else:
+                        # A later exact-account read may have committed while this
+                        # completed probe awaited collection. Both use the same TTL.
+                        if (not is_new and self._reusable_observation(observation, account_type, state, fingerprint, now)
+                                and observation["refresh_after"] >= read_at + self._cache_ttl_seconds):
+                            models_by_account[identity] = observation["models"]
+                            continue
                         observations[identity] = observation = {
                             "models": models,
                             "account_type": account_type,

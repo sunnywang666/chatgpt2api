@@ -477,6 +477,25 @@ class ModelCatalogServiceTests(unittest.TestCase):
         self.assertEqual(self.calls.count(""), 1)
         self.assertTrue(self.catalog.route_for_model("late-model").allow_anonymous)
 
+    def test_newer_exact_watch_supersedes_completed_uncollected_directory(self) -> None:
+        release, future, identity = self._start_late_catalog_read("plus")
+        release.set()
+        future.result(timeout=1)
+        self.now += 2
+        self.outcomes["plus"] = model_list("new-model")
+        watch = self.catalog.observe_bound_model_for_watch("plus", identity, "late-model")
+        self.assertEqual(watch["state"], "model_not_listed")
+        self.assertEqual(self.catalog.inspect_prepared_bound_model(identity, "new-model")[:2], ("listed", self.now))
+
+        # Let the pool collect the earlier probe. It must neither restore the
+        # removed model nor lose the new one, even at the next regular retry.
+        self.now += 2
+        self.assertNotIn(identity, self.catalog.route_for_model("late-model").account_identities)
+        self.assertIn(identity, self.catalog.route_for_model("new-model").account_identities)
+        self.assertEqual(self.catalog.inspect_prepared_bound_model(identity, "late-model")[:2],
+                         ("model_not_listed", watch["observed_at"]))
+        self.assertEqual(self.calls.count("plus"), 2)
+
     def test_late_read_from_replaced_credential_is_not_published(self) -> None:
         release, future, identity = self._start_late_catalog_read("plus")
         self.outcomes["plus-rotated"] = model_list("rotated-model")
