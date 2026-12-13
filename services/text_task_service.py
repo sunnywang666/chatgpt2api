@@ -5155,6 +5155,10 @@ class TextTaskService:
             return body == {**original_body, "client_request_id": successor.get("request_id")}
         if mode is not True or successor.get("_supersedes_no_final") is not True:
             return False
+        return cls._same_recognition_inputs(store, db, owner, successor, previous, body, original_body)
+
+    @staticmethod
+    def _same_recognition_inputs(store, db, owner, successor, previous, body, original_body):
         from services.product_work import _key, normalize_product_work
         from services.work_lifecycle import WorkLifecycleError
         try:

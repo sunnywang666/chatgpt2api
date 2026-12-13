@@ -3070,7 +3070,7 @@ class ConversationBindingService:
 
     @classmethod
     def _gallery_recognition_prefix(cls, backend, document, chain, outgoing):
-        """Verify the adopted answer and the exact edge from B to C."""
+        """Verify the adopted answer and the sent or withdrawn third recognition step."""
         first, second, third = chain
         anchor = first["parent_message_id"]
         mapping = document.get("mapping") if isinstance(document, dict) else None
@@ -3086,13 +3086,24 @@ class ConversationBindingService:
         if (saved.get("status") != "succeeded" or saved.get("parent_message_id") != anchor
                 or saved.get("content") != first["content"]):
             raise ConversationBindingError("recognition answer changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+        if third.get("status") == "cancelled":
+            absent = (third["request_message_id"], outgoing)
+            if (not cls._missing_successor_node_absent(mapping, absent[0])
+                    or any(not isinstance(node, dict) or node.get("parent") in absent
+                           or not isinstance(node.get("children", []), list)
+                           or any(child in absent or child == second["request_message_id"] and key != anchor
+                                  for child in node.get("children", []))
+                           for key, node in mapping.items())):
+                raise ConversationBindingError("withdrawn branch changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+            return ()
         return cls._no_final_successor_tail(document, second, following=third)[1]
 
     @classmethod
     def _gallery_recognition_tail(cls, backend, document, chain, outgoing):
-        """The accepted answer and both no-final attempts must form one unchanged branch."""
+        """The accepted answer and all sent attempts must form one unchanged branch."""
         prefix = cls._gallery_recognition_prefix(backend, document, chain, outgoing)
-        head, tail = cls._no_final_successor_tail(document, chain[2])
+        last = chain[1] if chain[2].get("status") == "cancelled" else chain[2]
+        head, tail = cls._no_final_successor_tail(document, last)
         return head, prefix, tail
 
     @classmethod
