@@ -765,3 +765,152 @@ def test_rejected_chat_successor_reclaims_released_product_slot(runtime):
     assert retried and retried.request_id == "chat-successor"
     reclaimed = parent(runtime, receipt(runtime, "text", "owner-a", "chat-successor"))
     assert reclaimed["state"] == "active" and reclaimed["slot_held"] is True
+
+
+def seed_dependent_turn(runtime):
+    text_submit(runtime, 'old', product='exact', step='old', conversation='exact-session')
+    held_parent(runtime, 'text', 'owner-a', 'old')
+    text_submit(runtime, 'later', product='exact', step='later', conversation='exact-session')
+    for rid in ('old', 'later'):
+        update_receipt(runtime, 'text', 'owner-a', rid, provider_binding_id='binding-0',
+                       provider_account_identity='account-0', conversation_id='exact-physical')
+    update_receipt(runtime, 'text', 'owner-a', 'old', status='failed', upstream_outcome='unknown',
+                   error_code='RESULT_UNRECOVERABLE', _attempt_finished_at=900.,
+                   _attempt_reason='ORIGINAL_RESULT_NO_FINAL', _submission_started=True,
+                   request_message_id='original-message', _executing=False, _claim_id=None,
+                   _turn_reserved=False, recovery_next_at=None)
+    _, _, _, admission, text, _ = runtime
+    admission.dependent_recovery = lambda owner, rid, child: text.read(owner, rid,
+        _dependent_waiting_id=child)
+    admission.pacing = None
+
+
+def test_unique_waiter_original_read_once(runtime, monkeypatch):
+    seed_dependent_turn(runtime)
+    clock, _, store, admission, text, _ = runtime
+    calls=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id']) or {'status': 'unknown'}
+    monkeypatch.setattr(admission, '_acquire_original_read', lambda *a, **k: (None, lambda: None))
+    admission.recover_one()
+    assert calls == ['old']
+    assert receipt(runtime, 'text', 'owner-a', 'old')['_dependent_original_read']['waiting_request_id'] == 'later'
+    assert receipt(runtime, 'text', 'owner-a', 'later')['status'] == 'queued'
+    admission.recover_one()
+    assert calls == ['old']
+
+
+@pytest.mark.parametrize('case', ['pause','terminal','missing_account','extra','different_product','unsent_changed','unavailable_account','child_paused'])
+def test_dependent_read_rechecks_and_preserves_stops(runtime, monkeypatch, case):
+    seed_dependent_turn(runtime)
+    if case == 'pause': update_receipt(runtime, 'text', 'owner-a', 'old', _recovery_paused=True)
+    if case == 'terminal': update_receipt(runtime, 'text', 'owner-a', 'old', _upstream_terminal=True)
+    if case == 'missing_account': update_receipt(runtime, 'text', 'owner-a', 'old', provider_account_identity=None)
+    if case == 'different_product': update_receipt(runtime, 'text', 'owner-a', 'later', _product_work_key='other')
+    if case == 'unsent_changed': update_receipt(runtime, 'text', 'owner-a', 'later', _submission_started=True)
+    if case == 'child_paused': update_receipt(runtime, 'text', 'owner-a', 'later', _recovery_paused=True)
+    if case == 'extra':
+        text_submit(runtime, 'third', product='exact', step='third', conversation='exact-session')
+        update_receipt(runtime, 'text', 'owner-a', 'third', provider_binding_id='binding-0',
+                       provider_account_identity='account-0', conversation_id='exact-physical')
+    _, _, _, admission, text, _ = runtime
+    calls=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id']) or {'status': 'unknown'}
+    monkeypatch.setattr(admission, '_acquire_original_read', lambda *a, **k:
+                        NotImplemented if case == 'unavailable_account' else (None, lambda: None))
+    admission.recover_one()
+    assert calls == []
+    assert '_dependent_original_read' not in receipt(runtime, 'text', 'owner-a', 'old')
+
+
+def test_dependent_read_revalidates_after_permit(runtime, monkeypatch):
+    seed_dependent_turn(runtime)
+    _, _, _, admission, text, _ = runtime
+    calls=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id']) or {'status': 'unknown'}
+    def acquire(*args, **kwargs):
+        update_receipt(runtime, 'text', 'owner-a', 'later', status='cancelled')
+        return None, lambda: None
+    monkeypatch.setattr(admission, '_acquire_original_read', acquire)
+    admission.recover_one()
+    assert calls == []
+    assert '_dependent_original_read' not in receipt(runtime, 'text', 'owner-a', 'old')
+
+
+def test_dependent_read_respects_real_account_permit_gate(runtime, monkeypatch):
+    seed_dependent_turn(runtime)
+    _, _, _, admission, text, _ = runtime
+    calls=[]; permits=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id'])
+    def deny(*args, **kwargs):
+        permits.append(True)
+        return False
+    monkeypatch.setattr('services.account_request_pacing.reserve_account_original_read', deny)
+    admission.recover_one()
+    assert permits == [True]
+    assert calls == []
+    assert '_dependent_original_read' not in receipt(runtime, 'text', 'owner-a', 'old')
+
+
+def test_dependent_claim_is_durable_and_prevents_concurrent_second_read(runtime):
+    import threading
+    seed_dependent_turn(runtime)
+    text=runtime[4]; entered=threading.Event(); release=threading.Event(); calls=[]
+    def reader(item):
+        calls.append(item['request_id']); entered.set(); assert release.wait(2); return {'status':'unknown'}
+    text.recovery_reader=reader
+    def read():
+        return text.read('owner-a', 'old', _dependent_waiting_id='later')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first=pool.submit(read)
+        assert entered.wait(2)
+        second=pool.submit(read)
+        second.result(timeout=2)
+        release.set()
+        first.result(timeout=2)
+    assert calls == ['old']
+    old = receipt(runtime, 'text', 'owner-a', 'old')
+    assert old['_dependent_original_read']['waiting_request_id'] == 'later'
+    assert old['_attempt_finished_at'] == 900.
+    assert old['recovery_next_at'] is None
+    assert receipt(runtime, 'text', 'owner-a', 'later')['status'] == 'queued'
+    text.read('owner-a', 'old', _dependent_waiting_id='later')
+    assert calls == ['old']
+
+
+def test_dependent_read_adopts_only_original_final_and_never_sends(runtime, monkeypatch):
+    seed_dependent_turn(runtime)
+    _, _, _, admission, text, _ = runtime
+    calls=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id']) or {
+        'status': 'succeeded', 'content': 'original result', 'binding_status': 'bound',
+        'conversation_id': 'exact-physical', 'parent_message_id': 'original-final'}
+    monkeypatch.setattr(admission, '_acquire_original_read', lambda *a, **k: (None, lambda: None))
+    admission.recover_one()
+    assert calls == ['old']
+    original = receipt(runtime, 'text', 'owner-a', 'old')
+    assert original['status'] == 'succeeded' and original['content'] == 'original result'
+    assert original['parent_message_id'] == 'original-final'
+    assert receipt(runtime, 'text', 'owner-a', 'later')['status'] == 'queued'
+    assert not original.get('_completion')
+
+
+def test_background_dependent_read_reserves_account_once_and_recovers_after_restart(runtime, monkeypatch):
+    import threading
+    seed_dependent_turn(runtime)
+    clock, _, store, admission, text, _ = runtime
+    finished = threading.Event()
+    calls = []
+    monkeypatch.setattr('services.account_request_pacing.reserve_account_original_read',
+                        lambda account, *a, **k: calls.append(('reserve', account['provider_account_identity'])) or True)
+    monkeypatch.setattr('services.account_request_pacing.release_account_original_read',
+                        lambda *a, **k: finished.set())
+    text.recovery_reader = lambda original: calls.append(('read', original['request_id'])) or {'status': 'unknown'}
+    admission.recover_one(background=True)
+    assert finished.wait(3)
+    assert calls == [('reserve', 'account-0'), ('read', 'old')]
+    _, _, restarted = build(store.path.parent, clock)
+    restarted.pacing = None
+    restarted.dependent_recovery = lambda *a: pytest.fail('an ended original was read twice')
+    restarted.recover_one()
+    assert calls == [('reserve', 'account-0'), ('read', 'old')]
+    assert receipt(runtime, 'text', 'owner-a', 'later')['status'] == 'queued'
