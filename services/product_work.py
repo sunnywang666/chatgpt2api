@@ -877,7 +877,7 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
     if metadata is None:
         if not _has_physical(receipt):
             return None
-        for _, _, _, other in store.receipts(db):
+        for _, _, _, other in store.work_binding_candidates(db, receipt["conversation_id"], product=True):
             if other.get("_product_work_key") and _same_conversation(receipt, other):
                 raise WorkLifecycleError("PRODUCT_WORK_REQUIRED")
         return None

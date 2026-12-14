@@ -1137,3 +1137,41 @@ def test_bound_or_unknown_original_is_not_moved_while_other_work_proceeds(runtim
     assert after["provider_binding_id"] == "binding-0"
     assert after.get("upstream_outcome") == original.get("upstream_outcome")
     assert admission.claim_next() is None
+
+
+@pytest.mark.parametrize("marker", ["_work_key", "_product_work_key"])
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_bound_acceptance_checks_all_owners_without_decoding_unrelated_results(runtime, monkeypatch, marker, kind):
+    _, _, store, _, text, _ = runtime
+    payload = "unrelated-result-" * 4096
+    with store.transaction() as db:
+        db.execute("INSERT INTO requests VALUES(?,?,?,?)", ("other", "old", "hash", json.dumps({
+            "status": "succeeded", marker: "history", "conversation_id": "other", "content": payload})))
+        store.write_receipt(db, "image", "other", "old", {
+            "id": "old", "owner_id": "other", "status": "success", marker: "history",
+            "conversation_id": "other", "data": [{"b64_json": payload}]})
+    loads = json.loads
+
+    def decode(raw, *args, **kwargs):
+        assert payload not in raw
+        return loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr("services.task_store.json.loads", decode)
+    body = {"client_request_id": "first", "client_conversation_id": "session", "model": "fixture-text",
+            "provider_binding_id": "binding-0", "provider_account_identity": "account-0",
+            "conversation_id": "shared", "parent_message_id": "parent",
+            "messages": [{"role": "user", "content": "synthetic"}]}
+    assert text.submit("owner-a", body, source=SOURCE_A)["status"] == "queued"
+    other = {"id": "held", "request_id": "held", "owner_id": "other", "status": "succeeded",
+             "conversation_id": "shared", "provider_binding_id": "alias",
+             "provider_account_identity": "account-0", marker: "held-key"}
+    with store.transaction() as db:
+        if kind == "text":
+            db.execute("INSERT INTO requests VALUES(?,?,?,?)", ("other", "held", "hash", json.dumps(other)))
+        else:
+            store.write_receipt(db, "image", "other", "held", other)
+        store.set_runtime(db, "held-key", {"owner": "other", "kind": kind})
+    error = "PRODUCT_WORK_REQUIRED" if marker == "_product_work_key" else "WORK_OWNER_CONFLICT"
+    with pytest.raises(WorkLifecycleError, match=error):
+        text.submit("owner-a", dict(body, client_request_id="blocked"), source=SOURCE_A)
+    assert receipt(runtime, "text", "owner-a", "blocked") is None

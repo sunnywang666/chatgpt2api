@@ -779,6 +779,17 @@ class TaskStore:
             rows.append(projected("image", compact_receipt["owner_id"], compact_receipt["id"], compact_receipt, content, data))
         return rows
 
+    def work_binding_candidates(self, db, conversation, *, product):
+        """Keep all owners, statuses and both kinds. Identity matching stays in Python."""
+        if not isinstance(conversation, str) or "\x00" in conversation:
+            return self.claim_receipts(db)
+        if product:
+            return self.product_work_conversation_receipts(db, {"conversation_id": conversation})
+        # Legacy work has no product index. Filter the existing covering
+        # projection instead of decoding every saved answer and image.
+        where = f" WHERE json_extract({_CLAIM_METADATA},'$.conversation_id')=?"
+        return self._projected_receipts(db, where, (conversation,))
+
     @staticmethod
     def product_work_conversation_receipts(db, receipt):
         """Yield only ProductWork candidates that can share ``receipt``'s conversation.
