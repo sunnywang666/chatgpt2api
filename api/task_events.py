@@ -87,9 +87,14 @@ def _snapshot(kind, service, identity, request_id):
         status = "unknown"
     retrying_unsent = (_retrying_unsent(receipt) or kind == "image" and _automatic_unsent_image_retry(
         service, receipt, not receipt.get("_work_key") or bool(work and work.get("state") == "active")))
+    waiting = receipt.get("waiting") if kind == "text" and status == "queued" else None
+    reasons = waiting.get("reasons") if isinstance(waiting, dict) else None
+    safe = [code for code in ("earlier_group_request_unfinished", "bound_account_unavailable")
+            if isinstance(reasons, list) and code in reasons]
     return {"protocol": "task-notification-v1", "kind": kind, "request_id": request_id,
             "status": status, "result_ready": ready, "result_count": result_count,
             **({"result_stage": "preparing" if retrying_unsent else image_result_stage(receipt)} if kind == "image" else {}),
+            **({"waiting_reasons": safe} if safe else {}),
             "retrying_unsent": retrying_unsent,
             "recovering_original": kind == "image" and image_original_recovery_pending(receipt)}
 

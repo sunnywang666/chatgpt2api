@@ -14,6 +14,7 @@ from services.conversation_binding_service import ConversationBindingError
 PROTOCOL = "text-account-handoff-v1"
 FIELD = "_text_account_handoff"
 NON_TEXT_MODE = "terminal_non_text_recognition"
+QUEUED_MODE = "queued_unsent"
 UNAVAILABLE_SESSION_MODE = "unavailable_new_session"
 _MIGRATION_REASONS = frozenset({"model_not_listed", "model_quota_exhausted"})
 
@@ -553,6 +554,17 @@ def _prior_redo_sends(store, db, owner, original, parent, now, *, historical=Fal
     if not isinstance(root, dict) or root.get("_product_work_key") != parent.get("key"):
         return None
     copy_step = str(original.get("_product_work", {}).get("step_ref")).startswith("direct-listing.content.copy:")
+    if "_gallery_recognition" in root:
+        from services.product_work import _claims
+        if (_claims(original) or not gallery_history(store, db, parent, root, original, now)
+                or _redo_sent_count(original) != 1 or not original.get("conversation_id")
+                or not original.get("request_parent_message_id") or not original.get("request_message_id")
+                or original["conversation_id"] == root.get("conversation_id")
+                or not any(item.get("request_id") == root_id
+                           and item.get("client_conversation_id") == root.get("client_conversation_id")
+                           for item in parent.get("retired_sessions", []))):
+            return None
+        return 1
     if not registered_new_session(store, db, owner, root_id, original, now):
         # After the second switch, the first child is retired. Only revalidate
         # the already registered last copy, never admit from a retired session.
@@ -583,6 +595,29 @@ def _redo_sent_count(receipt):
         return None
     return max(count, 1 if receipt.get("_submission_started") is True
                or receipt.get("_last_sent_sequence") is not None else 0)
+
+
+def stopped_gallery_send(receipt, now):
+    """Only the exact original read can attest this local stop, never a send intent or age."""
+    marker = receipt.get(FIELD)
+    work = receipt.get("_product_work")
+    rid = receipt.get("request_id")
+    return bool(isinstance(marker, dict) and marker.get("protocol") == PROTOCOL
+        and marker.get("mode") == UNAVAILABLE_SESSION_MODE
+        and isinstance(rid, str) and rid and marker.get("child_request_id") == rid
+        and receipt.get("_supersedes_request_id") and marker.get("original_request_id") == receipt["_supersedes_request_id"]
+        and isinstance(work, dict) and work.get("step_ref") == "direct-listing.gallery.review:" + rid
+        and receipt.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"
+        and receipt.get("recovery_reason") == "REQUEST_RESULT_NOT_FOUND"
+        and receipt.get("recovery_error_code") == "UPSTREAM_OUTCOME_UNKNOWN"
+        and (receipt.get("upstream_unfinished") is None or receipt.get("upstream_unfinished") is False)
+        and not receipt.get("_executing") and not receipt.get("_claim_id")
+        and not receipt.get("manual_result") and receipt.get("recovery_next_at") is None
+        and receipt.get("conversation_id") and receipt.get("request_message_id")
+        and receipt.get("request_parent_message_id")
+        and type(receipt.get("_expected_sends")) is int and receipt["_expected_sends"] == 1
+        and type(receipt.get("send_count", 1)) is int and receipt.get("send_count", 1) == 1
+        and _unavailable_session(receipt, now))
 
 
 def exhausted_listing_handoff_failure(store, db, parent, now, *, rejected_copy=None):
@@ -641,7 +676,23 @@ def exhausted_listing_handoff_failure(store, db, parent, now, *, rejected_copy=N
         root = store.read_receipt(db, "text", owner, prior_marker.get("original_request_id"))
         first = (exhausted_prior_child(store, db, owner, root["request_id"], now,
                                        historical=True) if isinstance(root, dict) else None)
-        if not first:
+        if not first and root and "_gallery_recognition" in root:
+            # G itself never sent. Its two submitted gallery children each have an
+            # exact no-final read. Preserve all three receipts, including UNKNOWN.
+            if (not stopped_gallery_send(predecessor, now) or not stopped_gallery_send(final, now)
+                    or len(parent["members"]) != 6 or len(parent.get("retired_sessions", [])) != 2
+                    or any(not isinstance(r.get("conversation_id"), str) for r in (root, predecessor, final))
+                    or len({r["conversation_id"] for r in (root, predecessor, final)}) != 3
+                    or not gallery_history(store, db, parent, root, predecessor, now)
+                    or db.execute("SELECT id FROM requests WHERE owner=? AND "
+                                  "json_extract(receipt,'$._supersedes_request_id')=?",
+                                  (owner, predecessor_id)).fetchall() != [(final_id,)]
+                    or db.execute("SELECT 1 FROM requests WHERE owner=? AND "
+                                  "json_extract(receipt,'$._supersedes_request_id')=?",
+                                  (owner, final_id)).fetchone()):
+                return None
+            chain = [root, predecessor, final]
+        elif not first:
             # A direct R -> C -> D copy has no extra unsent sibling.
             chain = _copy_send_chain(store, db, parent, final)
             if (not str(final["_product_work"].get("step_ref")).startswith("direct-listing.content.copy:")
@@ -689,6 +740,9 @@ def exhausted_listing_handoff_failure(store, db, parent, now, *, rejected_copy=N
         try:
             old_body = store.load_input(old["_input_ref"])
             body = store.load_input(child["_input_ref"])
+            if old is predecessor and "_gallery_recognition" in root:
+                _validate_handoff_input(store, db, owner, {**old, "_gallery_continuation": old_body["messages"]},
+                                        saved[0], parent, child, body, False)
             bound_copy_proven = _bound_copy_step_proven(
                 store, db, owner, old["request_id"], old, parent, old_body)
             if (not _unavailable_step(old["request_id"], old["_product_work"].get("step_ref"),
@@ -830,8 +884,92 @@ def _missing_copy_correction(store, db, owner, child, now, *, historical=False):
     return _missing_copy_attributes(child, attributes, old)
 
 
+def _queued_source(store, db, owner, rid, digest, old, child_id):
+    """Only a never-claimed listing turn or its exact committed replacement."""
+    from services.product_work import (_cancel_unsent_eligible, _cancelled_unsent_step,
+        _key, _saved_current_session_result, admission_control)
+    from services.task_store import _send_hold_eligible
+    from services.text_task_service import TextTaskService as Text
+
+    meta = old.get("_product_work")
+    if (not isinstance(meta, dict) or not isinstance(meta.get("product_ref"), str)
+            or not str(meta.get("step_ref")).startswith(("direct-listing.content.copy:",
+                "direct-listing.generic.recovery:", "direct-listing.gallery.review:"))
+            or old.get("_source") != "internal:listing" or old.get("request_id") != rid
+            or old.get("_send_hold") or old.get("_recovery_paused")
+            or old.get("_product_work_key") != _key("internal:listing", owner, meta["product_ref"])
+            or not all(isinstance(old.get(k), str) and old[k] for k in (
+                "provider_binding_id", "provider_account_identity", "client_conversation_id", "model"))
+            or old.get("_requested_account_identity") not in (None, old["provider_account_identity"])):
+        reject()
+    parent = store.runtime(db, old["_product_work_key"])
+    member = dict(kind="text", owner=owner, request_id=rid, step_ref=meta.get("step_ref"))
+    if (not isinstance(parent, dict) or parent.get("key") != old["_product_work_key"]
+            or parent.get("owner") != owner or parent.get("source") != old["_source"]
+            or parent.get("product_ref") != meta["product_ref"]
+            or parent.get("state") not in {"queued", "active"} or parent.get("results_saved")
+            or admission_control(parent)["state"] != "active" or parent.get("active_session")
+            or not isinstance(parent.get("members"), list) or parent["members"].count(member) != 1):
+        reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+    members = parent["members"]
+    index = members.index(member)
+    if (any(old.get(k) is not None and old[k] is not False
+            for k in ("_executing", "upstream_submission_started", "upstream_unfinished"))
+            or old.get("_claim_id") is not None or old.get("_claim_until") not in (None, 0)
+            or old.get("_send_sequence") not in (None, 0) or old.get("_send_count") not in (None, 0)):
+        reject()
+    if old["status"] == "queued":
+        if (index != len(members) - 1 or child_id or not _send_hold_eligible(old)
+                or not _cancel_unsent_eligible(old) or not old["_execution_timeline"]):
+            reject()
+    elif (not child_id or index + 1 >= len(members)
+          or members[index + 1] != {**member, "request_id": child_id}
+          or not _cancelled_unsent_step(store, db, parent, member, old, allow_historical=False)):
+        reject()
+    try:
+        body = store.load_input(old["_input_ref"])
+    except (OSError, ValueError, KeyError, TypeError):
+        reject()
+    if (not isinstance(body, dict) or body.get("model") != old["model"]
+            or body.get("product_work") != meta or not isinstance(body.get("messages"), list)
+            or not body["messages"] or not Text._bound_workbench_retained_input(owner, rid, digest, old, body)
+            or old.get("parent_message_id") != body.get("parent_message_id")):
+        reject()
+    # A new conversation cannot rely on invisible messages in the old one.
+    # Require the exact successful text history and its submitted cursor.
+    refs, images = [], []
+    cursor = None
+    for m in members[:index]:
+        if m.get("owner") != owner or m.get("kind") not in {"text", "image"}:
+            reject()
+        if m["kind"] == "image":
+            images.append(m["request_id"])
+            continue
+        saved = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                           (owner, m["request_id"])).fetchone()
+        prior = json.loads(saved[1]) if saved else None
+        if (not _saved_current_session_result(prior) or prior.get("_product_work_key") != parent["key"]
+                or (prior.get("_product_work") or {}).get("step_ref") != m.get("step_ref")
+                or not prior.get("parent_message_id") or prior.get("_recovery_paused")
+                or any(prior.get(k) != old[k] for k in ("provider_binding_id",
+                    "provider_account_identity", "conversation_id", "client_conversation_id"))):
+            reject()
+        cursor = prior["parent_message_id"]
+        refs.append({"request_id": m["request_id"], "input_hash": saved[0],
+                     "result_sha256": hashlib.sha256(prior["content"].encode()).hexdigest()})
+    if not refs or cursor != body["parent_message_id"]:
+        reject()
+    history = []
+    _context(store, db, owner, parent, refs, history=history)
+    _image_context(store, db, owner, parent, images)
+    old["_queued_transfer"] = {"messages": history + body["messages"], "context_refs": refs,
+                               "image_task_ids": images, "thinking_effort": body.get("thinking_effort")}
+    return digest, old, parent
+
+
 def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
-           allow_late_original=False, prepare_copy=False, failed_copy_result=None):
+           allow_late_original=False, prepare_copy=False, failed_copy_result=None, gallery_preview=None,
+           gallery_child_id=None, gallery_read=False, allow_queued=False, registered_child=None):
     from services.advanced_session_successor import _idle
     from services.product_work import admission_control
     from services.text_task_service import TextTaskService
@@ -841,6 +979,13 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
     if not row or input_hash is not None and row[0] != input_hash:
         reject()
     original = json.loads(row[1])
+    original.pop("_verified_gallery", None)
+    original.pop("_gallery_continuation", None)
+    original.pop("_queued_transfer", None)
+    if allow_queued and original.get("status") in {"queued", "cancelled"}:
+        if mode is not None or failed_copy_result is not None:
+            reject()
+        return _queued_source(store, db, owner, original_id, row[0], original, registered_child)
     non_text = _non_text_recognition(original)
     correction = (_missing_copy_correction(store, db, owner, original, now,
                                            historical=allow_late_original)
@@ -850,8 +995,12 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
         reject()
     if correction:
         mode = UNAVAILABLE_SESSION_MODE
+    # A cursor refusal is not an ordinary unavailable session. Recheck the
+    # original proof for this exact child at registration and at every guard.
+    gallery = (mode == UNAVAILABLE_SESSION_MODE and "_gallery_recognition" in original
+               and (gallery_preview is not None or gallery_child_id is not None))
     unavailable = mode == UNAVAILABLE_SESSION_MODE and (
-        _unavailable_session(original, now) or allow_late_original or correction is not None)
+        gallery or _unavailable_session(original, now) or allow_late_original or correction is not None)
     if (mode == UNAVAILABLE_SESSION_MODE and not unavailable
             or TextTaskService._stale_copy_cursor(original) and not allow_late_original
             or original.get("_source") != "internal:listing"
@@ -919,6 +1068,27 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
             reject()
     except (OSError, ValueError, TypeError, KeyError):
         reject()
+    if (mode == UNAVAILABLE_SESSION_MODE and isinstance(original.get(FIELD), dict)
+            and original[FIELD].get("mode") == UNAVAILABLE_SESSION_MODE
+            and str(original["_product_work"].get("step_ref")).startswith("direct-listing.gallery.review:")):
+        ancestor = store.read_receipt(db, "text", owner, original[FIELD]["original_request_id"])
+        if ancestor and "_gallery_recognition" in ancestor:
+            if not prior and (not active or active.get("request_id") != original_id):
+                reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+            original["_gallery_continuation"] = retained["messages"]
+    if gallery:
+        from services.product_work import _gallery_evidence
+        chain = _gallery_evidence(store, db, owner, original, now, retained=(original_id, row[0], retained),
+                                  gallery_read=gallery_read)
+        if (not chain or original.get(FIELD) or prior_sends != 0
+                or not prior and (len(parent["members"]) != 4 or parent.get("results_saved") is not False or active)
+                or prior and (prior != [(gallery_child_id,)] or not active
+                              or active.get("request_id") != gallery_child_id)):
+            reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+        if gallery_preview is not None:
+            gallery_preview.extend(chain)
+        if gallery_child_id is not None:
+            original["_verified_gallery"] = (chain, retained["messages"])
     if correction:
         if original.get(FIELD) != retained.get(FIELD):
             reject()
@@ -984,7 +1154,7 @@ def _codex_fallback_context(store, db, owner, parent, receipt, body):
     return True
 
 
-def _context(store, db, owner, parent, references, *, allow_codex_fallback=False):
+def _context(store, db, owner, parent, references, *, allow_codex_fallback=False, history=None):
     from services.advanced_session_successor import retained_context_input
     from services.product_work import _claims
     from services.text_task_service import TextTaskService
@@ -995,6 +1165,7 @@ def _context(store, db, owner, parent, references, *, allow_codex_fallback=False
                    for r in references)
             or len({r["request_id"] for r in references}) != len(references)):
         reject()
+    last_cursor = None
     for ref in references:
         row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
                          (owner, ref["request_id"])).fetchone()
@@ -1020,6 +1191,13 @@ def _context(store, db, owner, parent, references, *, allow_codex_fallback=False
                         or allow_codex_fallback and _codex_fallback_context(
                             store, db, owner, parent, receipt, body))):
             reject()
+        if history is not None:
+            if (not isinstance(body.get("messages"), list) or not body["messages"]
+                    or (body.get("parent_message_id") or None) != last_cursor):
+                reject()
+            history.extend(body["messages"])
+            history.append({"role": "assistant", "content": content})
+            last_cursor = receipt["parent_message_id"]
 
 
 def _image_context(store, db, owner, parent, task_ids):
@@ -1047,6 +1225,33 @@ def body_from_source(original_id, digest, original, parent, payload,
     non_text = _non_text_recognition(original)
     unavailable = payload.get("mode") == UNAVAILABLE_SESSION_MODE
     refs = payload.get("context_refs")
+    gallery = original.get("_verified_gallery")
+    if gallery or "_gallery_continuation" in original:
+        if gallery:
+            (first, _, _), messages = gallery
+            if (not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], dict)
+                    or refs[0].get("request_id") != first["request_id"]
+                    or refs[0].get("result_sha256") != original["_gallery_recognition"]["accepted_content_sha256"]):
+                reject()
+            messages = [*messages, {"role": "assistant", "content": first["content"]}]
+        else:
+            messages = original["_gallery_continuation"]
+            if refs != original[FIELD]["context_refs"]:
+                reject()
+        if (not unavailable or target_identity != original["provider_account_identity"]
+                or payload.get("image_task_ids") or payload.get("thinking_effort") != "standard"
+                or not isinstance(child_id, str) or not metadata
+                or metadata.get("step_ref") != "direct-listing.gallery.review:" + child_id
+                or not isinstance(messages, list) or not messages
+                or payload.get("messages") != [*messages,
+                    {"role": "user", "content": "Continue this product's current gallery review in this new session using the source material above."}]):
+            reject()
+    queued = original.get("_queued_transfer")
+    if queued:
+        if (metadata != original["_product_work"] or payload.get("mode") != QUEUED_MODE
+                or payload.get("expected_product_work_version") != parent.get("version", 1)
+                or any(payload.get(k) != v for k, v in queued.items())):
+            reject()
     correction = original.get("_missing_copy_result")
     if (correction != payload.get("failed_copy_result") or correction and (
             not isinstance(refs, list) or not any(isinstance(ref, dict)
@@ -1066,7 +1271,7 @@ def body_from_source(original_id, digest, original, parent, payload,
             or metadata is None or metadata["product_ref"] != parent["product_ref"]
             or metadata.get("fairness") != parent.get("fairness")
             or unavailable and not unavailable_step
-            or not unavailable and (next_step == original_step) != (original["status"] == "failed")
+            or not unavailable and (next_step == original_step) != (original["status"] == "failed" or bool(queued))
             or original["status"] == "succeeded" and not unavailable and original_id not in {
                 ref.get("request_id") for ref in payload.get("context_refs", []) if isinstance(ref, dict)}
             or not isinstance(payload.get("messages"), list) or not payload["messages"]
@@ -1083,9 +1288,9 @@ def body_from_source(original_id, digest, original, parent, payload,
               **({"failed_copy_result": correction} if correction else {}),
               "image_task_ids": deepcopy(payload.get("image_task_ids", [])),
               "product_work": metadata,
-              **({"mode": UNAVAILABLE_SESSION_MODE,
+              **({"mode": payload["mode"],
                   "expected_product_work_version": payload["expected_product_work_version"]}
-                 if unavailable else {"mode": NON_TEXT_MODE} if non_text else {})}
+                 if unavailable or queued else {"mode": NON_TEXT_MODE} if non_text else {})}
     body = {"client_request_id": child_id,
             "client_conversation_id": marker["child_client_conversation_id"],
             "model": original["model"], "messages": deepcopy(payload["messages"]),
@@ -1121,11 +1326,67 @@ def order_link(previous, child):
         and child.get("_product_work") == marker.get("product_work"))
 
 
+def gallery_history(store, db, parent, original, child, now):
+    """Prove the frozen first switch even after its child has itself retired."""
+    from services.product_work import _gallery_evidence
+    owner, rid = parent["owner"], original["request_id"]
+    try:
+        marker = child[FIELD]
+        if (not order_link(original, child) or marker.get("mode") != UNAVAILABLE_SESSION_MODE
+                or marker.get("expected_product_work_version") != parent.get("version", 1)
+                or original.get("_product_work_key") != parent["key"]
+                or db.execute("SELECT id FROM requests WHERE owner=? AND "
+                              "json_extract(receipt,'$._supersedes_request_id')=?",
+                              (owner, rid)).fetchall() != [(child["request_id"],)]):
+            return
+        digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, rid)).fetchone()[0]
+        retained = store.load_input(original["_input_ref"])
+        chain = _gallery_evidence(store, db, owner, original, now, retired=True,
+                                  retained=(rid, digest, retained))
+        if chain:
+            verified = {**original, "_verified_gallery": (chain, retained["messages"])}
+            _validate_handoff_input(store, db, owner, verified, digest, parent, child, None, False)
+            return chain
+    except (ConversationBindingError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        return
+
+
+def gallery_archive_chain(store, db, parent, old, current, now):
+    """None for ordinary archive, A/B/C for G, empty tuple for its stopped first child."""
+    owner = parent["owner"]
+    old_is_gallery = "_gallery_recognition" in old
+    if not old_is_gallery:
+        if (not isinstance(old.get(FIELD), dict)
+                or old[FIELD].get("mode") != UNAVAILABLE_SESSION_MODE
+                or not str((old.get("_product_work") or {}).get("step_ref")).startswith("direct-listing.gallery.review:")):
+            return None
+        root = store.read_receipt(db, "text", owner, old.get("_supersedes_request_id"))
+        if not root or "_gallery_recognition" not in root:
+            return None
+    from services.product_work import _saved_current_session_result
+    if (current["request_id"] != parent["active_session"]["request_id"]
+            or not (_saved_current_session_result(current) or stopped_gallery_send(current, now)
+                    and exhausted_listing_handoff_failure(store, db, parent, now))):
+        reject()
+    previous = validate(store, db, owner, current, now, require_target_current=False)
+    if old_is_gallery and current.get("_supersedes_request_id") == old["request_id"]:
+        return previous["_verified_gallery"][0]
+    if not previous.get("_gallery_continuation") or not _unavailable_session(previous, now):
+        reject()
+    if not old_is_gallery:
+        if previous["request_id"] != old["request_id"]:
+            reject()
+        return ()
+    chain = gallery_history(store, db, parent, old, previous, now)
+    if not chain:
+        reject()
+    return chain
+
+
 def validate(store, db, owner, child, now, *, body=None, registering=False,
              require_target_current=True, closing_review=False):
     from services.account_service import account_service
     from services.model_service import model_catalog_service
-    from services.text_task_service import TextTaskService
 
     marker = child.get(FIELD)
     marker_shapes = ({
@@ -1159,15 +1420,18 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
             reject("CHAT_SUPERSEDE_PREDECESSOR_BUSY")
     switched = unavailable and not registering and registered_new_session(
         store, db, owner, original_id, child, now, closing_review=closing_review)
+    queued = marker.get("mode") == QUEUED_MODE
     digest, old, parent = source(store, db, owner, original_id, now,
-        input_hash=marker.get("original_input_hash"), mode=marker.get("mode"),
-        failed_copy_result=marker.get("failed_copy_result"),
+        input_hash=marker.get("original_input_hash"), mode=None if queued else marker.get("mode"),
+        allow_queued=queued, registered_child=child["request_id"] if queued and not registering else None,
+        gallery_child_id=child.get("request_id"), failed_copy_result=marker.get("failed_copy_result"),
         allow_late_original=unavailable and not registering and (
             late_child_observed(child) or switched))
     non_text = _non_text_recognition(old)
-    if ((marker.get("mode") == NON_TEXT_MODE) != non_text
-            or unavailable != ("expected_product_work_version" in marker)
-            or unavailable and (type(marker.get("expected_product_work_version")) is not int
+    if (queued != bool(old.get("_queued_transfer"))
+            or (marker.get("mode") == NON_TEXT_MODE) != non_text
+            or (unavailable or queued) != ("expected_product_work_version" in marker)
+            or (unavailable or queued) and (type(marker.get("expected_product_work_version")) is not int
                                 or marker["expected_product_work_version"] < 1)):
         reject()
     if unavailable:
@@ -1214,37 +1478,7 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
         reject("CHAT_ACCOUNT_HANDOFF_CONFLICT")
     if registering and not _later_members_safe(store, db, parent, original_id, now):
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
-    if body is None:
-        try:
-            body = store.load_input(child["_input_ref"])
-        except (OSError, ValueError, TypeError, KeyError):
-            reject()
-    payload = {"client_request_id": child["request_id"],
-               "target_account_ref": marker["target_account_ref"],
-               "context_refs": marker["context_refs"],
-               "failed_copy_result": marker.get("failed_copy_result"),
-               "image_task_ids": marker["image_task_ids"],
-               "product_work": marker["product_work"],
-               "messages": body.get("messages"),
-               "thinking_effort": body.get("thinking_effort"),
-               **({"mode": UNAVAILABLE_SESSION_MODE,
-                   "expected_product_work_version": marker["expected_product_work_version"]}
-                  if unavailable else {})}
-    if payload["context_refs"] or not (non_text or unavailable):
-        _context(store, db, owner, parent, payload["context_refs"], allow_codex_fallback=unavailable)
-    _image_context(store, db, owner, parent, payload["image_task_ids"])
-    expected = body_from_source(original_id, digest, old, parent, payload,
-                                marker["target_account_identity"], child["provider_binding_id"])
-    if body != expected or marker != expected[FIELD]:
-        reject()
-    saved = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
-                       (owner, child["request_id"])).fetchone()
-    if saved and TextTaskService._submission_identity(owner, body) != (child["request_id"], saved[0]):
-        reject()
-    if not registering and (child.get("_product_work_key") != old["_product_work_key"]
-                            or type(child.get("_sequence")) is not int
-                            or child["_sequence"] <= old.get("_sequence", 0)):
-        reject()
+    _validate_handoff_input(store, db, owner, old, digest, parent, child, body, registering)
     if require_target_current:
         try:
             identity = account_service.resolve_public_chat_account(marker["target_account_ref"])
@@ -1258,3 +1492,43 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
                 or model_reason != "listed"):
             reject("CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
     return old
+
+
+def _validate_handoff_input(store, db, owner, old, digest, parent, child, body, registering):
+    from services.text_task_service import TextTaskService
+    original_id, marker = old["request_id"], child[FIELD]
+    unavailable = marker.get("mode") == UNAVAILABLE_SESSION_MODE
+    queued = marker.get("mode") == QUEUED_MODE
+    non_text = _non_text_recognition(old)
+    if body is None:
+        try:
+            body = store.load_input(child["_input_ref"])
+        except (OSError, ValueError, TypeError, KeyError):
+            reject()
+    payload = {"client_request_id": child["request_id"],
+               "target_account_ref": marker["target_account_ref"],
+               "context_refs": marker["context_refs"],
+               "failed_copy_result": marker.get("failed_copy_result"),
+               "image_task_ids": marker["image_task_ids"],
+               "product_work": marker["product_work"],
+               "messages": body.get("messages"),
+               "thinking_effort": body.get("thinking_effort"),
+               **({"mode": marker["mode"],
+                   "expected_product_work_version": marker["expected_product_work_version"]}
+                  if unavailable or queued else {})}
+    if not queued:
+        if payload["context_refs"] or not (non_text or unavailable):
+            _context(store, db, owner, parent, payload["context_refs"], allow_codex_fallback=unavailable)
+        _image_context(store, db, owner, parent, payload["image_task_ids"])
+    expected = body_from_source(original_id, digest, old, parent, payload,
+                                marker["target_account_identity"], child["provider_binding_id"])
+    if body != expected or marker != expected[FIELD]:
+        reject()
+    saved = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                       (owner, child["request_id"])).fetchone()
+    if saved and TextTaskService._submission_identity(owner, body) != (child["request_id"], saved[0]):
+        reject()
+    if not registering and (child.get("_product_work_key") != old["_product_work_key"]
+                            or type(child.get("_sequence")) is not int
+                            or child["_sequence"] <= old.get("_sequence", 0)):
+        reject()

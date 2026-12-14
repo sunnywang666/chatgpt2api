@@ -1572,8 +1572,14 @@ class PoolAdmission:
                     continue
             if kind == "text":
                 from services.text_task_service import TextTaskService
-                due = ((unknown_text_result(r) or compatibility_recheck) and r.get("provider_binding_id")
-                       and TextTaskService._recovery_due(r, now))
+                gallery_read = TextTaskService._gallery_read_pending(r)
+                due = ((unknown_text_result(r) or compatibility_recheck or gallery_read)
+                       and r.get("provider_binding_id") and TextTaskService._recovery_due(r, now))
+                if due and gallery_read:
+                    from services.product_work import admission_control
+                    with self.store.connect() as db:
+                        parent = self.store.runtime(db, r["_product_work_key"])
+                    due = parent and admission_control(parent)["state"] == "active"
             else:
                 due = image_original_recovery_pending(r) and float(r.get("next_poll_at") or 0) <= now
             if due:
@@ -3753,7 +3759,11 @@ class PoolAdmission:
             missing_node_completed_predecessors = set()
             if context.kind == "text" and r.get("_supersedes_request_id"):
                 from services.text_task_service import TextTaskService
-                TextTaskService._validate_supersede(self.store, db, context.owner, r, now)
+                previous = TextTaskService._validate_supersede(self.store, db, context.owner, r, now)
+                gallery = getattr(context, "gallery_handoff_original", None)
+                if (gallery or (previous or {}).get("_verified_gallery") or (previous or {}).get("_gallery_continuation")) and (
+                        not getattr(context, "gallery_handoff_checked", False) or previous != gallery):
+                    raise AdmissionLost("gallery handoff changed before send")
                 if r.get(TextTaskService.MISSING_NODE_RETRY_FIELD):
                     if not TextTaskService._missing_node_model_rejection_retry(
                             self.store, db, context.owner, r, now):
@@ -4240,7 +4250,8 @@ def configure_original_task_admission():
         image_task_service._run_task(context.owner + ":" + context.request_id, body["mode"], payload,
                                      body["identity"], str(payload.get("model") or "gpt-image-2"))
     admission.register("image", image)
-    admission.recoveries["text"] = lambda owner, request_id: text_task_service.read(owner, request_id)
+    admission.recoveries["text"] = lambda owner, request_id: text_task_service.read(
+        owner, request_id, _scheduled_recovery=True)
     admission.recoveries["image"] = lambda owner, request_id: image_task_service.resume_poll({"id": owner, "role": "user"}, request_id)
     text_task_service.admission = admission
     image_task_service.admission = admission
