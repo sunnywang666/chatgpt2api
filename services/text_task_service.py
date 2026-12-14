@@ -6,6 +6,7 @@ An interrupted upstream operation is queried, never automatically resubmitted.
 """
 from __future__ import annotations
 
+import errno
 import heapq
 import itertools
 import base64
@@ -55,6 +56,10 @@ from utils.upstream_error import safe_upstream_response_ids
 
 class TextTaskCapacityError(RuntimeError):
     pass
+
+
+class OrdinaryInputReadUnavailable(RuntimeError):
+    """The frozen input could not be checked. No withdrawal decision was made."""
 
 
 class TextRecoveryLeaseBusy(RuntimeError):
@@ -2597,7 +2602,7 @@ class TextTaskService:
                 or receipt.get("upstream_submission_started", False) is not False
                 or receipt.get("_upstream_terminal", False) is not False
                 or any(receipt.get(k) for k in ("_send_hold", "_product_work", "_product_work_key",
-                    "_product_unsent_cancelled", "_work_key", "_retry_unsent_of", "_derived_input",
+                    "_product_unsent_cancelled", "_retry_unsent_of", "_derived_input",
                     "_text_account_handoff", "_text_account_successor", "_superseded_by_request_id",
                     "_account_resource", "_editable_task_id", "_public_route",
                     "manual_result", COMPLETED_SUCCESSOR_EVIDENCE_FIELD))):
@@ -2616,7 +2621,15 @@ class TextTaskService:
             if (not _send_hold_eligible(original) or not _cancel_unsent_eligible(original)
                     or len(original["_execution_timeline"]) != 1):
                 return {}
-            body = self.store.load_input(original["_input_ref"])
+            try:
+                body = self.store.load_input(original["_input_ref"])
+            except OSError as exc:
+                # A bad reference, unsafe path or invalid contents cannot grant
+                # permission. Only an interrupted read is temporarily undecided.
+                if (isinstance(exc, (TimeoutError, InterruptedError, BlockingIOError))
+                        or exc.errno in (errno.EIO, errno.EBUSY, errno.ESTALE, errno.EMFILE, errno.ENFILE)):
+                    raise OrdinaryInputReadUnavailable from None
+                return {}
             if (not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]
                     or any(body.get(k) for k in ("product_work", "supersedes_request_id", "derived_input",
                                                  "retry_unsent_request_id", "_work_key", "_previous_request_id"))
@@ -2651,6 +2664,10 @@ class TextTaskService:
                 raise ConversationBindingError("request not found", code="TASK_NOT_FOUND")
             digest, raw = row
             receipt = json.loads(raw)
+            if (digest != expected_request_hash or not isinstance(expected_binding, dict)
+                    or any(receipt.get(key) != value for key, value in expected_binding.items())):
+                raise ConversationBindingError("ordinary request changed or ineligible",
+                                               code="TEXT_REQUEST_NOT_CANCELLABLE")
             state = self._ordinary_cancellation(db, owner, request_id, digest, receipt)
             proof = state.get("cancelled_unsent")
             context = proof or state.get("cancel_unsent_context")
