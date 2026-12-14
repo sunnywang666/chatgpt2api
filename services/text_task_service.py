@@ -489,8 +489,8 @@ class TextTaskService:
                 or receipt.get("status") != "succeeded"
                 or receipt.get("upstream_outcome") != "completed"
                 or receipt.get("error_code") is not None
-                or not isinstance(receipt.get("content"), str) or not receipt["content"].strip()
                 or receipt.get("_turn_reserved") is not True
+                or not isinstance(receipt.get("content"), str) or not receipt["content"].strip()
                 or receipt.get("_recovery_paused") is True or receipt.get("_recovery_suppressed") is True
                 or receipt.get("_completion") or receipt.get("_completion_of")
                 or receipt.get("_missing_successor_resume")

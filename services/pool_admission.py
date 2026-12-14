@@ -66,7 +66,7 @@ _SAFE_STREAM_HANDOFF_STAGES = frozenset({
 _EXPIRED_UNSENT_BEFORE_SEND = object()
 
 
-def _verified_incomplete_compact_links(text_rows):
+def _verified_incomplete_compact_links(text_receipts, hashes):
     """Return immutable direct parent/child compact links from one snapshot.
 
     This is intentionally a receipt-snapshot check, not the full supersede
@@ -77,13 +77,12 @@ def _verified_incomplete_compact_links(text_rows):
     """
     from services.text_task_service import TextTaskService
 
+    if not hashes:
+        return ()
     receipts = {}
-    hashes = {}
     descendants = {}
-    for owner, request_id, request_hash, receipt in text_rows:
-        key = (owner, request_id)
-        receipts[key] = receipt
-        hashes[key] = request_hash
+    for _, owner, request_id, receipt in text_receipts:
+        receipts[(owner, request_id)] = receipt
         for field in ("_supersedes_request_id", "_codex_fallback_of"):
             parent_id = receipt.get(field)
             if isinstance(parent_id, str) and parent_id:
@@ -122,18 +121,18 @@ def _verified_incomplete_compact_links(text_rows):
     return tuple(verified)
 
 
-def _verified_current_incomplete_leaves(text_rows):
+def _verified_current_incomplete_leaves(links):
     """Return sent compact-successor leaves safe to keep in the contributor lane."""
     from services.text_task_service import TextTaskService
 
     return frozenset(
         (owner, successor["request_id"])
-        for owner, _parent_id, _parent, successor in _verified_incomplete_compact_links(text_rows)
+        for owner, _parent_id, _parent, successor in links
         if TextTaskService._normal_sent_chat_result_recovery(successor)
     )
 
 
-def _verified_saved_incomplete_successor_parents(text_rows):
+def _verified_saved_incomplete_successor_parents(links):
     """Return old originals whose one saved compact child needs an exact final read.
 
     This only changes recovery scheduling priority.  A saved child is never
@@ -146,12 +145,11 @@ def _verified_saved_incomplete_successor_parents(text_rows):
     leases = ("_claim_id", "_claim_until", "recovery_claimed_at", "recovery_lease_until",
               "_recovery_claim_id", "_recovery_claim_until")
     verified = set()
-    for owner, parent_id, parent, successor in _verified_incomplete_compact_links(text_rows):
+    for owner, parent_id, parent, successor in links:
         product_key = parent.get("_product_work_key")
         product_step = parent.get("_product_work")
         if (successor.get("status") != "succeeded"
                 or successor.get("upstream_outcome") != "completed"
-                or not isinstance(successor.get("content"), str) or not successor["content"].strip()
                 or any(successor.get(key) for key in controls)
                 or any(successor.get(key) is not None for key in leases)
                 or not isinstance(product_key, str) or not product_key
@@ -159,7 +157,8 @@ def _verified_saved_incomplete_successor_parents(text_rows):
                 or not isinstance(product_step, dict)
                 or not all(isinstance(product_step.get(key), str) and product_step[key]
                            for key in ("product_ref", "step_ref"))
-                or successor.get("_product_work") != product_step):
+                or successor.get("_product_work") != product_step
+                or not isinstance(successor.get("content"), str) or not successor["content"].strip()):
             continue
         verified.add((owner, parent_id))
     return frozenset(verified)
@@ -1603,13 +1602,14 @@ class PoolAdmission:
             # Recovery needs all text lineage to recognize a transferred empty
             # root, but must keep the existing status prefilter for potentially
             # large, completed image payloads.
-            text_rows = [(owner, request_id, request_hash, json.loads(raw))
-                         for owner, request_id, request_hash, raw in db.execute(
-                             "SELECT owner,id,request_hash,receipt FROM requests")]
-            verified_current_incomplete_leaves = _verified_current_incomplete_leaves(text_rows)
-            verified_saved_incomplete_successor_parents = _verified_saved_incomplete_successor_parents(text_rows)
-            text_receipts = [("text", owner, request_id, receipt)
-                             for owner, request_id, _request_hash, receipt in text_rows]
+            # Metadata, parent hashes and any required saved result must agree.
+            # A deferred read transaction leaves the writer available.
+            db.execute("BEGIN")
+            text_receipts, hashes = self.store.recovery_text_snapshot(db)
+            if background:
+                links = _verified_incomplete_compact_links(text_receipts, hashes)
+                verified_current_incomplete_leaves = _verified_current_incomplete_leaves(links)
+                verified_saved_incomplete_successor_parents = _verified_saved_incomplete_successor_parents(links)
             image_receipts = [("image", receipt["owner_id"], receipt["id"], receipt)
                               for _, raw in db.execute(
                                   "SELECT task_key,receipt FROM image_requests WHERE "
@@ -1646,13 +1646,13 @@ class PoolAdmission:
                         continue
                     if child:
                         dependent.append((owner, request_id, receipt, child))
-        receipts = text_receipts + image_receipts
-        from services.text_task_service import TextTaskService
-        rows = [row for row in receipts if (
-            row[3].get("status") in {"unknown", "failed", "error"}
-            or row[0] == "text" and TextTaskService._completed_reserved_original_recheck(row[3], now)
-        )]
-        _, transferred_empty_turns = self._empty_turn_transfers(receipts)
+            receipts = text_receipts + image_receipts
+            from services.text_task_service import TextTaskService
+            rows = [row for row in receipts if (
+                row[3].get("status") in {"unknown", "failed", "error"}
+                or row[0] == "text" and TextTaskService._completed_reserved_original_recheck(row[3], now)
+            )]
+            _, transferred_empty_turns = self._empty_turn_transfers(receipts)
         # Use the existing persisted retry timestamps. A short-backoff legacy
         # scan must not monopolize recovery ahead of other overdue originals.
         # Missing/zero retry times are immediately due. Image created_at is a

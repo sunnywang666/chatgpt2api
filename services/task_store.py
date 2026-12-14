@@ -710,7 +710,26 @@ class TaskStore:
                   original['conversation_id'], *external_request_ids)
         return self._projected_receipts(db, where, values)
 
-    def _projected_receipts(self, db, where, values, *, dashboard=False):
+    def recovery_text_snapshot(self, db):
+        """Keep every possible lineage conflict, without scanning saved answers.
+
+        Only a compact successor's parent needs its canonical input hash. Fetch
+        those keys together using the owner/id primary key in this read snapshot.
+        Never infer a missing hash from a receipt.
+        """
+        rows = self._projected_receipts(db, "", (), text_only=True)
+        parents = {(owner, parent) for _, owner, _, row in rows
+                   if row.get("_supersedes_incomplete") is True
+                   and isinstance(parent := row.get("_supersedes_request_id"), str) and parent}
+        hashes = {}
+        if parents:
+            hashes = {(owner, rid): digest for owner, rid, digest in db.execute(
+                "SELECT r.owner,r.id,r.request_hash FROM json_each(?) AS link CROSS JOIN requests AS r "
+                "WHERE r.owner=json_extract(link.value,'$[0]') AND r.id=json_extract(link.value,'$[1]')",
+                (json.dumps(list(parents)),))}
+        return rows, hashes
+
+    def _projected_receipts(self, db, where, values, *, dashboard=False, text_only=False):
         rows = []
 
         def load_canonical(kind, owner, request_id):
@@ -747,6 +766,8 @@ class TaskStore:
         for _rowid, owner, request_id, raw, content, data in text_rows:
             rows.append(projected("text", owner, request_id, json.loads(raw), content, data))
         del text_rows
+        if text_only:
+            return rows
         image_sql = (f"SELECT rowid,task_key,{_CLAIM_METADATA},{_CONTENT_TYPE},{_DATA_TYPE}" +
                      " FROM image_requests INDEXED BY image_requests_claim_receipt_projection" +
                      where.format(owner=f"json_extract({_CLAIM_METADATA},'$.owner_id')"))

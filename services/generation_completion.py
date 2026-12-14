@@ -1513,7 +1513,7 @@ class GenerationCompletionService:
         # Only newly accepted pure-generation requests opt into the automatic
         # policy. Upgrading never silently replays historical UNKNOWN receipts.
         with self.store.transaction() as db:
-            for kind, owner, rid, row in self.store.receipts(
+            for kind, owner, rid, row in self.store.claim_receipts(
                     db, statuses=("unknown", "failed", "error"), include_pending_completion=True):
                 if (row.get("_automatic_generation_recovery") and not row.get("_completion")
                         and not row.get("_completion_of") and row.get("status") in {"unknown", "failed", "error"}
@@ -1534,7 +1534,7 @@ class GenerationCompletionService:
                     if state.get("selected_id"):
                         self.store.write_receipt(db, kind, owner, rid, row)
         with self.store.connect() as db:
-            candidates = [(kind, owner, rid, row) for kind, owner, rid, row in self.store.receipts(
+            candidates = [(kind, owner, rid, row) for kind, owner, rid, row in self.store.claim_receipts(
                               db, statuses=(), include_pending_completion=True)
                           if row.get("_completion", {}).get("state") not in {None, "completed", "result_ready"}
                           and not (read_only_original_state(row.get("_completion"))
