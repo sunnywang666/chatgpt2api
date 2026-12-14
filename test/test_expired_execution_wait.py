@@ -58,6 +58,21 @@ def waiter(service, name="waiting", session="independent"):
     })
 
 
+def assert_preparation_then_send(claimed, observer):
+    # A local lease fences the request before it consumes a Chat turn.
+    preparing = claimed.receipt()
+    assert preparing["status"] == "running" and preparing["_executing"] is True
+    assert preparing["_claim_id"] == claimed.claim and claimed.claim
+    assert preparing["_claim_until"] > observer.clock()
+    assert preparing["_submission_started"] is False and preparing["_turn_reserved"] is False
+    assert observer.resource_snapshot()["chat_turn"]["inflight"] == 0
+    assert observer.claim_next() is None
+    claimed.before_send()
+    sent = claimed.receipt()
+    assert sent["_claim_id"] == claimed.claim
+    assert sent["_submission_started"] is True and sent["_turn_reserved"] is True
+
+
 def test_background_read_ends_local_wait_but_preserves_original_and_session_order(tmp_path):
     service, admission, backend, legacy = migration(tmp_path)
     waiter(service)
@@ -76,6 +91,7 @@ def test_background_read_ends_local_wait_but_preserves_original_and_session_orde
     assert claimed.request_id == "waiting"
     assert admission.claim_next() is None
     _, _, restarted = build(tmp_path, admission.clock)
+    assert_preparation_then_send(claimed, restarted)
     assert restarted.resource_snapshot()["chat_turn"]["inflight"] == 1
     assert restarted.claim_next() is None
     assert saved(service) == row
@@ -114,9 +130,11 @@ def test_existing_qualified_evidence_is_applied_atomically_on_restart(tmp_path, 
     waiter(service)
     _, _, restarted = build(tmp_path, admission.clock)
     assert restarted.resource_snapshot()["chat_turn"]["inflight"] == 1
-    assert restarted.claim_next().request_id == "waiting"
+    claimed = restarted.claim_next()
+    assert claimed.request_id == "waiting"
     assert saved(service)["status"] == "failed"
     assert saved(service)["upstream_outcome"] == "unknown"
+    assert_preparation_then_send(claimed, admission)
     assert restarted.resource_snapshot()["chat_turn"]["inflight"] == 1
     stale = ExecutionContext(admission, "text", "owner", "old-0", "expired-worker")
     with pytest.raises(AdmissionLost):
