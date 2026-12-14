@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from services.text_task_service import TextTaskService
-from services.pool_admission import (original_turn_ended,
+from services.pool_admission import (original_turn_ended, _verified_incomplete_compact_links,
                                      _verified_saved_incomplete_successor_parents)
 from test.test_pool_admission import build, Clock
 from test.test_text_task_service import QueuedExecutor
@@ -46,7 +46,10 @@ def recovery(tmp_path):
         workers.append(worker)
         return worker
 
-    with patch("services.pool_admission.threading.Thread", side_effect=thread):
+    # Keep the mock local. Starlette may import AnyIO's worker Thread while
+    # this fixture is active, including when the HTTP test runs by itself.
+    with patch("services.pool_admission.threading", wraps=threading) as scheduler_threads:
+        scheduler_threads.Thread.side_effect = thread
         yield SimpleNamespace(admission=admission, text=text, store=store, clock=clock,
                               original=original, release=release, queue=queue)
         release.set()
@@ -54,6 +57,37 @@ def recovery(tmp_path):
             if worker.ident is not None:
                 worker.join(2)
                 assert not worker.is_alive()
+
+
+def test_recovery_skips_unrelated_saved_bodies_but_keeps_due_order(recovery):
+    from services.generation_completion import GenerationCompletionService
+    r = recovery
+    r.admission.generation_completion = GenerationCompletionService(r.text, None, None, clock=r.clock)
+    body = "saved-body-" + "x" * 16384
+    with r.store.transaction() as db:
+        db.executemany("INSERT INTO requests VALUES(?,?,?,?)", (
+            ("owner", f"saved-{i}", "historical", json.dumps({
+                "request_id": f"saved-{i}", "_submission_started": True, "status": "succeeded",
+                "upstream_outcome": "completed", "_turn_reserved": False, "content": body,
+                "data": {"saved": True},
+            })) for i in range(128)))
+        db.execute("INSERT INTO image_requests VALUES(?,?)", ("huge-image", json.dumps({
+            "id": "huge-image", "owner_id": "owner", "status": "succeeded", "data": [body]})))
+    for rid in ("late", "first", "second", "future", "paused"):
+        r.original(rid)
+    for rid, due in (("late", 8), ("first", 2), ("second", 2), ("future", r.clock() + 1), ("paused", 1)):
+        r.text._update("owner", rid, recovery_next_at=due, _recovery_paused=rid == "paused")
+
+    loads = json.loads
+    def no_history(raw, *args, **kwargs):
+        assert "saved-body-" not in raw, "reading unrelated saved results delays all due originals"
+        return loads(raw, *args, **kwargs)
+
+    r.admission.recoveries["text"] = lambda *_: pytest.fail("the scan must not send")
+    with patch("json.loads", side_effect=no_history), patch.object(
+            r.admission, "_dispatch_recovery_candidates") as dispatch:
+        r.admission.recover_one(background=True)
+    assert [row[2] for row in dispatch.call_args.args[0]] == ["first", "second", "late"]
 
 
 def test_slow_original_does_not_block_other_account_or_independent_conversation(recovery):
@@ -1168,6 +1202,24 @@ def test_qualified_stalled_original_remains_released_history(recovery):
                             "qualified-stalled", "contributor-3"]
 
 
+def test_original_read_snapshot_uses_only_canonical_owner_parent_hashes(recovery):
+    r = recovery
+    parent, child = compact_incomplete_leaf(r)
+    r.original(parent, owner="neighbour")
+    with r.store.connect() as db:
+        db.execute("UPDATE requests SET request_hash='foreign' WHERE owner='neighbour' AND id=?", (parent,))
+        raw = db.execute("SELECT request_hash FROM requests WHERE owner='owner' AND id=?", (parent,)).fetchone()[0]
+        rows, hashes = r.store.recovery_text_snapshot(db)
+        assert hashes == {("owner", parent): raw}
+        assert [(owner, rid) for _, owner, rid, _ in rows] == [
+            ("owner", parent), ("owner", child), ("neighbour", parent)]
+        assert len(_verified_incomplete_compact_links(rows, hashes)) == 1
+        # Neither the saved successor nor another owner can supply a missing
+        # canonical input hash, even if their own receipts still agree.
+        db.execute("UPDATE requests SET request_hash=NULL WHERE owner='owner' AND id=?", (parent,))
+        assert not _verified_incomplete_compact_links(*r.store.recovery_text_snapshot(db))
+
+
 def test_sent_compact_leaf_keeps_current_read_priority_and_preserves_three_to_one(recovery):
     r = recovery
     parent_id, child_id = compact_incomplete_leaf(r)
@@ -1200,9 +1252,8 @@ def test_saved_compact_child_prioritizes_only_its_unfinished_original_read(recov
                    content="saved compact copy", _turn_reserved=False, _executing=False,
                    recovery_claim_id=None, recovery_claimed_at=None, recovery_lease_until=None)
     with r.store.connect() as db:
-        rows = [(owner, rid, digest, json.loads(raw)) for owner, rid, digest, raw in
-                db.execute("SELECT owner,id,request_hash,receipt FROM requests")]
-    assert ("owner", parent_id) in _verified_saved_incomplete_successor_parents(rows)
+        links = _verified_incomplete_compact_links(*r.store.recovery_text_snapshot(db))
+    assert ("owner", parent_id) in _verified_saved_incomplete_successor_parents(links)
     for index in range(2):
         r.original(f"contributor-{index}")
         r.text._update("owner", f"contributor-{index}", recovery_next_at=index + 1)
@@ -1259,9 +1310,8 @@ def test_saved_compact_child_without_strict_chain_stays_released_history(recover
                        status="succeeded", upstream_outcome="completed", content="other saved copy")
     r.text._update("owner", child_id, **changes)
     with r.store.connect() as db:
-        rows = [(owner, rid, digest, json.loads(raw)) for owner, rid, digest, raw in
-                db.execute("SELECT owner,id,request_hash,receipt FROM requests")]
-    assert ("owner", parent_id) not in _verified_saved_incomplete_successor_parents(rows)
+        links = _verified_incomplete_compact_links(*r.store.recovery_text_snapshot(db))
+    assert ("owner", parent_id) not in _verified_saved_incomplete_successor_parents(links)
     r.original("ordinary-contributor")
     r.text._update("owner", "ordinary-contributor", recovery_next_at=1)
 
@@ -1315,9 +1365,8 @@ def test_unverified_compact_lineage_stays_released_history(recovery, invalid):
 
     from services.pool_admission import _verified_current_incomplete_leaves
     with r.store.connect() as db:
-        rows = [(owner, rid, digest, json.loads(raw)) for owner, rid, digest, raw in
-                db.execute("SELECT owner,id,request_hash,receipt FROM requests")]
-    assert (child_owner, child_id) not in _verified_current_incomplete_leaves(rows)
+        links = _verified_incomplete_compact_links(*r.store.recovery_text_snapshot(db))
+    assert (child_owner, child_id) not in _verified_current_incomplete_leaves(links)
     r.original("ordinary-contributor")
     r.text._update("owner", "ordinary-contributor", recovery_next_at=1)
     admitted = []
