@@ -30,17 +30,25 @@ def pending_image_result_ids(receipt):
     return result if any(result.values()) else {}
 
 
+def incomplete_recovery_stopped(receipt):
+    """Project a persisted local read stop without inventing a transport outcome."""
+    ended = receipt.get("_attempt_finished_at")
+    return (receipt.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
+            and type(ended) in (int, float) and math.isfinite(ended)
+            and receipt.get("status") == "unknown"
+            and (receipt.get("upstream_outcome") == "unknown"
+                 or "upstream_outcome" not in receipt
+                 and receipt.get("error_code") == "CONVERSATION_OUTCOME_UNKNOWN"
+                 and receipt.get("_submission_started") is True))
+
+
 def recovery_control(receipt):
     """A read pause never certifies that an already claimed operation stopped."""
     paused = receipt.get("_recovery_paused") is True
     in_flight = bool(receipt.get("recovery_claim_id") or receipt.get("_executing")
                      or receipt.get("status") == "running")
     stopped = receipt.get("_recovery_suppressed") is True
-    ended = receipt.get("_attempt_finished_at")
-    automatic_stop = (receipt.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
-                      and type(ended) in (int, float) and math.isfinite(ended)
-                      and receipt.get("status") == "unknown"
-                      and receipt.get("upstream_outcome") == "unknown")
+    automatic_stop = incomplete_recovery_stopped(receipt)
     version = receipt.get("_recovery_control_version", 0)
     return {"state": "pausing" if paused and in_flight else "paused" if paused else "stopped" if stopped or automatic_stop else "active",
             "in_flight": in_flight,
@@ -644,6 +652,15 @@ class TaskStore:
         sql = "SELECT rowid,name,value FROM task_runtime WHERE name LIKE ?"
         return {key: json.loads(value) for _, key, value in
                 cls._dashboard_rows(db, sql, (pattern,), "rid,name,value")}
+
+    @staticmethod
+    def has_text_dependent(db, owner, original_id):
+        # Even multiple conflicting children must block a withdrawal.
+        links = ("_supersedes_request_id", "_retry_unsent_of", "_previous_request_id",
+                 "_codex_fallback_of", "_completion_of", "_same_session_retry_of")
+        refs = ",".join(f"json_extract({_CLAIM_METADATA},'$.{field}')" for field in links)
+        return db.execute("SELECT 1 FROM requests INDEXED BY requests_claim_receipt_projection "
+                          f"WHERE owner=? AND ? IN ({refs}) LIMIT 1", (owner, original_id)).fetchone() is not None
 
     @staticmethod
     def sole_text_successor(db, owner, original_id):

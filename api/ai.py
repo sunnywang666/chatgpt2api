@@ -340,6 +340,14 @@ class ConversationArchiveRequest(BaseModel):
     parent_message_id: str = Field(min_length=1)
 
 
+class OrdinaryUnsentCancellationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal["dry-run", "apply"]
+    expected_request_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    expected_binding: ConversationArchiveRequest
+    reason: Literal["independent_stage_replacement"]
+
+
 class MissingSuccessorResumeRequest(ConversationArchiveRequest):
     client_request_id: str = Field(min_length=1, max_length=200)
     supersedes_request_id: str = Field(min_length=1, max_length=200)
@@ -660,16 +668,20 @@ def create_router() -> APIRouter:
 
     @router.get("/api/conversation-bindings/text-requests/{request_id}/snapshot")
     async def snapshot_bound_text_request(request_id: str, request: Request, response: Response,
-                                          authorization: str | None = Header(default=None)):
+                                          authorization: str | None = Header(default=None),
+                                          include_cancel_unsent_context: bool = False):
         identity = require_identity(authorization, request=request)
         response.headers["Cache-Control"] = "private, no-store"
         include_manual = (identity.get("role") == "admin"
                           and trusted_source(identity, request) == "internal:listing"
                           and getattr(request.state, "company_identity", None) is None
                           and not is_external(request))
+        options = {"include_manual_result": include_manual}
+        if include_manual and identity.get("id") and include_cancel_unsent_context:
+            require_chat_text_policy(identity)
+            options["include_cancel_unsent_context"] = True
         result = await run_in_threadpool(text_task_service.read_snapshot,
-                                         str(identity.get("id") or "anonymous"), request_id,
-                                         include_manual_result=include_manual)
+                                         str(identity.get("id") or "anonymous"), request_id, **options)
         if (include_manual and result.get("status") == "failed"
                 and result.get("error_code") == "MODEL_NOT_FOUND"
                 and result.get("upstream_outcome") == "rejected"
@@ -927,6 +939,19 @@ def create_router() -> APIRouter:
             raise HTTPException(404, detail={"code": "TASK_NOT_FOUND"})
         require_chat_text_policy(identity)
         return identity, source
+
+    @router.post("/api/conversation-bindings/text-requests/{request_id}/cancel-unsent")
+    async def cancel_unsent_text(request_id: str, body: OrdinaryUnsentCancellationRequest, request: Request,
+                                 response: Response, authorization: str | None = Header(default=None)):
+        identity, source = workbench_input_identity(request, authorization)
+        if getattr(request.state, "company_identity", None) is not None or not identity.get("id"):
+            raise HTTPException(404, detail={"code": "TASK_NOT_FOUND"})
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return await run_in_threadpool(text_task_service.cancel_ordinary_unsent,
+                str(identity["id"]), request_id, source=source, **body.model_dump())
+        except ConversationBindingError as exc:
+            raise HTTPException(404 if exc.code == "TASK_NOT_FOUND" else 409, detail={"code": exc.code}) from None
 
     @router.get("/api/conversation-bindings/text-requests/{request_id}/retained-input")
     async def read_workbench_retained_input(request_id: str, request: Request, response: Response,
