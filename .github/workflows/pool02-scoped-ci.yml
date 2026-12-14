@@ -31,6 +31,7 @@ on:
       - test/test_image_account_selection.py
       - test/test_bound_completion_api.py
       - test/test_owned_unsent_chain.py
+      - test/test_ordinary_unsent_cancellation.py
       - test/test_bound_unsent_execution.py
       - test/test_workbench_derived_input.py
       - test/test_workbench_derived_api.py
@@ -189,6 +190,7 @@ jobs:
             test/test_image_quota_successor.py \
             test/test_bound_completion_api.py \
             test/test_owned_unsent_chain.py \
+            test/test_ordinary_unsent_cancellation.py \
             test/test_bound_unsent_execution.py \
             test/test_workbench_derived_input.py \
             test/test_workbench_derived_api.py \

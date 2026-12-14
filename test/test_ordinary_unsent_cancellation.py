@@ -1,4 +1,5 @@
 """Trusted withdrawal of a frozen ordinary, bound, never-started listing request."""
+import errno
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -202,3 +203,129 @@ def test_claim_and_cancellation_are_mutually_exclusive(ordinary):
     else:
         assert response.status_code == 200 and current["status"] == "cancelled"
         assert current["_ordinary_cancelled_unsent"] == response.json()["cancelled_unsent"]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("entry", ["snapshot", "dry-run", "apply"])
+def test_transient_input_read_never_rejects_or_repeats_withdrawal(ordinary, monkeypatch, committed, entry):
+    client, service, admission, payload, _ = ordinary
+    if committed:
+        # Discard the apply response, then reopen the durable store.
+        client.post(CANCEL, json=payload)
+        admission.clock.now += 60
+        service = TextTaskService(service.path, admission=admission, clock=admission.clock)
+        monkeypatch.setattr(ai, "text_task_service", service)
+    before = row(service, "queued")
+    root = row(service, "root")
+    assert before["status"] == ("cancelled" if committed else "queued")
+    reads = []
+
+    def unavailable(ref):
+        reads.append(ref)
+        raise OSError(errno.EIO, "private-input-path")
+
+    with monkeypatch.context() as m:
+        m.setattr(service.store, "load_input", unavailable)
+        assert client.get(URL + "/snapshot").status_code == 200
+        assert not reads
+        response = (client.get(SNAPSHOT) if entry == "snapshot"
+                    else client.post(CANCEL, json=dict(payload, mode=entry)))
+        assert response.status_code == 503
+        assert response.json() == {"detail": {"code": "CONVERSATION_READ_UNAVAILABLE"}}
+        assert reads == [before["_input_ref"]]
+    assert row(service, "queued") == before and row(service, "root") == root
+    snapshot = client.get(SNAPSHOT).json()
+    if committed:
+        assert snapshot["cancelled_unsent"] == before["_ordinary_cancelled_unsent"]
+        assert client.post(CANCEL, json=payload).json()["cancelled_unsent"] == snapshot["cancelled_unsent"]
+        assert row(service, "queued") == before
+    else:
+        assert snapshot["cancel_unsent_context"]["request_hash"] == payload["expected_request_hash"]
+        assert client.post(CANCEL, json=dict(payload, mode="dry-run")).json()["cancel_unsent"]["eligible"]
+        assert client.post(CANCEL, json=payload).json()["cancelled_unsent"] == client.get(SNAPSHOT).json()["cancelled_unsent"]
+    assert admission.claim_next() is None
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("bad", ["json", "digest", "permissions", "symlink", "work"])
+def test_invalid_frozen_input_or_work_remains_ineligible(ordinary, committed, bad):
+    client, service, _, payload, _ = ordinary
+    if committed:
+        assert client.post(CANCEL, json=payload).status_code == 200
+    frozen = service.store.input_dir / row(service, "queued")["_input_ref"]
+    if bad == "json":
+        frozen.write_bytes(b"{")
+    elif bad == "digest":
+        body = service.store.load_input(frozen.name)
+        body["messages"][0]["content"] = "other"
+        update(service, "queued", _input_ref=service.store.save_input(body))
+    elif bad == "permissions":
+        frozen.chmod(0o644)
+    elif bad == "symlink":
+        moved = frozen.rename(frozen.with_suffix(".moved"))
+        frozen.symlink_to(moved)
+    else:
+        update(service, "queued", _work_key="linked")
+    before = row(service, "queued")
+    snapshot = client.get(SNAPSHOT)
+    assert snapshot.status_code == 200
+    assert not {"cancel_unsent_context", "cancelled_unsent"}.intersection(snapshot.json())
+    for mode in ("dry-run", "apply"):
+        response = client.post(CANCEL, json=dict(payload, mode=mode))
+        assert response.status_code == 409 and response.json()["detail"]["code"] == "TEXT_REQUEST_NOT_CANCELLABLE"
+    assert row(service, "queued") == before
+
+
+@pytest.mark.parametrize("after", [False, True])
+def test_unlinked_later_turn_keeps_its_own_order_and_the_withdrawal_proof(ordinary, after):
+    client, service, admission, payload, _ = ordinary
+    original = service.store.load_input(row(service, "queued")["_input_ref"])
+    later = {**original, "client_request_id": "later", "messages": [{"role": "user", "content": "independent"}]}
+    if not after:
+        service.submit("owner", later, source="internal:listing")
+    proof = client.post(CANCEL, json=payload).json()["cancelled_unsent"]
+    if after:
+        service.submit("owner", later, source="internal:listing")
+    assert row(service, "later")["status"] == "queued"
+    assert admission.claim_next() is None  # original root is still unresolved
+    assert client.get(SNAPSHOT).json()["cancelled_unsent"] == proof
+    update(service, "root", status="succeeded", upstream_outcome="completed", _upstream_terminal=True)
+    claim = admission.claim_next()
+    assert claim and claim.request_id == "later"
+    assert client.get(SNAPSHOT).json()["cancelled_unsent"] == proof
+    assert row(service, "queued")["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("key", ["expected_request_hash", "provider_account_identity"])
+def test_known_mismatch_is_rejected_before_input_io(ordinary, monkeypatch, key):
+    client, service, _, payload, _ = ordinary
+    bad = dict(payload, expected_request_hash="0"*64) if key == "expected_request_hash" else dict(
+        payload, expected_binding={**payload["expected_binding"], key: "other"})
+
+    reads = []
+
+    def unexpected(ref):
+        reads.append(ref)
+        raise OSError(errno.EIO, "unavailable")
+
+    monkeypatch.setattr(service.store, "load_input", unexpected)
+    for mode in ("dry-run", "apply"):
+        assert client.post(CANCEL, json=dict(bad, mode=mode)).status_code == 409
+    assert row(service, "queued")["status"] == "queued"
+    assert not reads
+
+
+def test_work_key_in_frozen_body_alone_blocks_ordinary_cancellation(ordinary):
+    client, service, _, payload, _ = ordinary
+    before = row(service, "queued")
+    assert not before.get("_work_key")
+    body = service.store.load_input(before["_input_ref"])
+    body["_work_key"] = "linked"
+    digest = service._submission_identity("owner", body)[1]
+    with service.store.transaction() as db:
+        service.store.write_receipt(db, "text", "owner", "queued",
+                                    {**before, "_input_ref": service.store.save_input(body)})
+        db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?", (digest, "owner", "queued"))
+    assert "cancel_unsent_context" not in client.get(SNAPSHOT).json()
+    assert client.post(CANCEL, json=dict(payload, expected_request_hash=digest)).status_code == 409
+    assert row(service, "queued")["status"] == "queued"
