@@ -602,6 +602,20 @@ class TaskStore:
             receipt = json.loads(raw)
             yield "image", receipt["owner_id"], receipt["id"], receipt
 
+    @staticmethod
+    def unfinished_image_turns(db, conversations):
+        # Match unfinished("image", ...) on the existing covering index. Pass
+        # all candidate conversations in one parameter, even for a large pool.
+        rows = db.execute(
+            f"SELECT {_CLAIM_METADATA} FROM image_requests INDEXED BY image_requests_claim_receipt_projection "
+            f"WHERE json_extract({_CLAIM_METADATA},'$.conversation_id') IN (SELECT value FROM json_each(?)) "
+            f"AND (json_extract({_CLAIM_METADATA},'$.upstream_unfinished')=1 "
+            f"OR json_extract({_CLAIM_METADATA},'$.status') IN ('queued','running'))",
+            (json.dumps(sorted(conversations)),))
+        for raw, in rows:
+            row = json.loads(raw)
+            yield "image", row["owner_id"], row["id"], row
+
     def claim_receipts(self, db, *, statuses=None, include_pending_completion=False,
                        include_upstream_unfinished=False, dashboard=False):
         """Return every receipt from its covering scheduling projection.

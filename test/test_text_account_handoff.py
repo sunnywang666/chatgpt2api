@@ -1976,8 +1976,17 @@ def test_handoff_registration_accepts_current_original_model_quota_exhaustion(h,
                         lambda identity, model: ("listed", 1001.0, None))
     assert service.submit_account_handoff("owner", "first", payload(target, digest, context),
                                           source="internal:listing")["request_id"] == "child"
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == "child"
+    assert claim.receipt()["provider_account_identity"] == "new-account"
+    service.admission.execute(claim)
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+        old = store.read_receipt(db, "text", "owner", "first")
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert old["provider_account_identity"] == "old-account" and old["status"] == "succeeded"
+        assert child["provider_account_identity"] == "new-account" and child["status"] == "succeeded"
+        assert store.load_input(child["_input_ref"])["model"] == "fixture-model"
 
 
 def test_known_failed_current_step_is_replaced_without_repeating_prior_success(h):
