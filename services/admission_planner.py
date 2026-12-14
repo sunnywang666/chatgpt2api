@@ -342,7 +342,7 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
 
     deferred: list[Deferred] = []
     wakeups: list[float] = []
-    def select_request(request: WaitingRequest, remaining=None) -> Dispatch | None:
+    def select_request(request: WaitingRequest) -> Dispatch | None:
         reasons: set[str] = set()
         if not request.payload_saved:
             reasons.add('input_not_durable')
@@ -383,7 +383,6 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
         # Disabled offers are eligibility-only evidence: evaluating their needs
         # would make a diagnostic path change the former selection/raise
         # behavior for malformed or duplicate demand combinations.
-        first_available = None
         for offer in matches:
             needs = request.needs + offer.needs
             _unique_needs(needs)
@@ -420,32 +419,21 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
                         resource.key, resource.capacity, resource.occupied,
                         need.units, resource.next_at, tuple(sorted(resource_blockers))))
             if not blockers:
-                choice = Dispatch(request.ref, offer.account, request.source,
-                                  snapshot.revision, needs, tuple(reservations), now)
-                if remaining is None or fits_alongside(choice, remaining):
-                    return choice
-                # Keep the original offer order if every eligible account
-                # needs the same last slot. An idle alternative avoids a race.
-                first_available = first_available or choice
-                continue
+                return Dispatch(request.ref, offer.account, request.source,
+                                snapshot.revision, needs, tuple(reservations), now)
             reasons.update(blockers)
             offer_diagnostics.append(OfferDiagnostic(offer.account, resource_blocks=tuple(resource_blocks)))
             # When occupancy is full/unknown, a release/readback is needed.
             # A guessed timer cannot promise that an in-flight job is done.
             if blockers <= {'account_or_shared_pacing'} and future_times:
                 possible_wakeups.append(max(future_times))
-        if first_available is not None:
-            return first_available
         wake = min(possible_wakeups) if possible_wakeups else None
         deferred.append(Deferred(request.ref, tuple(sorted(reasons)), wake, tuple(offer_diagnostics)))
         if wake is not None:
             wakeups.append(wake)
         return None
 
-    def fits_alongside(dispatch, remaining):
-        return all(n.resource not in remaining or n.units <= remaining[n.resource] for n in dispatch.needs)
-
-    def scan(candidate_requests, remaining=None):
+    def scan(candidate_requests):
         """Select within a phase while retaining the normal source rotation."""
         sources = _rotate([r.source for r in candidate_requests], snapshot.last_source)
         for source in sources:
@@ -465,43 +453,21 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
                     requests_in_group = sorted(subgroups[subgroup],
                                                key=lambda r: (owner_position[r.ref.owner], r.sequence, r.ref))
                     for request in requests_in_group:
-                        dispatch = select_request(request, remaining)
+                        dispatch = select_request(request)
                         if dispatch is not None:
                             return dispatch
         return None
 
-    # A continuation keeps priority while capacity is available. For the last
-    # shared slot, rotate sources and let older fresh work compete without
-    # giving the last served group two consecutive turns over another group.
-    primary = scan([r for r in pending if r.product_lane != 'new'])
-    fresh = [r for r in pending if r.product_lane == 'new']
-    dispatch = primary
-    if primary is None:
-        dispatch = scan(fresh)
-    elif fresh:
-        selected = next(r for r in pending if r.ref == primary.ref)
-        sources = _rotate([r.source for r in pending], snapshot.last_source)
-        earlier_sources = set(sources[:sources.index(primary.source)])
-        last_group = dict(snapshot.last_group_by_source).get(primary.source)
-        last_subgroup = dict(snapshot.last_subgroup_by_group).get(
-            fairness_subgroup_key(primary.source, selected.fair_group))
-
-        def precedes(request):
-            if request.source != primary.source:
-                return request.source in earlier_sources
-            if request.fair_group != selected.fair_group:
-                prior, lane, other = last_group, request.fair_group, selected.fair_group
-            else:
-                prior, lane, other = last_subgroup, request.fair_subgroup, selected.fair_subgroup
-            if lane != other and prior in {fairness_lane(lane), fairness_lane(other)}:
-                return prior == fairness_lane(other)
-            return request.sequence < selected.sequence
-
-        remaining = {n.resource: resources[n.resource].capacity - resources[n.resource].occupied - n.units
-                     for n in primary.needs}
-        challenger = scan([r for r in fresh if precedes(r)], remaining)
-        if challenger and not fits_alongside(challenger, remaining):
-            dispatch = challenger
+    # Existing continuations and true non-product traffic share the established
+    # source/group rotation.  Fresh products are a separate last phase, so a
+    # cursor pointing at a product-new workflow cannot jump ahead of ready
+    # continuations. `product_lane` is trusted adapter data, never a name
+    # inferred from another workflow's fair_group.
+    primary = [request for request in pending if request.product_lane != 'new']
+    fresh_products = [request for request in pending if request.product_lane == 'new']
+    dispatch = scan(primary)
+    if dispatch is None:
+        dispatch = scan(fresh_products)
     if dispatch is not None:
         return Selection(dispatch, tuple(deferred), None)
     return Selection(None, tuple(deferred), min(wakeups) if wakeups else None)

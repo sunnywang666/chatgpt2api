@@ -417,6 +417,35 @@ def test_ready_continuations_stay_ahead_of_fresh_products_when_cursor_favors_new
     assert {item.request_id for item in chosen} == {"a-next", "b-next"}
 
 
+
+@pytest.mark.parametrize("last_group", ["product-continuation", "product-new", None])
+def test_last_chat_turn_favors_later_continuation_over_older_fresh(runtime, last_group):
+    admission = runtime[3]
+    admission.settings = lambda: {"image_account_concurrency": 4, "codex_max_concurrency": 4,
+                                   "chat_account_concurrency": 1}
+    text_submit(runtime, "seed", product="continuing")
+    assert admission.claim_next().request_id == "seed"
+    finish(runtime, "text", "owner-a", "seed")
+    text_submit(runtime, "busy", product="unrelated")
+    busy = admission.claim_next()
+    assert busy.request_id == "busy"
+    busy.before_send()
+    text_submit(runtime, "older-fresh", product="fresh")
+    text_submit(runtime, "later-continuation", product="continuing", step="second")
+    with runtime[2].transaction() as db:
+        runtime[2].set_runtime(db, "fairness", {
+            "source": SOURCE_A, "account": "account-0", "owners": {},
+            "groups": {SOURCE_A: "workflow:" + last_group} if last_group else {}, "subgroups": {},
+        })
+    assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 1
+    chosen = admission.claim_next()
+    assert chosen and chosen.request_id == "later-continuation"
+    chosen.before_send()
+    assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 0
+    assert receipt(runtime, "text", "owner-a", "older-fresh")["status"] == "queued"
+    assert receipt(runtime, "text", "owner-a", "busy")["_turn_reserved"]
+
+
 def test_legacy_live_claim_counts_but_paused_unknown_history_does_not(runtime):
     text_submit(runtime, "old-paused", product="old-paused")
     text_submit(runtime, "old-live", owner="owner-b", source=SOURCE_B, product="old-live")
