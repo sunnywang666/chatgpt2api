@@ -750,6 +750,76 @@ def physical_conversation_key(receipt):
     return "conversation_turn:" + hashlib.sha256((str(account) + "\0" + str(conversation)).encode()).hexdigest()
 
 
+
+def dependent_waiting_child(store, db, owner, original, now, child_id=None, projected_rows=None):
+    # Local stop is a read budget, not evidence that the upstream turn ended.
+    # Existing explicit pauses, unknown identities, and conflicting work remain
+    # outside this narrow recovery path.
+    from services.product_work import admission_control, _metadata, _source
+    from services.text_task_service import TextTaskService
+    reason = original.get('_attempt_reason')
+    ended = original.get('_attempt_finished_at')
+    if (original.get('_source') not in {'internal:listing', 'internal:wb-to-ozon'}
+            or original.get('status') not in {'unknown', 'failed'}
+            or original.get('upstream_outcome') != 'unknown'
+            or reason not in TextTaskService._BOUNDED_RECOVERY_STOPS.values()
+            or type(ended) not in (int, float) or not math.isfinite(ended) or not 0 < ended <= now
+            or original.get('recovery_next_at') is not None
+            or original.get('_dependent_original_read') is not None
+            or original.get('_upstream_terminal') is True
+            or original.get('_submission_started') is not True
+            or any(original.get(k) for k in ('_recovery_paused', '_recovery_suppressed', '_completion',
+                    '_completion_of', '_work_key', '_forward_protocol', '_executing', '_claim_id'))
+            or not TextTaskService._recovery_due(original, now)
+            or not all(isinstance(original.get(k), str) and original[k].strip() for k in
+                       ('request_id', '_product_work_key', 'provider_binding_id',
+                        'provider_account_identity', 'conversation_id', 'request_message_id'))):
+        return None
+    parent = store.runtime(db, original['_product_work_key'])
+    if (not isinstance(parent, dict) or parent.get('key') != original['_product_work_key']
+            or parent.get('owner') != owner or parent.get('source') != _source(original)
+            or parent.get('state') != 'active' or parent.get('slot_held') is not True
+            or (control := admission_control(parent)).get('state') != 'active'
+            or control.get('slot_held') is not True):
+        return None
+    members = parent.get('members')
+    if not isinstance(members, list):
+        return None
+    key = physical_conversation_key(original)
+    # Same finite physical-order population used by admission, including all
+    # owners and image members. Any extra unfinished turn makes it ambiguous.
+    if projected_rows is None:
+        # Transactional recheck is confined to this physical conversation.
+        from services.task_store import _CLAIM_METADATA
+        projected_rows = store._projected_receipts(
+            db, f" WHERE json_extract({_CLAIM_METADATA},'$.conversation_id')=?",
+            (original['conversation_id'],))
+    relevant = [(kind, row_owner, rid, row) for kind, row_owner, rid, row in projected_rows
+                if physical_conversation_key(row) == key and unfinished(kind, row)]
+    if len(relevant) != 2:
+        return None
+    original_rows = [r for r in relevant if r[0:3] == ('text', owner, original['request_id'])]
+    candidates = [r for r in relevant if r[0:3] != ('text', owner, original['request_id'])]
+    if len(original_rows) != 1 or len(candidates) != 1:
+        return None
+    kind, child_owner, rid, child = candidates[0]
+    seq, later = original.get('_sequence'), child.get('_sequence')
+    if (kind != 'text' or child_owner != owner or (child_id is not None and rid != child_id)
+            or child.get('status') != 'queued' or child.get('_submission_started') is not False
+            or child.get('_product_work_key') != parent['key'] or _source(child) != parent['source']
+            or any(child.get(k) != original.get(k) for k in
+                   ('provider_binding_id', 'provider_account_identity', 'conversation_id'))
+            or type(seq) is not int or type(later) is not int or not 0 < seq < later
+            or child.get('_send_hold') is True or recovery_suppressed(child) or child.get('_recovery_paused') is True
+            or child.get('_supersedes_request_id') or child.get('_previous_request_id')):
+        return None
+    for rid_to_check, receipt in ((original['request_id'], original), (rid, child)):
+        matching = [m for m in members if isinstance(m, dict) and m.get('kind') == 'text'
+                    and m.get('owner') == owner and m.get('request_id') == rid_to_check]
+        if len(matching) != 1 or receipt.get('_product_work') != _metadata(parent, matching[0].get('step_ref')):
+            return None
+    return rid
+
 def recovery_suppressed(receipt):
     """Return whether an explicit operator marker stops old recovery work.
 
@@ -1139,6 +1209,7 @@ class PoolAdmission:
         self.text_workers = text_workers
         self.handlers = {}
         self.recoveries = {}
+        self.dependent_recovery = None
         self._recovery_thread = None
         # A local I/O bound, not an upstream concurrency or rate limit. Waiting
         # originals stay in the existing store, never in an executor queue.
@@ -1489,8 +1560,9 @@ class PoolAdmission:
                         self._advanced_preaccept_waits.discard(wait_key)
 
     def _dispatch_original_read(self, kind, owner, request_id, function, receipt):
-        permit = self._acquire_original_read(kind, owner, request_id, receipt)
-        if not permit:
+        permit = self._acquire_original_read(kind, owner, request_id, receipt,
+                                             require_text_reservation=getattr(function, "requires_account", False))
+        if permit is NotImplemented or not permit:
             return False
 
         def run():
@@ -1544,6 +1616,36 @@ class PoolAdmission:
                                   "json_extract(receipt,'$.status') IN (?,?,?)",
                                   ("unknown", "failed", "error"))
                               for receipt in (json.loads(raw),)]
+            dependent = []
+            if self.dependent_recovery is not None:
+                queued_keys = {r.get("_product_work_key") for _, _, _, r in text_receipts
+                               if r.get("status") == "queued" and isinstance(r.get("_product_work_key"), str)
+                               and r.get("_product_work_key")}
+                stopped = [(owner, request_id, receipt) for _, owner, request_id, receipt in text_receipts
+                           if receipt.get("_attempt_finished_at") and receipt.get('upstream_outcome') == 'unknown'
+                           and receipt.get('_dependent_original_read') is None
+                           and isinstance(receipt.get("_product_work_key"), str)
+                           and receipt.get("_product_work_key") in queued_keys]
+                # Text lineage is already in memory. Read only image metadata
+                # that can occupy one of the same physical conversations.
+                conversations = {row.get("conversation_id") for _, _, row in stopped
+                                 if isinstance(row.get("conversation_id"), str) and row["conversation_id"]}
+                by_conversation = {}
+                if conversations:
+                    for entry in text_receipts:
+                        conversation = entry[3].get("conversation_id")
+                        if isinstance(conversation, str) and conversation in conversations:
+                            by_conversation.setdefault(physical_conversation_key(entry[3]), []).append(entry)
+                    for entry in self.store.unfinished_image_turns(db, conversations):
+                        by_conversation.setdefault(physical_conversation_key(entry[3]), []).append(entry)
+                for owner, request_id, receipt in stopped:
+                    try:
+                        child = dependent_waiting_child(self.store, db, owner, receipt, now,
+                            projected_rows=by_conversation.get(physical_conversation_key(receipt), ()))
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                    if child:
+                        dependent.append((owner, request_id, receipt, child))
         receipts = text_receipts + image_receipts
         from services.text_task_service import TextTaskService
         rows = [row for row in receipts if (
@@ -1596,6 +1698,19 @@ class PoolAdmission:
                 except Exception:
                     pass  # Original read handlers retain bounded retry evidence.
                 return
+        for owner, request_id, receipt, child in dependent:
+            def read_dependent(current_owner, current_id, child_id=child):
+                return self.dependent_recovery(current_owner, current_id, child_id)
+            read_dependent.requires_account = True
+            if background:
+                candidates.setdefault(("text", owner, request_id), (
+                    "text", owner, request_id, read_dependent, receipt, float(receipt["_attempt_finished_at"])))
+            else:
+                permit = self._acquire_original_read("text", owner, request_id, receipt,
+                                                     require_text_reservation=True)
+                if permit is not NotImplemented and permit:
+                    self._run_original_read(permit, read_dependent, owner, request_id)
+                    return
         if background:
             self._dispatch_recovery_candidates(
                 candidates.values(), transferred_empty_turns, now,
@@ -4252,6 +4367,8 @@ def configure_original_task_admission():
     admission.register("image", image)
     admission.recoveries["text"] = lambda owner, request_id: text_task_service.read(
         owner, request_id, _scheduled_recovery=True)
+    admission.dependent_recovery = lambda owner, request_id, child_id: text_task_service.read(
+        owner, request_id, _dependent_waiting_id=child_id)
     admission.recoveries["image"] = lambda owner, request_id: image_task_service.resume_poll({"id": owner, "role": "user"}, request_id)
     text_task_service.admission = admission
     image_task_service.admission = admission

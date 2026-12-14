@@ -30,7 +30,7 @@ from services.conversation_binding_service import (
     conversation_binding_service,
 )
 from services.editable_file_task_service import editable_file_task_service
-from services.text_task_service import TextRecoveryLeaseBusy, TextTaskService, text_task_service
+from services.text_task_service import OrdinaryInputReadUnavailable, TextRecoveryLeaseBusy, TextTaskService, text_task_service
 from services.log_service import LoggedCall
 from services.public_chat_service import PublicChatContractError, project_public_models
 from services.protocol import (
@@ -680,8 +680,11 @@ def create_router() -> APIRouter:
         if include_manual and identity.get("id") and include_cancel_unsent_context:
             require_chat_text_policy(identity)
             options["include_cancel_unsent_context"] = True
-        result = await run_in_threadpool(text_task_service.read_snapshot,
-                                         str(identity.get("id") or "anonymous"), request_id, **options)
+        try:
+            result = await run_in_threadpool(text_task_service.read_snapshot,
+                                             str(identity.get("id") or "anonymous"), request_id, **options)
+        except OrdinaryInputReadUnavailable:
+            raise HTTPException(503, detail={"code": "CONVERSATION_READ_UNAVAILABLE"}) from None
         if (include_manual and result.get("status") == "failed"
                 and result.get("error_code") == "MODEL_NOT_FOUND"
                 and result.get("upstream_outcome") == "rejected"
@@ -950,6 +953,8 @@ def create_router() -> APIRouter:
         try:
             return await run_in_threadpool(text_task_service.cancel_ordinary_unsent,
                 str(identity["id"]), request_id, source=source, **body.model_dump())
+        except OrdinaryInputReadUnavailable:
+            raise HTTPException(503, detail={"code": "CONVERSATION_READ_UNAVAILABLE"}) from None
         except ConversationBindingError as exc:
             raise HTTPException(404 if exc.code == "TASK_NOT_FOUND" else 409, detail={"code": exc.code}) from None
 

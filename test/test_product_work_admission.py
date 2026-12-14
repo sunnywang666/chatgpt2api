@@ -417,6 +417,35 @@ def test_ready_continuations_stay_ahead_of_fresh_products_when_cursor_favors_new
     assert {item.request_id for item in chosen} == {"a-next", "b-next"}
 
 
+
+@pytest.mark.parametrize("last_group", ["product-continuation", "product-new", None])
+def test_last_chat_turn_favors_later_continuation_over_older_fresh(runtime, last_group):
+    admission = runtime[3]
+    admission.settings = lambda: {"image_account_concurrency": 4, "codex_max_concurrency": 4,
+                                   "chat_account_concurrency": 1}
+    text_submit(runtime, "seed", product="continuing")
+    assert admission.claim_next().request_id == "seed"
+    finish(runtime, "text", "owner-a", "seed")
+    text_submit(runtime, "busy", product="unrelated")
+    busy = admission.claim_next()
+    assert busy.request_id == "busy"
+    busy.before_send()
+    text_submit(runtime, "older-fresh", product="fresh")
+    text_submit(runtime, "later-continuation", product="continuing", step="second")
+    with runtime[2].transaction() as db:
+        runtime[2].set_runtime(db, "fairness", {
+            "source": SOURCE_A, "account": "account-0", "owners": {},
+            "groups": {SOURCE_A: "workflow:" + last_group} if last_group else {}, "subgroups": {},
+        })
+    assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 1
+    chosen = admission.claim_next()
+    assert chosen and chosen.request_id == "later-continuation"
+    chosen.before_send()
+    assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 0
+    assert receipt(runtime, "text", "owner-a", "older-fresh")["status"] == "queued"
+    assert receipt(runtime, "text", "owner-a", "busy")["_turn_reserved"]
+
+
 def test_legacy_live_claim_counts_but_paused_unknown_history_does_not(runtime):
     text_submit(runtime, "old-paused", product="old-paused")
     text_submit(runtime, "old-live", owner="owner-b", source=SOURCE_B, product="old-live")
@@ -765,3 +794,346 @@ def test_rejected_chat_successor_reclaims_released_product_slot(runtime):
     assert retried and retried.request_id == "chat-successor"
     reclaimed = parent(runtime, receipt(runtime, "text", "owner-a", "chat-successor"))
     assert reclaimed["state"] == "active" and reclaimed["slot_held"] is True
+
+
+def seed_dependent_turn(runtime):
+    text_submit(runtime, 'old', product='exact', step='old', conversation='exact-session')
+    held_parent(runtime, 'text', 'owner-a', 'old')
+    text_submit(runtime, 'later', product='exact', step='later', conversation='exact-session')
+    for rid in ('old', 'later'):
+        update_receipt(runtime, 'text', 'owner-a', rid, provider_binding_id='binding-0',
+                       provider_account_identity='account-0', conversation_id='exact-physical')
+    update_receipt(runtime, 'text', 'owner-a', 'old', status='failed', upstream_outcome='unknown',
+                   error_code='RESULT_UNRECOVERABLE', _attempt_finished_at=900.,
+                   _attempt_reason='ORIGINAL_RESULT_NO_FINAL', _submission_started=True,
+                   request_message_id='original-message', _executing=False, _claim_id=None,
+                   _turn_reserved=False, recovery_next_at=None)
+    _, _, _, admission, text, _ = runtime
+    admission.dependent_recovery = lambda owner, rid, child: text.read(owner, rid,
+        _dependent_waiting_id=child)
+    admission.pacing = None
+
+
+def test_scheduled_original_reads_keep_due_time_and_resume_after_restart(runtime):
+    seed_dependent_turn(runtime)
+    clock, _, store, admission, text, _ = runtime
+    update_receipt(runtime, 'text', 'owner-a', 'old', status='unknown', error_code='CONVERSATION_OUTCOME_UNKNOWN',
+                   _attempt_finished_at=None, _attempt_reason=None, recovery_next_at=clock.now + 30)
+    calls = []
+
+    def read_original(original):
+        calls.append((original['request_id'], original['provider_account_identity']))
+        if len(calls) == 1:
+            return {'status': 'unknown'}
+        return {'status': 'succeeded', 'content': 'original answer', 'binding_status': 'bound',
+                'conversation_id': 'exact-physical', 'parent_message_id': 'original-final'}
+
+    text.recovery_reader = read_original
+    text.runner = lambda *args, **kwargs: pytest.fail('recovery must not generate another answer')
+    admission.recoveries['text'] = lambda owner, rid: text.read(owner, rid, _scheduled_recovery=True)
+    admission.recover_one()
+    assert calls == []
+    clock.now += 30
+    admission.recover_one()
+    assert calls == [('old', 'account-0')]
+    original = receipt(runtime, 'text', 'owner-a', 'old')
+    assert original['upstream_outcome'] == 'unknown'
+    assert original['recovery_next_at'] > clock.now
+    assert receipt(runtime, 'text', 'owner-a', 'later')['status'] == 'queued'
+    admission.recover_one()
+    assert len(calls) == 1
+    _, _, restarted = build(store.path.parent, clock)
+    restarted_text = TextTaskService(store.path, admission=restarted, clock=clock, recovery_reader=text.recovery_reader)
+    restarted_text.runner = text.runner
+    restarted.dependent_recovery = lambda owner, rid, child: restarted_text.read(owner, rid, _dependent_waiting_id=child)
+    restarted.recoveries['text'] = lambda owner, rid: restarted_text.read(owner, rid, _scheduled_recovery=True)
+    clock.now = original['recovery_next_at']
+    restarted.recover_one()
+    assert calls == [('old', 'account-0'), ('old', 'account-0')]
+    final = receipt(runtime, 'text', 'owner-a', 'old')
+    assert final['status'] == 'succeeded' and final['content'] == 'original answer'
+    assert final['provider_account_identity'] == 'account-0' and final['conversation_id'] == 'exact-physical'
+    assert receipt(runtime, 'text', 'owner-a', 'later')['status'] == 'queued'
+    restarted.recover_one()
+    assert len(calls) == 2
+    with store.connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM requests').fetchone()[0] == 2
+    claim = restarted.claim_next()
+    assert claim is not None
+    assert claim.request_id == "later"
+    assert claim.receipt()["provider_account_identity"] == "account-0"
+    assert restarted.claim_next() is None
+
+
+def test_unique_waiter_original_read_once(runtime, monkeypatch):
+    seed_dependent_turn(runtime)
+    clock, _, store, admission, text, _ = runtime
+    calls=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id']) or {'status': 'unknown'}
+    monkeypatch.setattr(admission, '_acquire_original_read', lambda *a, **k: (None, lambda: None))
+    admission.recover_one()
+    assert calls == ['old']
+    assert receipt(runtime, 'text', 'owner-a', 'old')['_dependent_original_read']['waiting_request_id'] == 'later'
+    assert receipt(runtime, 'text', 'owner-a', 'later')['status'] == 'queued'
+    admission.recover_one()
+    assert calls == ['old']
+
+
+@pytest.mark.parametrize('case', ['pause','terminal','missing_account','extra','different_product','unsent_changed','unavailable_account','child_paused'])
+def test_dependent_read_rechecks_and_preserves_stops(runtime, monkeypatch, case):
+    seed_dependent_turn(runtime)
+    if case == 'pause': update_receipt(runtime, 'text', 'owner-a', 'old', _recovery_paused=True)
+    if case == 'terminal': update_receipt(runtime, 'text', 'owner-a', 'old', _upstream_terminal=True)
+    if case == 'missing_account': update_receipt(runtime, 'text', 'owner-a', 'old', provider_account_identity=None)
+    if case == 'different_product': update_receipt(runtime, 'text', 'owner-a', 'later', _product_work_key='other')
+    if case == 'unsent_changed': update_receipt(runtime, 'text', 'owner-a', 'later', _submission_started=True)
+    if case == 'child_paused': update_receipt(runtime, 'text', 'owner-a', 'later', _recovery_paused=True)
+    if case == 'extra':
+        text_submit(runtime, 'third', product='exact', step='third', conversation='exact-session')
+        update_receipt(runtime, 'text', 'owner-a', 'third', provider_binding_id='binding-0',
+                       provider_account_identity='account-0', conversation_id='exact-physical')
+    _, _, _, admission, text, _ = runtime
+    calls=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id']) or {'status': 'unknown'}
+    monkeypatch.setattr(admission, '_acquire_original_read', lambda *a, **k:
+                        NotImplemented if case == 'unavailable_account' else (None, lambda: None))
+    admission.recover_one()
+    assert calls == []
+    assert '_dependent_original_read' not in receipt(runtime, 'text', 'owner-a', 'old')
+
+
+def test_dependent_read_revalidates_after_permit(runtime, monkeypatch):
+    seed_dependent_turn(runtime)
+    _, _, _, admission, text, _ = runtime
+    calls=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id']) or {'status': 'unknown'}
+    def acquire(*args, **kwargs):
+        update_receipt(runtime, 'text', 'owner-a', 'later', status='cancelled')
+        return None, lambda: None
+    monkeypatch.setattr(admission, '_acquire_original_read', acquire)
+    admission.recover_one()
+    assert calls == []
+    assert '_dependent_original_read' not in receipt(runtime, 'text', 'owner-a', 'old')
+
+
+def test_dependent_read_respects_real_account_permit_gate(runtime, monkeypatch):
+    seed_dependent_turn(runtime)
+    _, _, _, admission, text, _ = runtime
+    calls=[]; permits=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id'])
+    def deny(*args, **kwargs):
+        permits.append(True)
+        return False
+    monkeypatch.setattr('services.account_request_pacing.reserve_account_original_read', deny)
+    admission.recover_one()
+    assert permits == [True]
+    assert calls == []
+    assert '_dependent_original_read' not in receipt(runtime, 'text', 'owner-a', 'old')
+
+
+def test_dependent_claim_is_durable_and_prevents_concurrent_second_read(runtime):
+    import threading
+    seed_dependent_turn(runtime)
+    text=runtime[4]; entered=threading.Event(); release=threading.Event(); calls=[]
+    def reader(item):
+        calls.append(item['request_id']); entered.set(); assert release.wait(2); return {'status':'unknown'}
+    text.recovery_reader=reader
+    def read():
+        return text.read('owner-a', 'old', _dependent_waiting_id='later')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first=pool.submit(read)
+        assert entered.wait(2)
+        second=pool.submit(read)
+        second.result(timeout=2)
+        release.set()
+        first.result(timeout=2)
+    assert calls == ['old']
+    old = receipt(runtime, 'text', 'owner-a', 'old')
+    assert old['_dependent_original_read']['waiting_request_id'] == 'later'
+    assert old['_attempt_finished_at'] == 900.
+    assert old['recovery_next_at'] is None
+    assert receipt(runtime, 'text', 'owner-a', 'later')['status'] == 'queued'
+    text.read('owner-a', 'old', _dependent_waiting_id='later')
+    assert calls == ['old']
+
+
+def test_dependent_read_adopts_only_original_final_and_never_sends(runtime, monkeypatch):
+    seed_dependent_turn(runtime)
+    _, _, _, admission, text, _ = runtime
+    calls=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id']) or {
+        'status': 'succeeded', 'content': 'original result', 'binding_status': 'bound',
+        'conversation_id': 'exact-physical', 'parent_message_id': 'original-final'}
+    monkeypatch.setattr(admission, '_acquire_original_read', lambda *a, **k: (None, lambda: None))
+    admission.recover_one()
+    assert calls == ['old']
+    original = receipt(runtime, 'text', 'owner-a', 'old')
+    assert original['status'] == 'succeeded' and original['content'] == 'original result'
+    assert original['parent_message_id'] == 'original-final'
+    assert receipt(runtime, 'text', 'owner-a', 'later')['status'] == 'queued'
+    assert not original.get('_completion')
+
+
+def test_background_dependent_read_reserves_account_once_and_recovers_after_restart(runtime, monkeypatch):
+    import threading
+    seed_dependent_turn(runtime)
+    clock, _, store, admission, text, _ = runtime
+    finished = threading.Event()
+    calls = []
+    monkeypatch.setattr('services.account_request_pacing.reserve_account_original_read',
+                        lambda account, *a, **k: calls.append(('reserve', account['provider_account_identity'])) or True)
+    monkeypatch.setattr('services.account_request_pacing.release_account_original_read',
+                        lambda *a, **k: finished.set())
+    text.recovery_reader = lambda original: calls.append(('read', original['request_id'])) or {'status': 'unknown'}
+    admission.recover_one(background=True)
+    assert finished.wait(3)
+    assert calls == [('reserve', 'account-0'), ('read', 'old')]
+    _, _, restarted = build(store.path.parent, clock)
+    restarted.pacing = None
+    restarted.dependent_recovery = lambda *a: pytest.fail('an ended original was read twice')
+    restarted.recover_one()
+    assert calls == [('reserve', 'account-0'), ('read', 'old')]
+    assert receipt(runtime, 'text', 'owner-a', 'later')['status'] == 'queued'
+
+
+def test_dependent_poll_and_scheduler_reuse_single_text_scan(runtime, monkeypatch):
+    import threading
+    seed_dependent_turn(runtime)
+    update_receipt(runtime, 'text', 'owner-a', 'later', waiting={'reasons':['resource_full']})
+    _, _, store, admission, text, _ = runtime
+    scans=[]; original=store.claim_receipts
+    def counted(*args, **kwargs):
+        scans.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(store, 'claim_receipts', counted)
+    finished=threading.Event(); reads=[]
+    monkeypatch.setattr('services.account_request_pacing.reserve_account_original_read',lambda *a, **k: True)
+    monkeypatch.setattr('services.account_request_pacing.release_account_original_read',lambda *a, **k: finished.set())
+    text.recovery_reader = lambda original: reads.append(original['request_id']) or {
+        'status':'succeeded', 'content':'original result', 'binding_status':'bound',
+        'conversation_id':'exact-physical', 'parent_message_id':'original-final'}
+    for _ in range(3):
+        assert text.read_snapshot('owner-a','later')['status'] == 'queued'
+    assert not reads
+    admission.recover_one(background=True)
+    assert finished.wait(3)
+    assert reads == ['old']
+    assert scans == [], 'must reuse already-loaded text rows and only read relevant image rows'
+    assert receipt(runtime,'text','owner-a','old')['status'] == 'succeeded'
+    claimed = admission.claim_next()
+    assert claimed and claimed.request_id == 'later'
+    assert not receipt(runtime,'text','owner-a','later').get('waiting')
+    from services.request_context import current_request
+    sent=[]
+    def runner(body, on_cursor):
+        current_request.get().before_send()
+        sent.append(body['client_request_id'])
+        return {'content':'synthetic next answer'}
+    text.runner = runner
+    admission.register('text', lambda context, body: text._run(context.owner, context.request_id, body))
+    admission.execute(claimed)
+    assert sent == ['later']
+    assert receipt(runtime,'text','owner-a','later')['status'] == 'succeeded'
+
+
+@pytest.mark.parametrize('image_status,unfinished_flag', [
+    ('queued',False), ('running',False), ('error',True), ('success',True)])
+def test_dependent_scan_retains_unfinished_image_conversation_blocker(runtime, monkeypatch, image_status, unfinished_flag):
+    seed_dependent_turn(runtime)
+    image_submit(runtime, 'third', product='exact', step='third')
+    update_receipt(runtime, 'image', 'owner-a', 'third',
+                   provider_binding_id='binding-0', provider_account_identity='account-0',
+                   conversation_id='exact-physical', status=image_status,
+                   upstream_unfinished=unfinished_flag)
+    _, _, store, admission, text, _ = runtime
+    with store.connect() as db:
+        assert list(store.unfinished_image_turns(db, {"unrelated"})) == []
+        candidates = {"exact-physical"} | {f"unrelated-{i}" for i in range(1200)}
+        rows = list(store.unfinished_image_turns(db, candidates))
+        assert [entry[2] for entry in rows] == ['third']
+        assert not {"content", "data"}.intersection(rows[0][3])
+    calls=[]
+    text.recovery_reader = lambda original: calls.append(original['request_id'])
+    monkeypatch.setattr(admission, '_acquire_original_read', lambda *args, **kwargs: (None, lambda: None))
+    admission.recover_one(background=False)
+    assert calls == []
+    assert '_dependent_original_read' not in receipt(runtime, 'text', 'owner-a', 'old')
+
+
+@pytest.mark.parametrize("blocker", ["disabled", "image_quota"])
+def test_unbound_work_uses_eligible_sibling_account(runtime, blocker):
+    _, accounts, _, admission, _, _ = runtime
+    if blocker == "disabled":
+        accounts.update_account("fixture-token-0", {"managed_disabled": True}, quiet=True)
+        text_submit(runtime, "movable", product="movable")
+    else:
+        accounts.update_account("fixture-token-0", {
+            "limits_progress": [{"feature_name": "image_gen", "remaining": 0}]}, quiet=True)
+        image_submit(runtime, "movable", product="movable")
+    claimed = admission.claim_next()
+    assert claimed and claimed.request_id == "movable"
+    assert claimed.receipt()["provider_account_identity"] == "account-1"
+    claimed.before_send()
+    assert claimed.selected_account()["provider_account_identity"] == "account-1"
+
+
+def test_multiple_released_chat_slots_refill_past_blocked_head(runtime):
+    _, _, _, admission, _, _ = runtime
+    admission.settings = lambda: {"image_account_concurrency": 4, "codex_max_concurrency": 4,
+                                   "chat_account_concurrency": 1}
+    text_submit(runtime, "blocked", product="blocked")
+    update_receipt(runtime, "text", "owner-a", "blocked", _ready_at=runtime[0].now + 100)
+    for index in range(6):
+        text_submit(runtime, f"ready-{index}", product=f"product-{index}")
+    active = [admission.claim_next(), admission.claim_next()]
+    assert all(active)
+    for claim in active:
+        claim.before_send()
+    assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 0
+    assert admission.claim_next() is None
+    selected = {claim.request_id for claim in active}
+    for _ in range(4):
+        released = active.pop(0)
+        finish(runtime, "text", released.owner, released.request_id)
+        assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 1
+        claim = admission.claim_next()
+        assert claim and claim.request_id not in selected and claim.request_id != "blocked"
+        claim.before_send()
+        selected.add(claim.request_id)
+        active.append(claim)
+        assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 0
+    assert selected == {f"ready-{index}" for index in range(6)}
+    assert receipt(runtime, "text", "owner-a", "blocked")["status"] == "queued"
+    for claim in active:
+        finish(runtime, "text", claim.owner, claim.request_id)
+    assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 2
+    assert admission.claim_next() is None
+    runtime[0].now += 100
+    assert admission.claim_next().request_id == "blocked"
+
+
+@pytest.mark.parametrize("state", ["bound_disabled", "unknown"])
+def test_bound_or_unknown_original_is_not_moved_while_other_work_proceeds(runtime, state):
+    _, accounts, _, admission, _, _ = runtime
+    text_submit(runtime, "original", product="original")
+    update_receipt(runtime, "text", "owner-a", "original",
+                   _requested_account_identity="account-0", provider_account_identity="account-0",
+                   provider_binding_id="binding-0")
+    if state == "bound_disabled":
+        accounts.update_account("fixture-token-0", {"managed_disabled": True}, quiet=True)
+    else:
+        update_receipt(runtime, "text", "owner-a", "original", status="unknown",
+                       upstream_outcome="unknown", upstream_unfinished=True,
+                       _submission_started=True, _turn_reserved=True)
+    original = receipt(runtime, "text", "owner-a", "original")
+    text_submit(runtime, "independent", owner="owner-b", product="independent")
+    claim = admission.claim_next()
+    assert claim and claim.request_id == "independent"
+    assert claim.receipt()["provider_account_identity"] == "account-1"
+    claim.before_send()
+    after = receipt(runtime, "text", "owner-a", "original")
+    assert after["status"] == original["status"]
+    assert after["provider_account_identity"] == "account-0"
+    assert after["provider_binding_id"] == "binding-0"
+    assert after.get("upstream_outcome") == original.get("upstream_outcome")
+    assert admission.claim_next() is None

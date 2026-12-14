@@ -63,13 +63,19 @@ def test_empty_stream_automatically_retries_same_conversation_and_transfers_own_
     assert restarted.start("text", IDENTITY, "old-0")["replacement_id"] == child_id
     def run(body, on_cursor):
         current_request.get().before_send()
+        sent = row(service, request_id=child_id)
+        assert sent["_submission_started"] is True and sent["_turn_reserved"] is True
+        assert admission.resource_snapshot()["chat_turn"]["inflight"] == 1
         calls.append(copy.deepcopy(body))
         return {"content": "Actual complete result", "conversation_id": original["conversation_id"],
                 "parent_message_id": "retry-final", "_upstream_terminal": True, "upstream_outcome": "completed"}
     service.text.runner = run
     ctx = admission.claim_next()
     assert ctx and ctx.request_id == child_id
-    assert admission.resource_snapshot()["chat_turn"]["inflight"] == 1
+    preparing = row(service, request_id=child_id)
+    assert preparing["status"] == "running" and preparing["_executing"] is True
+    assert preparing["_submission_started"] is False and preparing["_turn_reserved"] is False
+    assert admission.resource_snapshot()["chat_turn"]["inflight"] == 0
     admission.execute(ctx)
     assert len(calls) == 1
     assert calls[0]["messages"] == service.store.load_input(original["_input_ref"])["messages"]

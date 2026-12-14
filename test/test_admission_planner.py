@@ -425,5 +425,101 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(out.dispatch.account,'account-1')
         self.assertEqual(snap.requests[0].state,'unknown')
 
+class ProductPriorityTests(unittest.TestCase):
+    def test_older_fresh_waits_for_each_ready_continuation(self):
+        fresh = request(1, source='listing', fair_group='product-new', product_lane='new')
+        for sequence in range(2, 102):
+            cont = request(sequence, source='listing', fair_group='product-continuation', product_lane='continuation')
+            snap = fixture(requests=[fresh, cont], interval=0)
+            self.assertEqual(choose_next(snap, 100).dispatch.ref, cont.ref, sequence)
+
+    def test_subgroup_cursor_cannot_promote_fresh_ahead_of_continuation(self):
+        old = replace(request(1, source='listing', fair_group='root', product_lane='new'), fair_subgroup='product-new')
+        image = replace(request(2, source='listing', fair_group='root', product_lane='continuation'),
+                        fair_subgroup='product-continuation:image')
+        cursor = fairness_subgroup_key('listing', 'root')
+        snap = replace(fixture(requests=[old, image]), last_subgroup_by_group=((cursor, 'workflow:product-new'),))
+        self.assertEqual(choose_next(snap, 100).dispatch.ref, image.ref)
+        snap = replace(snap, last_subgroup_by_group=((cursor, 'workflow:product-continuation:image'),))
+        self.assertEqual(choose_next(snap, 100).dispatch.ref, image.ref)
+
+    def test_later_fresh_does_not_preempt_old_continuation(self):
+        old = request(1, source='listing', fair_group='product-continuation', product_lane='continuation')
+        new = request(2, source='listing', fair_group='product-new', product_lane='new')
+        self.assertEqual(choose_next(fixture(requests=[new, old], interval=0), 100).dispatch.ref, old.ref)
+
+    def test_source_cursor_cannot_promote_fresh_ahead_of_continuation(self):
+        old = request(1, source='one', fair_group='product-continuation', product_lane='continuation')
+        new = request(2, source='two', fair_group='product-new', product_lane='new')
+        snap = replace(fixture(requests=[old, new], interval=0), last_source='one')
+        self.assertEqual(choose_next(snap, 100).dispatch.ref, old.ref)
+
+    def test_idle_alternative_keeps_bound_continuation_moving(self):
+        fresh = request(1, source='listing', product_lane='new')
+        bound = request(2, source='listing', product_lane='continuation', account='account-0')
+        snap = fixture(2, requests=[fresh, bound], interval=0)
+        first = choose_next(snap, 100).dispatch
+        self.assertEqual((first.ref, first.account), (bound.ref, 'account-0'))
+        second = choose_next(apply_in_fixture(snap, first), 100).dispatch
+        self.assertEqual((second.ref, second.account), (fresh.ref, 'account-1'))
+
+    def test_group_cursor_cannot_promote_fresh_over_continuation_backlog(self):
+        fresh = request(100, source='listing', fair_group='product-new', product_lane='new')
+        backlog = [request(i, source='listing', fair_group='product-continuation',
+                           product_lane='continuation') for i in range(1, 100)]
+        snap = replace(fixture(requests=[fresh, *backlog]), last_group_by_source=(
+            ('listing', 'workflow:product-continuation'),))
+        self.assertEqual(choose_next(snap, 100).dispatch.ref, backlog[0].ref)
+
+    def test_fresh_does_not_jump_disjoint_resources(self):
+        new = request(1, source='listing', account='account-0', fair_group='product-new', product_lane='new')
+        old = request(2, source='listing', account='account-1', fair_group='product-continuation', product_lane='continuation')
+        self.assertEqual(choose_next(fixture(2, requests=[new, old], interval=0), 100).dispatch.ref, old.ref)
+
+    def test_other_source_without_contention_keeps_primary(self):
+        cont = request(1, source='one', account='account-0', product_lane='continuation')
+        fresh = request(2, source='two', account='account-1', product_lane='new')
+        snap = replace(fixture(2, requests=[cont, fresh], interval=0), last_source='one')
+        self.assertEqual(choose_next(snap, 100).dispatch.ref, cont.ref)
+
+    def test_older_fresh_respects_unconfirmed_session_and_bound_account(self):
+        unknown = request(0, source='listing', group='same', state='unknown')
+        fresh = request(1, source='listing', group='same', account='account-0', product_lane='new')
+        cont = request(2, source='listing', account='account-1', product_lane='continuation')
+        snap = fixture(2, requests=[unknown, fresh, cont], interval=0)
+        self.assertEqual(choose_next(snap, 100).dispatch.ref, cont.ref)
+        blocked = resource_update(snap, 'account-1:turn', occupied=1)
+        result = choose_next(blocked, 100)
+        self.assertIsNone(result.dispatch)
+        self.assertIn('earlier_group_request_unfinished', next(d for d in result.deferred if d.ref == fresh.ref).reasons)
+
+    def test_ineligible_bound_continuation_does_not_block_fresh_on_other_account(self):
+        cont = request(2, source='listing', account='account-0', product_lane='continuation')
+        fresh = request(1, source='listing', account='account-1', product_lane='new')
+        snap = resource_update(fixture(2, requests=[fresh, cont], interval=0), 'account-0:turn', occupied=1)
+        result = choose_next(snap, 100)
+        self.assertEqual((result.dispatch.ref, result.dispatch.account), (fresh.ref, 'account-1'))
+        self.assertTrue(any(d.ref == cont.ref for d in result.deferred))
+
+    def test_ready_continuations_keep_group_rotation(self):
+        a = request(1, source='listing', fair_group='a', product_lane='continuation')
+        b = request(2, source='listing', fair_group='b', product_lane='continuation')
+        fresh = request(0, source='listing', fair_group='new', product_lane='new')
+        snap = replace(fixture(requests=[fresh, a, b], interval=0),
+                       last_group_by_source=(('listing', 'workflow:a'),))
+        self.assertEqual(choose_next(snap, 100).dispatch.ref, b.ref)
+        snap = replace(snap, last_group_by_source=(('listing', 'workflow:b'),))
+        self.assertEqual(choose_next(snap, 100).dispatch.ref, a.ref)
+
+    def test_older_fresh_must_be_ready(self):
+        fresh = replace(request(1, source='listing', product_lane='new'), ready_at=101)
+        cont = request(2, source='listing', product_lane='continuation')
+        self.assertEqual(choose_next(fixture(requests=[fresh, cont], interval=0), 100).dispatch.ref, cont.ref)
+
+    def test_ordinary_work_remains_in_primary_phase(self):
+        fresh = request(1, source='listing', product_lane='new')
+        ordinary = request(2, source='listing')
+        self.assertEqual(choose_next(fixture(requests=[fresh, ordinary], interval=0), 100).dispatch.ref, ordinary.ref)
+
 
 if __name__=='__main__': unittest.main(verbosity=2)
