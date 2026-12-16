@@ -7,6 +7,7 @@ Expired claims are fenced at the model-send edge, never inferred to be unsent.
 from __future__ import annotations
 
 from services.image_thread import bind_waiting_threads, predecessor_state
+from services.image_result import saved_images_available
 
 from collections import deque
 from concurrent.futures import Future
@@ -860,7 +861,7 @@ def image_original_recovery_pending(receipt):
                 and receipt.get("conversation_id") and receipt.get("request_message_id"))
 
 
-def image_result_stage(receipt):
+def image_result_stage(receipt, *, exists=None):
     """Safe progress derived from the receipt, never from a new upstream read.
 
     Asset discovery and private download are not a publishable result. Keep
@@ -868,7 +869,7 @@ def image_result_stage(receipt):
     """
     status = receipt.get("status")
     if status == "success":
-        return "result_ready" if isinstance(receipt.get("data"), list) and receipt["data"] else "needs_attention"
+        return "result_ready" if saved_images_available(receipt, exists=exists) else "needs_attention"
     if (receipt.get("_recovery_paused") is True or recovery_suppressed(receipt)
             or status not in {"queued", "running"} and not image_original_recovery_pending(receipt)):
         return "needs_attention"

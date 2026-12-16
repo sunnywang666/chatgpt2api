@@ -3,7 +3,6 @@ from __future__ import annotations
 from services.image_thread import (PROTOCOL as IMAGE_THREAD_PROTOCOL, ImageThreadError, input_fields, accept_thread, public_thread, finished_parent, saved_image_bytes, source_fingerprint)
 
 import json
-import base64
 import math
 import hashlib
 import os
@@ -14,7 +13,6 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
 
 from fastapi import HTTPException
 
@@ -457,39 +455,25 @@ def _request_hash(mode: str, payload: dict[str, Any]) -> str:
 
 def _retained_media_sha256(task: dict[str, Any]) -> list[str]:
     """Hash only saved local output bytes; never fetch a receipt URL."""
-    from services.image_storage_service import _local_image_path, image_storage_service
+    from services.image_result import saved_image_source
+    from services.image_storage_service import _local_image_path
 
     data = task.get("data")
     if task.get("status") != TASK_STATUS_SUCCESS or not isinstance(data, list) or not data:
         raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
     hashes = []
     for item in data:
-        if not isinstance(item, dict):
-            raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
-        if item.get("b64_json"):
-            try:
-                raw = base64.b64decode(item["b64_json"], validate=True)
-            except (ValueError, TypeError):
-                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE") from None
-        else:
-            url = item.get("url")
-            if not isinstance(url, str) or not url:
-                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
-            public_base = str(image_storage_service.settings().get("public_base_url") or "").rstrip("/")
-            path = urlsplit(url).path
-            if public_base and url.startswith(public_base + "/"):
-                relative = unquote(urlsplit(url[len(public_base) + 1:]).path)
-            elif "/images/" in path:
-                relative = unquote(path.split("/images/", 1)[1])
+        try:
+            source = saved_image_source(item)
+            if isinstance(source, bytes):
+                raw = source
             else:
-                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
-            try:
-                local = _local_image_path(relative)
+                local = _local_image_path(source)
                 if not local.is_file():
                     raise OSError("saved image is not local")
                 raw = local.read_bytes()
-            except (OSError, ValueError, HTTPException):
-                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE") from None
+        except (OSError, ValueError, HTTPException):
+            raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE") from None
         if not raw:
             raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
         hashes.append(hashlib.sha256(raw).hexdigest())
@@ -790,13 +774,13 @@ def _authoritative_image_failure(document: object, request_message_id: str) -> s
     return _authoritative_image_failure_receipt(document, request_message_id)[0]
 
 
-def _public_task(task: dict[str, Any]) -> dict[str, Any]:
+def _public_task(task: dict[str, Any], *, exists=None) -> dict[str, Any]:
     item = {
         "recovery_control": recovery_control(task),
         "attempt_state": "succeeded" if task.get("status") == TASK_STATUS_SUCCESS else "ended" if task.get("_attempt_finished_at") else "active",
         "id": task.get("id"),
         "status": task.get("status"),
-        "result_stage": image_result_stage(task),
+        "result_stage": image_result_stage(task, exists=exists),
         "mode": task.get("mode"),
         "model": task.get("model"),
         "size": task.get("size"),
@@ -1167,15 +1151,18 @@ class ImageTaskService:
 
     @staticmethod
     def _public_list_snapshot(requested_ids: list[str], snapshot: list[dict[str, Any] | None]) -> dict[str, Any]:
+        from services.image_storage_service import image_storage_service
+
+        exists = image_storage_service.snapshot_reader()
         if requested_ids:
             items, missing_ids = [], []
             for task_id, task in zip(requested_ids, snapshot):
                 if task is None:
                     missing_ids.append(task_id)
                 else:
-                    items.append(_public_task(task))
+                    items.append(_public_task(task, exists=exists))
             return {"items": items, "missing_ids": missing_ids}
-        items = [_public_task(task) for task in snapshot if task is not None]
+        items = [_public_task(task, exists=exists) for task in snapshot if task is not None]
         items.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
         return {"items": items, "missing_ids": []}
 

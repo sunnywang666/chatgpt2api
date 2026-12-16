@@ -49,6 +49,10 @@ on:
       - uv.lock
       - services/admission_planner.py
       - services/image_task_service.py
+      - services/image_result.py
+      - services/image_storage_service.py
+      - services/image_thread.py
+      - services/text_account_handoff.py
       - services/image_account_handoff.py
       - services/request_context.py
       - services/work_lifecycle.py
@@ -105,6 +109,9 @@ on:
       - test/test_ci_fallback_workflow.py
       - test/test_ci_fallback_observer.py
       - test/test_task_results.py
+      - test/test_external_image_access.py
+      - test/test_image_continuation_cursor.py
+      - test/test_text_account_handoff.py
   workflow_dispatch:
     inputs:
       source_sha:
@@ -231,5 +238,8 @@ jobs:
             test/test_reconcile_queued_successor.py \
             test/test_ci_fallback_workflow.py \
             test/test_ci_fallback_observer.py \
+            test/test_external_image_access.py \
+            test/test_image_continuation_cursor.py \
+            test/test_text_account_handoff.py \
             test/test_task_results.py \
             test/test_task_events.py

@@ -4,8 +4,10 @@ import hashlib
 import io
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 from threading import Lock
 from urllib.parse import quote, urlparse
@@ -76,16 +78,6 @@ def _local_image_path(relative_path: str) -> Path:
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="image not found") from exc
     return path
-
-
-def _read_json_object(path: Path) -> dict[str, object]:
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
 
 
 def _write_json_object(path: Path, data: dict[str, object]) -> None:
@@ -168,6 +160,8 @@ class ImageStorageService:
     def __init__(self, index_file: Path = IMAGE_INDEX_FILE):
         self.index_file = index_file
         self._index_lock = IMAGE_INDEX_LOCK
+        self._reader_lock = Lock()
+        self._read_snapshot = None
 
     def settings(self) -> dict[str, object]:
         return config.get_image_storage_settings()
@@ -175,18 +169,54 @@ class ImageStorageService:
     def mode(self) -> str:
         return _clean(self.settings().get("mode")) or "local"
 
-    def _load_index(self) -> dict[str, dict[str, object]]:
-        raw = _read_json_object(self.index_file)
-        items = raw.get("items")
-        if not isinstance(items, dict):
+    def _load_index(self, *, required: bool = False) -> dict[str, object]:
+        # A missing index is legal for legacy local images. An unreadable
+        # index cannot authorize serving bytes or replacing existing entries.
+        try:
+            raw = json.loads(self.index_file.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            # The file could vanish between stat and read. Never bind a
+            # fallback empty snapshot to a revision we observed on disk.
+            if required or self.index_file.exists():
+                raise HTTPException(503, detail="image index unavailable") from exc
             return {}
-        return {str(key): value for key, value in items.items() if isinstance(value, dict)}
+        except (OSError, ValueError) as exc:
+            raise HTTPException(503, detail="image index unavailable") from exc
+        if not isinstance(raw, dict) or not isinstance(raw.get("items"), dict):
+            raise HTTPException(503, detail="image index unavailable")
+        return raw["items"]
+
+    def _current_index(self) -> dict[str, object]:
+        """Read-only view. Each save atomically replaces the index file.
+
+        Do not reparse the whole file for each result or thumbnail. A writer
+        always loads its own working copy, and file availability is never cached.
+        """
+        with self._reader_lock:
+            try:
+                info = self.index_file.stat()
+            except FileNotFoundError:
+                self._read_snapshot = None
+                return {}
+            except OSError as exc:
+                raise HTTPException(503, detail="image index unavailable") from exc
+            revision = (self.index_file, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            if self._read_snapshot is None or self._read_snapshot[0] != revision:
+                self._read_snapshot = (revision, self._load_index(required=True))
+            return self._read_snapshot[1]
+
+    @staticmethod
+    def _replica(index: dict[str, object], rel: str) -> dict[str, object]:
+        item = index.get(rel, {})
+        if not isinstance(item, dict):
+            raise HTTPException(503, detail="image metadata unavailable")
+        return item
 
     def _load_clean_index(self) -> dict[str, dict[str, object]]:
         items = self._load_index()
-        return {rel: item for rel, item in items.items() if _is_image_rel(rel)}
+        return {rel: self._replica(items, rel) for rel in items if _is_image_rel(rel)}
 
-    def _save_index(self, items: dict[str, dict[str, object]]) -> None:
+    def _save_index(self, items: dict[str, object]) -> None:
         _write_json_object(self.index_file, {"items": items})
 
     def _public_url(self, rel: str, base_url: str | None = None) -> str:
@@ -238,7 +268,9 @@ class ImageStorageService:
         if dimensions:
             item["width"], item["height"] = dimensions
         with self._index_lock:
-            items = self._load_clean_index()
+            # This is an upsert, not an index clean-up. Preserve every
+            # sibling verbatim, even a legacy record we cannot serve.
+            items = self._load_index()
             items[rel] = item
             self._save_index(items)
         return StoredImage(rel=rel, url=self._public_url(rel, base_url), storage=str(item["storage"]), size=len(image_data))
@@ -248,25 +280,81 @@ class ImageStorageService:
         if not _is_image_rel(safe_rel):
             raise HTTPException(status_code=404, detail="image not found")
         path = _local_image_path(safe_rel)
-        if path.is_file():
-            return path.read_bytes()
-        item = self._load_clean_index().get(safe_rel, {})
-        if item.get("webdav"):
-            return WebDAVClient(self.settings()).get(safe_rel)
+        item = self._replica(self._current_index(), safe_rel)
+        try:
+            if path.is_file():
+                content = path.read_bytes()
+                if self._matches_size(item, len(content)):
+                    return content
+                if not self._remote_available(item):
+                    raise HTTPException(502, detail="stored image is incomplete")
+        except FileNotFoundError:
+            # A cleaner removed the local copy between stat and read.
+            pass
+        if self._remote_available(item):
+            try:
+                content = WebDAVClient(self.settings()).get(safe_rel)
+            except ImageStorageError as exc:
+                raise HTTPException(502, detail="stored image is unavailable") from exc
+            if not self._matches_size(item, len(content)):
+                raise HTTPException(502, detail="stored image is incomplete")
+            return content
         raise HTTPException(status_code=404, detail="image not found")
 
-    def exists(self, rel: str) -> bool:
+    @staticmethod
+    def _matches_size(item: dict[str, object], length: int | None = None) -> bool:
+        # Older entries lack a size. An indexed length applies equally to
+        # both replicas. A truncated local copy must not mask a full remote.
+        if length is not None and length <= 0:
+            return False
+        size = item.get("size")
+        if size is None:
+            return True
+        if isinstance(size, str) and size.isascii() and size.isdigit() and len(size) <= 20:
+            size = int(size)
+        return (isinstance(size, int) and not isinstance(size, bool) and size > 0
+                and (length is None or length == size))
+
+    @classmethod
+    def _remote_available(cls, item: dict[str, object]) -> bool:
+        return bool(item.get("webdav")) and cls._matches_size(item)
+
+    def exists(self, rel: str, *, index=None) -> bool:
         safe_rel = _safe_relative_path(rel)
         if not _is_image_rel(safe_rel):
             return False
-        if _local_image_path(safe_rel).is_file():
-            return True
-        item = self._load_clean_index().get(safe_rel, {})
-        return bool(item.get("webdav"))
+        current = (index or self._current_index)()
+        if current is None:
+            return False
+        item = self._replica(current, safe_rel)
+        return self._remote_available(item) or self._local_available(safe_rel, item)
+
+    def snapshot_reader(self) -> Callable[[str], bool]:
+        """Use one replica index revision per list, rechecking on the next request."""
+        @cache
+        def index() -> dict[str, object] | None:
+            try:
+                return self._current_index()
+            except HTTPException:
+                # A failed read applies to this page only. Retrying for
+                # every row would mix revisions and amplify an I/O outage.
+                return None
+
+        return lambda rel: self.exists(rel, index=index)
 
     def has_local(self, rel: str) -> bool:
         safe_rel = _safe_relative_path(rel)
-        return _is_image_rel(safe_rel) and _local_image_path(safe_rel).is_file()
+        if not _is_image_rel(safe_rel):
+            return False
+        return self._local_available(safe_rel, self._replica(self._current_index(), safe_rel))
+
+    def _local_available(self, safe_rel: str, item: dict[str, object]) -> bool:
+        path = _local_image_path(safe_rel)
+        try:
+            return path.is_file() and self._matches_size(item, path.stat().st_size)
+        except FileNotFoundError:
+            # A concurrently removed placeholder should not mask WebDAV.
+            return False
 
     def list_items(self, base_url: str, start_date: str = "", end_date: str = "") -> list[dict[str, object]]:
         with self._index_lock:

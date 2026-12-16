@@ -530,7 +530,38 @@ def _prior_copy_step(receipt):
                                                   "direct-listing.content.attributes:")))
 
 
-def _prior_redo_sends(store, db, owner, original, parent, now, *, historical=False):
+def _retired_review_proven(store, db, parent, root, first, active_id, now):
+    """Recheck the first review only for its already registered, active successor."""
+    owner, root_id, first_id = parent["owner"], root["request_id"], first["request_id"]
+    if not active_id or not review_handoff(root) or not review_handoff(first):
+        return False
+    active = store.read_receipt(db, "text", owner, active_id)
+    retired = parent.get("retired_sessions")
+    if (not active or not review_handoff(active) or not order_link(first, active)
+            or not registered_new_session(store, db, owner, first_id, active, now)
+            or not isinstance(retired, list) or len(retired) != 2
+            or any(not isinstance(item, dict) or item.get("request_id") != row["request_id"]
+                   or item.get("client_conversation_id") != row.get("client_conversation_id")
+                   for item, row in zip(retired, (root, first)))
+            or not order_link(root, first) or first[FIELD].get("expected_product_work_version") != parent.get("version", 1)
+            or _redo_sent_count(first) != 1 or root.get("_supersedes_request_id")
+            or db.execute("SELECT id FROM requests WHERE owner=? AND "
+                          "json_extract(receipt,'$._supersedes_request_id')=?",
+                          (owner, root_id)).fetchall() != [(first_id,)]):
+        return False
+    from services.text_task_service import TextTaskService
+    try:
+        digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                            (owner, root_id)).fetchone()[0]
+        if TextTaskService._submission_identity(owner, store.load_input(root["_input_ref"])) != (root_id, digest):
+            return False
+        _validate_handoff_input(store, db, owner, root, digest, parent, first, None, False)
+    except (ConversationBindingError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+    return True
+
+
+def _prior_redo_sends(store, db, owner, original, parent, now, *, historical=False, active_id=None):
     """Bound redo exposure, excluding registration, reads and proved unsent steps."""
     if _prior_copy_step(original):
         chain = _copy_send_chain(store, db, parent, original)
@@ -566,8 +597,10 @@ def _prior_redo_sends(store, db, owner, original, parent, now, *, historical=Fal
             return None
         return 1
     if not registered_new_session(store, db, owner, root_id, original, now):
-        # After the second switch, the first child is retired. Only revalidate
-        # the already registered last copy, never admit from a retired session.
+        # After the second switch the first child is retired. Revalidate
+        # only the already registered last turn, never admit a new one here.
+        if historical and _retired_review_proven(store, db, parent, root, original, active_id, now):
+            return 1
         if not (historical and copy_step and order_link(root, original)
                 and all(any(r.get("request_id") == row["request_id"]
                     and r.get("client_conversation_id") == row.get("client_conversation_id")
@@ -1046,7 +1079,8 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     if mode == UNAVAILABLE_SESSION_MODE:
         active = parent.get("active_session")
-        prior_sends = _prior_redo_sends(store, db, owner, original, parent, now, historical=allow_late_original)
+        prior_sends = _prior_redo_sends(store, db, owner, original, parent, now,
+                                        historical=allow_late_original, active_id=gallery_child_id)
         if prior_sends is None or prior_sends >= 2:
             reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
         prior = db.execute("SELECT id FROM requests WHERE owner=? AND "

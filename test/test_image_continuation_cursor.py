@@ -228,22 +228,22 @@ def test_four_anchors_are_exact_before_read(harness, field):
     assert backend.reads == 0
 
 
-@pytest.mark.parametrize("retained,days,age,expired", [
-    (False, 30, 31, True), (True, 30, 31, False),
-    (False, 1, 2, True), (False, "invalid", 2, False),
+@pytest.mark.parametrize("retained,days,age", [
+    (False, 30, 31), (True, 30, 31), (False, 1, 2), (False, "invalid", 2),
 ])
-def test_continuation_preserves_main_retention_without_deleting_receipts(harness, retained, days, age, expired):
+def test_continuation_keeps_durable_receipts_beyond_legacy_cleanup(harness, retained, days, age):
+    # Image retention applies to cached assets, not to original submission
+    # identity. Even an old receipt must match all anchors before a proof read.
     service, backend, _ = harness
     service.retention_days_getter = lambda: days
     update_receipt(service, retain_receipt=retained,
                    updated_at=(datetime.now() - timedelta(days=age)).isoformat())
     before = read_receipt(service)
-    if expired:
-        with pytest.raises(ImageThreadError) as error:
-            service.continuation_cursor(OWNER, "policy-task", ANCHORS)
-        assert error.value.status == 404 and backend.reads == 0
-    else:
-        assert service.continuation_cursor(OWNER, "policy-task", ANCHORS)["parent_message_id"] == "final-14"
+    with pytest.raises(ImageThreadError, match="IMAGE_CONTINUATION_IDENTITY_MISMATCH"):
+        service.continuation_cursor(OWNER, "policy-task", {**ANCHORS, "conversation_id": "wrong"})
+    assert backend.reads == 0
+    assert service.continuation_cursor(OWNER, "policy-task", ANCHORS)["parent_message_id"] == "final-14"
+    assert backend.reads == 1
     assert read_receipt(service) == before
 
 

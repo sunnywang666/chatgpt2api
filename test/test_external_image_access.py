@@ -74,7 +74,7 @@ class ExternalImageAccessTests(unittest.TestCase):
         with self.tasks.store.transaction() as db:
             self.tasks.store.write_receipt(db, "image", self.key_a["id"], "saved", {
                 "id": "saved", "model": "gpt-image-2", "status": "success",
-                "data": [{"url": "private-result-url"}],
+                "data": [{"url": "private-result-url", "b64_json": "cG5n"}],
             })
         response = self.client.get("/api/image-tasks/saved/events", headers=self.headers())
         self.assertEqual(response.status_code, 200, response.text)
@@ -153,11 +153,22 @@ class ExternalImageAccessTests(unittest.TestCase):
         self.assertEqual(restarted.list_tasks(self.key_a, ["unknown"])["items"][0]["image_session_id"], "original-chat")
         self.client.post("/api/image-tasks/generations", headers=self.headers(), json=body)
         self.assertEqual(len(self.calls), 1)
-        record = next(iter(restarted._tasks.values()))
-        self.assertTrue(record["request_message_id"])
-        record.update(status="success", updated_at="2000-01-01 00:00:00", upstream_unfinished=False, error_code="")
-        self.assertFalse(restarted._cleanup_locked())
-        self.assertEqual(len(restarted._tasks), 1)
+        # Exercise the SQLite restart path. An old saved outcome must survive
+        # beside the unresolved original without changing its submit cursor.
+        owner = self.key_a["id"]
+        saved = {"owner_id": owner, "id": "saved-old", "status": "success",
+                 "updated_at": "2000-01-01 00:00:00", "data": [{"b64_json": "cG5n"}]}
+        with restarted.store.transaction() as db:
+            original = restarted.store.read_receipt(db, "image", owner, "unknown")
+            self.assertTrue(original["request_message_id"])
+            restarted.store.write_receipt(db, "image", owner, "saved-old", saved)
+        again = ImageTaskService(self.tasks.path, generation_handler=uncertain, retention_days_getter=lambda: 1)
+        with again.store.connect() as db:
+            recovered = again.store.read_receipt(db, "image", owner, "unknown")
+            self.assertEqual(again.store.read_receipt(db, "image", owner, "saved-old"), saved)
+        for key in ("request_message_id", "provider_binding_id", "conversation_id", "error_code", "upstream_unfinished"):
+            self.assertEqual(recovered[key], original[key])
+        self.assertEqual(len(self.calls), 1)
 
     def test_recovered_base64_result_download(self):
         from api.external_images import task_image_bytes

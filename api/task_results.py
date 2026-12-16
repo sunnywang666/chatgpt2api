@@ -7,19 +7,16 @@ derive work state, whereas this endpoint is a pure post-send result read.
 from __future__ import annotations
 
 import re
-import base64
 from typing import Literal
-from urllib.parse import unquote, urlsplit
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
-from api.external_images import client_task, is_external
+from api.external_images import client_task, is_external, task_image_links
 from api.key_policy import require_chat_text_policy, require_codex_endpoint, require_image_policy
 from api.support import require_identity
 from services.image_task_service import _public_task, image_task_service
-from services.image_storage_service import image_storage_service
 from services.public_chat_service import project_public_chat_receipt
 from services.text_task_service import TextTaskService, text_task_service
 
@@ -86,46 +83,20 @@ def _image_projection(receipt: dict, request: Request, *, private_bound: bool) -
         ):
             public.pop(field, None)
     data = public.get("data")
-    persisted_data = receipt.get("data")
-    # A durable success marker alone is not enough: every persisted item must
-    # be a readable image reference before this boundary certifies a result.
-    complete_data = isinstance(persisted_data, list) and bool(persisted_data) and all(
-        _locally_consumable_image_item(item) for item in persisted_data
-    )
-    ready = receipt.get("status") == "success" and complete_data and isinstance(data, list) and bool(data)
-    return public, data if ready else None, ready
-
-
-def _locally_consumable_image_item(item: object) -> bool:
-    """Mirror task_image_bytes validation without reading an image or calling HTTP."""
-    if not isinstance(item, dict):
-        return False
-    encoded = item.get("b64_json")
-    if encoded:
-        if not isinstance(encoded, str):
-            return False
-        try:
-            return bool(base64.b64decode(encoded, validate=True))
-        except (ValueError, TypeError):
-            return False
-    url = item.get("url")
-    if not isinstance(url, str) or not url.strip():
-        return False
-    try:
-        path = urlsplit(url).path
-        marker = "/images/"
-        public_base = str(image_storage_service.settings().get("public_base_url") or "").rstrip("/")
-        if public_base and url.startswith(public_base + "/"):
-            relative = unquote(urlsplit(url[len(public_base) + 1:]).path)
-        elif marker in path:
-            relative = unquote(path.split(marker, 1)[1])
+    # _public_task resolved the complete persisted set before client_task
+    # replaced private paths with owner-scoped download URLs.
+    ready = public.get("result_stage") == "result_ready" and isinstance(data, list) and bool(data)
+    # The ordinary task-result protocol intentionally keeps its inline data.
+    # Listing can opt into the same indexed downloads as the public client
+    # without duplicating a large original in result and receipt. The caller
+    # still needs the original owner's access to fetch any bytes.
+    if not is_external(request) and request.headers.get("x-workbench-image-result") == "task-links":
+        if ready:
+            data = task_image_links(public)
+            public["data"] = data
         else:
-            return False
-        # Metadata/path existence only: no image bytes, WebDAV, or upstream
-        # request is opened while classifying a receipt as result-ready.
-        return bool(relative) and image_storage_service.exists(relative)
-    except (HTTPException, ValueError, TypeError):
-        return False
+            public.pop("data", None)
+    return public, data if ready else None, ready
 
 
 def create_router() -> APIRouter:
@@ -164,7 +135,8 @@ def create_router() -> APIRouter:
                 compatibility = TextTaskService._public(receipt)
         else:
             require_image_policy(identity, receipt.get("model"))
-            compatibility, result, result_ready = _image_projection(receipt, request, private_bound=private_bound)
+            compatibility, result, result_ready = await run_in_threadpool(
+                _image_projection, receipt, request, private_bound=private_bound)
 
         return JSONResponse({
             "protocol": "task-result-v1",
