@@ -110,6 +110,11 @@ on:
       - test/test_ci_fallback_observer.py
       - test/test_task_results.py
       - test/test_external_image_access.py
+      - test/test_image_retained_summary.py
+      - test/test_image_storage_service.py
+      - test/test_image_tasks_api.py
+      - test/test_external_image_client.py
+      - test/test_image_task_service.py
       - test/test_image_continuation_cursor.py
       - test/test_text_account_handoff.py
   workflow_dispatch:
@@ -239,6 +244,10 @@ jobs:
             test/test_ci_fallback_workflow.py \
             test/test_ci_fallback_observer.py \
             test/test_external_image_access.py \
+            test/test_image_retained_summary.py \
+            test/test_image_storage_service.py \
+            test/test_image_tasks_api.py \
+            test/test_external_image_client.py \
             test/test_image_continuation_cursor.py \
             test/test_text_account_handoff.py \
             test/test_task_results.py \

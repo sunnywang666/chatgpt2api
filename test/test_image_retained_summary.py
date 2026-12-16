@@ -110,6 +110,71 @@ class ImageRetainedSummaryTests(unittest.TestCase):
                 self.service.read_retained_summary(OWNER, TASK_ID, source=SOURCE)
         self.assertEqual(unavailable.exception.code, "IMAGE_RETAINED_RESULT_UNAVAILABLE")
 
+    def test_default_hash_rejects_truncation_and_opt_in_reads_only_the_indexed_replica(self):
+        from services.image_storage_service import image_storage_service
+        file = self.root / "stored.png"
+        file.write_bytes(b"partial")
+        self.receipt["data"] = [{"url": "https://example.test/images/stored.png"}]
+        self.save_receipt()
+        original = b"full-saved-image"
+        index = {"stored.png": {"size": len(original), "webdav": True}}
+        app = FastAPI()
+        with (mock.patch.object(image_api, "image_task_service", self.service),
+              mock.patch.object(image_api, "require_identity", return_value=OWNER),
+              mock.patch("services.image_storage_service._local_image_path", return_value=file),
+              mock.patch.object(image_storage_service, "_current_index", return_value=index),
+              mock.patch.object(image_storage_service, "settings", return_value={}),
+              mock.patch("services.image_storage_service.WebDAVClient") as remote):
+            app.include_router(image_api.create_router())
+            client = TestClient(app)
+            url = f"/api/image-tasks/{TASK_ID}/retained-summary"
+            opt_in = url + "?verify_saved_replica=true"
+            headers = {"x-workbench-consumer": "listing"}
+            self.assertEqual(client.get(opt_in).status_code, 404)
+            self.assertEqual(client.get(opt_in, headers={**headers, "x-workbench-image-client": "1"}).status_code, 404)
+            local = client.get(url, headers=headers)
+            self.assertEqual(local.status_code, 409)
+            self.assertEqual(local.json()["detail"]["code"], "IMAGE_RETAINED_RESULT_UNAVAILABLE")
+            remote.assert_not_called()
+            remote.return_value.get.return_value = original
+            for state in ("truncated", "remote-only"):
+                if state == "remote-only":
+                    file.unlink()
+                read = client.get(opt_in, headers=headers)
+                self.assertEqual(read.status_code, 200, read.text)
+                self.assertEqual(read.json()["original_media_sha256"], [hashlib.sha256(original).hexdigest()])
+                self.assertNotIn("example.test", read.text)
+                remote.return_value.get.assert_called_with("stored.png")
+            self.assertFalse(file.exists())
+            # Historical indexes may have no length. Equal length is not
+            # proof of identity either. Both GETs must be able to reach the
+            # indexed original, without changing normal readers or the file.
+            media_url = f"/api/image-tasks/{TASK_ID}/images/0"
+            verified_headers = {**headers, "x-workbench-verify-saved-replica": "1"}
+            for meta, wrong in [({"webdav": True}, b"bad"), ({"webdav": True, "size": len(original)}, b"X" * len(original))]:
+                file.write_bytes(wrong)
+                index["stored.png"] = meta
+                remote.reset_mock()
+                self.assertEqual(client.get(url, headers=headers).json()["original_media_sha256"],
+                                 [hashlib.sha256(wrong).hexdigest()])
+                self.assertEqual(client.get(media_url, headers=headers).content, wrong)
+                remote.assert_not_called()
+                self.assertEqual(client.get(opt_in, headers=headers).json()["original_media_sha256"],
+                                 [hashlib.sha256(original).hexdigest()])
+                self.assertEqual(client.get(media_url, headers=verified_headers).content, original)
+                self.assertEqual(client.get(media_url, headers={"x-workbench-verify-saved-replica": "1"}).status_code, 404)
+                self.assertEqual(remote.return_value.get.call_count, 2)
+                self.assertEqual(file.read_bytes(), wrong)
+            file.unlink()
+            remote.return_value.get.return_value = b"incomplete"
+            self.assertEqual(client.get(opt_in, headers=headers).status_code, 409)
+            remote.reset_mock()
+            index["stored.png"] = {"size": len(original), "webdav": False}
+            self.assertEqual(client.get(opt_in, headers=headers).status_code, 409)
+            index["stored.png"] = {"size": "invalid", "webdav": True}
+            self.assertEqual(client.get(opt_in, headers=headers).status_code, 409)
+            remote.assert_not_called()
+
     def test_http_only_trusted_listing_admin_not_company_or_public(self):
         self.assertFalse(allowed_route("GET", f"/api/image-tasks/{TASK_ID}/retained-summary"))
         app = FastAPI()

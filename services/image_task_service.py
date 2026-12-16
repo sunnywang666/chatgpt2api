@@ -453,10 +453,12 @@ def _request_hash(mode: str, payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def _retained_media_sha256(task: dict[str, Any]) -> list[str]:
-    """Hash only saved local output bytes; never fetch a receipt URL."""
+def _retained_media_sha256(task: dict[str, Any], *, verify_saved_replica: bool) -> list[str]:
+    """Hash only saved output bytes. Never follow an address in a receipt."""
     from services.image_result import saved_image_source
-    from services.image_storage_service import _local_image_path
+    from services.image_storage_service import image_storage_service
+
+    read = image_storage_service.get_saved_replica_bytes if verify_saved_replica else image_storage_service.get_local_bytes
 
     data = task.get("data")
     if task.get("status") != TASK_STATUS_SUCCESS or not isinstance(data, list) or not data:
@@ -465,13 +467,7 @@ def _retained_media_sha256(task: dict[str, Any]) -> list[str]:
     for item in data:
         try:
             source = saved_image_source(item)
-            if isinstance(source, bytes):
-                raw = source
-            else:
-                local = _local_image_path(source)
-                if not local.is_file():
-                    raise OSError("saved image is not local")
-                raw = local.read_bytes()
+            raw = source if isinstance(source, bytes) else read(source)
         except (OSError, ValueError, HTTPException):
             raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE") from None
         if not raw:
@@ -1076,7 +1072,8 @@ class ImageTaskService:
         # for a writer merely because its timestamp is old.
         return self._public_list_snapshot(requested_ids, snapshot)
 
-    def read_retained_summary(self, identity: dict[str, object], task_id: str, *, source: str) -> dict[str, Any]:
+    def read_retained_summary(self, identity: dict[str, object], task_id: str, *, source: str,
+                              verify_saved_replica: bool = False) -> dict[str, Any]:
         """One exact trusted listing input digest; no recovery or upstream operation."""
         owner = _owner_id(identity)
         if identity.get("role") != "admin" or source != "internal:listing":
@@ -1111,11 +1108,13 @@ class ImageTaskService:
                     raise ValueError("retained image identity mismatch")
                 image_sha = [hashlib.sha256(part[0]).hexdigest() for part in payload.get("images") or []]
                 mask_sha = [hashlib.sha256(part[0]).hexdigest() for part in payload.get("mask") or []]
-                media_sha = _retained_media_sha256(receipt)
             except ImageThreadError:
                 raise
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 raise ImageThreadError("IMAGE_RETAINED_INPUT_UNAVAILABLE") from None
+        # Resolve saved replicas only after verifying the immutable owner and
+        # request. Never hold the receipt database open while reading storage.
+        media_sha = _retained_media_sha256(receipt, verify_saved_replica=verify_saved_replica)
         return {
             "protocol": "image-retained-summary-v1", "request_id": task_id,
             "request_hash": receipt["request_hash"], "mode": mode,

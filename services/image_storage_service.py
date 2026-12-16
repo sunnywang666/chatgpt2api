@@ -275,23 +275,35 @@ class ImageStorageService:
             self._save_index(items)
         return StoredImage(rel=rel, url=self._public_url(rel, base_url), storage=str(item["storage"]), size=len(image_data))
 
+    def get_local_bytes(self, rel: str) -> bytes:
+        """Apply the same index and size checks without remote I/O."""
+        return self._read_bytes(rel, allow_remote=False)
+
     def get_bytes(self, rel: str) -> bytes:
+        return self._read_bytes(rel, allow_remote=True)
+
+    def get_saved_replica_bytes(self, rel: str) -> bytes:
+        """An explicit integrity check must not re-read the suspect local copy."""
+        return self._read_bytes(rel, allow_remote=True, prefer_replica=True)
+
+    def _read_bytes(self, rel: str, *, allow_remote: bool, prefer_replica: bool = False) -> bytes:
         safe_rel = _safe_relative_path(rel)
         if not _is_image_rel(safe_rel):
             raise HTTPException(status_code=404, detail="image not found")
         path = _local_image_path(safe_rel)
         item = self._replica(self._current_index(), safe_rel)
+        remote = allow_remote and self._remote_available(item)
         try:
-            if path.is_file():
+            if not (prefer_replica and remote) and path.is_file():
                 content = path.read_bytes()
                 if self._matches_size(item, len(content)):
                     return content
-                if not self._remote_available(item):
+                if not remote:
                     raise HTTPException(502, detail="stored image is incomplete")
         except FileNotFoundError:
             # A cleaner removed the local copy between stat and read.
             pass
-        if self._remote_available(item):
+        if remote:
             try:
                 content = WebDAVClient(self.settings()).get(safe_rel)
             except ImageStorageError as exc:

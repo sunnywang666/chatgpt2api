@@ -238,12 +238,16 @@ def client_task(task: dict, request: Request, identity: dict | None = None) -> d
     return result
 
 
-def task_image_bytes(task: dict, index: int) -> bytes:
+def task_image_bytes(task: dict, index: int, *, verify_saved_replica: bool = False) -> bytes:
     data = task.get("data")
     if task.get("status") != "success" or not isinstance(data, list) or index < 0 or index >= len(data):
         raise HTTPException(404, detail={"error": "image not found"})
     source = saved_image_source(data[index])
-    return source if isinstance(source, bytes) else image_storage_service.get_bytes(source)
+    if isinstance(source, bytes):
+        return source
+    if verify_saved_replica:
+        return image_storage_service.get_saved_replica_bytes(source)
+    return image_storage_service.get_bytes(source)
 
 
 def client_sync_result(result, request: Request):
