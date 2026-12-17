@@ -349,6 +349,194 @@ def test_eighteen_idle_products_do_not_block_ai_after_restart(runtime, tmp_path,
     assert snapshot["products"]["slots_total"] is snapshot["products"]["slots_free"] is None
 
 
+@pytest.mark.parametrize("kind,blocked", [("text", "delayed"), ("image", "delayed"),
+                                          ("text", "bound_disabled"), ("text", "unknown"),
+                                          ("image", "unknown"), ("text", "cooldown"),
+                                          ("image", "no_image")])
+def test_product_daemon_replenishes_original_queue_without_poll_or_close(runtime, kind, blocked):
+    """Only release fake upstream work. Admission, saving and refilling run normally."""
+    from queue import Queue
+    from threading import Event
+    from time import monotonic
+    from services.request_context import current_request
+
+    clock, accounts, store, admission, text, images = runtime
+    admission.settings = lambda: {"chat_account_concurrency": 1, "image_account_concurrency": 1,
+                                   "codex_max_concurrency": 1}
+    submit = text_submit if kind == "text" else image_submit
+    submit(runtime, "blocked", product="blocked")
+    if blocked == "delayed":
+        update_receipt(runtime, kind, "owner-a", "blocked", _ready_at=clock.now + 100)
+    else:
+        update_receipt(runtime, kind, "owner-a", "blocked", _requested_account_identity="account-0",
+                       provider_account_identity="account-0", provider_binding_id="binding-0")
+        if blocked == "bound_disabled":
+            accounts.update_account("fixture-token-0", {"managed_disabled": True}, quiet=True)
+        elif blocked == "cooldown":
+            admission.pacing = lambda account, now: (
+                {"next_at": now + 60, "cooldown_until": now + 60}
+                if account["provider_account_identity"] == "account-0" else {"next_at": now})
+        elif blocked == "no_image":
+            accounts.update_account("fixture-token-0", {
+                "limits_progress": [{"feature_name": "image_gen", "remaining": 0}]}, quiet=True)
+        else:
+            update_receipt(runtime, kind, "owner-a", "blocked", status="unknown", upstream_outcome="unknown",
+                           upstream_unfinished=True, _submission_started=True, _turn_reserved=True)
+    original = receipt(runtime, kind, "owner-a", "blocked")
+    allowed = {"account-0", "account-1"} if blocked == "delayed" else {"account-1"}
+    pending = {f"ready-{i}": Event() for i in range(5)}
+    started, finished = Queue(), Queue()
+    for request_id in pending:
+        submit(runtime, request_id, product=request_id, owner="owner-b")
+
+    def upstream(payload, on_cursor=None):
+        context = current_request.get()
+        context.before_send()
+        started.put((context.request_id, context.receipt()["provider_account_identity"], monotonic()))
+        assert pending[context.request_id].wait(25)
+        if kind == "text":
+            return {"content": "saved-" + context.request_id}
+        return {"data": [{"b64_json": "aGVsbG8="}],
+                "_provider_binding_id": payload["provider_binding_id"],
+                "_provider_account_identity": payload["provider_account_identity"],
+                "_conversation_id": "chat-" + context.request_id,
+                "_parent_message_id": "saved-" + context.request_id}
+
+    text.runner = images.generation_handler = upstream
+    admission.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    admission.register("image", lambda ctx, body: images._run_task(
+        ctx.owner + ":" + ctx.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+    execute = admission.execute
+
+    def observe_execution(context):
+        try:
+            execute(context)
+        finally:
+            finished.put(context.request_id)
+
+    admission.execute = observe_execution
+    admission.start()
+    try:
+        active, sent, elapsed = {}, set(), []
+        released_at = None
+        for index in range(len(pending)):
+            request, account, start = started.get(timeout=12)
+            assert request in pending and request not in sent
+            assert account in allowed and account not in active
+            sent.add(request)
+            active[account] = request
+            if released_at is not None:
+                assert start >= released_at
+                elapsed.append(round(1000 * (start - released_at), 1))
+            if len(active) < len(allowed):
+                continue
+            assert set(active) == allowed
+            if index < len(pending) - 1:
+                # Leave the other account busy. Its continued use must neither
+                # block the next product nor let a new turn take that account.
+                released_at = monotonic()
+                pending[active.pop("account-1")].set()
+        for request in active.values():
+            pending[request].set()
+        assert {finished.get(timeout=12) for _ in pending} == set(pending)
+        assert started.empty() and finished.empty()
+    finally:
+        for gate in pending.values():
+            gate.set()
+        admission.stop()
+    assert len(elapsed) == len(pending) - len(allowed)
+    print("REFILL", kind, blocked, "ms", elapsed)
+    service = ProductWorkService(text, images, clock=clock)
+    caller = {"id": "owner-b", "role": "admin", "_trusted_source": SOURCE_A}
+    for request in pending:
+        row = receipt(runtime, kind, "owner-b", request)
+        assert row["status"] == ("succeeded" if kind == "text" else "success")
+        work = service.get(caller, request)
+        assert work["state"] == "active" and not work["results_saved"]
+        assert not work["blocked_reasons"], work["blocked_reasons"]
+        assert not row.get("_executing") and not row.get("_turn_reserved")
+        if kind == "image":
+            closed = service.close(caller, request, results_saved=True, expected_version=work["version"])
+            assert closed["results_saved"] and closed["admission_control"]["slot_held"] is False
+    held = receipt(runtime, kind, "owner-a", "blocked")
+    for field in ("status", "_ready_at", "provider_account_identity", "provider_binding_id", "upstream_outcome"):
+        assert held.get(field) == original.get(field)
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled", "blocked_sibling"])
+def test_restart_retires_only_a_saved_original_image_turn_on_confirmed_close(runtime, tmp_path, outcome):
+    """Use the original saved result across a restart, without another send."""
+    from services.request_context import current_request
+
+    clock, _, store, admission, _, images = runtime
+    caller = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    calls = []
+
+    def upstream(payload):
+        current_request.get().before_send()
+        calls.append(payload["provider_account_identity"])
+        return {"data": [{"b64_json": "aGVsbG8="}],
+                "_provider_binding_id": payload["provider_binding_id"],
+                "_provider_account_identity": payload["provider_account_identity"],
+                "_conversation_id": "original-image", "_parent_message_id": "answer"}
+
+    images.generation_handler = upstream
+    admission.register("image", lambda ctx, body: images._run_task(
+        ctx.owner + ":" + ctx.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+    image_submit(runtime, "saved")
+    admission.execute(admission.claim_next())
+    saved = receipt(runtime, "image", "owner-a", "saved")
+    assert saved["status"] == "success" and not saved["_executing"] and len(calls) == 1
+    # Older versions left the reservation set if no file-ID callback arrived.
+    old = {**saved, "_turn_reserved": True}
+    _, reopened, after_restart = build(tmp_path, clock)
+    work = ProductWorkService(TextTaskService(reopened.path, admission=after_restart, clock=clock),
+        ImageTaskService(tmp_path / "images.json", store=reopened, admission=after_restart), clock=clock)
+
+    def restore(**overrides):
+        with store.transaction() as db:
+            store.write_receipt(db, "image", "owner-a", "saved", {**old, **overrides})
+
+    if outcome == "blocked_sibling":
+        restore()
+        text_submit(runtime, "still-pending")
+        with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_TURN_UNFINISHED"):
+            work.close(caller, "product-a", results_saved=True)
+        assert receipt(runtime, "image", "owner-a", "saved") == old, "failed close must roll back the release"
+        assert receipt(runtime, "text", "owner-a", "still-pending")["status"] == "queued"
+        return
+
+    if outcome == "failed":
+        restore()
+        # The saved image alone does not satisfy the separate failure proof.
+        with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_FAILURE_REQUIRED"):
+            work.close(caller, "product-a", results_saved=True, outcome="failed")
+        assert receipt(runtime, "image", "owner-a", "saved") == old
+        text_submit(runtime, "rejected")
+        update_receipt(runtime, "text", "owner-a", "rejected", status="failed",
+                       upstream_outcome="not_sent", upstream_unfinished=False)
+    for change in ({"status": "unknown"}, {"upstream_unfinished": True}, {"upstream_outcome": "unknown"},
+                   {"_executing": True}, {"_submission_started": False}, {"_recovery_claim_id": "active"},
+                   {"recovery_claim_id": "active"}, {"_recovery_paused": True}, {"_recovery_suppressed": True},
+                   {"data": []}, {"data": [{"b64_json": "broken!"}]}, {"request_hash": "bad"},
+                   {"_input_ref": "missing.json"}, {"_product_work": {"step_ref": "other"}},
+                   {"binding_status": "unknown"}, {"parent_message_id": ""}, {"provider_binding_id": ""},
+                   {"_pending_image_output": {"state": "pending"}}, {"error_code": "CONVERSATION_OUTCOME_UNKNOWN"}):
+        restore(**change)
+        with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_TURN_UNFINISHED"):
+            work.close(caller, "product-a", results_saved=True, outcome=outcome)
+        assert receipt(runtime, "image", "owner-a", "saved") == {**old, **change}
+    restore()
+    view = work.get(caller, "product-a")
+    assert not view["blocked_reasons"]
+    assert receipt(runtime, "image", "owner-a", "saved") == old, "GET must remain read-only"
+    closed = work.close(caller, "product-a", results_saved=True, expected_version=view["version"], outcome=outcome)
+    assert closed["state"] == "closing" and closed["admission_control"]["slot_held"] is False
+    assert receipt(runtime, "image", "owner-a", "saved") == saved
+    assert work.close(caller, "product-a", results_saved=True, outcome=outcome)["state"] == "closing"
+    assert after_restart.claim_next() is None and len(calls) == 1
+
+
 def test_chat_capacity_replenishes_after_turns_finish_without_product_close(runtime):
     """Three ended turns permit three new claims even before close or archive."""
     runtime[3].settings = lambda: {"image_account_concurrency": 4, "codex_max_concurrency": 4,

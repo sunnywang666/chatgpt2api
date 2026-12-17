@@ -2249,6 +2249,14 @@ class ImageTaskService:
                     and isinstance(updates.get("data"), list) and updates["data"]):
                 saved_count = len(updates["data"])
             task.update(updates)
+            # Some providers return the final image directly, with no earlier
+            # file-ID callback. Commit its turn release with the saved output.
+            # Execution and recovery leases still belong to their own workers.
+            if (saved_count and task.get("_turn_reserved") is True
+                    and updates.get("upstream_unfinished") is False
+                    and updates.get("upstream_outcome") == "generated"):
+                task["_turn_reserved"] = False
+                wake_image_generation = True
             # Record the first newly observed qualified IDs atomically. An old
             # receipt or an unrelated status update must not invent this time.
             observed_ids = any(updates.get(field) for field in ("result_file_ids", "result_sediment_ids"))

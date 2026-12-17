@@ -1065,6 +1065,38 @@ def _claims(receipt):
     return bool(receipt.get("_claim_id") and not retired)
 
 
+def _saved_direct_image_turn(store, parent, member, row):
+    """Older direct results skipped the file-ID callback that retired the turn."""
+    if (member.get("kind") != "image" or row.get("_turn_reserved") is not True
+            or parent.get("source") != "internal:listing" or parent.get("state") != "active"
+            or parent.get("outcome") or admission_control(parent)["state"] != "active"
+            or row.get("id") != member.get("request_id") or row.get("owner_id") != member.get("owner")
+            or row.get("status") != "success" or row.get("upstream_outcome") != "generated"
+            or row.get("upstream_unfinished") is not False or row.get("_submission_started") is not True
+            or row.get("_executing") is not False or row.get("binding_status") != "bound"
+            or any(row.get(field) for field in (
+                "recovery_claim_id", "_recovery_claim_id", "_recovery_paused", "_recovery_suppressed",
+                "_pending_image_result_ids", "_pending_image_output", "_completion", "_completion_of",
+                "error", "error_code", "recovery_error_code", "recovery_phase"))
+            or not all(isinstance(row.get(field), str) and row[field].strip() for field in (
+                "_claim_id", "provider_binding_id", "provider_account_identity", "client_conversation_id",
+                "conversation_id", "request_message_id", "parent_message_id"))):
+        return False
+    from services.image_result import saved_images_available
+    from services.image_task_service import _request_hash
+    try:
+        stored = store.load_input(row["_input_ref"])
+        mode, payload = stored["mode"], stored["payload"]
+        return bool(mode in {"generate", "edit"} and mode == row.get("mode")
+                    and row.get("_product_work") == payload.get("_product_work") == _metadata(parent, member["step_ref"])
+                    and row.get("request_hash") == _request_hash(mode, payload)
+                    and all(not payload.get(field) or payload[field] == row[field] for field in (
+                        "provider_binding_id", "provider_account_identity", "conversation_id", "client_conversation_id"))
+                    and saved_images_available(row))
+    except (AttributeError, OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 def _no_saved_result(kind, receipt):
     """Return whether a rejected original has no result to preserve.
 
@@ -3388,13 +3420,19 @@ class ProductWorkService:
             raise WorkLifecycleError("PRODUCT_WORK_OWNER_CONFLICT", 403)
         return parent
 
-    def _members(self, db, parent):
+    def _members(self, db, parent, *, saved_turns=None):
         result = []
         for member in parent["members"]:
             receipt = self.store.read_receipt(db, member["kind"], member["owner"], member["request_id"])
             if (not receipt or receipt.get("_product_work_key") != parent["key"]
                     or _source(receipt) != parent["source"] or member["owner"] != parent["owner"]):
                 raise WorkLifecycleError("PRODUCT_WORK_BINDING_CONFLICT")
+            # A read may show a proven finished turn. Persist only with the
+            # caller's successful, version-checked close, in this transaction.
+            if saved_turns and _saved_direct_image_turn(self.store, parent, member, receipt):
+                receipt = {**receipt, "_turn_reserved": False}
+                if saved_turns == "close":
+                    self.store.write_receipt(db, "image", member["owner"], member["request_id"], receipt)
             result.append((member, receipt))
         return result
 
@@ -3762,7 +3800,7 @@ class ProductWorkService:
         return sorted(reasons, key=lambda reason: (reason != "PRODUCT_WORK_TURN_UNFINISHED", reason))
 
     def _projection(self, db, parent):
-        members = self._members(db, parent)
+        members = self._members(db, parent, saved_turns="read")
         control = admission_control(parent)
         # GET remains read-only, but must not report a completed pause lease as
         # live.  The next admission transaction persists this same transition.
@@ -4167,7 +4205,7 @@ class ProductWorkService:
             members = None
             failed_copy = ()
             if failed_copy_result is not None:
-                members = self._members(db, parent)
+                members = self._members(db, parent, saved_turns="close")
                 failed_copy = _failed_copy_turns(self.store, db, parent, members,
                                                  float(self.clock()), failed_copy_result)
                 if not failed_copy:
@@ -4191,7 +4229,7 @@ class ProductWorkService:
             if adopted is not None:
                 parent["adopted_recognition_rejections"] = adopted
             if members is None:
-                members = self._members(db, parent)
+                members = self._members(db, parent, saved_turns="close")
             if adopted is not None and len(_adopted_recognition_waivers(self.store, db, parent, members)) != len(adopted):
                 raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID")
             failed_review = set()
