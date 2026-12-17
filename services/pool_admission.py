@@ -25,7 +25,7 @@ from services.admission_planner import (Need, Resource, Offer, OfferDiagnostic,
                                         RequestRef, WaitingRequest, Snapshot,
                                         choose_next, fairness_lane, fairness_subgroup_key)
 from services.request_context import AdmissionLost, executing, safe_account_ref, reserving_original_read
-from services.task_store import TaskStore, pending_image_result_ids, retire_unsent_image_failure
+from services.task_store import TaskStore, pending_image_result_ids, retire_unsent_image_failure, scheduling_time
 from services import workflow_scheduling, product_work
 from utils.log import logger
 
@@ -618,7 +618,8 @@ def _waiting_diagnostic_key(namespace, value):
 _WAITING_RESOURCE_FAMILIES = frozenset({
     "execution_input_bytes", "chat_executor", "image_executor", "codex_server",
     "chat_turn", "image", "codex_turn", "image_thread", "public_chat_previous",
-    "completion_work", "product_parent_state", "conversation_turn",
+    "completion_work", "product_parent_state", "product_admission_paused", "product_predecessor",
+    "text_setup", "image_setup", "conversation_turn",
     "conversation_order", "missing_node_retry", "work_turn", "workflow_slots",
 })
 _WAITING_ELIGIBILITY_CODES = frozenset({
@@ -996,6 +997,11 @@ def rejected_listing_root_released(store, db, owner, original, now):
 def image_capacity(account, settings, model="gpt-image-2"):
     from services.owned_accounts import image_dispatch_capacity
     return min(max(0, int(settings["image_account_concurrency"])), image_dispatch_capacity(account, model))
+
+
+def _live_claim_deadline(receipt, now):
+    deadline = scheduling_time(receipt.get("_claim_until"))
+    return deadline is not None and deadline > now
 
 
 def _preparing_chat(receipt):
@@ -1910,7 +1916,7 @@ class PoolAdmission:
             receipt = self.store.read_receipt(db, context.kind, context.owner, context.request_id) or {}
         if (context.kind != "text" or receipt.get("_claim_id") != context.claim
                 or receipt.get("status") != "running" or receipt.get("_submission_started") is not False
-                or float(receipt.get("_claim_until") or 0) <= float(self.clock())):
+                or not _live_claim_deadline(receipt, float(self.clock()))):
             raise AdmissionLost("original task changed before first-send model discovery")
         self._fresh_bound_firstsend_model_capability(receipt, trial)
         from services.model_service import model_catalog_service
@@ -1924,7 +1930,7 @@ class PoolAdmission:
                 or current.get("_submission_started") is not False
                 or current.get("provider_binding_id") != receipt.get("provider_binding_id")
                 or current.get("provider_account_identity") != receipt.get("provider_account_identity")
-                or float(current.get("_claim_until") or 0) <= float(self.clock())):
+                or not _live_claim_deadline(current, float(self.clock()))):
             raise AdmissionLost("original task changed during first-send model discovery")
         context._prepared_firstsend_model_route = route
 
@@ -2433,7 +2439,11 @@ class PoolAdmission:
                            and not stalled_local_capacity_released
                            and (owner, request_id) not in transferred_empty_turns
                            and (owner, request_id) not in advanced_released)
-            if status == "running" and r.get("_executing") and float(r.get("_claim_until") or 0) > now:
+            # Unreadable execution leases keep their existing occupancy, but
+            # never prove a live send or allow speculative setup overlap.
+            deadline = scheduling_time(r.get("_claim_until")) if status == "running" else None
+            live_claim = deadline is not None and deadline > now
+            if status == "running" and r.get("_executing") and (live_claim or deadline is None and r.get("_claim_id")):
                 active_bytes += int(r.get("_input_bytes") or 0)
                 if kind == "image" or r.get("_operation") == "image":
                     active_images += 1
@@ -2445,7 +2455,7 @@ class PoolAdmission:
             if resource and (not capacity_only or dashboard) and _preparing_chat(r):
                 family = "image" if kind == "image" or r.get("_operation") == "image" else "text"
                 preparing[family, resource] = preparing.get((family, resource), 0) + 1
-                if float(r.get("_claim_until") or 0) > now:
+                if live_claim:
                     # Only the current claim counts. A fresh wave, or a stale
                     # attempt for this same request, must not grow the budget.
                     claimed = next((e.get("at") for e in reversed(r.get("_execution_timeline") or [])
@@ -2468,7 +2478,7 @@ class PoolAdmission:
                 if (kind == "text" and route == "chat" and r.get("_operation") != "image"
                         and status == "running" and r.get("_executing")
                         and r.get("_submission_started")
-                        and float(r.get("_claim_until") or 0) > now):
+                        and live_claim):
                     live_turns[key] = live_turns.get(key, 0) + 1
             if resource and image_generation_active(kind, r, active):
                 key = "image:" + resource
@@ -2609,6 +2619,7 @@ class PoolAdmission:
                 if excluded:
                     operation = "image-quota-failover:" + hashlib.sha256(excluded.encode()).hexdigest()
                     quota_failover_exclusions[operation] = excluded
+            ready_at = 0 if r.get("_ready_at") is None else scheduling_time(r["_ready_at"])
             requests.append(WaitingRequest(
                 RequestRef(owner, kind, request_id), product_fair_source or r.get("_source") or "key:" + owner,
                 continuation_sequences.get((owner, request_id), int(r.get("_sequence") or 0)),
@@ -2625,7 +2636,7 @@ class PoolAdmission:
                 fair_group=fair_group,
                 fair_subgroup=fair_subgroup,
                 product_lane=product_lane,
-                ready_at=max(float(r.get("_ready_at") or 0), scheduling_ready),
+                ready_at=None if ready_at is None else max(ready_at, scheduling_ready),
                 needs=thread_needs + physical_needs + product_needs + tuple(scheduling_needs) + (Need("execution_input_bytes", max(1, int(r.get("_input_bytes") or 1))),)
                       + ((Need("chat_executor"),) if kind == "text" and route == "chat" and r.get("_operation") != "image" else ())
                       + ((Need("image_executor"),) if kind == "image" or r.get("_operation") == "image" else ()),
@@ -2834,7 +2845,16 @@ class PoolAdmission:
                 self.store.write_receipt(db, kind, owner, request_id, r)
             if kind == "text" and TextTaskService._end_execution_wait(r, now):
                 self.store.write_receipt(db, kind, owner, request_id, r)
-            if not r.get("_claim_id") or r.get("status") != "running" or float(r.get("_claim_until") or 0) > now:
+            if not r.get("_claim_id") or r.get("status") != "running":
+                continue
+            deadline = scheduling_time(r.get("_claim_until"))
+            if deadline is None:
+                if not r.get("waiting"):
+                    r["waiting"] = {"reasons": ["invalid_claim_deadline"], "next_check_at": None,
+                                    "action": "check_original_receipt"}
+                    self.store.write_receipt(db, kind, owner, request_id, r)
+                continue
+            if deadline > now:
                 continue
             if r.get("_submission_started"):
                 r.update(status="unknown" if kind == "text" else "error", error_code="CONVERSATION_OUTCOME_UNKNOWN")
@@ -3366,6 +3386,10 @@ class PoolAdmission:
                             reason = "model_not_supported"
                         reasons.append("image_" + reason)
                 waiting = {"reasons": reasons, "next_check_at": deferred.next_at}
+                if "invalid_scheduling_time" in deferred.reasons:
+                    if "invalid_scheduling_time" not in reasons:
+                        reasons.append("invalid_scheduling_time")
+                    waiting["action"] = "check_original_receipt"
                 diagnostics = waiting_admission_diagnostics(snapshot.observed_at, snapshot.revision,
                                                             deferred.offer_diagnostics)
                 if diagnostics is not None:
@@ -3559,6 +3583,8 @@ class PoolAdmission:
             r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
             if r is None or r.get("_claim_id") != context.claim:
                 raise AdmissionLost("original task claim changed")
+            if scheduling_time(r.get("_claim_until")) is None:
+                raise AdmissionLost("original task claim deadline is unconfirmed")
             # `BEGIN IMMEDIATE` may have waited behind a broad admission pass.
             # Do not persist a deadline computed before that wait.
             r["_claim_until"] = float(self.clock()) + self.CLAIM_SECONDS
@@ -3583,7 +3609,7 @@ class PoolAdmission:
         if (receipt.get("_route") == "codex" or receipt.get("_submission_started")
                 or not (context.kind == "image" or receipt.get("_operation") == "image")
                 or receipt.get("_claim_id") != context.claim or receipt.get("status") != "running"
-                or float(receipt.get("_claim_until") or 0) <= float(self.clock())):
+                or not _live_claim_deadline(receipt, float(self.clock()))):
             return None
         from services.owned_accounts import observed_capacity
         with self._account_guard():
@@ -3613,7 +3639,7 @@ class PoolAdmission:
                     if original_work and original_work.get("state") != "active":
                         raise AdmissionLost("WORK_NOT_ACTIVE")
             if (current.get("_claim_id") != context.claim or current.get("status") != "running"
-                    or float(current.get("_claim_until") or 0) <= float(self.clock())
+                    or not _live_claim_deadline(current, float(self.clock()))
                     or current.get("_submission_started") or not allowed
                     or current.get("provider_account_identity") != identity or current.get("provider_binding_id") != binding):
                 raise AdmissionLost("original task changed during capability read")
@@ -3656,7 +3682,7 @@ class PoolAdmission:
                         now = float(self.clock())
                         sequence = int(r.get("_send_sequence") or 0)
                         partial = (r.get("_claim_id") == context.claim and r.get("status") == "running"
-                                   and float(r.get("_claim_until") or 0) > now
+                                   and _live_claim_deadline(r, now)
                                    and (context.kind == "image" or r.get("_operation") == "image")
                                    and int(r.get("_expected_sends") or 1) > 1 and r.get("_submission_started")
                                    and sequence > 0 and r.get("_completed_slot") == sequence - 1
@@ -3668,8 +3694,9 @@ class PoolAdmission:
                         continue  # All identity, claim and send checks run again.
                 with self.store.transaction() as db:
                     r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
+                    # An unconfirmed lease is not a normal expired, retryable claim.
                     if (r and r.get("_claim_id") == context.claim and not r.get("_submission_started")
-                            and r.get("status") == "running"):
+                            and r.get("status") == "running" and scheduling_time(r.get("_claim_until")) is not None):
                         now = float(self.clock())
                         reasons = {"SCHEDULING_NOT_BEFORE": "not_before", "SCHEDULING_SEND_INTERVAL": "send_interval",
                                    "WORK_NOT_ACTIVE": "work_not_active",
@@ -3743,7 +3770,7 @@ class PoolAdmission:
                 # known-unsent state commits before the outer fencing path.
                 return _EXPIRED_UNSENT_BEFORE_SEND
             if (r is None or r.get("_claim_id") != context.claim or r.get("status") != "running"
-                    or float(r.get("_claim_until") or 0) <= now):
+                    or not _live_claim_deadline(r, now)):
                 raise AdmissionLost("original task claim expired")
             if r.get("_send_hold") is True:
                 raise AdmissionLost("original task send hold is active")
@@ -4316,7 +4343,7 @@ class PoolAdmission:
                 if r and r.get("_claim_id") == context.claim and r.get("status") == "running":
                     if r.get("_submission_started"):
                         r.update(status="unknown" if context.kind == "text" else "error", error_code="CONVERSATION_OUTCOME_UNKNOWN")
-                    else:
+                    elif scheduling_time(r.get("_claim_until")) is not None:
                         record_unsent_failure(context, r, float(self.clock()), type(exc).__name__)
                         r.update(status="queued", _claim_id=None, _claim_until=0, _executing=False,
                                  _turn_reserved=False, upstream_unfinished=False,
@@ -4334,7 +4361,9 @@ class PoolAdmission:
                         TextTaskService.retire_recovered_final_after_sender_exit(r, context.claim)
                     elif context.kind == "image":
                         retire_unsent_image_failure(r, float(self.clock()), exiting_claim=context.claim)
-                    if not r.get("_submission_started") and r.get("error_code") in {"CONVERSATION_OUTCOME_UNKNOWN", "CONVERSATION_BINDING_UNAVAILABLE", "IMAGE_RESOURCE_UNAVAILABLE"}:
+                    if (not r.get("_submission_started") and scheduling_time(r.get("_claim_until")) is not None
+                            and r.get("error_code") in {"CONVERSATION_OUTCOME_UNKNOWN", "CONVERSATION_BINDING_UNAVAILABLE",
+                                                        "IMAGE_RESOURCE_UNAVAILABLE"}):
                         record_unsent_failure(context, r, float(self.clock()))
                         r.update(status="queued", _claim_id=None, _claim_until=0, _executing=False,
                                  _turn_reserved=False, upstream_unfinished=False,

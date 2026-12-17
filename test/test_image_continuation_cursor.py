@@ -212,6 +212,8 @@ def test_completed_past_tool_recap_is_context_only(harness, case):
     dict(upstream_unfinished=True), dict(data=[{"url": "old"}]), dict(_pending_image_result_ids=["old"]),
     dict(_recovery_paused=True), dict(_recovery_suppressed=True), dict(_executing=True), dict(_turn_reserved=True),
     dict(_claim_id="active", _claim_until=time.time()+1000), dict(recovery_claim_id="active"),
+    dict(_claim_id="unknown", _claim_until="bad"), dict(_claim_id="unknown", _claim_until=None),
+    dict(_claim_id="unknown", _claim_until="NaN"), dict(_recovery_claim_until="unconfirmed"),
     dict(_completion={"replacement_id": "child", "state": "retry_queued"})])
 def test_ineligible_receipt_never_contacts_upstream(harness, changes):
     service, backend, _ = harness

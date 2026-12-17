@@ -17,7 +17,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from services.config import DATA_DIR, config
-from services.task_store import TaskStore, recovery_control, pending_image_result_ids
+from services.task_store import TaskStore, recovery_control, pending_image_result_ids, lease_may_be_live
 from services.pool_admission import image_result_stage
 from contextlib import contextmanager
 from services.request_context import (current_request, AdmissionLost, bounded_lock, operation_budget,
@@ -1203,8 +1203,9 @@ class ImageTaskService:
             return bool(task.get("status") in {"queued", "running", "unknown", "recovering"}
                 or task.get("_executing") or task.get("_turn_reserved") or task.get("waiting")
                 or task.get("upstream_unfinished") is True or task.get("recovery_claim_id")
-                or task.get("_claim_id") and float(task.get("_claim_until") or 0) > time.time()
-                or float(task.get("_recovery_claim_until") or 0) > time.time()
+                or task.get("_claim_id") and lease_may_be_live(task.get("_claim_until"), time.time())
+                or task.get("_recovery_claim_until") is not None
+                and lease_may_be_live(task["_recovery_claim_until"], time.time())
                 or pending_completion and not paused_original_reader)
 
         def snapshot():
@@ -1296,7 +1297,7 @@ class ImageTaskService:
                 return None
             live_claim = (
                 bool(task.get("_claim_id"))
-                and float(task.get("_claim_until") or 0) > time.time()
+                and lease_may_be_live(task.get("_claim_until"), time.time())
             )
             if (
                 task.get("status") != TASK_STATUS_ERROR

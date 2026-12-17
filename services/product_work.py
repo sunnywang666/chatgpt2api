@@ -17,6 +17,7 @@ import uuid
 from contextlib import ExitStack, contextmanager
 
 from services.work_lifecycle import WorkLifecycleError, _blocked, _same_conversation
+from services.task_store import lease_may_be_live
 
 
 def _ref(value):
@@ -308,10 +309,10 @@ def admission_slot_held(parent):
 
 
 def _live_product_claim(receipt, now):
-    """True only for an unexpired executing/reserved generation, never history."""
+    """Keep executing or reserved work until the original lease has demonstrably ended."""
     until = receipt.get("_claim_until")
     return bool(receipt.get("status") == "running" and receipt.get("_claim_id")
-                and isinstance(until, (int, float)) and not isinstance(until, bool) and until > now
+                and lease_may_be_live(until, now)
                 and (receipt.get("_executing") or receipt.get("_turn_reserved")))
 
 

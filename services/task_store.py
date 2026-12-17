@@ -19,6 +19,23 @@ import time
 import uuid
 
 
+def scheduling_time(value):
+    """Keep legacy numeric timestamps. Corrupt clocks prove neither expiry nor permission to send."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def lease_may_be_live(value, now):
+    """An invalid deadline cannot prove that a prior executor has finished."""
+    deadline = scheduling_time(value)
+    return deadline is None or deadline > now
+
+
 def pending_image_result_ids(receipt):
     """Request-scoped observations that still require an authoritative settle read."""
     value = receipt.get("_pending_image_result_ids")
@@ -375,6 +392,8 @@ def _unpack(value):
 
 
 class TaskStore:
+    _creation_lock = threading.Lock()
+
     def set_recovery_paused(self, kind, owner, request_id, paused, expected_version=None):
         # Serialize with both original-result claim paths. Never touch leases,
         # outcome, retry times, original input, or conversation/slot protection.
@@ -439,16 +458,37 @@ class TaskStore:
 
     def _connect(self, *, busy_timeout_secs=30.0):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Create with private permissions, including before SQLite first opens it.
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        os.fchmod(fd, 0o600)
-        os.close(fd)
         if (not isinstance(busy_timeout_secs, (int, float)) or isinstance(busy_timeout_secs, bool)
                 or busy_timeout_secs <= 0):
             raise ValueError("busy timeout must be a positive number")
-        db = sqlite3.connect(self.path, timeout=float(busy_timeout_secs))
-        db.execute(f"PRAGMA busy_timeout={max(1, int(float(busy_timeout_secs) * 1000))}")
-        return db
+        # Closing *any* raw descriptor for this inode can release this process's
+        # SQLite locks, even when another thread owns the active transaction.
+        # Only open a new file exclusively. Serialize the short create/close
+        # window across stores so no local connection can use it before close.
+        with self._creation_lock:
+            if not self._ready:
+                try:
+                    fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    os.close(fd)
+            original = self.path.lstat()
+            mode = original.st_mode
+            if not stat.S_ISREG(mode):
+                raise OSError("task database must be a regular file")
+            if stat.S_IMODE(mode) != 0o600:
+                os.chmod(self.path, 0o600, follow_symlinks=False)
+        # If the private file disappears, SQLite must not create a replacement.
+        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=float(busy_timeout_secs))
+        try:
+            if not os.path.samestat(original, self.path.lstat()):
+                raise OSError("task database changed during connection")
+            db.execute(f"PRAGMA busy_timeout={max(1, int(float(busy_timeout_secs) * 1000))}")
+            return db
+        except BaseException:
+            db.close()
+            raise
 
     def initialize(self):
         with self._schema_lock:
