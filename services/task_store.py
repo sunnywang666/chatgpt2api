@@ -46,6 +46,44 @@ def recovery_lease_available(receipt, now):
     return not lease_may_be_live(until, now)
 
 
+def image_poll_window(receipt, now):
+    """Earliest original image poll, deadline status and first-deadline exception."""
+    due = scheduling_time(receipt.get("next_poll_at"), missing=0.0)
+    deadline = receipt.get("active_attempt_deadline_at")
+    expired = type(deadline) in (int, float) and 0 < deadline <= now
+    retry = receipt.get("recovery_retry_after_seconds")
+    # The first post-deadline read can bypass only a local delay, never a
+    # provider's Retry-After or an unreadable schedule.
+    cooldown = (str(receipt.get("recovery_error_code") or "").strip() == "RECOVERY_RATE_LIMITED"
+                and type(retry) in (int, float) and retry >= 0 and due is not None and now < due)
+    first = bool(expired and not receipt.get("deadline_recovery_started") and not cooldown and due is not None)
+    return (0.0 if first else due), expired, first
+
+
+def original_lookup_gap(receipt, kind):
+    """A missing image conversation has no safe lookup. Text can scan by exact message."""
+    state = receipt.get("_completion")
+    if (receipt.get("_route", "chat") != "chat" or receipt.get("_forward_protocol")
+            or isinstance(state, dict) and state.get("state") in {"completed", "result_ready"}
+            or receipt.get("_recovery_suppressed") or receipt.get("_recovery_paused")):
+        return None
+    status = receipt.get("status")
+    unknown = receipt.get("upstream_outcome") == "unknown"
+    if kind == "image":
+        saved = receipt.get("result_file_ids") or receipt.get("result_sediment_ids") or pending_image_result_ids(receipt)
+        if (status != "error" or receipt.get("_attempt_finished_at") and not saved
+                or not (unknown or receipt.get("error_code") == "CONVERSATION_OUTCOME_UNKNOWN"
+                        or saved and receipt.get("error_code") == "RESULT_UNRECOVERABLE")):
+            return None
+    elif receipt.get("_attempt_finished_at") or not (
+            status == "unknown" or status == "failed" and unknown and receipt.get("error_code") == "RESULT_UNRECOVERABLE"):
+        return None
+    fields = ("request_message_id", "provider_binding_id", "provider_account_identity", "client_conversation_id")
+    if kind == "image":
+        fields = ("conversation_id", *fields)
+    return next((key for key in fields if not isinstance(receipt.get(key), str) or not receipt[key].strip()), None)
+
+
 def _unreadable_recovery_clock(receipt, kind):
     completion = receipt.get("_completion")
     completing = (isinstance(completion, dict)
@@ -96,8 +134,10 @@ def recovery_control(receipt, kind="text"):
     automatic_stop = incomplete_recovery_stopped(receipt)
     version = receipt.get("_recovery_control_version", 0)
     invalid = _unreadable_recovery_clock(receipt, kind)
-    return {**({"blocked_by": "invalid_scheduling_time", "field": invalid,
-                "action": "check_original_receipt"} if invalid else {}),
+    missing = original_lookup_gap(receipt, kind)
+    blocked = "invalid_scheduling_time" if invalid else "original_receipt_incomplete"
+    return {**({"blocked_by": blocked, "field": invalid or missing,
+                "action": "check_original_receipt"} if invalid or missing else {}),
             "state": "pausing" if paused and in_flight else "paused" if paused else "stopped" if stopped or automatic_stop else "active",
             "in_flight": in_flight,
             "operator_stopped": stopped,

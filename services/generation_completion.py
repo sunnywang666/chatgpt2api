@@ -13,7 +13,7 @@ import math
 import time
 import uuid
 
-from services.task_store import recovery_lease_available, scheduling_time
+from services.task_store import image_poll_window, original_lookup_gap, recovery_lease_available, scheduling_time
 from services.work_lifecycle import WorkLifecycleError
 
 
@@ -1346,6 +1346,30 @@ class GenerationCompletionService:
             work["slot_held"] = False
             self.store.set_runtime(db, work_key, work)
 
+    def _original_check_at(self, kind, root, now):
+        """Combine the automatic investigation with its original read schedule.
+
+        A permitted check of an existing result is not evidence that a read
+        took place. Never consume the investigation budget during backoff.
+        A selected result or an existing replacement has its own lifecycle.
+        """
+        state = root.get("_completion") or {}
+        if (not (state.get("automatic_failure_retry") or not state and root.get("_automatic_generation_recovery"))
+                or state.get("replacement_id") or state.get("selected_id")
+                or root.get("status") not in {"unknown", "error", "failed"} or not unresolved(root)):
+            return 0.0
+        if original_lookup_gap(root, kind):
+            return None
+        if kind == "image":
+            return image_poll_window(root, now)[0]
+        if self.text._verified_retryable_empty(root):
+            return 0.0
+        return scheduling_time(self.text._recovery_due_at(root), missing=0.0)
+
+    def _check_due(self, kind, root, now):
+        due = self._original_check_at(kind, root, now)
+        return due is not None and due <= now and (kind != "text" or recovery_lease_available(root, now))
+
     def advance(self, kind, owner, request_id, *, explicit_original_read=False):
         now = float(self.clock())
         with self.store.transaction() as db:
@@ -1360,8 +1384,7 @@ class GenerationCompletionService:
             # Lease the orchestration attempt; actual model admission still uses
             # the normal durable claim. Repeated API calls cannot bypass cooldown.
             next_at = scheduling_time(state.get("next_at"), missing=0.0)
-            if (next_at is None or next_at > now
-                    or kind == "text" and not recovery_lease_available(root, now)):
+            if next_at is None or next_at > now or not self._check_due(kind, root, now):
                 return
             if state.get("state") == "needs_attention":
                 original_read = kind == "image" and read_only_original_state(state)
@@ -1381,6 +1404,7 @@ class GenerationCompletionService:
                     state["state"] = "checking_original"
                 elif state.get("next_at") is None:
                     return
+            checked_before = root.get("_result_last_checked_at")
             state["next_at"] = now + self.RECHECK_SECONDS
             self.store.write_receipt(db, kind, owner, request_id, root)
         # Existing exact-original readers preserve Retry-After/backoff and errors.
@@ -1396,10 +1420,21 @@ class GenerationCompletionService:
             state = root["_completion"]
             child = self._select(db, kind, owner, request_id, root)
             if not state.get("selected_id") and not child:
+                if root.get("_recovery_paused") or root.get("_recovery_suppressed"):
+                    return
+                # Another reader may have moved the deadline after dispatch.
+                # A fresh, qualified text observation can set a future poll
+                # while still providing evidence for existing retry policy.
+                fresh_text = (kind == "text" and root.get("recovery_error_code") == "UPSTREAM_OUTCOME_UNKNOWN"
+                              and root.get("_result_last_checked_at") != checked_before
+                              and (scheduling_time(root.get("_result_last_checked_at")) or 0) >= now)
+                if (state.get("automatic_failure_retry") and not fresh_text
+                        and not self._check_due(kind, root, float(self.clock()))):
+                    state.update(state="checking_original", reason="COMPLETION_ORIGINAL_READ_UNAVAILABLE")
+                    self.store.write_receipt(db, kind, owner, request_id, root)
+                    return
                 try:
                     active = root.get("_executing") or root.get("recovery_claim_id") or root.get("status") in {"queued", "running", "not_started"}
-                    if root.get("_recovery_paused") is True:
-                        raise CompletionError("COMPLETION_ORIGINAL_RECOVERY_PAUSED")
                     if active:
                         raise CompletionError("COMPLETION_ORIGINAL_ACTIVE")
                     work = self.store.runtime(db, root.get("_work_key")) if root.get("_work_key") else None
@@ -1520,7 +1555,8 @@ class GenerationCompletionService:
                     db, statuses=("unknown", "failed", "error"), include_pending_completion=True):
                 if (row.get("_automatic_generation_recovery") and not row.get("_completion")
                         and not row.get("_completion_of") and row.get("status") in {"unknown", "failed", "error"}
-                        and not row.get("_recovery_paused") and not row.get("_recovery_suppressed")):
+                        and not row.get("_recovery_paused") and not row.get("_recovery_suppressed")
+                        and self._check_due(kind, row, float(self.clock()))):
                     row["_completion"] = {"state": "checking_original", "started_at": float(self.clock()),
                         "allow_unconfirmed_retry": False, "automatic_failure_retry": True,
                         "max_extra_requests": 1, "next_at": float(self.clock())}
@@ -1545,7 +1581,7 @@ class GenerationCompletionService:
                           and not row.get("_recovery_paused") and not row.get("_recovery_suppressed")
                           and (due := scheduling_time(row["_completion"].get("next_at"))) is not None
                           and due <= float(self.clock())
-                          and (kind != "text" or recovery_lease_available(row, float(self.clock())))]
+                          and self._check_due(kind, row, float(self.clock()))]
         if candidates:
             if dispatch is None:
                 self.advance(*candidates[0][:3])
@@ -1627,6 +1663,15 @@ class GenerationCompletionService:
                   "original_attempt_state": "ended" if root.get("_attempt_finished_at") else "active",
                   "empty_response_confirmed": bool(kind == "text" and self.text._verified_retryable_empty(root)),
                   "original_cleanup": "pending" if unresolved(root) and not ended else "not_required"}
+        if state.get("state") == "checking_original" and state.get("next_at") is not None:
+            due = self._original_check_at(kind, root, float(self.clock()))
+            check_at = scheduling_time(state["next_at"])
+            if due is None:
+                reason = ("COMPLETION_ORIGINAL_IDENTITY_MISSING" if original_lookup_gap(root, kind)
+                          else "COMPLETION_ORIGINAL_SCHEDULE_INVALID")
+                result.update(state="needs_attention", reason=reason, next_at=None)
+            elif check_at is not None and due > check_at:
+                result["next_at"] = due
         if state.get("state") in {"result_ready", "completed"}:
             result.pop("reason", None)
         same_retry = bool(child and kind == "text" and child.get("_terminal_empty_correction_of") == request_id

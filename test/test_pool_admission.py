@@ -1855,7 +1855,8 @@ class AdmissionTests(unittest.TestCase):
         with self.store.transaction() as db:
             image = self.store.read_receipt(db, "image", "happy", "unknown-image")
             image.update(status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN", conversation_id="original-conversation",
-                         request_message_id="image-message", next_poll_at=0)
+                         request_message_id="image-message", next_poll_at=0, client_conversation_id="image-client",
+                         provider_binding_id="binding-0", provider_account_identity="account-0")
             self.store.write_receipt(db, "image", "happy", "unknown-image", image)
             original = self.store.read_receipt(db, "text", "happy", "unknown-text")
             original.update(status="unknown", request_message_id="text-message", recovery_next_at=950)

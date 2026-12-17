@@ -25,8 +25,8 @@ from services.admission_planner import (Need, Resource, Offer, OfferDiagnostic,
                                         RequestRef, WaitingRequest, Snapshot,
                                         choose_next, fairness_lane, fairness_subgroup_key)
 from services.request_context import AdmissionLost, executing, safe_account_ref, reserving_original_read
-from services.task_store import (TaskStore, original_send_uncertain, pending_image_result_ids, recovery_lease_available,
-                                 retire_unsent_image_failure, scheduling_time)
+from services.task_store import (TaskStore, original_lookup_gap, original_send_uncertain, pending_image_result_ids,
+                                 recovery_lease_available, retire_unsent_image_failure, scheduling_time)
 from services import workflow_scheduling, product_work
 from utils.log import logger
 
@@ -1705,7 +1705,7 @@ class PoolAdmission:
             if (recovery_suppressed(r) or r.get("_recovery_paused") is True
                     or r.get("_attempt_finished_at") and not saved_image and not compatibility_recheck):
                 continue
-            if kind not in self.recoveries:
+            if kind not in self.recoveries or original_lookup_gap(r, kind):
                 continue
             if r.get("_forward_protocol"):
                 from services.durable_forward import chat_recovery_supported

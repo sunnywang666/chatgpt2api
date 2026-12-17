@@ -18,7 +18,7 @@ from fastapi import HTTPException
 
 from services.config import DATA_DIR, config
 from services.task_store import (TaskStore, recovery_control, pending_image_result_ids,
-                                 lease_may_be_live, scheduling_time)
+                                 image_poll_window, lease_may_be_live, scheduling_time)
 from services.pool_admission import image_result_stage
 from contextlib import contextmanager
 from services.request_context import (current_request, AdmissionLost, bounded_lock, operation_budget,
@@ -2541,33 +2541,9 @@ class ImageTaskService:
                 # persisted receipt.
                 if not allow_unrecoverable_retry:
                     return _public_task(task)
-            deadline = task.get("active_attempt_deadline_at")
-            deadline_expired = (
-                isinstance(deadline, (int, float))
-                and not isinstance(deadline, bool)
-                and deadline > 0
-                and time.time() >= float(deadline)
-            )
             now = time.time()
-            next_poll = scheduling_time(task.get("next_poll_at"), missing=0.0)
-            if next_poll is None:
-                return _public_task(task)
-            retry_after = task.get("recovery_retry_after_seconds")
-            provider_cooldown_active = (
-                _clean(task.get("recovery_error_code")) == "RECOVERY_RATE_LIMITED"
-                and isinstance(retry_after, (int, float))
-                and not isinstance(retry_after, bool)
-                and retry_after >= 0
-                and now < next_poll
-            )
-            # The first post-deadline read may bypass a locally synthesized
-            # backoff, but never a provider-supplied 429 Retry-After window.
-            deadline_recovery_start = (
-                deadline_expired
-                and not task.get("deadline_recovery_started")
-                and not provider_cooldown_active
-            )
-            if now < next_poll and not deadline_recovery_start:
+            next_poll, deadline_expired, deadline_recovery_start = image_poll_window(task, now)
+            if next_poll is None or now < next_poll:
                 return _public_task(task)
             mode = task.get("mode", "generate")
             model = task.get("model", "gpt-image-2")

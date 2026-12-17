@@ -449,6 +449,171 @@ def test_explicit_later_authorization_can_enable_the_one_unused_attempt(setup):
     assert start(service)["replacement_id"] == authorized["replacement_id"]
 
 
+def _automatic_image(service, clock, rid, *, registered=True, **change):
+    service.images.submit_generation(IDENTITY, client_task_id=rid, client_conversation_id="client-" + rid,
+                                     prompt = "original image", model="gpt-image-2", size=None)
+    data = dict(status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN", upstream_outcome="unknown",
+                upstream_unfinished = True, _automatic_generation_recovery=True, _submission_started=True,
+                _turn_reserved = True, _executing=False, _route="chat",
+                provider_binding_id = "binding-0", provider_account_identity="account-0",
+                request_message_id = "exact-" + rid, conversation_id="original-" + rid,
+                _execution_timeline = [{"stage": "send_call_started", "at": clock.now - 1800}])
+    if registered:
+        data["_completion"] = {"state": "checking_original", "started_at": clock.now - 1200, "next_at": clock.now - 35,
+                               "automatic_failure_retry": True, "allow_unconfirmed_retry": False, "max_extra_requests": 1}
+    patch_row(service, "image", rid, **{**data, **change})
+    return row(service, "image", rid)
+
+
+@pytest.mark.parametrize("registered", [False, True])
+@pytest.mark.parametrize("case", ["future", "provider", "unreadable", "missing-chat", "missing-message", "missing-legacy", "paused"])
+def test_automatic_check_never_overtakes_original_image_window_or_receipt(setup, registered, case):
+    service, admission, calls = setup
+    clock = admission.clock
+    clock.now = time.time()
+    changes = {
+        "future": {"next_poll_at": clock.now + 450},
+        "provider": {"next_poll_at": clock.now + 90, "active_attempt_deadline_at": clock.now - 1,
+                     "recovery_error_code": "RECOVERY_RATE_LIMITED", "recovery_retry_after_seconds": 90},
+        "unreadable": {"next_poll_at": "not a time"},
+        "missing-chat": {"conversation_id": None, "_executing": True, "_claim_id": "expired", "_claim_until": clock.now - 30},
+        "missing-message": {"request_message_id": ""},
+        "missing-legacy": {"conversation_id": None, "error_code": "RESULT_UNRECOVERABLE"},
+        "paused": {"_recovery_paused": True},
+    }[case]
+    before = _automatic_image(service, clock, "original", registered=registered, **changes)
+    _automatic_image(service, clock, "peer", next_poll_at=clock.now - 10)
+    dispatched = []
+
+    def record(kind, owner, rid, callback, source):
+        dispatched.append((kind, rid))
+
+    service.process_one(dispatch=record)
+    assert dispatched == [("image", "peer")]
+    assert row(service, "image", "original") == before
+    if registered:
+        service.advance("image", "owner", "original")
+        assert row(service, "image", "original") == before
+    if case.startswith("missing"):
+        from services.image_task_service import _public_task
+        diagnostic = _public_task(before)["recovery_control"]
+        assert diagnostic["blocked_by"] == "original_receipt_incomplete"
+        assert diagnostic["field"] == ("request_message_id" if case == "missing-message" else "conversation_id")
+        assert diagnostic["action"] == "check_original_receipt"
+        if registered:
+            report = service.read("image", IDENTITY, "original")
+            assert (report["state"], report["reason"], report["next_at"]) == (
+                "needs_attention", "COMPLETION_ORIGINAL_IDENTITY_MISSING", None)
+    if case in {"future", "provider"}:
+        if registered:
+            assert service.read("image", IDENTITY, "original")["next_at"] == before["next_poll_at"]
+        clock.now = before["next_poll_at"]
+        dispatched.clear()
+        service.process_one(dispatch=record)
+        assert dispatched.count(("image", "original")) == 1
+    assert not calls
+
+
+@pytest.mark.parametrize("kind", ["image", "text"])
+def test_automatic_check_rechecks_bound_identity_in_ordinary_recovery(setup, kind):
+    service, admission, calls = setup
+    patch_row(service, _recovery_paused=kind == "image", provider_account_identity=None, recovery_next_at=0)
+    if kind == "image":
+        _automatic_image(service, admission.clock, "incomplete", provider_binding_id=None, next_poll_at=0)
+    attempted = []
+    admission.recoveries[kind] = lambda owner, rid: attempted.append(rid)
+    admission.recover_one()
+    assert attempted == [] and not calls
+
+
+def test_automatic_check_keeps_a_late_provider_cooldown_even_after_its_own_lease(setup):
+    service, admission, calls = setup
+    admission.clock.now = time.time()
+    now = admission.clock.now
+    _automatic_image(service, admission.clock, "pending", next_poll_at=now - 1)
+    poll = service.images.resume_poll
+
+    # A competing reader persisted a 429 after dispatch, before acquiring
+    # the original-read transaction. No GET is allowed in this turn.
+    def competing_reader(*args, **kw):
+        patch_row(service, "image", "pending", next_poll_at=now + 300,
+                  recovery_error_code = "RECOVERY_RATE_LIMITED", recovery_retry_after_seconds=300)
+        return poll(*args, **kw)
+
+    with patch.object(service.images, "resume_poll", side_effect=competing_reader) as reader:
+        service.advance("image", "owner", "pending")
+        reader.assert_called_once()
+    pending = row(service, "image", "pending")
+    assert not pending.get("_attempt_finished_at") and pending["_turn_reserved"]
+    assert pending["next_poll_at"] == now + 300 and pending["status"] == "error"
+    assert not pending["_completion"].get("replacement_id") and not calls
+    admission.clock.now = now + 299
+    service.process_one(dispatch=lambda *args: pytest.fail("still in the provider window"))
+    admission.clock.now = now + 300
+    dispatched = []
+    service.process_one(dispatch=lambda kind, owner, rid, *other: dispatched.append(rid))
+    assert dispatched == ["pending"]
+
+
+def test_automatic_check_revalidates_original_cooldown_and_prefers_saved_result(setup):
+    service, admission, calls = setup
+    clock = admission.clock
+    clock.now = time.time()
+    _automatic_image(service, clock, "delayed", next_poll_at=clock.now - 1)
+    callbacks = []
+    service.process_one(dispatch=lambda kind, owner, rid, callback, source: callbacks.append(callback))
+    assert len(callbacks) == 1
+    patch_row(service, "image", "delayed", next_poll_at=clock.now + 900, recovery_error_code="RECOVERY_RATE_LIMITED",
+              recovery_retry_after_seconds = 900)
+    delayed = row(service, "image", "delayed")
+    callbacks[0]("owner", "delayed")
+    assert row(service, "image", "delayed") == delayed
+    patch_row(service, "image", "delayed", status="success", data=[{"b64_json": "aGVsbG8="}], upstream_unfinished=False)
+    service.process_one(dispatch=lambda *args: pytest.fail("select the saved answer without another request"))
+    final = row(service, "image", "delayed")["_completion"]
+    assert final["state"] == "result_ready" and final["selected_id"] == "delayed" and not calls
+
+
+def test_automatic_check_keeps_first_expired_image_deadline_exception_only_once(setup):
+    service, admission, calls = setup
+    clock = admission.clock
+    clock.now = time.time()
+    due = clock.now + 300
+    _automatic_image(service, clock, "local", active_attempt_deadline_at=clock.now - 1, next_poll_at=due)
+    checked = _automatic_image(service, clock, "checked", active_attempt_deadline_at=clock.now - 1,
+                               deadline_recovery_started = True, next_poll_at=due)
+    dispatched = []
+    service.process_one(dispatch=lambda kind, owner, rid, *rest: dispatched.append(rid))
+    assert dispatched == ["local"] and not calls and row(service, "image", "checked") == checked
+
+
+@pytest.mark.parametrize("case", ["provider", "missing-account", "invalid", "missing-physical"])
+def test_automatic_check_distinguishes_original_text_scan_from_missing_authority(setup, case):
+    service, admission, calls = setup
+    clock = admission.clock
+    state = {"state": "checking_original", "started_at": 1000, "next_at": 2000,
+           "allow_unconfirmed_retry": False, "automatic_failure_retry": True, "max_extra_requests": 1}
+    patch_row(service, _automatic_generation_recovery=True, _completion=state, **{
+        "provider": dict(recovery_next_at=clock.now + 600, recovery_retry_after_seconds=600,
+                        recovery_error_code = "RECOVERY_RATE_LIMITED"),
+        "missing-account": dict(provider_account_identity=None),
+        "invalid": dict(recovery_next_at="not ready"),
+        "missing-physical": dict(conversation_id=None, recovery_next_at=clock.now - 1)
+    }[case])
+    before = row(service)
+    dispatched = []
+    service.process_one(dispatch=lambda kind, owner, rid, *other: dispatched.append(rid))
+    assert dispatched == (["old-0"] if case == "missing-physical" else [])
+    if case != "missing-physical":
+        service.advance("text", "owner", "old-0")
+    assert row(service) == before and not calls
+    diag = service.text._public(before)["recovery_control"]
+    if case == "missing-account":
+        assert diag["blocked_by"] == "original_receipt_incomplete" and diag["field"] == "provider_account_identity"
+    if case == "missing-physical":
+        assert "blocked_by" not in diag
+
+
 @pytest.mark.parametrize("mode", ["generate", "edit"])
 def test_image_replacement_retains_exact_input_and_download_evidence_prevents_redraw(setup, mode):
     service, admission, calls = setup

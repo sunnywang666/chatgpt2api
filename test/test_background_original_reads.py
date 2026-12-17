@@ -211,6 +211,7 @@ def test_async_images_keep_one_dispatch_per_scan_and_do_not_block_text(recovery,
             r.store.write_receipt(db, "image", "owner", rid, {
                 "id": rid, "owner_id": "owner", "status": "error", "error_code": "CONVERSATION_OUTCOME_UNKNOWN",
                 "provider_account_identity": "account-0", "conversation_id": rid,
+                "provider_binding_id": "binding-0", "client_conversation_id": f"client-{i}",
                 "request_message_id": f"message-{i}", "next_poll_at": 0})
     r.original("text")
     text_started = threading.Event()
