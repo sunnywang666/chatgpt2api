@@ -264,6 +264,40 @@ def test_min_interval_applies_to_actual_slots_of_one_partial_multi_image_request
     assert row(rt,'original')['_submission_started']
 
 
+def test_late_second_send_cannot_erase_or_requeue_the_first_image(runtime, monkeypatch):
+    rt = runtime
+    submit(rt, "original", scheduling={"workflow_id": "two", "wait_deadline": at(1001)})
+    ctx = rt.admission.claim_next()
+    rt.admission.update_claim(ctx, _expected_sends=2)
+    ctx.before_send()
+    ctx.image_slot_complete(0)
+    ctx.image_slot(1)
+    before = row(rt, "original")
+    assert before["_completed_slot"] == before["_last_sent_sequence"] == 0
+    # The first slot already started. Its original queue deadline does not
+    # apply to the second, but the live claim must still survive the guard.
+    clock = [1002]
+    rt.admission.clock = lambda: clock[0]
+    original = rt.store.write_receipt
+
+    def slow(db, kind, owner, name, receipt):
+        result = original(db, kind, owner, name, receipt)
+        if name == "original" and receipt.get("_last_sent_sequence") == 1:
+            clock[0] = before["_claim_until"]
+        return result
+
+    monkeypatch.setattr(rt.store, "write_receipt", slow)
+    with pytest.raises(AdmissionLost, match="claim expired"):
+        ctx.before_send_with_marker()
+    assert rt.admission.claim_next() is None
+    saved = row(rt, "original")
+    assert saved["status"] == "error" and saved["error_code"] == "CONVERSATION_OUTCOME_UNKNOWN"
+    assert saved["_submission_started"] and saved["_turn_reserved"]
+    assert saved["_completed_slot"] == saved["_last_sent_sequence"] == 0
+    assert saved["_input_ref"] == before["_input_ref"]
+    assert saved["_execution_timeline"] == before["_execution_timeline"]
+
+
 def test_omitted_options_in_same_work_inherit_limits_without_old_deadline(runtime):
     rt=runtime
     submit(rt,'one',session='same',scheduling={'workflow_id':'w','workflow_concurrency':1,

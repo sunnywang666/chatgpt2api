@@ -3757,6 +3757,13 @@ class PoolAdmission:
                         continue  # All identity, claim and send checks run again.
                 with self.store.transaction() as db:
                     r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
+                    # A deadline can elapse during capacity checks or the
+                    # receipt write. The failed intent transaction rolled
+                    # back. Close only this still-owned, known-unsent request.
+                    if (r and r.get("_claim_id") == context.claim and r.get("status") == "running"
+                            and scheduling_time(r.get("_claim_until")) is not None):
+                        workflow_scheduling.expire_unsent_receipt(
+                            self.store, db, context.kind, context.owner, context.request_id, r, float(self.clock()))
                     if (r and r.get("_claim_id") == context.claim and r.get("status") == "running"
                             and not r.get("_submission_started") and original_send_uncertain(context.kind, r)):
                         _retain_uncertain_original(context.kind, r)
@@ -4192,6 +4199,13 @@ class PoolAdmission:
                         chain, r.get("_submission_parent_message_id"), r.get("request_parent_message_id"),
                         r.get("request_message_id")):
                     raise AdmissionLost("adopted recognition changed before review")
+            # Capacity and product checks can outlast the original lease.
+            # Use the send boundary for pacing, not the start of the query.
+            now = float(self.clock())
+            original_until = scheduling_time(r.get("_claim_until"))
+            if original_until is None or not now < original_until:
+                raise AdmissionLost("original task claim expired")
+            already_started = r.get("_submission_started")
             workflow_scheduling.before_send(self.store, db, r, now)
             if r.get("_supersedes_request_id"):
                 r.update(upstream_outcome="unknown", error_code=None, waiting=None)
@@ -4246,7 +4260,20 @@ class PoolAdmission:
             r.update(_submission_started=True, _last_sent_sequence=sequence, _turn_reserved=True,
                      _claim_until=now + self.CLAIM_SECONDS, _execution_timeline=timeline[-32:])
             self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
-            return marker
+            # Check the old deadline even though the uncommitted marker has
+            # already extended it. Roll back the marker and pacing together.
+            def assert_send_current():
+                checked_at = float(self.clock())
+                workflow_scheduling.check_send_window(r.get("_scheduling") or {}, already_started, checked_at)
+                if not checked_at < original_until or not _live_claim_deadline(r, checked_at):
+                    raise AdmissionLost("original task claim expired")
+
+            assert_send_current()
+        # A slow commit can itself cross the boundary. At this point the
+        # durable intent must remain on the original, never be requeued as
+        # unsent. Stop before returning control to the transport.
+        assert_send_current()
+        return marker
 
     def _start_claim_heartbeat(self, context, done, *, name):
         """Renew a fenced claim without letting a busy writer consume its lease."""

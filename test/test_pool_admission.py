@@ -4685,6 +4685,123 @@ class AdmissionTests(unittest.TestCase):
         self.admission.execute(claimed)
         self.assertEqual(len(self.calls), 1)
 
+    def _check_elapsed_guard(self, kind, *, wait_deadline=False, at_write=True):
+        name = "elapsed-" + kind
+        (self.image if kind == "image" else self.submit)(name)
+        ctx = self.admission.claim_next()
+        self.assertEqual(ctx.request_id, name)
+        with self.store.transaction() as db:
+            before = self.store.read_receipt(db, kind, "happy", name)
+            if wait_deadline:
+                due = self.clock() + 2
+                when = datetime.fromtimestamp(due, timezone.utc).isoformat()
+                before["_scheduling"] = {"workflow_id": "original", "wait_deadline": when}
+                self.store.write_receipt(db, kind, "happy", name, before)
+            else:
+                due = before["_claim_until"]
+        # Advance the fixture clock only while inside the real guard's
+        # SQLite transaction. A rejected send must also roll back its marker.
+        delayed = []
+        method = "write_receipt" if at_write else "read_receipt"
+        original = getattr(self.store, method)
+
+        def slow(db, row_kind, owner, request, *args, **kwargs):
+            result = original(db, row_kind, owner, request, *args, **kwargs)
+            if (not delayed and db.in_transaction and row_kind == kind and request == name
+                    and (not at_write or args[0].get("_submission_started"))):
+                delayed.append(request)
+                self.clock.now = due
+            return result
+
+        with patch.object(self.store, method, side_effect=slow):
+            with self.assertRaisesRegex(AdmissionLost, "WAIT_DEADLINE_EXCEEDED" if wait_deadline else "claim expired"):
+                ctx.before_send_with_marker()
+        self.assertEqual(delayed, [name])
+        current = self.read(kind, "happy", name)
+        self.assertFalse(current.get("_submission_started"))
+        self.assertFalse(current.get("_turn_reserved"))
+        self.assertFalse(current.get("_executing"))
+        self.assertNotIn("send_call_started", [e["stage"] for e in current["_execution_timeline"]])
+        for key in ("_input_ref", "request_hash", "provider_binding_id"):
+            self.assertEqual(current.get(key), before.get(key))
+        if wait_deadline:
+            self.assertEqual(current.get("error_code"), "WAIT_DEADLINE_EXCEEDED")
+            self.assertEqual(current.get("upstream_outcome"), "not_sent")
+            from services.workflow_scheduling import group
+            with self.store.connect() as db:
+                self.assertIsNone(self.store.runtime(db, "workflow_send:" + group(before), None))
+            self.assertIsNone(self.admission.claim_next())
+        else:
+            self.assertEqual(current["status"], "queued")
+            self.clock.now += 2
+            next_ctx = self.admission.claim_next()
+            self.assertEqual(next_ctx.request_id, name)
+            self.assertNotEqual(next_ctx.claim, ctx.claim)
+            with self.assertRaises(AdmissionLost):
+                ctx.before_send()
+            next_ctx.before_send()
+            self.assertTrue(self.read(kind, "happy", name)["_submission_started"])
+        self.assertEqual(self.calls, [])
+
+    def test_text_send_expires_during_final_guard_receipt_read(self):
+        self._check_elapsed_guard("text", at_write=False)
+
+    def test_image_send_expires_while_persisting_intent(self):
+        self._check_elapsed_guard("image")
+
+    def test_text_send_wait_deadline_crossed_inside_guard_is_durable(self):
+        self._check_elapsed_guard("text", wait_deadline=True)
+
+    def test_image_send_wait_deadline_crossed_before_capacity_checks(self):
+        self._check_elapsed_guard("image", wait_deadline=True, at_write=False)
+
+    def _check_delayed_send_commit(self, kind):
+        name = "slow-commit-" + kind
+        (self.image if kind == "image" else self.submit)(name)
+        ctx = self.admission.claim_next()
+        with self.store.transaction() as db:
+            before = self.store.read_receipt(db, kind, "happy", name)
+            if kind == "image":
+                due = self.clock() + 2
+                before["_scheduling"] = {"workflow_id": name,
+                    "wait_deadline": datetime.fromtimestamp(due, timezone.utc).isoformat()}
+                self.store.write_receipt(db, kind, "happy", name, before)
+            else:
+                due = before["_claim_until"]
+        original = self.store.transaction
+        stalled = []
+
+        @contextmanager
+        def slow_commit(*args, **kwargs):
+            with original(*args, **kwargs) as db:
+                yield db
+                row = self.store.read_receipt(db, kind, "happy", name)
+                if not stalled and row.get("_submission_started"):
+                    stalled.append(name)
+                    self.clock.now = due
+
+        with patch.object(self.store, "transaction", slow_commit):
+            with self.assertRaisesRegex(AdmissionLost, "WAIT_DEADLINE_EXCEEDED" if kind == "image" else "claim expired"):
+                ctx.before_send_with_marker()
+        self.assertEqual(stalled, [name])
+        marked = self.read(kind, "happy", name)
+        self.assertTrue(marked["_submission_started"])
+        self.assertIn("send_call_started", [e["stage"] for e in marked["_execution_timeline"]])
+        self.clock.now += self.admission.CLAIM_SECONDS + 1
+        self.assertIsNone(self.admission.claim_next())
+        unknown = self.read(kind, "happy", name)
+        self.assertEqual(unknown["status"], "unknown" if kind == "text" else "error")
+        self.assertEqual(unknown["error_code"], "CONVERSATION_OUTCOME_UNKNOWN")
+        self.assertTrue(unknown["_submission_started"])
+        self.assertEqual(unknown.get("_input_ref"), before.get("_input_ref"))
+        self.assertEqual(self.calls, [])
+
+    def test_text_send_commit_itself_crosses_claim_expiry(self):
+        self._check_delayed_send_commit("text")
+
+    def test_image_send_commit_itself_crosses_wait_deadline(self):
+        self._check_delayed_send_commit("image")
+
     def test_heartbeat_cannot_restart_an_expired_unclaimed_turn(self):
         self.submit("expired-stalled")
         previous = self.admission.claim_next()

@@ -161,12 +161,16 @@ def send_delay(store, db, receipt, now):
     return max(0.0, last + interval - now) if interval else 0.0
 
 
-def before_send(store, db, receipt, now):
-    scheduling = receipt.get('_scheduling') or {}
-    if scheduling.get('wait_deadline') and not receipt.get('_submission_started') and now >= timestamp(scheduling['wait_deadline']):
+def check_send_window(scheduling, already_started, now):
+    if scheduling.get('wait_deadline') and not already_started and now >= timestamp(scheduling['wait_deadline']):
         raise AdmissionLost('WAIT_DEADLINE_EXCEEDED')
     if scheduling.get('not_before') and now < timestamp(scheduling['not_before']):
         raise AdmissionLost('SCHEDULING_NOT_BEFORE')
+
+
+def before_send(store, db, receipt, now):
+    scheduling = receipt.get('_scheduling') or {}
+    check_send_window(scheduling, receipt.get('_submission_started'), now)
     work = store.runtime(db, receipt.get('_work_key', ''), {})
     if work and (work.get('state', 'active') != 'active' or not work.get('slot_held')):
         raise AdmissionLost('WORK_NOT_ACTIVE')
