@@ -4453,9 +4453,15 @@ class AdmissionTests(unittest.TestCase):
         self.assertNotEqual(context.receipt()["status"], "success")
 
     def test_unsent_image_preparation_failure_retires_claim_after_sender_exit(self):
+        self._assert_unsent_image_retires("getting_token", "chat_requirements")
+
+    def test_unsent_reference_upload_failure_retires_claim_after_sender_exit(self):
+        self._assert_unsent_image_retires("uploading", "upload_image_reference")
+
+    def _assert_unsent_image_retires(self, progress, phase):
         from services.protocol.conversation import ImageGenerationError
         def fail(payload):
-            payload["progress_callback"]("getting_token")
+            payload["progress_callback"](progress)
             raise ImageGenerationError("preparation failed", code="IMAGE_GENERATION_NOT_SUBMITTED",
                                        upstream_submitted=False)
         self.images.generation_handler = fail
@@ -4466,7 +4472,7 @@ class AdmissionTests(unittest.TestCase):
         self.admission.execute(context)
         receipt = context.receipt()
         self.assertEqual(receipt["error_code"], "RESULT_UNRECOVERABLE")
-        self.assertEqual(receipt["last_recovery_failure"]["phase"], "chat_requirements")
+        self.assertEqual(receipt["last_recovery_failure"]["phase"], phase)
         self.assertFalse(receipt["_executing"])
         self.assertFalse(receipt["_turn_reserved"])
         self.assertEqual(receipt["_claim_id"], context.claim)

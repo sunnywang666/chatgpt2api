@@ -962,21 +962,22 @@ def test_get_read_snapshot_releases_transaction_when_projection_raises(runtime, 
         store.set_runtime(db, "product_work:test_after_failed_read", {"released": True})
 
 
-def unsent_preparation_failure():
+def unsent_preparation_failure(phase="chat_requirements"):
     return dict(status="error", error_code="RESULT_UNRECOVERABLE", upstream_outcome="not_submitted",
                 _submission_started=False, upstream_submission_started=False, upstream_unfinished=False,
                 _executing=False, _turn_reserved=True, _claim_id="original-claim", _claim_until=990.0,
                 _send_sequence=0, recovery_retryable=True, data=[],
-                last_recovery_failure={"phase": "chat_requirements", "type": "ImageGenerationError", "at": 980.0},
+                last_recovery_failure={"phase": phase, "type": "ImageGenerationError", "at": 980.0},
                 _execution_timeline=[{"stage": "execution_claimed", "at": 970.0},
                                      {"stage": "task_finished", "at": 981.0, "task_status": "failed", "image_count": None}])
 
 
-def test_restart_retires_only_unsent_image_reservation_then_original_product_closes(runtime, tmp_path):
+@pytest.mark.parametrize("phase", ["chat_requirements", "upload_image_reference"])
+def test_restart_retires_only_unsent_image_reservation_then_original_product_closes(runtime, tmp_path, phase):
     from services.pool_admission import PoolAdmission
     from services.image_task_service import _request_hash
     service, lifecycle, store, now, calls, fail, add = runtime
-    original = add("original-image", kind="image", conversation="same-chat", **unsent_preparation_failure())
+    original = add("original-image", kind="image", conversation="same-chat", **unsent_preparation_failure(phase))
     saved = add("retry2", kind="image", conversation="same-chat", _sequence=2,
                 _executing=False, _turn_reserved=False, data=[{"url": "saved-image"}],
                 upstream_outcome="generated", upstream_unfinished=False,
@@ -1015,13 +1016,19 @@ def test_restart_retires_only_unsent_image_reservation_then_original_product_clo
     {"_send_hold": True}, {"data": [{"url": "saved"}]}, {"result_file_ids": ["file"]},
     {"_pending_image_output": {"file": "observed"}}, {"_completion": {"state": "checking_original"}},
     {"last_recovery_failure": {"phase": "stream_image_generation", "type": "ImageGenerationError", "at": 980.0}},
+    {"last_recovery_failure": {"phase": "upload_image_reference", "type": "TimeoutError"}},
+    {"last_recovery_failure": {"phase": "start_image_generation", "type": "ImageGenerationError"}},
+    {"last_recovery_failure": None}, {"_claim_id": ""}, {"_execution_timeline": []},
+    {"_execution_timeline": [{"stage": "execution_claimed"}, {"stage": "send_guard_passed"}]},
+    {"_execution_timeline": [{"stage": "execution_claimed"}, {"stage": "task_finished", "task_status": "failed", "image_count": 1}]},
     {"_execution_timeline": [{"stage": "send_call_started", "at": 975.0}]},
     {"_execution_timeline": [{"stage": "task_finished", "task_status": "success"}]},
     {"_execution_timeline": "invalid"}, {"_claim_until": float("nan")},
 ])
-def test_unsent_retirement_preserves_ambiguous_or_active_receipts(change):
+@pytest.mark.parametrize("phase", ["chat_requirements", "upload_image_reference"])
+def test_unsent_retirement_preserves_ambiguous_or_active_receipts(change, phase):
     from services.task_store import retire_unsent_image_failure
-    receipt = {**unsent_preparation_failure(), **change}
+    receipt = {**unsent_preparation_failure(phase), **change}
     before = copy.deepcopy(receipt)
     assert not retire_unsent_image_failure(receipt, 1000.0)
     assert receipt == before

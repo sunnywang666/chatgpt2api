@@ -81,7 +81,9 @@ def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
             or receipt.get("recovery_retryable") is not True
             or not isinstance(claim, str) or not claim.strip()
             or not isinstance(failure, dict) or failure.get("type") != "ImageGenerationError"
-            or failure.get("phase") not in {"bootstrap", "chat_requirements", "prepare_conversation"}
+            # Uploading the reference precedes the image generation call. It
+            # still needs the same expired claim and no-send proof as bootstrap.
+            or failure.get("phase") not in {"upload_image_reference", "bootstrap", "chat_requirements", "prepare_conversation"}
             or any(receipt.get(key) for key in ("recovery_claim_id", "_recovery_claim_id", "_send_hold",
                 "_recovery_paused", "_recovery_suppressed", "_completion", "_completion_of",
                 "result_file_ids", "result_sediment_ids", "_pending_image_result_ids", "_pending_image_output"))):
