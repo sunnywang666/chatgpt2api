@@ -17,7 +17,8 @@ from typing import Any
 from fastapi import HTTPException
 
 from services.config import DATA_DIR, config
-from services.task_store import TaskStore, recovery_control, pending_image_result_ids, lease_may_be_live
+from services.task_store import (TaskStore, recovery_control, pending_image_result_ids,
+                                 lease_may_be_live, scheduling_time)
 from services.pool_admission import image_result_stage
 from contextlib import contextmanager
 from services.request_context import (current_request, AdmissionLost, bounded_lock, operation_budget,
@@ -772,7 +773,7 @@ def _authoritative_image_failure(document: object, request_message_id: str) -> s
 
 def _public_task(task: dict[str, Any], *, exists=None) -> dict[str, Any]:
     item = {
-        "recovery_control": recovery_control(task),
+        "recovery_control": recovery_control(task, "image"),
         "attempt_state": "succeeded" if task.get("status") == TASK_STATUS_SUCCESS else "ended" if task.get("_attempt_finished_at") else "active",
         "id": task.get("id"),
         "status": task.get("status"),
@@ -833,6 +834,8 @@ def _public_task(task: dict[str, Any], *, exists=None) -> dict[str, Any]:
         "adopted_from_error_code",
         "adopted_at",
     ):
+        if field == "next_poll_at" and scheduling_time(task.get(field)) is None:
+            continue
         if task.get(field):
             item[field] = (_public_failure_details(task[field])
                            if field == "last_recovery_failure" else task.get(field))
@@ -2546,13 +2549,16 @@ class ImageTaskService:
                 and time.time() >= float(deadline)
             )
             now = time.time()
+            next_poll = scheduling_time(task.get("next_poll_at"), missing=0.0)
+            if next_poll is None:
+                return _public_task(task)
             retry_after = task.get("recovery_retry_after_seconds")
             provider_cooldown_active = (
                 _clean(task.get("recovery_error_code")) == "RECOVERY_RATE_LIMITED"
                 and isinstance(retry_after, (int, float))
                 and not isinstance(retry_after, bool)
                 and retry_after >= 0
-                and now < float(task.get("next_poll_at") or 0)
+                and now < next_poll
             )
             # The first post-deadline read may bypass a locally synthesized
             # backoff, but never a provider-supplied 429 Retry-After window.
@@ -2561,7 +2567,7 @@ class ImageTaskService:
                 and not task.get("deadline_recovery_started")
                 and not provider_cooldown_active
             )
-            if now < float(task.get("next_poll_at") or 0) and not deadline_recovery_start:
+            if now < next_poll and not deadline_recovery_start:
                 return _public_task(task)
             mode = task.get("mode", "generate")
             model = task.get("model", "gpt-image-2")

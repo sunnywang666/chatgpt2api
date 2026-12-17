@@ -6,6 +6,7 @@ import math
 
 from services.admission_planner import Need, Resource
 from services.request_context import AdmissionLost
+from services.task_store import original_send_uncertain
 
 
 def normalize_scheduling(value):
@@ -125,7 +126,7 @@ def expire_unsent_receipt(store, db, kind, owner, request_id, receipt, now):
     deadline = (receipt.get('_scheduling') or {}).get('wait_deadline')
     if (not deadline or now < timestamp(deadline) or receipt.get('_submission_started')
             or receipt.get('status') not in {'queued', 'not_started', 'running'}
-            or receipt.get('upstream_outcome') == 'unknown'):
+            or original_send_uncertain(kind, receipt)):
         return False
     receipt.update(status='error' if kind == 'image' else 'failed', error_code='WAIT_DEADLINE_EXCEEDED',
                    upstream_outcome='not_sent', upstream_unfinished=False, _turn_reserved=False, _executing=False,

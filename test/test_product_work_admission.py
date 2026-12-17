@@ -1159,6 +1159,245 @@ def seed_dependent_turn(runtime):
     admission.pacing = None
 
 
+@pytest.mark.parametrize("kind,field,value,paused", [
+    ("text", "recovery_next_at", "damaged", False),
+    ("text", "recovery_next_at", [], True),
+    ("text", "recovery_next_at", "broken", True),
+    ("text", "recovery_next_at", -1, False),
+    ("text", "recovery_lease_until", "not-a-clock", False),
+    ("text", "recovery_lease_until", "NaN", False),
+    ("text", "recovery_lease_until", False, False),
+    ("image", "next_poll_at", {"old": 0}, False),
+    ("image", "next_poll_at", True, False),
+    ("image", "next_poll_at", "-inf", False),
+])
+def test_bad_read_time_does_not_starve_other_originals(runtime, kind, field, value, paused):
+    clock, _, store, admission, text, _ = runtime
+    common = dict(upstream_outcome="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                  _submission_started=True, _executing=False, _turn_reserved=True)
+    (text_submit if kind == "text" else image_submit)(runtime, "old", product="old-product")
+    update_receipt(runtime, kind, "owner-a", "old", **common, provider_binding_id="binding-0",
+                   provider_account_identity="account-0", conversation_id="old-physical",
+                   request_message_id="old-sent", status="unknown" if kind == "text" else "error",
+                   _recovery_paused=paused, **{field: value})
+    before = receipt(runtime, kind, "owner-a", "old")
+    text_submit(runtime, "due", product="other-product")
+    update_receipt(runtime, "text", "owner-a", "due", **common, provider_binding_id="binding-1",
+                   provider_account_identity="account-1", conversation_id="due-physical",
+                   request_message_id="due-sent", status="unknown", recovery_next_at=str(clock.now))
+    _, _, restarted = build(store.path.parent, clock)
+    reads = []
+    def read_original(row):
+        reads.append(row["request_message_id"])
+        return {"status": "succeeded", "content": "saved answer", "binding_status": "bound",
+                "conversation_id": "due-physical", "parent_message_id": "due-final"}
+    worker = TextTaskService(store.path, admission=restarted, clock=clock, recovery_reader=read_original)
+    worker.runner = lambda *args, **kwargs: pytest.fail("read recovery must not generate")
+    restarted.recoveries["text"] = lambda owner, rid: worker.read(owner, rid, _scheduled_recovery=True)
+    restarted.recoveries["image"] = lambda owner, rid: pytest.fail("image read time not proven")
+    restarted.recover_one()
+    assert reads == ["due-sent"]
+    assert receipt(runtime, "text", "owner-a", "due")["status"] == "succeeded"
+    assert receipt(runtime, kind, "owner-a", "old") == before
+    from services.image_task_service import _public_task
+    view = TextTaskService._public(before) if kind == "text" else _public_task(before)
+    assert view["recovery_control"]["blocked_by"] == "invalid_scheduling_time"
+    assert view["recovery_control"]["field"] == field
+    assert view["recovery_control"]["action"] == "check_original_receipt"
+    assert view.get(field) is None
+
+
+def test_recovery_diagnostic_ignores_unrelated_clocks_and_settled_completion():
+    from services.task_store import recovery_control
+    for kind, clock in (("image", "recovery_next_at"), ("text", "next_poll_at")):
+        for status in ("unknown", "succeeded"):
+            assert "blocked_by" not in recovery_control(
+                {clock: "old", "status": status, "_completion": {"state": "completed", "next_at": "old"}}, kind)
+
+
+@pytest.mark.parametrize("kind,conflict", [
+    ("text", {"_last_sent_sequence": 0}),
+    ("text", {"_submission_started": None}),
+    ("text", {"_execution_timeline": [{"stage": "accepted"}]}),
+    ("text", {"_upstream_terminal": True}),
+    ("image", {"_execution_timeline": []}),
+    ("image", {"_first_qualified_image_assets_observed_at": 890.0}),
+    ("text", {"_execution_timeline": [{"stage": "execution_claimed"}, {"stage": "send_guard_passed"}]}),
+    ("text", {"_execution_timeline": [{"stage": "send_call_started"}]}),
+    ("text", {"_submission_started": False, "content": "saved response"}),
+    ("text", {"send_count": 1}),
+    ("text", {"upstream_outcome": "unknown"}),
+    ("image", {"upstream_submission_started": True}),
+    ("image", {"result_file_ids": ["saved"]}),
+    ("image", {"result_sediment_ids": ["saved"]}),
+    ("image", {"_pending_image_result_ids": {"file_ids": ["waiting"]}}),
+    ("image", {"_pending_image_output": {"id": "captured"}}),
+    ("image", {"data": [{"b64_json": "aGVsbG8="}]}),
+    ("image", {"_last_sent_sequence": 0}),
+])
+def test_conflicting_expired_or_requeued_claim_never_replays(runtime, kind, conflict):
+    clock, _, store, admission, _, _ = runtime
+    submit = text_submit if kind == "text" else image_submit
+    submit(runtime, "original", product="original")
+    prior = admission.claim_next()
+    assert prior is not None and prior.request_id == "original"
+    update_receipt(runtime, kind, "owner-a", "original", **conflict)
+    original = receipt(runtime, kind, "owner-a", "original")
+    text_submit(runtime, "peer", product="independent")
+    clock.now += admission.CLAIM_SECONDS + 1
+    _, _, restarted = build(store.path.parent, clock)
+    next_claim = restarted.claim_next()
+    assert next_claim is not None and next_claim.request_id == "peer"
+    assert restarted.claim_next() is None
+    saved = receipt(runtime, kind, "owner-a", "original")
+    assert saved["status"] == ("unknown" if kind == "text" else "error")
+    assert saved["error_code"] == "CONVERSATION_OUTCOME_UNKNOWN"
+    for key in ("_input_ref", "_product_work_key", "request_message_id",
+                "provider_binding_id", "provider_account_identity", *conflict):
+        assert saved.get(key) == original.get(key), key
+    from services.request_context import AdmissionLost
+    with pytest.raises(AdmissionLost):
+        prior.before_send()
+
+
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_expired_original_with_only_preparation_evidence_reuses_same_request_once(runtime, kind):
+    clock, _, store, admission, _, _ = runtime
+    (text_submit if kind == "text" else image_submit)(runtime, "original")
+    prior = admission.claim_next()
+    assert prior is not None and prior.request_id == "original"
+    original = prior.receipt()
+    assert original["_submission_started"] is False
+    assert original["_execution_timeline"][-1]["stage"] == "execution_claimed"
+    clock.now += admission.CLAIM_SECONDS + 1
+    _, _, restarted = build(store.path.parent, clock)
+    fresh = restarted.claim_next()
+    assert fresh is not None and fresh.request_id == "original" and fresh.claim != prior.claim
+    assert fresh.receipt()["_input_ref"] == original["_input_ref"]
+    from services.request_context import AdmissionLost
+    with pytest.raises(AdmissionLost):
+        prior.before_send()
+    fresh.before_send()
+    clock.now += admission.CLAIM_SECONDS + 1
+    assert restarted.claim_next() is None
+    saved = receipt(runtime, kind, "owner-a", "original")
+    assert saved["status"] == ("unknown" if kind == "text" else "error")
+    assert sum(x["stage"] == "send_guard_passed" for x in saved["_execution_timeline"]) == 1
+
+
+@pytest.mark.parametrize("kind,conflict", [
+    ("text", {"_last_sent_sequence": 0}),
+    ("text", {"_execution_timeline": [{"stage": "send_guard_passed"}]}),
+    ("image", {"result_file_ids": ["captured"]}),
+    ("image", {"_pending_image_output": {"id": "preserved"}}),
+])
+@pytest.mark.parametrize("window", ["stale_queue", "late_guard", "expired_wait"])
+def test_original_send_proof_wins_over_a_stale_queue_guard_or_wait_deadline(runtime, kind, conflict, window):
+    from services.request_context import AdmissionLost
+    clock, _, store, worker, _, _ = runtime
+    (text_submit if kind == "text" else image_submit)(runtime, "original")
+    prior = worker.claim_next()
+    assert prior is not None and prior.request_id == "original"
+    if window == "stale_queue":
+        conflict = dict(conflict, status="queued", _claim_id=None, _claim_until=None,
+                        _executing=False, _turn_reserved=False)
+    if window == "expired_wait":
+        conflict = dict(conflict, _scheduling={"wait_deadline": "1970-01-01T00:01:00Z"})
+        clock.now += worker.CLAIM_SECONDS + 1
+    update_receipt(runtime, kind, "owner-a", "original", **conflict)
+    if window == "late_guard":
+        with pytest.raises(AdmissionLost):
+            prior.before_send()
+    assert worker.claim_next() is None
+    saved = receipt(runtime, kind, "owner-a", "original")
+    assert saved["status"] == ("unknown" if kind == "text" else "error")
+    assert saved["error_code"] == "CONVERSATION_OUTCOME_UNKNOWN"
+    assert saved.get("upstream_outcome") != "not_sent"
+    assert saved.get("_submission_started") is False
+    for field in ("_last_sent_sequence", "result_file_ids", "_pending_image_output", "_execution_timeline"):
+        if field in conflict:
+            assert saved[field] == conflict[field], field
+
+
+def test_restart_closes_only_proven_waits_and_refills_without_original_replay(runtime):
+    """Four expired UNKNOWNs with no conversation, one late answer and one deliberate hold."""
+    import time
+    from collections import Counter
+    from services.request_context import current_request
+    from services.conversation_binding_service import ConversationBindingService as Binding
+    from test.test_recovery_scan_progress import Backend, document
+
+    _, _, store, _, _, _ = runtime
+    missing = {f"missing-{i}" for i in range(4)}
+    originals = missing | {"late", "paused"}
+    queued = {f"new-{i}" for i in range(5)}
+    for rid in sorted(originals | queued):
+        text_submit(runtime, rid, product=rid)
+        update_receipt(runtime, "text", "owner-a", rid, provider_binding_id="binding-0",
+                       provider_account_identity="account-0", _requested_account_identity="account-0")
+    for rid in originals:
+        sent = rid == "late"
+        update_receipt(runtime, "text", "owner-a", rid, status="unknown", created_at=1.0,
+                       request_message_id="original-user" if sent else "user-" + rid,
+                       request_parent_message_id="original-parent", _claim_id="old-" + rid,
+                       _claim_until=100.0, _executing=True, _turn_reserved=False,
+                       _submission_started=sent, _recovery_paused=rid == "paused",
+                       _execution_timeline=[{"stage": "execution_claimed", "at": 2.0}]
+                       + ([{"stage": "send_guard_passed", "at": 3.0}] if sent else []),
+                       error_code="CONVERSATION_OUTCOME_UNKNOWN", recovery_next_at=101.0)
+    before = {rid: receipt(runtime, "text", "owner-a", rid) for rid in originals}
+    # Simulate time passage, never call a recovery tick or trigger a new client request.
+    start = time.monotonic()
+    def clock():
+        return 2000.0 + 90 * (time.monotonic() - start)
+    _, _, worker = build(store.path.parent, clock)
+    worker.settings = lambda: {"chat_account_concurrency": 6, "image_account_concurrency": 1,
+                               "codex_max_concurrency": 1}
+    reads, sends = Counter(), []
+    backend = Backend([("exact-original", document("exact-original", True))])
+    def read_original(row):
+        reads[row["request_id"]] += 1
+        located, doc = Binding._locate_text_request_conversation(backend, row)
+        return Binding._read_text_request_result(backend, located, document=doc)
+    def upstream(payload, on_cursor=None):
+        ctx = current_request.get()
+        ctx.before_send()
+        sends.append(ctx.request_id)
+        return {"content": "completed " + ctx.request_id}
+    text = TextTaskService(store.path, admission=worker, clock=clock, recovery_reader=read_original, runner=upstream)
+    worker.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    worker.recoveries["text"] = lambda owner, rid: text.read(owner, rid, _scheduled_recovery=True)
+    assert worker.resource_snapshot()["chat_turn"]["inflight"] == 6
+    worker.start()
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if (all(receipt(runtime, "text", "owner-a", rid).get("_execution_wait_ended_at") for rid in missing)
+                    and all(receipt(runtime, "text", "owner-a", rid)["status"] == "succeeded" for rid in queued)
+                    and receipt(runtime, "text", "owner-a", "late")["status"] == "succeeded"):
+                break
+            time.sleep(0.03)
+        # The locator persists the first match and verifies it in a fresh read window.
+        assert reads["late"] == 2 and set(reads) == missing | {"late"}
+        assert all(reads[rid] >= 3 for rid in missing)
+        assert receipt(runtime, "text", "owner-a", "paused") == before["paused"]
+        late = receipt(runtime, "text", "owner-a", "late")
+        assert late["status"] == "succeeded" and late["content"] == "the original answer"
+        for rid in missing:
+            saved = receipt(runtime, "text", "owner-a", rid)
+            assert saved["upstream_outcome"] == "unknown" and saved.get("_upstream_terminal") is not True
+            assert saved["recovery_reason"] == "REQUEST_CONVERSATION_UNATTRIBUTABLE"
+            assert saved["_execution_wait_ended_at"] > 0 and saved["_turn_reserved"] is False
+            for key in ("provider_binding_id", "provider_account_identity", "_product_work_key",
+                        "request_message_id", "client_conversation_id", "_input_ref"):
+                assert saved[key] == before[rid][key]
+    finally:
+        worker.stop()
+    assert worker.resource_snapshot()["chat_turn"]["inflight"] == 1
+    assert sorted(sends) == sorted(queued)
+    assert all(receipt(runtime, "text", "owner-a", rid)["status"] == "succeeded" for rid in queued)
+
+
 def test_scheduled_original_reads_keep_due_time_and_resume_after_restart(runtime):
     seed_dependent_turn(runtime)
     clock, _, store, admission, text, _ = runtime

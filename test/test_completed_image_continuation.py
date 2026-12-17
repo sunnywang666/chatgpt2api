@@ -125,6 +125,7 @@ def queued_image_correction_after_reviews(h, monkeypatch, *, retired=True):
         correction = h.service.store.read_receipt(db, 'image', 'owner', 'final-image-correction')
         correction.update(status='running', _claim_id=claim, _claim_until=h.clock() + 30,
                           _executing=True, _turn_reserved=True, upstream_unfinished=True)
+        correction["_execution_timeline"].append({"stage": "execution_claimed", "at": h.clock()})
         h.service.store.write_receipt(db, 'image', 'owner', 'final-image-correction', correction)
     context = ExecutionContext(h.admission, 'image', 'owner', 'final-image-correction', claim,
                                claimed_at=h.clock())

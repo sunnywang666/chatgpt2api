@@ -25,9 +25,31 @@ from services.admission_planner import (Need, Resource, Offer, OfferDiagnostic,
                                         RequestRef, WaitingRequest, Snapshot,
                                         choose_next, fairness_lane, fairness_subgroup_key)
 from services.request_context import AdmissionLost, executing, safe_account_ref, reserving_original_read
-from services.task_store import TaskStore, pending_image_result_ids, retire_unsent_image_failure, scheduling_time
+from services.task_store import (TaskStore, original_send_uncertain, pending_image_result_ids, recovery_lease_available,
+                                 retire_unsent_image_failure, scheduling_time)
 from services import workflow_scheduling, product_work
 from utils.log import logger
+
+
+def _retain_uncertain_original(kind, receipt):
+    """Preserve IDs and captured output. Only original-result reads may follow."""
+    receipt.update(status="unknown" if kind == "text" else "error",
+                   error_code="CONVERSATION_OUTCOME_UNKNOWN")
+    if (receipt.get("_submission_started") is not True
+            and receipt.get("upstream_outcome") in (None, "not_sent", "not_submitted")):
+        receipt["upstream_outcome"] = "unknown"
+    if kind == "image":
+        captured = bool(receipt.get("result_file_ids") or receipt.get("result_sediment_ids"))
+        receipt["upstream_unfinished"] = not captured
+        if captured:
+            receipt.update(upstream_outcome="generated",
+                           recovery_error_code=receipt.get("recovery_error_code") or "RECOVERY_RESULT_INCOMPLETE",
+                           recovery_phase="download_image_result")
+            if receipt.get("next_poll_at") is None:
+                receipt["next_poll_at"] = 0
+    if receipt.get("_submission_started") is not True:
+        receipt["waiting"] = {"reasons": ["original_send_unconfirmed"], "action": "check_original_receipt",
+                              "next_check_at": receipt.get("recovery_next_at" if kind == "text" else "next_poll_at")}
 
 
 def reset_unsent_image_attempt(kind, receipt):
@@ -1595,9 +1617,9 @@ class PoolAdmission:
             # Completion retains its own eligibility and callback, including
             # permitted rechecks of ended attempts. It must share scheduling
             # with ordinary reads rather than always taking the next FIFO turn.
-            candidates[(kind, owner, request_id)] = (
-                kind, owner, request_id, function, receipt,
-                float(receipt.get("_completion", {}).get("next_at") or 0))
+            due_at = scheduling_time(receipt.get("_completion", {}).get("next_at", 0))
+            if due_at is not None:
+                candidates[(kind, owner, request_id)] = (kind, owner, request_id, function, receipt, due_at)
             return False
         lifecycle = getattr(self, "work_lifecycle", None)
         if background and lifecycle is not None:
@@ -1660,18 +1682,23 @@ class PoolAdmission:
                         dependent.append((owner, request_id, receipt, child))
             receipts = text_receipts + image_receipts
             from services.text_task_service import TextTaskService
-            rows = [row for row in receipts if (
-                row[3].get("status") in {"unknown", "failed", "error"}
-                or row[0] == "text" and TextTaskService._completed_reserved_original_recheck(row[3], now)
-            )]
+            rows = []
+            for row in receipts:
+                kind, _, _, receipt = row
+                if (receipt.get("status") not in {"unknown", "failed", "error"}
+                        and not (kind == "text" and TextTaskService._completed_reserved_original_recheck(receipt, now))):
+                    continue
+                raw = TextTaskService._recovery_due_at(receipt) if kind == "text" else receipt.get("next_poll_at")
+                due_at = scheduling_time(raw, missing=0.0)
+                if due_at is not None and due_at <= now:
+                    rows.append((due_at, row))
             _, transferred_empty_turns = self._empty_turn_transfers(receipts)
         # Use the existing persisted retry timestamps. A short-backoff legacy
         # scan must not monopolize recovery ahead of other overdue originals.
         # Missing/zero retry times are immediately due. Image created_at is a
         # formatted string, so it must not enter this numeric retry ordering.
-        rows.sort(key=lambda row: float((TextTaskService._recovery_due_at(row[3])
-                                        if row[0] == "text" else row[3].get("next_poll_at")) or 0))
-        for kind, owner, request_id, r in rows:
+        rows.sort(key=lambda entry: entry[0])
+        for due_at, (kind, owner, request_id, r) in rows:
             saved_image = kind == "image" and bool(r.get("result_file_ids") or r.get("result_sediment_ids") or pending_image_result_ids(r))
             compatibility_recheck = (kind == "text"
                                      and TextTaskService._completed_reserved_original_recheck(r, now))
@@ -1695,15 +1722,13 @@ class PoolAdmission:
                         parent = self.store.runtime(db, r["_product_work_key"])
                     due = parent and admission_control(parent)["state"] == "active"
             else:
-                due = image_original_recovery_pending(r) and float(r.get("next_poll_at") or 0) <= now
+                due = image_original_recovery_pending(r)
             if due:
                 if background:
                     # Keep completion's callback if both paths select this
                     # exact request; one scan must not advance it twice.
                     candidates.setdefault((kind, owner, request_id), (
-                        kind, owner, request_id, self.recoveries[kind], r,
-                        float((TextTaskService._recovery_due_at(r) if kind == "text"
-                               else r.get("next_poll_at")) or 0)))
+                        kind, owner, request_id, self.recoveries[kind], r, due_at))
                     continue
                 try:
                     self.recoveries[kind](owner, request_id)
@@ -1711,12 +1736,15 @@ class PoolAdmission:
                     pass  # Original read handlers retain bounded retry evidence.
                 return
         for owner, request_id, receipt, child in dependent:
+            ended = scheduling_time(receipt.get("_attempt_finished_at"))
+            if ended is None or not recovery_lease_available(receipt, now):
+                continue
             def read_dependent(current_owner, current_id, child_id=child):
                 return self.dependent_recovery(current_owner, current_id, child_id)
             read_dependent.requires_account = True
             if background:
                 candidates.setdefault(("text", owner, request_id), (
-                    "text", owner, request_id, read_dependent, receipt, float(receipt["_attempt_finished_at"])))
+                    "text", owner, request_id, read_dependent, receipt, ended))
             else:
                 permit = self._acquire_original_read("text", owner, request_id, receipt,
                                                      require_text_reservation=True)
@@ -1772,8 +1800,7 @@ class PoolAdmission:
             kind, owner, request_id, _, receipt, _ = candidate
             # A receipt-owning reader already renews this durable lease while
             # its GET is in flight. Completion shares the same exclusion.
-            lease = receipt.get("recovery_lease_until")
-            if kind == "text" and type(lease) in (int, float) and math.isfinite(lease) and lease > now:
+            if kind == "text" and not recovery_lease_available(receipt, now):
                 continue
             account = (receipt.get("provider_account_identity") or receipt.get("provider_binding_id")
                        or f"{kind}:{owner}:{request_id}")
@@ -2899,14 +2926,8 @@ class PoolAdmission:
                 continue
             if deadline > now:
                 continue
-            if r.get("_submission_started"):
-                r.update(status="unknown" if kind == "text" else "error", error_code="CONVERSATION_OUTCOME_UNKNOWN")
-                if kind == "image":
-                    r["upstream_unfinished"] = not bool(r.get("result_file_ids") or r.get("result_sediment_ids"))
-                    if not r["upstream_unfinished"]:
-                        r.update(upstream_outcome="generated",
-                                 recovery_error_code=r.get("recovery_error_code") or "RECOVERY_RESULT_INCOMPLETE",
-                                 recovery_phase="download_image_result", next_poll_at=0)
+            if original_send_uncertain(kind, r):
+                _retain_uncertain_original(kind, r)
             else:
                 r.update(status="queued", _turn_reserved=False, _claim_id=None,
                          _claim_until=None, _executing=False, upstream_unfinished=False)
@@ -3365,6 +3386,12 @@ class PoolAdmission:
             # claim_receipts rehydrates only active/linked dependencies; public
             # reads and all writes still use canonical full receipts.
             receipts = self.store.claim_receipts(db)
+            # Quarantine contradictory legacy queues before either scheduling expiry
+            # or the planner can reinterpret them as permission for a first send.
+            for kind, owner, request_id, r in receipts:
+                if r.get("status") in ("queued", "not_started") and original_send_uncertain(kind, r):
+                    _retain_uncertain_original(kind, r)
+                    self.store.write_receipt(db, kind, owner, request_id, r)
             workflow_scheduling.expire_unsent(self.store, db, receipts, now)
             self._recover_claims(db, receipts, now)
             product_work.reconcile_paused_admission_slots(self.store, db, receipts, now=now)
@@ -3475,19 +3502,6 @@ class PoolAdmission:
             if r.get("_send_hold") is True:
                 return None
             if ref.kind == "text":
-                # A stale queue status never reopens a model POST after its
-                # durable send fence. Preserve the original as UNKNOWN for
-                # result recovery; an armed first-send control cannot make it
-                # an effective-model retry.
-                if (_legacy_combined_copy_receipt_family(r)
-                        and (r.get("_submission_started") is True
-                        or r.get("_last_sent_sequence") is not None)):
-                    r.update(status="unknown", upstream_outcome="unknown",
-                             error_code="CONVERSATION_OUTCOME_UNKNOWN",
-                             _claim_id=None, _claim_until=None,
-                             _executing=False, _turn_reserved=False)
-                    self.store.write_receipt(db, ref.kind, ref.owner, ref.request_id, r)
-                    return None
                 from services.text_task_service import TextTaskService
                 missing_attempt = TextTaskService._missing_successor_attempt(r)
                 if ("_missing_successor_resume" in r and missing_attempt is None) or (
@@ -3743,8 +3757,12 @@ class PoolAdmission:
                         continue  # All identity, claim and send checks run again.
                 with self.store.transaction() as db:
                     r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
+                    if (r and r.get("_claim_id") == context.claim and r.get("status") == "running"
+                            and not r.get("_submission_started") and original_send_uncertain(context.kind, r)):
+                        _retain_uncertain_original(context.kind, r)
+                        self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
                     # An unconfirmed lease is not a normal expired, retryable claim.
-                    if (r and r.get("_claim_id") == context.claim and not r.get("_submission_started")
+                    elif (r and r.get("_claim_id") == context.claim and not r.get("_submission_started")
                             and r.get("status") == "running" and scheduling_time(r.get("_claim_until")) is not None):
                         now = float(self.clock())
                         reasons = {"SCHEDULING_NOT_BEFORE": "not_before", "SCHEDULING_SEND_INTERVAL": "send_interval",
@@ -3823,6 +3841,8 @@ class PoolAdmission:
             if (r is None or r.get("_claim_id") != context.claim or r.get("status") != "running"
                     or not _live_claim_deadline(r, now)):
                 raise AdmissionLost("original task claim expired")
+            if r.get("_submission_started") is not True and original_send_uncertain(context.kind, r):
+                raise AdmissionLost("original send or result already recorded")
             if r.get("_send_hold") is True:
                 raise AdmissionLost("original task send hold is active")
             expected_original = getattr(context, "expected_advanced_original", None)
@@ -4405,8 +4425,8 @@ class PoolAdmission:
             with self.store.transaction() as db:
                 r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
                 if r and r.get("_claim_id") == context.claim and r.get("status") == "running":
-                    if r.get("_submission_started"):
-                        r.update(status="unknown" if context.kind == "text" else "error", error_code="CONVERSATION_OUTCOME_UNKNOWN")
+                    if original_send_uncertain(context.kind, r):
+                        _retain_uncertain_original(context.kind, r)
                     elif scheduling_time(r.get("_claim_until")) is not None:
                         record_unsent_failure(context, r, float(self.clock()), type(exc).__name__)
                         r.update(status="queued", _claim_id=None, _claim_until=0, _executing=False,
@@ -4425,7 +4445,7 @@ class PoolAdmission:
                         TextTaskService.retire_recovered_final_after_sender_exit(r, context.claim)
                     elif context.kind == "image":
                         retire_unsent_image_failure(r, float(self.clock()), exiting_claim=context.claim)
-                    if (not r.get("_submission_started") and scheduling_time(r.get("_claim_until")) is not None
+                    if (not original_send_uncertain(context.kind, r) and scheduling_time(r.get("_claim_until")) is not None
                             and r.get("error_code") in {"CONVERSATION_OUTCOME_UNKNOWN", "CONVERSATION_BINDING_UNAVAILABLE",
                                                         "IMAGE_RESOURCE_UNAVAILABLE"}):
                         record_unsent_failure(context, r, float(self.clock()))

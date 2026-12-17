@@ -13,6 +13,7 @@ import math
 import time
 import uuid
 
+from services.task_store import recovery_lease_available, scheduling_time
 from services.work_lifecycle import WorkLifecycleError
 
 
@@ -1358,7 +1359,9 @@ class GenerationCompletionService:
                 return
             # Lease the orchestration attempt; actual model admission still uses
             # the normal durable claim. Repeated API calls cannot bypass cooldown.
-            if float(state.get("next_at") or 0) > now:
+            next_at = scheduling_time(state.get("next_at"), missing=0.0)
+            if (next_at is None or next_at > now
+                    or kind == "text" and not recovery_lease_available(root, now)):
                 return
             if state.get("state") == "needs_attention":
                 original_read = kind == "image" and read_only_original_state(state)
@@ -1540,8 +1543,9 @@ class GenerationCompletionService:
                           and not (read_only_original_state(row.get("_completion"))
                                    and row["_completion"].get("state") == "needs_attention")
                           and not row.get("_recovery_paused") and not row.get("_recovery_suppressed")
-                          and row.get("_completion", {}).get("next_at") is not None
-                          and float(row["_completion"].get("next_at") or 0) <= float(self.clock())]
+                          and (due := scheduling_time(row["_completion"].get("next_at"))) is not None
+                          and due <= float(self.clock())
+                          and (kind != "text" or recovery_lease_available(row, float(self.clock())))]
         if candidates:
             if dispatch is None:
                 self.advance(*candidates[0][:3])

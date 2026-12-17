@@ -744,7 +744,7 @@ class QueuedCombinedCopyCompactionTests(unittest.TestCase):
                 self.assertNotIn("effective_model", after.get("_temporary_firstsend_model_trial") or {})
         self.assertEqual(self.sent, [])
 
-    def test_nonlegacy_queued_text_send_fence_keeps_existing_claim_behavior(self):
+    def test_nonlegacy_queued_text_send_fence_prevents_a_second_transport_call(self):
         body = {"client_request_id": "nonlegacy-sent", "client_conversation_id": "other",
                 "model": "fixture-text", "messages": [{"role": "user", "content": "original"}]}
         self.text.submit("admin", body, source="ordinary")
@@ -754,10 +754,16 @@ class QueuedCombinedCopyCompactionTests(unittest.TestCase):
                            upstream_outcome="unknown", _executing=False, _claim_id=None, _claim_until=0)
             self.store.write_receipt(db, "text", "admin", "nonlegacy-sent", receipt)
         context = self.admission.claim_next()
-        self.assertIsNotNone(context)
-        self.assertEqual(context.request_id, "nonlegacy-sent")
-        self.assertEqual(self.receipt("nonlegacy-sent")["status"], "running")
-        self.assertEqual(self.sent, [])
+        if context is not None:
+            self.admission.execute(context)
+        self.assertEqual(self.sent, [], "a stale queue state must not replay a sent request")
+        self.assertIsNone(context)
+        saved = self.receipt("nonlegacy-sent")
+        self.assertEqual(saved["status"], "unknown")
+        self.assertEqual(saved["upstream_outcome"], "unknown")
+        self.assertEqual(saved["_last_sent_sequence"], 0)
+        self.assertTrue(saved["_submission_started"])
+        self.assertIsNone(self.admission.claim_next())
 
 
 if __name__ == "__main__":

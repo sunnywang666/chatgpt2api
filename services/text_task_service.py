@@ -47,7 +47,8 @@ from services.conversation_binding_service import (
 )
 
 
-from services.task_store import TaskStore, incomplete_recovery_stopped, recovery_control, send_hold_control
+from services.task_store import (TaskStore, failed_before_send_timeline, incomplete_recovery_stopped, recovery_control,
+                                 recovery_lease_available, scheduling_time, send_hold_control)
 from services.request_context import current_request, AdmissionLost, safe_account_ref
 from services.account_service import account_service
 from utils.log import logger
@@ -697,7 +698,8 @@ class TextTaskService:
         if "recovery_next_at" in result:
             # The caller must see the same effective cadence as the dispatcher,
             # including legacy schedules. Preserve the original durable row.
-            result["recovery_next_at"] = TextTaskService._recovery_due_at(receipt)
+            due = TextTaskService._recovery_due_at(receipt)
+            result["recovery_next_at"] = due if scheduling_time(due) is not None else None
         # A cancellation proof is always recomputed from the request hash and
         # durable ProductWork parent below. Never echo a persisted projection.
         result.pop("cancelled_unsent", None)
@@ -991,7 +993,7 @@ class TextTaskService:
         next_at = receipt.get("recovery_next_at")
         if next_at is None:
             return None
-        if type(next_at) not in (int, float) or not math.isfinite(next_at):
+        if type(next_at) not in (int, float) or scheduling_time(next_at) is None:
             return next_at
         # Old high-attempt receipts may already hold a +900 second schedule.
         # Their saved update time is the completed read outcome; reuse it to
@@ -1001,7 +1003,7 @@ class TextTaskService:
         if (cls._normal_sent_chat_result_recovery(receipt)
                 and receipt.get("recovery_retry_after_seconds") is None):
             updated = receipt.get("updated_at")
-            if (type(updated) in (int, float) and math.isfinite(updated)
+            if (type(updated) in (int, float) and scheduling_time(updated) is not None
                     and 0 < updated <= next_at):
                 return min(next_at, updated + 300.0)
         return next_at
@@ -1012,11 +1014,8 @@ class TextTaskService:
             from services.durable_forward import chat_recovery_supported
             if not chat_recovery_supported(receipt):
                 return False
-        next_at = cls._recovery_due_at(receipt)
-        lease_until = receipt.get("recovery_lease_until")
-        if lease_until is not None and now < float(lease_until):
-            return False
-        return next_at is None or now >= float(next_at)
+        next_at = scheduling_time(cls._recovery_due_at(receipt), missing=0.0)
+        return next_at is not None and next_at <= now and recovery_lease_available(receipt, now)
 
     @classmethod
     def _recovery_backoff(cls, attempt):
@@ -7262,9 +7261,10 @@ class TextTaskService:
     def _never_sent_bound_successor(receipt, now):
         """Shared receipt, lease and identity checks for stopped cursor-change children."""
         timeline = receipt.get("_execution_timeline")
-        if (not isinstance(timeline, list) or not timeline
-                or any(not isinstance(item, dict) or item.get("stage") not in {"accepted", "execution_claimed"} for item in timeline)
+        if (not failed_before_send_timeline(timeline)
                 or receipt.get("_last_sent_sequence") is not None
+                or receipt.get("upstream_submission_started") is True or receipt.get("upstream_unfinished")
+                or any(receipt.get(key) is not None for key in ("content", "result", "data"))
                 or type(receipt.get("send_count", 0)) is not int or receipt.get("send_count", 0) != 0
                 or type(receipt.get("_bound_successor_resume_count", 0)) is not int
                 or receipt.get("_bound_successor_resume_count", 0) != 0):
@@ -7507,6 +7507,57 @@ class TextTaskService:
                 current["updated_at"] = self._now()
                 db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(current), owner, request_id))
 
+    @staticmethod
+    def _stopped_missing_successor(receipt):
+        timeline = receipt.get("_execution_timeline")
+        return not (receipt.get("_route", "chat") != "chat" or receipt.get("_operation", "text") != "text"
+                or receipt.get("_forward_protocol") or receipt.get("_public_session_ref")
+                or receipt.get("_expected_sends") != 1
+                or receipt.get("_derived_input")
+                or receipt.get("_submission_started") is not True
+                or receipt.get("status") != "failed" or receipt.get("error_code") != "RESULT_UNRECOVERABLE"
+                or receipt.get("upstream_outcome") != "unknown"
+                or receipt.get("recovery_reason") != "REQUEST_MESSAGE_NOT_FOUND"
+                or receipt.get("_attempt_reason") != "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
+                or not isinstance(receipt.get("_attempt_finished_at"), (int, float))
+                or receipt.get("_execution_wait_ended_at") is None
+                or receipt.get("_executing") or receipt.get("_turn_reserved")
+                or receipt.get("_work_key") or receipt.get("_completion") or receipt.get("_completion_of")
+                or receipt.get("_recovery_paused") or receipt.get("_recovery_suppressed")
+                or not isinstance(timeline, list)
+                or not isinstance(receipt.get("request_message_id"), str) or not receipt["request_message_id"])
+
+    @classmethod
+    def _unsent_missing_successor(cls, receipt):
+        """A previously authorized private message is distinct from its stopped predecessor."""
+        marker = cls._missing_successor_attempt(receipt)
+        if (not marker or marker["state"] != "reserved" or receipt.get("_submission_started") is not False
+                or any(key in marker for key in ("submitted_at", "recovered_at", "result_source"))
+                or not marker.get("accepted_at") or not cls._stopped_missing_successor(marker["prior"])):
+            return False
+        prior = marker["prior"]
+        if ("_missing_successor_resume" in prior or marker["submission_parent_message_id"] != (
+                prior.get("_submission_parent_message_id") or prior.get("parent_message_id"))
+                or any(receipt.get(key) != prior.get(key) for key in (
+                    "request_id", "request_message_id", "_input_ref", "client_conversation_id",
+                    "provider_account_identity", "provider_binding_id", "conversation_id",
+                    "_last_sent_sequence", "send_count", "_send_sequence", "_expected_sends",
+                    "_route", "_operation", "_forward_protocol", "_supersedes_request_id"))
+                or any(receipt.get(key) is not None for key in ("content", "result", "data"))
+                or receipt.get("_upstream_terminal") or receipt.get("upstream_unfinished")):
+            return False
+        # Only evidence strictly before this exact durable reservation is historical.
+        history = receipt.get("_execution_timeline") or []
+        boundary = {"stage": "missing_successor_resume_reserved", "at": marker["accepted_at"]}
+        if not isinstance(history, list) or history.count(boundary) != 1:
+            return False
+        index = history.index(boundary)
+        if history[:index] != (prior["_execution_timeline"] + [boundary])[-(index + 1):-1]:
+            return False
+        from services.task_store import _SEND_EVIDENCE_STAGES
+        return all(isinstance(item, dict) and isinstance(item.get("stage"), str)
+                   and item["stage"] not in _SEND_EVIDENCE_STAGES for item in history[index + 1:])
+
     def _validated_missing_successor_input(self, db, owner, request_id, request_hash, receipt, envelope, now):
         if (set(envelope) != self.SUPERSEDE_FIELDS
                 or envelope.get("client_request_id") != request_id
@@ -7537,23 +7588,7 @@ class TextTaskService:
             raise ConversationBindingError("missing-successor marker is invalid", code="CHAT_MISSING_SUCCESSOR_NOT_RESUMABLE")
         if marker:
             return body, marker
-        timeline = receipt.get("_execution_timeline")
-        if (receipt.get("_route", "chat") != "chat" or receipt.get("_operation", "text") != "text"
-                or receipt.get("_forward_protocol") or receipt.get("_public_session_ref")
-                or receipt.get("_expected_sends") != 1
-                or receipt.get("_derived_input")
-                or receipt.get("_submission_started") is not True
-                or receipt.get("status") != "failed" or receipt.get("error_code") != "RESULT_UNRECOVERABLE"
-                or receipt.get("upstream_outcome") != "unknown"
-                or receipt.get("recovery_reason") != "REQUEST_MESSAGE_NOT_FOUND"
-                or receipt.get("_attempt_reason") != "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
-                or not isinstance(receipt.get("_attempt_finished_at"), (int, float))
-                or receipt.get("_execution_wait_ended_at") is None
-                or receipt.get("_executing") or receipt.get("_turn_reserved")
-                or receipt.get("_work_key") or receipt.get("_completion") or receipt.get("_completion_of")
-                or receipt.get("_recovery_paused") or receipt.get("_recovery_suppressed")
-                or not isinstance(timeline, list)
-                or not isinstance(receipt.get("request_message_id"), str) or not receipt["request_message_id"]):
+        if not self._stopped_missing_successor(receipt):
             raise ConversationBindingError("successor is not an ended missing-node attempt", code="CHAT_MISSING_SUCCESSOR_NOT_RESUMABLE")
         for claim, until in (("_claim_id", "_claim_until"), ("recovery_claim_id", "recovery_lease_until")):
             value = receipt.get(claim)

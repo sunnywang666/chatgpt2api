@@ -6,6 +6,7 @@ It never generates, owns credentials, or replaces an original receipt.
 from __future__ import annotations
 
 from services.request_context import ARCHIVE_OPERATION_BUDGET_SECONDS, operation_budget
+from services.task_store import scheduling_time
 
 import hashlib
 import json
@@ -156,11 +157,28 @@ def _blocked(receipt, *, allow_queued=False, members=()):
     return False
 
 
+def _archive_schedule(work):
+    """An invalid timer or an unbounded running claim cannot authorize another archive."""
+    archive = work["archive"]
+    requested = scheduling_time(archive.get("requested_at", work.get("updated_at", 0)))
+    due = scheduling_time(archive.get("next_at"), missing=0.0)
+    claimed = archive.get("status") == "running" or archive.get("claim")
+    until = scheduling_time(archive.get("claim_until"), missing=None if claimed else 0.0)
+    if requested is not None and due is not None and until is not None:
+        return requested, max(due, until)
+    return None
+
+
 def _projection(work):
     archive = work.get("archive") or {"status": "not_requested", "desired": None}
     safe_archive = {key: archive[key] for key in (
         "status", "desired", "archived", "next_at", "error_code", "attempts", "scope",
         "requested_at", "attempt_started_at", "confirmed_at") if key in archive}
+    if archive.get("status") in {"pending", "unknown", "running"} and _archive_schedule(work) is None:
+        safe_archive.update(blocked_by="invalid_scheduling_time", action="check_original_receipt")
+        for field in ("requested_at", "next_at"):
+            if scheduling_time(safe_archive.get(field)) is None:
+                safe_archive.pop(field, None)
     return {"protocol": "work-v1", "kind": work["kind"], "work_ref": work["work_ref"],
             "request_id": work["last_request_id"], "state": work["state"],
             "slot_held": work["slot_held"], "version": work["version"],
@@ -338,14 +356,13 @@ class WorkLifecycleService:
                 candidates = [json.loads(raw) for (raw,) in db.execute(
                     "SELECT value FROM task_runtime WHERE name LIKE 'work:%' "
                     "AND json_extract(value,'$.archive.status') IN ('pending','unknown','running')")]
-                candidates.sort(key=lambda w: ((w.get("archive") or {}).get("requested_at", w.get("updated_at", 0)), w["key"]))
-                for candidate in candidates:
+                scheduled = [(times, w) for w in candidates if (times := _archive_schedule(w)) is not None]
+                scheduled.sort(key=lambda pair: (pair[0][0], pair[1]["key"]))
+                for (_, due), candidate in scheduled:
                     if target_key is not None and candidate["key"] != target_key:
                         continue
                     a = candidate.get("archive") or {}
-                    if (a.get("status") in {"pending", "unknown", "running"}
-                            and float(a.get("next_at") or 0) <= now
-                            and float(a.get("claim_until") or 0) <= now):
+                    if a.get("status") in {"pending", "unknown", "running"} and due <= now:
                         try:
                             if candidate.get("_product_archive_parent"):
                                 product = self._product_service()
@@ -455,7 +472,7 @@ class WorkLifecycleService:
                     now = float(self.clock())
                     if (not current or current["version"] != work["version"]
                             or active.get("claim") != claim or active.get("desired") is not archive["desired"]
-                            or float(active.get("claim_until") or 0) <= now):
+                            or (deadline := scheduling_time(active.get("claim_until"))) is None or deadline <= now):
                         raise WorkLifecycleError("WORK_ARCHIVE_CLAIM_LOST")
                     if current.get("_product_archive_parent"):
                         self._product_service().load_archive_target(db, current)

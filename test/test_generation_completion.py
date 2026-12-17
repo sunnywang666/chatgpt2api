@@ -67,6 +67,25 @@ def setup(tmp_path):
     return service, admission, calls
 
 
+@pytest.mark.parametrize("stamp", ["invalid", -1, False, {}, "-inf"])
+def test_invalid_completion_time_does_not_block_another_original(setup, stamp):
+    service, _, calls = setup
+    state = {"state": "checking_original", "next_at": stamp, "started_at": 1.0}
+    patch_row(service, _completion=state)
+    original = row(service)
+    second = dict(original, request_id="other", conversation_id="other-original",
+                  request_message_id="other-message", _completion=dict(state, next_at="2"))
+    with service.store.transaction() as db:
+        db.execute("INSERT INTO requests VALUES(?,?,?,?)",
+                   ("owner", "other", "other-hash", json.dumps(second)))
+    reads = []
+    service.process_one(dispatch=lambda kind, owner, rid, *args: reads.append((kind, owner, rid)))
+    assert reads == [("text", "owner", "other")]
+    service.advance("text", "owner", "old-0")
+    assert row(service) == original and not calls
+    assert service.text._public(original)["recovery_control"]["field"] == "completion.next_at"
+
+
 def start(service, kind="text", rid="old-0"):
     return service.start(kind, IDENTITY, rid, allow_unconfirmed_retry=True)
 

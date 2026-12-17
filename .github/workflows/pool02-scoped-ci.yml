@@ -61,6 +61,9 @@ on:
       - test/test_completed_image_continuation.py
       - test/test_incomplete_compact_successor.py
       - test/test_plain_unsent_successor_resume.py
+      - test/test_missing_successor_resume.py
+      - test/test_missing_successor_resume_api.py
+      - test/test_missing_successor_resume_failures.py
       - test/test_unsent_category_successor.py
       - test/test_product_fairness.py
       - test/test_product_work_api.py
@@ -237,6 +240,9 @@ jobs:
             test/test_image_thread_continuity.py \
             test/test_incomplete_compact_successor.py \
             test/test_plain_unsent_successor_resume.py \
+            test/test_missing_successor_resume.py \
+            test/test_missing_successor_resume_api.py \
+            test/test_missing_successor_resume_failures.py \
             test/test_unsent_category_successor.py \
             test/test_conversation_continuation.py \
             test/test_recovery_scan_progress.py \

@@ -1459,7 +1459,8 @@ def test_retired_session_archive_requires_saved_completed_child(h, monkeypatch, 
                        "one-product")["retired_sessions"][0]["archive_status"] == "pending"
 
 
-def test_switched_new_session_keeps_late_original_answer_historical(h, monkeypatch):
+@pytest.mark.parametrize("pre_send_failures", [0, 2])
+def test_switched_new_session_keeps_late_original_answer_historical(h, monkeypatch, pre_send_failures):
     service, store, _target, digest, _context = h
     old_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
         if row["provider_account_identity"] == "old-account"))
@@ -1481,6 +1482,18 @@ def test_switched_new_session_keeps_late_original_answer_historical(h, monkeypat
         "messages": [{"role": "user", "content": "frozen original current step"}],
         "mode": "unavailable_new_session", "expected_product_work_version": 1}
     service.submit_account_handoff("owner", "first", body, source="internal:listing")
+    for _ in range(pre_send_failures):
+        claim = service.admission.claim_next()
+        assert claim is not None and claim.request_id == "child"
+        with store.transaction() as db:
+            child = store.read_receipt(db, "text", "owner", "child")
+            assert child["_submission_started"] is False
+            child.update(status="failed", error_code="CHAT_ACCOUNT_HANDOFF_INVALID", upstream_outcome="not_sent",
+                         _claim_id=None, _claim_until=None, _turn_reserved=False, _executing=False)
+            child["_execution_timeline"].append({"stage": "task_finished", "task_status": "failed", "at": service._now()})
+            store.write_receipt(db, "text", "owner", "child", child)
+        retry = service.submit_account_handoff("owner", "first", body, source="internal:listing")
+        assert retry["existing"] and retry["status"] == "queued"
     with store.transaction() as db:
         original = store.read_receipt(db, "text", "owner", "first")
         original.update(status="succeeded", upstream_outcome="completed", content="late original answer",
