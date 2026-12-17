@@ -49,6 +49,10 @@ on:
       - uv.lock
       - services/admission_planner.py
       - services/image_task_service.py
+      - services/image_result.py
+      - services/image_storage_service.py
+      - services/image_thread.py
+      - services/text_account_handoff.py
       - services/image_account_handoff.py
       - services/request_context.py
       - services/work_lifecycle.py
@@ -57,6 +61,9 @@ on:
       - test/test_completed_image_continuation.py
       - test/test_incomplete_compact_successor.py
       - test/test_plain_unsent_successor_resume.py
+      - test/test_missing_successor_resume.py
+      - test/test_missing_successor_resume_api.py
+      - test/test_missing_successor_resume_failures.py
       - test/test_unsent_category_successor.py
       - test/test_product_fairness.py
       - test/test_product_work_api.py
@@ -105,6 +112,14 @@ on:
       - test/test_ci_fallback_workflow.py
       - test/test_ci_fallback_observer.py
       - test/test_task_results.py
+      - test/test_external_image_access.py
+      - test/test_image_retained_summary.py
+      - test/test_image_storage_service.py
+      - test/test_image_tasks_api.py
+      - test/test_external_image_client.py
+      - test/test_image_task_service.py
+      - test/test_image_continuation_cursor.py
+      - test/test_text_account_handoff.py
   workflow_dispatch:
     inputs:
       source_sha:
@@ -225,11 +240,21 @@ jobs:
             test/test_image_thread_continuity.py \
             test/test_incomplete_compact_successor.py \
             test/test_plain_unsent_successor_resume.py \
+            test/test_missing_successor_resume.py \
+            test/test_missing_successor_resume_api.py \
+            test/test_missing_successor_resume_failures.py \
             test/test_unsent_category_successor.py \
             test/test_conversation_continuation.py \
             test/test_recovery_scan_progress.py \
             test/test_reconcile_queued_successor.py \
             test/test_ci_fallback_workflow.py \
             test/test_ci_fallback_observer.py \
+            test/test_external_image_access.py \
+            test/test_image_retained_summary.py \
+            test/test_image_storage_service.py \
+            test/test_image_tasks_api.py \
+            test/test_external_image_client.py \
+            test/test_image_continuation_cursor.py \
+            test/test_text_account_handoff.py \
             test/test_task_results.py \
             test/test_task_events.py

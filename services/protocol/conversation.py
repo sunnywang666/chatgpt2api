@@ -8,7 +8,7 @@ import math
 import re
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Iterator
@@ -1666,32 +1666,36 @@ def _generate_bound_single_image(
     token = ""
     binding_id = request.provider_binding_id
     account_identity = request.provider_account_identity
-    from services.request_context import current_request
+    from services.request_context import account_read_window, current_request
+    from services.account_request_pacing import AccountRequestDeadlineExceeded
     pool_managed = bool(binding_id) and current_request.get() is not None
     try:
         if binding_id:
-            authoritative_identity = account_service.get_bound_account_identity(binding_id)
-            if not account_identity or authoritative_identity != account_identity:
-                raise ImageGenerationError(
-                    "provider account identity changed",
-                    code="CONVERSATION_BINDING_MISMATCH",
-                    provider_binding_id=binding_id,
-                    provider_account_identity=account_identity,
-                    conversation_id=request.conversation_id,
-                    parent_message_id=request.parent_message_id,
+            with account_read_window() if pool_managed else nullcontext():
+                authoritative_identity = account_service.get_bound_account_identity(binding_id)
+                if not account_identity or authoritative_identity != account_identity:
+                    raise ImageGenerationError(
+                        "provider account identity changed",
+                        code="CONVERSATION_BINDING_MISMATCH",
+                        provider_binding_id=binding_id,
+                        provider_account_identity=account_identity,
+                        conversation_id=request.conversation_id,
+                        parent_message_id=request.parent_message_id,
+                    )
+                token = account_service.acquire_bound_image_access_token(
+                    binding_id,
+                    image_model=request.model,
+                    **({"reserve_slot": False} if pool_managed else {}),
                 )
-            token = account_service.acquire_bound_image_access_token(
-                binding_id,
-                image_model=request.model,
-                **({"reserve_slot": False} if pool_managed else {}),
-            )
         else:
             binding_id, account_identity, token = account_service.create_conversation_binding(
                 image_model=request.model,
             )
             request.provider_binding_id = binding_id
             request.provider_account_identity = account_identity
-    except RuntimeError as exc:
+    except (RuntimeError, AccountRequestDeadlineExceeded) as exc:
+        if isinstance(exc, AccountRequestDeadlineExceeded) and not pool_managed:
+            raise
         error = ImageGenerationError(
             str(exc) or "conversation binding unavailable",
             code="CONVERSATION_BINDING_UNAVAILABLE",
@@ -1703,7 +1707,7 @@ def _generate_bound_single_image(
         # This block ends before any backend/stream is created. Preserve that
         # positive evidence; the same error code elsewhere can be uncertain.
         error.upstream_submitted = False
-        error.binding_reason = getattr(exc, "binding_reason", None) or {
+        error.binding_reason = "account_authority_busy" if isinstance(exc, AccountRequestDeadlineExceeded) else getattr(exc, "binding_reason", None) or {
             "conversation binding unavailable: binding id is required": "binding_id_required",
             "conversation binding unavailable: bound account missing": "bound_account_missing",
             "conversation binding unavailable: bound account cannot generate images": "bound_image_capability_unavailable",

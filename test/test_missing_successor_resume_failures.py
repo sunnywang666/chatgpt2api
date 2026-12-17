@@ -105,6 +105,38 @@ def test_unrecognized_attempt_marker_is_not_a_fresh_send_permission(task, marker
     assert h.admission.claim_next() is None
 
 
+@pytest.mark.parametrize("conflict", ["sent_stage", "post_sequence", "prior_input", "old_terminal",
+                                      "changed_message", "submitted_time", "missing_boundary"])
+def test_reserved_attempt_does_not_hide_new_send_or_conflicting_proof(task, conflict):
+    h = stopped_successor(task)
+    h.service.resume_missing_successor("owner", "successor", h.envelope)
+    reserved = row(h.service, "successor")
+    marker = deepcopy(reserved["_missing_successor_resume"])
+    timeline = deepcopy(reserved["_execution_timeline"])
+    changes = {}
+    if conflict == "sent_stage":
+        timeline.append({"stage": "send_guard_passed", "at": h.clock()})
+    elif conflict == "post_sequence":
+        changes["send_count"] = 2
+    elif conflict == "prior_input":
+        marker["prior"]["_input_ref"] = "changed"
+    elif conflict == "old_terminal":
+        marker["prior"]["_attempt_reason"] = "different"
+    elif conflict == "changed_message":
+        marker["original_request_message_id"] = marker["request_message_id"]
+    elif conflict == "submitted_time":
+        marker["submitted_at"] = h.clock()
+    else:
+        timeline.pop()
+    update(h.service, "successor", _missing_successor_resume=marker, _execution_timeline=timeline, **changes)
+    service, admission = restarted(h)
+    assert admission.claim_next() is None
+    assert admission.claim_next() is None
+    saved = row(service, "successor")
+    assert saved["status"] == "unknown" and saved["_missing_successor_resume"] == marker
+    assert saved["_execution_timeline"] == timeline and not h.sent
+
+
 def test_expired_result_reader_cannot_finish_over_reserved_attempt(task):
     h = stopped_successor(task)
     update(h.service, "successor", recovery_claim_id="expired-reader", recovery_claimed_at=800,

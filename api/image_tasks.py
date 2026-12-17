@@ -185,19 +185,24 @@ def create_router() -> APIRouter:
                 response["items"][0]["failure_continuation"] = continuation
         return response
 
+    def trusted_listing_read(identity: dict, request: Request, task_id: str) -> bool:
+        return (identity.get("role") == "admin" and trusted_source(identity, request) == "internal:listing"
+                and not getattr(request.state, "company_identity", None) and not is_external(request)
+                and bool(re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", task_id)))
+
     @router.get("/api/image-tasks/{task_id}/retained-summary")
     async def read_image_retained_summary(task_id: str, request: Request, response: Response,
+                                          verify_saved_replica: bool = False,
                                           authorization: str | None = Header(default=None)):
         identity = require_identity(authorization, request=request)
         source = trusted_source(identity, request)
-        if (identity.get("role") != "admin" or source != "internal:listing"
-                or getattr(request.state, "company_identity", None) or is_external(request)
-                or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", task_id)):
+        if not trusted_listing_read(identity, request, task_id):
             raise HTTPException(404, detail={"code": "IMAGE_RETAINED_INPUT_NOT_FOUND"})
         response.headers["Cache-Control"] = "private, no-store"
         try:
             return await run_in_threadpool(image_task_service.read_retained_summary,
-                                           identity, task_id, source=source)
+                                           identity, task_id, source=source,
+                                           verify_saved_replica=verify_saved_replica)
         except ImageThreadError as exc:
             raise HTTPException(exc.status, detail={"code": exc.code}) from None
 
@@ -541,10 +546,13 @@ def create_router() -> APIRouter:
     @router.get("/api/image-tasks/{task_id}/images/{index}")
     async def download_task_image(task_id: str, index: int, request: Request, authorization: str | None = Header(default=None)):
         identity = require_identity(authorization, request=request)
+        replica = request.headers.get("x-workbench-verify-saved-replica") == "1"
+        if replica and not trusted_listing_read(identity, request, task_id):
+            raise HTTPException(404, detail={"error": "image not found"})
         result = await run_in_threadpool(image_task_service.list_tasks, identity, [task_id])
         if not result["items"]:
             raise HTTPException(status_code=404, detail={"error": "image not found"})
-        content = await run_in_threadpool(task_image_bytes, result["items"][0], index)
+        content = await run_in_threadpool(task_image_bytes, result["items"][0], index, verify_saved_replica=replica)
         return Response(content, media_type="image/png", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
     return router

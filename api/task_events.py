@@ -73,7 +73,8 @@ def _snapshot(kind, service, identity, request_id):
         raise HTTPException(404, detail={"code": "ORIGINAL_REQUEST_NOT_FOUND"})
     if kind == "image":
         require_image_policy(identity, receipt.get("model"))
-        ready = receipt.get("status") == "success" and isinstance(receipt.get("data"), list) and bool(receipt["data"])
+        stage = image_result_stage(receipt)
+        ready = stage == "result_ready"
         result_count = len(receipt["data"]) if ready else 0
     else:
         if receipt.get("_route") == "codex":
@@ -93,7 +94,7 @@ def _snapshot(kind, service, identity, request_id):
             if isinstance(reasons, list) and code in reasons]
     return {"protocol": "task-notification-v1", "kind": kind, "request_id": request_id,
             "status": status, "result_ready": ready, "result_count": result_count,
-            **({"result_stage": "preparing" if retrying_unsent else image_result_stage(receipt)} if kind == "image" else {}),
+            **({"result_stage": "preparing" if retrying_unsent else stage} if kind == "image" else {}),
             **({"waiting_reasons": safe} if safe else {}),
             "retrying_unsent": retrying_unsent,
             "recovering_original": kind == "image" and image_original_recovery_pending(receipt)}

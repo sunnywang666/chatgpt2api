@@ -19,6 +19,89 @@ import time
 import uuid
 
 
+def scheduling_time(value, *, missing=None):
+    """Parse legacy numeric clocks. Only a truly absent time may use the caller's default."""
+    if value is None:
+        return missing
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def lease_may_be_live(value, now):
+    """An invalid deadline cannot prove that a prior executor has finished."""
+    deadline = scheduling_time(value)
+    return deadline is None or deadline > now
+
+
+def recovery_lease_available(receipt, now):
+    """A retained read claim needs an actual expired deadline before another reader can start."""
+    until = receipt.get("recovery_lease_until")
+    if until is None:
+        return not receipt.get("recovery_claim_id")
+    return not lease_may_be_live(until, now)
+
+
+def image_poll_window(receipt, now):
+    """Earliest original image poll, deadline status and first-deadline exception."""
+    due = scheduling_time(receipt.get("next_poll_at"), missing=0.0)
+    deadline = receipt.get("active_attempt_deadline_at")
+    expired = type(deadline) in (int, float) and 0 < deadline <= now
+    retry = receipt.get("recovery_retry_after_seconds")
+    # The first post-deadline read can bypass only a local delay, never a
+    # provider's Retry-After or an unreadable schedule.
+    cooldown = (str(receipt.get("recovery_error_code") or "").strip() == "RECOVERY_RATE_LIMITED"
+                and type(retry) in (int, float) and retry >= 0 and due is not None and now < due)
+    first = bool(expired and not receipt.get("deadline_recovery_started") and not cooldown and due is not None)
+    return (0.0 if first else due), expired, first
+
+
+def original_lookup_gap(receipt, kind):
+    """A missing image conversation has no safe lookup. Text can scan by exact message."""
+    state = receipt.get("_completion")
+    if (receipt.get("_route", "chat") != "chat" or receipt.get("_forward_protocol")
+            or isinstance(state, dict) and state.get("state") in {"completed", "result_ready"}
+            or receipt.get("_recovery_suppressed") or receipt.get("_recovery_paused")):
+        return None
+    status = receipt.get("status")
+    unknown = receipt.get("upstream_outcome") == "unknown"
+    if kind == "image":
+        saved = receipt.get("result_file_ids") or receipt.get("result_sediment_ids") or pending_image_result_ids(receipt)
+        if (status != "error" or receipt.get("_attempt_finished_at") and not saved
+                or not (unknown or receipt.get("error_code") == "CONVERSATION_OUTCOME_UNKNOWN"
+                        or saved and receipt.get("error_code") == "RESULT_UNRECOVERABLE")):
+            return None
+    elif receipt.get("_attempt_finished_at") or not (
+            status == "unknown" or status == "failed" and unknown and receipt.get("error_code") == "RESULT_UNRECOVERABLE"):
+        return None
+    fields = ("request_message_id", "provider_binding_id", "provider_account_identity", "client_conversation_id")
+    if kind == "image":
+        fields = ("conversation_id", *fields)
+    return next((key for key in fields if not isinstance(receipt.get(key), str) or not receipt[key].strip()), None)
+
+
+def _unreadable_recovery_clock(receipt, kind):
+    completion = receipt.get("_completion")
+    completing = (isinstance(completion, dict)
+                  and completion.get("state") not in (None, "completed", "result_ready")
+                  and completion.get("next_at") is not None)
+    if completing and scheduling_time(completion["next_at"]) is None:
+        return "completion.next_at"
+    if receipt.get("status") not in ("unknown", "failed", "error") and not completing:
+        return None
+    if kind == "text" and (receipt.get("recovery_claim_id") or receipt.get("recovery_lease_until") is not None):
+        if scheduling_time(receipt.get("recovery_lease_until")) is None:
+            return "recovery_lease_until"
+    key = "next_poll_at" if kind == "image" else "recovery_next_at"
+    if receipt.get(key) is not None and scheduling_time(receipt[key]) is None:
+        return key
+    return None
+
+
 def pending_image_result_ids(receipt):
     """Request-scoped observations that still require an authoritative settle read."""
     value = receipt.get("_pending_image_result_ids")
@@ -42,7 +125,7 @@ def incomplete_recovery_stopped(receipt):
                  and receipt.get("_submission_started") is True))
 
 
-def recovery_control(receipt):
+def recovery_control(receipt, kind="text"):
     """A read pause never certifies that an already claimed operation stopped."""
     paused = receipt.get("_recovery_paused") is True
     in_flight = bool(receipt.get("recovery_claim_id") or receipt.get("_executing")
@@ -50,12 +133,18 @@ def recovery_control(receipt):
     stopped = receipt.get("_recovery_suppressed") is True
     automatic_stop = incomplete_recovery_stopped(receipt)
     version = receipt.get("_recovery_control_version", 0)
-    return {"state": "pausing" if paused and in_flight else "paused" if paused else "stopped" if stopped or automatic_stop else "active",
+    invalid = _unreadable_recovery_clock(receipt, kind)
+    missing = original_lookup_gap(receipt, kind)
+    blocked = "invalid_scheduling_time" if invalid else "original_receipt_incomplete"
+    return {**({"blocked_by": blocked, "field": invalid or missing,
+                "action": "check_original_receipt"} if invalid or missing else {}),
+            "state": "pausing" if paused and in_flight else "paused" if paused else "stopped" if stopped or automatic_stop else "active",
             "in_flight": in_flight,
             "operator_stopped": stopped,
             "version": version if type(version) is int and version >= 0 else None}
 
 
+EXECUTION_TIMELINE_LIMIT = 32
 _SEND_EVIDENCE_STAGES = frozenset({
     "send_guard_passed", "send_call_started", "response_headers_received", "first_output", "task_finished",
     "stream_finished", "stream_handoff", "artifact_saved", "upstream_terminal",
@@ -81,7 +170,9 @@ def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
             or receipt.get("recovery_retryable") is not True
             or not isinstance(claim, str) or not claim.strip()
             or not isinstance(failure, dict) or failure.get("type") != "ImageGenerationError"
-            or failure.get("phase") not in {"bootstrap", "chat_requirements", "prepare_conversation"}
+            # Uploading the reference precedes the image generation call. It
+            # still needs the same expired claim and no-send proof as bootstrap.
+            or failure.get("phase") not in {"upload_image_reference", "bootstrap", "chat_requirements", "prepare_conversation"}
             or any(receipt.get(key) for key in ("recovery_claim_id", "_recovery_claim_id", "_send_hold",
                 "_recovery_paused", "_recovery_suppressed", "_completion", "_completion_of",
                 "result_file_ids", "result_sediment_ids", "_pending_image_result_ids", "_pending_image_output"))):
@@ -301,18 +392,120 @@ _CONTENT_TYPE = "json_type(receipt,'$.content')"
 _DATA_TYPE = "json_type(receipt,'$.data')"
 
 
-def _has_send_evidence(receipt):
+def failed_before_send_timeline(timeline):
+    """An accepted preparation can have one terminal local failure before its guarded resume."""
+    if not isinstance(timeline, list) or not timeline or any(not isinstance(e, dict) for e in timeline):
+        return False
+    last = timeline[-1]
+    if last.get("stage") == "task_finished":
+        if (last.get("task_status") != "failed" or last.get("image_count") not in (None, 0)
+                or not any(e.get("stage") == "execution_claimed" for e in timeline[:-1])):
+            return False
+        timeline = timeline[:-1]
+    return all(e.get("stage") in ("accepted", "execution_claimed") for e in timeline)
+
+
+def _prior_unsent_finish(kind, receipt, timeline):
+    """Ignore a local failed finish only before an existing validated same-request resumption."""
+    if receipt.get("_submission_started") is not False or not receipt.get("_input_ref"):
+        return None
+    completion = receipt.get("_completion")
+    handoff = receipt.get("_text_account_handoff")
+    handoff_retry = (kind == "text" and isinstance(handoff, dict)
+                     and handoff.get("mode") == "unavailable_new_session"
+                     and receipt.get("upstream_outcome") == "not_sent")
+    allowed = set()
+    if (isinstance(completion, dict) and completion.get("same_request_retry") is True
+            and receipt.get("upstream_submission_started") is False
+            and receipt.get("upstream_outcome") in ("not_sent", "not_submitted")):
+        allowed.add("not_submitted_retry_queued")
+    failure = receipt.get("_bound_successor_resume_failure")
+    if (kind == "text" and isinstance(failure, dict) and receipt.get("_bound_successor_resume_count") == 1
+            and receipt.get("_supersedes_request_id") and receipt.get("_supersedes_input_hash")
+            and failure.get("status") == "failed" and failure.get("upstream_outcome") == "not_sent"
+            and failure.get("error_code") == "CHAT_SUPERSEDE_CURSOR_CHANGED"
+            and failed_before_send_timeline(failure.get("_execution_timeline"))):
+        prior = failure["_execution_timeline"]
+        if (timeline[:len(prior)] == prior and len(timeline) > len(prior)
+                and timeline[len(prior)]["stage"] == "known_unsent_successor_resumed"):
+            allowed.add("known_unsent_successor_resumed")
+    if handoff_retry:
+        allowed.add("known_unsent_successor_resumed")
+    if kind == "text" and receipt.get("_terminal_empty_correction_of"):
+        allowed.add("known_unsent_resumed")
+    if not allowed:
+        return None
+    # A non-review handoff may be validated again after another local rejection.
+    # Any actual send, output or failure after the latest resumption still fences it.
+    marker = next((i for i in reversed(range(len(timeline)))
+                   if timeline[i]["stage"] in allowed and scheduling_time(timeline[i].get("at")) is not None), None)
+    if marker is None or not any(event["stage"] == "execution_claimed" for event in timeline[:marker]):
+        return None
+    for i, event in enumerate(timeline):
+        if event["stage"] != "task_finished":
+            continue
+        if (i >= marker or event.get("image_count") not in (None, 0)
+                or event.get("task_status") != "failed" and not (handoff_retry and "task_status" not in event)):
+            return None
+    return [event for event in timeline if event["stage"] != "task_finished"]
+
+
+def original_send_uncertain(kind, receipt):
+    """Use every durable send/result marker before treating queued or expired work as unsent.
+
+    An image's first claim sets upstream_unfinished locally, before a model
+    call. It is not itself a send. Empty image data is also a preparation
+    placeholder. Any conflicting send sequence, timeline or output still wins.
+    """
+    timeline = receipt.get("_execution_timeline", [])
+    if not isinstance(timeline, list) or any(
+            not isinstance(e, dict) or not isinstance(e.get("stage"), str) for e in timeline):
+        return True
+    claimed = receipt.get("status") == "running" or receipt.get("_claim_id") is not None
+    claim_seen = any(e["stage"] == "execution_claimed" for e in timeline)
+    if (claimed and not claim_seen) or receipt.get("_upstream_terminal") is True:
+        return True
+    if (receipt.get("_submission_started") is not False
+            and (claimed or receipt.get("_submission_started") is not None or claim_seen)):
+        return True
+    if (receipt.get("upstream_submission_started") is not None
+            and receipt.get("upstream_submission_started") is not False):
+        return True
+    if any(receipt.get(key) for key in ("result_file_ids", "result_sediment_ids",
+                                        "_pending_image_result_ids", "_pending_image_output",
+                                        "_first_qualified_image_assets_observed_at")):
+        return True
+    if kind == "text" and "_missing_successor_resume" in receipt:
+        from services.text_task_service import TextTaskService
+        return not TextTaskService._unsent_missing_successor(receipt)
+    if any(e["stage"] == "task_finished" for e in timeline):
+        history = _prior_unsent_finish(kind, receipt, timeline)
+        if history is not None:
+            receipt = {**receipt, "_execution_timeline": history}
+    return _has_send_evidence(receipt, image_preparation=kind == "image")
+
+
+def has_prior_image_slot(receipt):
+    # A later slot can fail before its own send. It cannot clear an earlier
+    # generation's evidence, even in a legacy row missing its send timeline.
+    sequence = receipt.get("_send_sequence")
+    return receipt.get("_completed_slot") is not None or (
+        sequence is not None and (type(sequence) is not int or sequence != 0))
+
+
+def _has_send_evidence(receipt, *, image_preparation=False):
     timeline = receipt.get("_execution_timeline")
     nonzero_or_invalid = lambda value: value is not None and (type(value) is not int or value != 0)
     return bool(
         receipt.get("_submission_started") is True
         or receipt.get("_last_sent_sequence") is not None
-        or nonzero_or_invalid(receipt.get("_send_sequence"))
+        or has_prior_image_slot(receipt)
         or nonzero_or_invalid(receipt.get("send_count"))
         or receipt.get("upstream_submission_started") is True
         or receipt.get("upstream_outcome") not in (None, "not_sent", "not_submitted")
-        or receipt.get("upstream_unfinished") is True
-        or any(receipt.get(field) is not None for field in ("content", "result", "data"))
+        or not image_preparation and receipt.get("upstream_unfinished") is True
+        or receipt.get("content") is not None or receipt.get("result") is not None
+        or receipt.get("data") is not None and not (image_preparation and receipt["data"] == [])
         or isinstance(timeline, list) and any(
             isinstance(item, dict) and item.get("stage") in _SEND_EVIDENCE_STAGES for item in timeline
         )
@@ -373,6 +566,8 @@ def _unpack(value):
 
 
 class TaskStore:
+    _creation_lock = threading.Lock()
+
     def set_recovery_paused(self, kind, owner, request_id, paused, expected_version=None):
         # Serialize with both original-result claim paths. Never touch leases,
         # outcome, retry times, original input, or conversation/slot protection.
@@ -380,7 +575,7 @@ class TaskStore:
             receipt = self.read_receipt(db, kind, owner, request_id)
             if receipt is None:
                 return None
-            control = recovery_control(receipt)
+            control = recovery_control(receipt, kind)
             version = control["version"]
             if version is None or (expected_version is not None and (
                     type(expected_version) is not int or expected_version != version)):
@@ -393,7 +588,7 @@ class TaskStore:
             # not advance this control-only version.
             receipt["_recovery_control_version"] = version + 1
             self.write_receipt(db, kind, owner, request_id, receipt)
-            return recovery_control(receipt)
+            return recovery_control(receipt, kind)
 
     def set_text_send_hold(self, owner, request_id, held, expected_version):
         """Atomically hold/release one exact original before its first send."""
@@ -437,16 +632,37 @@ class TaskStore:
 
     def _connect(self, *, busy_timeout_secs=30.0):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Create with private permissions, including before SQLite first opens it.
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        os.fchmod(fd, 0o600)
-        os.close(fd)
         if (not isinstance(busy_timeout_secs, (int, float)) or isinstance(busy_timeout_secs, bool)
                 or busy_timeout_secs <= 0):
             raise ValueError("busy timeout must be a positive number")
-        db = sqlite3.connect(self.path, timeout=float(busy_timeout_secs))
-        db.execute(f"PRAGMA busy_timeout={max(1, int(float(busy_timeout_secs) * 1000))}")
-        return db
+        # Closing *any* raw descriptor for this inode can release this process's
+        # SQLite locks, even when another thread owns the active transaction.
+        # Only open a new file exclusively. Serialize the short create/close
+        # window across stores so no local connection can use it before close.
+        with self._creation_lock:
+            if not self._ready:
+                try:
+                    fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    os.close(fd)
+            original = self.path.lstat()
+            mode = original.st_mode
+            if not stat.S_ISREG(mode):
+                raise OSError("task database must be a regular file")
+            if stat.S_IMODE(mode) != 0o600:
+                os.chmod(self.path, 0o600, follow_symlinks=False)
+        # If the private file disappears, SQLite must not create a replacement.
+        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=float(busy_timeout_secs))
+        try:
+            if not os.path.samestat(original, self.path.lstat()):
+                raise OSError("task database changed during connection")
+            db.execute(f"PRAGMA busy_timeout={max(1, int(float(busy_timeout_secs) * 1000))}")
+            return db
+        except BaseException:
+            db.close()
+            raise
 
     def initialize(self):
         with self._schema_lock:

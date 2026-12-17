@@ -474,7 +474,8 @@ def test_real_image_admission_retires_execution_but_keeps_claim_identity(tmp_pat
     assert result["state"] == "closing" and result["slot_held"] and result["cleanup_pending"]
 
 
-def test_real_text_admission_retires_turn_and_allows_product_close(tmp_path):
+@pytest.mark.parametrize("legacy_deadline", [False, True])
+def test_real_text_admission_retires_turn_and_allows_product_close(tmp_path, legacy_deadline):
     from datetime import datetime, timezone
     from services.request_context import current_request
     from services.text_task_service import TextTaskService
@@ -506,6 +507,8 @@ def test_real_text_admission_retires_turn_and_allows_product_close(tmp_path):
 
     context = admission.claim_next()
     assert context and context.kind == "text"
+    deadline = context.receipt()["_claim_until"]
+    assert deadline > clock.now
     product = ProductWorkService(text, SimpleNamespace(archive_product_work=lambda *args: None), clock=clock)
     with pytest.raises(WorkLifecycleError, match="TURN_UNFINISHED"):
         product.close(IDENTITY, "P")
@@ -513,13 +516,19 @@ def test_real_text_admission_retires_turn_and_allows_product_close(tmp_path):
     with store.connect() as db:
         receipt = store.read_receipt(db, "text", "owner", "text")
     assert receipt["status"] == "succeeded" and receipt["content"] == "saved normal text result"
-    assert receipt["_claim_id"] == context.claim and receipt["_claim_until"] > clock.now
+    assert receipt["_claim_id"] == context.claim and receipt["_claim_until"] == 0
+    if legacy_deadline:
+        # A pre-upgrade success may still have its old future deadline.
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "owner", "text", {**receipt, "_claim_until": deadline})
     assert receipt["_executing"] is False and receipt["_turn_reserved"] is False
     result = product.close(IDENTITY, "P")
     assert result["state"] == "closing" and result["slot_held"] and result["cleanup_pending"]
 
 
-def test_live_sender_exact_recovery_releases_only_from_same_finally_and_allows_close(tmp_path):
+@pytest.mark.parametrize("reserved", [True, False])
+def test_live_sender_exact_recovery_releases_only_from_same_finally_and_allows_close(tmp_path, reserved):
+    from services.advanced_session_successor import _idle
     from datetime import datetime, timezone
     from unittest.mock import Mock
     from services.conversation_binding_service import ConversationBindingService
@@ -552,9 +561,10 @@ def test_live_sender_exact_recovery_releases_only_from_same_finally_and_allows_c
                    "conversation_id": "conversation", "parent_message_id": "parent"})
         # The sender remains inside execute(); recovery saves the exact final
         # first, and this later callback must not replace that saved result.
-        text._update("owner", "live-recovered", status="unknown",
+        text._update("owner", "live-recovered", status="unknown", _turn_reserved=reserved,
                      error_code="CONVERSATION_OUTCOME_UNKNOWN", upstream_outcome="unknown")
         assert text.read("owner", "live-recovered")["content"] == "exact original final"
+        assert not _idle(current_request.get().receipt(), clock())
         live_product = ProductWorkService(text, SimpleNamespace(archive_product_work=lambda *args: None), clock=clock)
         assert live_product.get(IDENTITY, "P")["state"] == "active"
         with pytest.raises(WorkLifecycleError, match="TURN_UNFINISHED"):
@@ -580,6 +590,7 @@ def test_live_sender_exact_recovery_releases_only_from_same_finally_and_allows_c
     assert saved["parent_message_id"] != "late-final"
     assert saved["_executing"] is False and saved["_turn_reserved"] is False
     assert "_recovered_final_sender" not in saved and reads == ["live-recovered"] and sends == ["send"]
+    assert saved["_claim_id"] == context.claim and _idle(saved, clock())
 
     reopened = TextTaskService(store.path, admission=admission, clock=clock)
     product = ProductWorkService(reopened, SimpleNamespace(archive_product_work=lambda *args: None), clock=clock)
@@ -962,21 +973,22 @@ def test_get_read_snapshot_releases_transaction_when_projection_raises(runtime, 
         store.set_runtime(db, "product_work:test_after_failed_read", {"released": True})
 
 
-def unsent_preparation_failure():
+def unsent_preparation_failure(phase="chat_requirements"):
     return dict(status="error", error_code="RESULT_UNRECOVERABLE", upstream_outcome="not_submitted",
                 _submission_started=False, upstream_submission_started=False, upstream_unfinished=False,
                 _executing=False, _turn_reserved=True, _claim_id="original-claim", _claim_until=990.0,
                 _send_sequence=0, recovery_retryable=True, data=[],
-                last_recovery_failure={"phase": "chat_requirements", "type": "ImageGenerationError", "at": 980.0},
+                last_recovery_failure={"phase": phase, "type": "ImageGenerationError", "at": 980.0},
                 _execution_timeline=[{"stage": "execution_claimed", "at": 970.0},
                                      {"stage": "task_finished", "at": 981.0, "task_status": "failed", "image_count": None}])
 
 
-def test_restart_retires_only_unsent_image_reservation_then_original_product_closes(runtime, tmp_path):
+@pytest.mark.parametrize("phase", ["chat_requirements", "upload_image_reference"])
+def test_restart_retires_only_unsent_image_reservation_then_original_product_closes(runtime, tmp_path, phase):
     from services.pool_admission import PoolAdmission
     from services.image_task_service import _request_hash
     service, lifecycle, store, now, calls, fail, add = runtime
-    original = add("original-image", kind="image", conversation="same-chat", **unsent_preparation_failure())
+    original = add("original-image", kind="image", conversation="same-chat", **unsent_preparation_failure(phase))
     saved = add("retry2", kind="image", conversation="same-chat", _sequence=2,
                 _executing=False, _turn_reserved=False, data=[{"url": "saved-image"}],
                 upstream_outcome="generated", upstream_unfinished=False,
@@ -1015,13 +1027,19 @@ def test_restart_retires_only_unsent_image_reservation_then_original_product_clo
     {"_send_hold": True}, {"data": [{"url": "saved"}]}, {"result_file_ids": ["file"]},
     {"_pending_image_output": {"file": "observed"}}, {"_completion": {"state": "checking_original"}},
     {"last_recovery_failure": {"phase": "stream_image_generation", "type": "ImageGenerationError", "at": 980.0}},
+    {"last_recovery_failure": {"phase": "upload_image_reference", "type": "TimeoutError"}},
+    {"last_recovery_failure": {"phase": "start_image_generation", "type": "ImageGenerationError"}},
+    {"last_recovery_failure": None}, {"_claim_id": ""}, {"_execution_timeline": []},
+    {"_execution_timeline": [{"stage": "execution_claimed"}, {"stage": "send_guard_passed"}]},
+    {"_execution_timeline": [{"stage": "execution_claimed"}, {"stage": "task_finished", "task_status": "failed", "image_count": 1}]},
     {"_execution_timeline": [{"stage": "send_call_started", "at": 975.0}]},
     {"_execution_timeline": [{"stage": "task_finished", "task_status": "success"}]},
     {"_execution_timeline": "invalid"}, {"_claim_until": float("nan")},
 ])
-def test_unsent_retirement_preserves_ambiguous_or_active_receipts(change):
+@pytest.mark.parametrize("phase", ["chat_requirements", "upload_image_reference"])
+def test_unsent_retirement_preserves_ambiguous_or_active_receipts(change, phase):
     from services.task_store import retire_unsent_image_failure
-    receipt = {**unsent_preparation_failure(), **change}
+    receipt = {**unsent_preparation_failure(phase), **change}
     before = copy.deepcopy(receipt)
     assert not retire_unsent_image_failure(receipt, 1000.0)
     assert receipt == before

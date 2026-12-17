@@ -25,6 +25,14 @@ from services.storage.base import AccountCommitUncertain, StorageBackend
 from utils.helper import anonymize_token, is_codex_image_model, split_image_model
 
 
+def read_account_snapshot(accounts):
+    # Only the account read has this budget. Catalog refresh, model projection
+    # and database queries must not consume the next lock attempt's allowance.
+    from services.request_context import account_read_window
+    with account_read_window():
+        return accounts.list_accounts()
+
+
 class CodexAuthorizationAttachError(ValueError):
     """Safe, caller-facing classification for rejected Codex attachments."""
 
@@ -250,6 +258,7 @@ class AccountService:
             # Equality alone is insufficient: confirm_accounts_commit also
             # settles filesystem durability before returning this snapshot.
             self._account_commit_uncertain = False
+        self._lock.account_file_saved()
 
     @staticmethod
     def _is_image_account_available(account: dict) -> bool:
@@ -1983,7 +1992,7 @@ class AccountService:
     ) -> str:
         plan_type, source_type, plan_types = self._image_route(image_model)
         max_concurrency = max(1, int(config.image_account_concurrency or 1))
-        with self._image_slot_condition:
+        with bounded_lock(self._image_slot_condition):
             while True:
                 access_token = self._bound_token_locked(binding_id)
                 account = self._accounts.get(access_token) or {}
@@ -2182,7 +2191,7 @@ class AccountService:
         image_inflight 为内存态并发计数(账号正在生成、尚未结束的图片数)。号池空闲时
         若某账号该值持续 > 0，说明其并发槽位泄漏、已被静默排除出调度，可借此在 UI 上诊断。
         """
-        with self._lock:
+        with bounded_lock(self._lock):
             result = []
             for item in self._accounts.values():
                 account = self._copy_account(item)
@@ -2194,7 +2203,8 @@ class AccountService:
     def list_pool_accounts(self) -> list[dict]:
         """Read-only, secret-free snapshot. Does not adopt legacy accounts."""
         from services.owned_accounts import public_pool_account
-        with self._lock:
+        from services.request_context import account_read_window
+        with account_read_window(), bounded_lock(self._lock):
             return [public_pool_account(account) for account in self._accounts.values()]
 
     def list_owned_accounts(self, owner: str) -> list[dict]:

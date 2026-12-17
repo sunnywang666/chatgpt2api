@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import Any
 
-from services.account_service import AccountService, account_service
+from services.account_service import AccountService, account_service, read_account_snapshot
 from services.openai_backend_api import OpenAIBackendAPI
 from utils.helper import UpstreamHTTPError
 from utils.log import logger
@@ -94,7 +94,7 @@ class ModelCatalogService:
     def _active_accounts(self) -> dict[str, tuple[str, str, str, str]]:
         """Return exactly one stable physical account and its dispatch state."""
         candidates: dict[str, list[tuple[str, str, str, str]]] = {}
-        for account in self._accounts.list_accounts():
+        for account in read_account_snapshot(self._accounts):
             if not isinstance(account, dict):
                 continue
             if str(account.get("source_type") or "").strip().lower() not in {"web", "oauth_login", "password"}:
@@ -438,7 +438,7 @@ class ModelCatalogService:
         )
         managed_disabled = {
             self._accounts._stable_account_identity(account)
-            for account in self._accounts.list_accounts()
+            for account in read_account_snapshot(self._accounts)
             if isinstance(account, dict) and account.get("managed_disabled")
         }
         # A fully disabled pool has no executable model evidence.
@@ -602,7 +602,7 @@ class ModelCatalogService:
     def management_models(self) -> list[dict[str, Any]]:
         """Project observed account-level Chat capability for management reads."""
         self._ensure_catalog()
-        accounts = self._accounts.list_accounts()
+        accounts = read_account_snapshot(self._accounts)
         with self._lock:
             anonymous = {key: dict(value) for key, value in self._anonymous_models.items()}
             observations = {
@@ -686,7 +686,7 @@ class ModelCatalogService:
         from services.owned_accounts import image_capability_projection, public_pool_account
 
         rows: list[dict[str, Any]] = []
-        for account in self._accounts.list_accounts():
+        for account in read_account_snapshot(self._accounts):
             if str(account.get("source_type") or "").strip().lower() not in {"web", "oauth_login", "password"}:
                 continue
             if not account.get("access_token"):
@@ -727,7 +727,7 @@ class ModelCatalogService:
                 if model in observation.get("models", {})
             }
         rows = []
-        for account in self._accounts.list_accounts():
+        for account in read_account_snapshot(self._accounts):
             observation = observed.get(self._accounts._stable_account_identity(account))
             if observation is None:
                 continue

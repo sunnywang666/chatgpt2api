@@ -3,7 +3,6 @@ from __future__ import annotations
 from services.image_thread import (PROTOCOL as IMAGE_THREAD_PROTOCOL, ImageThreadError, input_fields, accept_thread, public_thread, finished_parent, saved_image_bytes, source_fingerprint)
 
 import json
-import base64
 import math
 import hashlib
 import os
@@ -14,12 +13,12 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
 
 from fastapi import HTTPException
 
 from services.config import DATA_DIR, config
-from services.task_store import TaskStore, recovery_control, pending_image_result_ids
+from services.task_store import (TaskStore, recovery_control, pending_image_result_ids,
+                                 image_poll_window, lease_may_be_live, scheduling_time, has_prior_image_slot)
 from services.pool_admission import image_result_stage
 from contextlib import contextmanager
 from services.request_context import (current_request, AdmissionLost, bounded_lock, operation_budget,
@@ -160,7 +159,7 @@ _IMAGE_THREAD_FAILURE_CODES = frozenset({
 _BINDING_FAILURE_REASONS = frozenset({
     "binding_id_required", "bound_account_missing", "bound_image_capability_unavailable",
     "image_capacity_disabled", "image_capacity_auth_required", "image_capacity_limited",
-    "image_capacity_read_failed", "image_capacity_stale",
+    "image_capacity_read_failed", "image_capacity_stale", "account_authority_busy",
 })
 
 
@@ -455,41 +454,23 @@ def _request_hash(mode: str, payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def _retained_media_sha256(task: dict[str, Any]) -> list[str]:
-    """Hash only saved local output bytes; never fetch a receipt URL."""
-    from services.image_storage_service import _local_image_path, image_storage_service
+def _retained_media_sha256(task: dict[str, Any], *, verify_saved_replica: bool) -> list[str]:
+    """Hash only saved output bytes. Never follow an address in a receipt."""
+    from services.image_result import saved_image_source
+    from services.image_storage_service import image_storage_service
+
+    read = image_storage_service.get_saved_replica_bytes if verify_saved_replica else image_storage_service.get_local_bytes
 
     data = task.get("data")
     if task.get("status") != TASK_STATUS_SUCCESS or not isinstance(data, list) or not data:
         raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
     hashes = []
     for item in data:
-        if not isinstance(item, dict):
-            raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
-        if item.get("b64_json"):
-            try:
-                raw = base64.b64decode(item["b64_json"], validate=True)
-            except (ValueError, TypeError):
-                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE") from None
-        else:
-            url = item.get("url")
-            if not isinstance(url, str) or not url:
-                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
-            public_base = str(image_storage_service.settings().get("public_base_url") or "").rstrip("/")
-            path = urlsplit(url).path
-            if public_base and url.startswith(public_base + "/"):
-                relative = unquote(urlsplit(url[len(public_base) + 1:]).path)
-            elif "/images/" in path:
-                relative = unquote(path.split("/images/", 1)[1])
-            else:
-                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
-            try:
-                local = _local_image_path(relative)
-                if not local.is_file():
-                    raise OSError("saved image is not local")
-                raw = local.read_bytes()
-            except (OSError, ValueError, HTTPException):
-                raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE") from None
+        try:
+            source = saved_image_source(item)
+            raw = source if isinstance(source, bytes) else read(source)
+        except (OSError, ValueError, HTTPException):
+            raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE") from None
         if not raw:
             raise ImageThreadError("IMAGE_RETAINED_RESULT_UNAVAILABLE")
         hashes.append(hashlib.sha256(raw).hexdigest())
@@ -790,13 +771,13 @@ def _authoritative_image_failure(document: object, request_message_id: str) -> s
     return _authoritative_image_failure_receipt(document, request_message_id)[0]
 
 
-def _public_task(task: dict[str, Any]) -> dict[str, Any]:
+def _public_task(task: dict[str, Any], *, exists=None) -> dict[str, Any]:
     item = {
-        "recovery_control": recovery_control(task),
+        "recovery_control": recovery_control(task, "image"),
         "attempt_state": "succeeded" if task.get("status") == TASK_STATUS_SUCCESS else "ended" if task.get("_attempt_finished_at") else "active",
         "id": task.get("id"),
         "status": task.get("status"),
-        "result_stage": image_result_stage(task),
+        "result_stage": image_result_stage(task, exists=exists),
         "mode": task.get("mode"),
         "model": task.get("model"),
         "size": task.get("size"),
@@ -853,6 +834,8 @@ def _public_task(task: dict[str, Any]) -> dict[str, Any]:
         "adopted_from_error_code",
         "adopted_at",
     ):
+        if field == "next_poll_at" and scheduling_time(task.get(field)) is None:
+            continue
         if task.get(field):
             item[field] = (_public_failure_details(task[field])
                            if field == "last_recovery_failure" else task.get(field))
@@ -1092,7 +1075,8 @@ class ImageTaskService:
         # for a writer merely because its timestamp is old.
         return self._public_list_snapshot(requested_ids, snapshot)
 
-    def read_retained_summary(self, identity: dict[str, object], task_id: str, *, source: str) -> dict[str, Any]:
+    def read_retained_summary(self, identity: dict[str, object], task_id: str, *, source: str,
+                              verify_saved_replica: bool = False) -> dict[str, Any]:
         """One exact trusted listing input digest; no recovery or upstream operation."""
         owner = _owner_id(identity)
         if identity.get("role") != "admin" or source != "internal:listing":
@@ -1127,11 +1111,13 @@ class ImageTaskService:
                     raise ValueError("retained image identity mismatch")
                 image_sha = [hashlib.sha256(part[0]).hexdigest() for part in payload.get("images") or []]
                 mask_sha = [hashlib.sha256(part[0]).hexdigest() for part in payload.get("mask") or []]
-                media_sha = _retained_media_sha256(receipt)
             except ImageThreadError:
                 raise
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 raise ImageThreadError("IMAGE_RETAINED_INPUT_UNAVAILABLE") from None
+        # Resolve saved replicas only after verifying the immutable owner and
+        # request. Never hold the receipt database open while reading storage.
+        media_sha = _retained_media_sha256(receipt, verify_saved_replica=verify_saved_replica)
         return {
             "protocol": "image-retained-summary-v1", "request_id": task_id,
             "request_hash": receipt["request_hash"], "mode": mode,
@@ -1167,15 +1153,18 @@ class ImageTaskService:
 
     @staticmethod
     def _public_list_snapshot(requested_ids: list[str], snapshot: list[dict[str, Any] | None]) -> dict[str, Any]:
+        from services.image_storage_service import image_storage_service
+
+        exists = image_storage_service.snapshot_reader()
         if requested_ids:
             items, missing_ids = [], []
             for task_id, task in zip(requested_ids, snapshot):
                 if task is None:
                     missing_ids.append(task_id)
                 else:
-                    items.append(_public_task(task))
+                    items.append(_public_task(task, exists=exists))
             return {"items": items, "missing_ids": missing_ids}
-        items = [_public_task(task) for task in snapshot if task is not None]
+        items = [_public_task(task, exists=exists) for task in snapshot if task is not None]
         items.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
         return {"items": items, "missing_ids": []}
 
@@ -1217,8 +1206,9 @@ class ImageTaskService:
             return bool(task.get("status") in {"queued", "running", "unknown", "recovering"}
                 or task.get("_executing") or task.get("_turn_reserved") or task.get("waiting")
                 or task.get("upstream_unfinished") is True or task.get("recovery_claim_id")
-                or task.get("_claim_id") and float(task.get("_claim_until") or 0) > time.time()
-                or float(task.get("_recovery_claim_until") or 0) > time.time()
+                or task.get("_claim_id") and lease_may_be_live(task.get("_claim_until"), time.time())
+                or task.get("_recovery_claim_until") is not None
+                and lease_may_be_live(task["_recovery_claim_until"], time.time())
                 or pending_completion and not paused_original_reader)
 
         def snapshot():
@@ -1310,7 +1300,7 @@ class ImageTaskService:
                 return None
             live_claim = (
                 bool(task.get("_claim_id"))
-                and float(task.get("_claim_until") or 0) > time.time()
+                and lease_may_be_live(task.get("_claim_until"), time.time())
             )
             if (
                 task.get("status") != TASK_STATUS_ERROR
@@ -2093,7 +2083,10 @@ class ImageTaskService:
             )
             error_code = _clean(getattr(exc, "code", ""))
             upstream_submitted = getattr(exc, "upstream_submitted", None)
-            known_not_submitted = upstream_submitted is False
+            # The current call can prove only its own send did not happen.
+            # Preserve completed slots and saved results of the whole request.
+            prior_slot = has_prior_image_slot(current)
+            known_not_submitted = upstream_submitted is False and not result_captured and not prior_slot
             if (known_not_submitted and error_code == "IMAGE_THREAD_PREVIOUS_UNCONFIRMED"
                     and self.admission is not None and payload.get("_admission_claim")
                     and current.get("_submission_started") is False):
@@ -2149,7 +2142,8 @@ class ImageTaskService:
                                       "next_poll_at": time.time() + (
                                           retry_after if retry_after is not None else 0
                                       ),
-                                      **({"upstream_outcome": "generated"} if result_captured else {}),
+                                      **({"upstream_outcome": "generated"} if result_captured else
+                                         {"upstream_outcome": "unknown"} if prior_slot else {}),
                                   }
                                   if error_code == "CONVERSATION_OUTCOME_UNKNOWN"
                                   else {
@@ -2263,6 +2257,14 @@ class ImageTaskService:
                     and isinstance(updates.get("data"), list) and updates["data"]):
                 saved_count = len(updates["data"])
             task.update(updates)
+            # Some providers return the final image directly, with no earlier
+            # file-ID callback. Commit its turn release with the saved output.
+            # Execution and recovery leases still belong to their own workers.
+            if (saved_count and task.get("_turn_reserved") is True
+                    and updates.get("upstream_unfinished") is False
+                    and updates.get("upstream_outcome") == "generated"):
+                task["_turn_reserved"] = False
+                wake_image_generation = True
             # Record the first newly observed qualified IDs atomically. An old
             # receipt or an unrelated status update must not invent this time.
             observed_ids = any(updates.get(field) for field in ("result_file_ids", "result_sediment_ids"))
@@ -2543,30 +2545,9 @@ class ImageTaskService:
                 # persisted receipt.
                 if not allow_unrecoverable_retry:
                     return _public_task(task)
-            deadline = task.get("active_attempt_deadline_at")
-            deadline_expired = (
-                isinstance(deadline, (int, float))
-                and not isinstance(deadline, bool)
-                and deadline > 0
-                and time.time() >= float(deadline)
-            )
             now = time.time()
-            retry_after = task.get("recovery_retry_after_seconds")
-            provider_cooldown_active = (
-                _clean(task.get("recovery_error_code")) == "RECOVERY_RATE_LIMITED"
-                and isinstance(retry_after, (int, float))
-                and not isinstance(retry_after, bool)
-                and retry_after >= 0
-                and now < float(task.get("next_poll_at") or 0)
-            )
-            # The first post-deadline read may bypass a locally synthesized
-            # backoff, but never a provider-supplied 429 Retry-After window.
-            deadline_recovery_start = (
-                deadline_expired
-                and not task.get("deadline_recovery_started")
-                and not provider_cooldown_active
-            )
-            if now < float(task.get("next_poll_at") or 0) and not deadline_recovery_start:
+            next_poll, deadline_expired, deadline_recovery_start = image_poll_window(task, now)
+            if next_poll is None or now < next_poll:
                 return _public_task(task)
             mode = task.get("mode", "generate")
             model = task.get("model", "gpt-image-2")

@@ -1463,7 +1463,8 @@ class ImageTaskServiceTests(unittest.TestCase):
             ({**recovering, "_recovery_suppressed": True}, "needs_attention"),
             ({**recovering, "error_code": "content_policy_violation"}, "needs_attention"),
             ({"status": "success", "data": []}, "needs_attention"),
-            ({"status": "success", "data": [{"url": "confirmed-result"}]}, "result_ready"),
+            ({"status": "success", "data": [{"url": "confirmed-result"}]}, "needs_attention"),
+            ({"status": "success", "data": [{"b64_json": "YQ=="}]}, "result_ready"),
         ]
         for receipt, expected in cases:
             with self.subTest(expected=expected, receipt=receipt):

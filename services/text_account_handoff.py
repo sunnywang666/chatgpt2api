@@ -530,7 +530,38 @@ def _prior_copy_step(receipt):
                                                   "direct-listing.content.attributes:")))
 
 
-def _prior_redo_sends(store, db, owner, original, parent, now, *, historical=False):
+def _retired_review_proven(store, db, parent, root, first, active_id, now):
+    """Recheck the first review only for its already registered, active successor."""
+    owner, root_id, first_id = parent["owner"], root["request_id"], first["request_id"]
+    if not active_id or not review_handoff(root) or not review_handoff(first):
+        return False
+    active = store.read_receipt(db, "text", owner, active_id)
+    retired = parent.get("retired_sessions")
+    if (not active or not review_handoff(active) or not order_link(first, active)
+            or not registered_new_session(store, db, owner, first_id, active, now)
+            or not isinstance(retired, list) or len(retired) != 2
+            or any(not isinstance(item, dict) or item.get("request_id") != row["request_id"]
+                   or item.get("client_conversation_id") != row.get("client_conversation_id")
+                   for item, row in zip(retired, (root, first)))
+            or not order_link(root, first) or first[FIELD].get("expected_product_work_version") != parent.get("version", 1)
+            or _redo_sent_count(first) != 1 or root.get("_supersedes_request_id")
+            or db.execute("SELECT id FROM requests WHERE owner=? AND "
+                          "json_extract(receipt,'$._supersedes_request_id')=?",
+                          (owner, root_id)).fetchall() != [(first_id,)]):
+        return False
+    from services.text_task_service import TextTaskService
+    try:
+        digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                            (owner, root_id)).fetchone()[0]
+        if TextTaskService._submission_identity(owner, store.load_input(root["_input_ref"])) != (root_id, digest):
+            return False
+        _validate_handoff_input(store, db, owner, root, digest, parent, first, None, False)
+    except (ConversationBindingError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+    return True
+
+
+def _prior_redo_sends(store, db, owner, original, parent, now, *, historical=False, active_id=None):
     """Bound redo exposure, excluding registration, reads and proved unsent steps."""
     if _prior_copy_step(original):
         chain = _copy_send_chain(store, db, parent, original)
@@ -566,8 +597,10 @@ def _prior_redo_sends(store, db, owner, original, parent, now, *, historical=Fal
             return None
         return 1
     if not registered_new_session(store, db, owner, root_id, original, now):
-        # After the second switch, the first child is retired. Only revalidate
-        # the already registered last copy, never admit from a retired session.
+        # After the second switch the first child is retired. Revalidate
+        # only the already registered last turn, never admit a new one here.
+        if historical and _retired_review_proven(store, db, parent, root, original, active_id, now):
+            return 1
         if not (historical and copy_step and order_link(root, original)
                 and all(any(r.get("request_id") == row["request_id"]
                     and r.get("client_conversation_id") == row.get("client_conversation_id")
@@ -970,7 +1003,7 @@ def _queued_source(store, db, owner, rid, digest, old, child_id):
 def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
            allow_late_original=False, prepare_copy=False, failed_copy_result=None, gallery_preview=None,
            gallery_child_id=None, gallery_read=False, allow_queued=False, registered_child=None):
-    from services.advanced_session_successor import _idle
+    from services.advanced_session_successor import _idle, has_independent_hold
     from services.product_work import admission_control
     from services.text_task_service import TextTaskService
 
@@ -1010,7 +1043,6 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
             or original.get("status") not in ({"unknown", "failed", "succeeded"}
                 if unavailable and (allow_late_original or correction) else {"unknown", "failed"}
                 if unavailable else {"succeeded", "failed"})
-            or not _idle(original, now) and not allow_late_original
             or original.get("upstream_unfinished") and not (allow_late_original
                 or unavailable and original.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL")
             or original.get("upstream_outcome") == "unknown" and not unavailable
@@ -1044,9 +1076,28 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
             or {"kind": "text", "owner": owner, "request_id": original_id,
                 "step_ref": original["_product_work"].get("step_ref")} not in parent["members"]):
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+    if not _idle(original, now) and not allow_late_original:
+        # The preview may race a previous version's still-live lease, or
+        # a verified recovery reader may finish ahead of its sender. Never
+        # admit a child here. Only advertise a temporary read failure for
+        # that exact, finite sender window, with no independent hold.
+        until, claim = original.get("_claim_until"), original.get("_claim_id")
+        if (prepare_copy and not unavailable and original.get("status") == "succeeded"
+                and original.get("upstream_outcome") == "completed"
+                and original.get("_submission_started") is True
+                and isinstance(claim, str) and claim and type(until) in (int, float)
+                and math.isfinite(until) and now < until
+                and (original.get("_executing") is False and original.get("_turn_reserved") is False
+                     or original.get("_executing") is True
+                     and isinstance(original.get("_recovered_final_sender"), dict)
+                     and original["_recovered_final_sender"].get("claim_id") == claim)
+                and not has_independent_hold(original)):
+            reject("CHAT_SUPERSEDE_READ_UNAVAILABLE")
+        reject()
     if mode == UNAVAILABLE_SESSION_MODE:
         active = parent.get("active_session")
-        prior_sends = _prior_redo_sends(store, db, owner, original, parent, now, historical=allow_late_original)
+        prior_sends = _prior_redo_sends(store, db, owner, original, parent, now,
+                                        historical=allow_late_original, active_id=gallery_child_id)
         if prior_sends is None or prior_sends >= 2:
             reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
         prior = db.execute("SELECT id FROM requests WHERE owner=? AND "

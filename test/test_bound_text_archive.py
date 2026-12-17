@@ -32,7 +32,8 @@ def bound_chat(monkeypatch):
         def _headers(self, path, extra):
             return extra
 
-        def _get_conversation(self, chat, *, deadline_monotonic=None):
+        def _get_conversation(self, chat, *, deadline_monotonic=None, connect_timeout_secs=None,
+                              minimum_budget_secs=None):
             assert chat == "original-chat"
             state.calls.append("read")
             if state.read_error:

@@ -41,6 +41,34 @@ def runtime(tmp_path):
     return service, store, clock, calls, fail, add
 
 
+@pytest.mark.parametrize("field,value", [
+    ("requested_at", "invalid"), ("next_at", "bad"), ("next_at", False),
+    ("claim_until", "broken"), ("claim_until", -1), ("claim_until", None),
+])
+def test_broken_archive_time_holds_original_only(runtime, field, value):
+    service, store, clock, calls, _, add = runtime
+    first = add("A-1")
+    service.update("text", {"id": "one"}, "A-1", "completed", True)
+    with store.transaction() as db:
+        work = store.runtime(db, first["_work_key"])
+        if field == "claim_until":
+            work["archive"].update(status="running", claim="old-claim")
+        work["archive"][field] = value
+        store.set_runtime(db, work["key"], work)
+    clock[0] += 1
+    add("B-2")
+    service.update("text", {"id": "one"}, "B-2", "completed", True)
+    assert service.process_one()
+    assert calls == [("one", "B-2", True)]
+    assert not service.process_one()
+    blocked = service.get("text", {"id": "one"}, "A-1")["archive"]
+    assert blocked["blocked_by"] == "invalid_scheduling_time"
+    assert blocked["action"] == "check_original_receipt"
+    assert blocked.get(field) is None
+    with store.connect() as db:
+        assert store.runtime(db, first["_work_key"]) == work
+
+
 def test_completion_persists_original_archive_intent_and_releases_only_its_work(runtime):
     service, store, _, calls, _, add = runtime
     a = add("A-1")

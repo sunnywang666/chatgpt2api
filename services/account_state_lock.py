@@ -26,6 +26,33 @@ class AccountStateLock:
         self.owner, self.path = owner, path
         self.lock = threading.RLock()
         self.local = threading.local()
+        self._loaded_file = None
+
+    def _file_version(self):
+        # JSONStorageBackend publishes with os.replace under this same flock.
+        # Include size and ctime/mtime to reject an in-place external change too.
+        path = getattr(getattr(self.owner, "storage", None), "file_path", None)
+        if path is None:
+            return None
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            return ()
+        except OSError:
+            # Metadata cannot prove freshness. Do not turn an already
+            # confirmed account save into an error or allow a stale claim.
+            return None
+        return (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+
+    def account_file_saved(self):
+        # Only a confirmed local save can advance the known file without a
+        # reload. A foreign replacement must wait for the next guarded read.
+        if self.path is not None and self._is_owned():
+            self._loaded_file = self._file_version()
+
+    def acquire_loaded(self, timeout):
+        """Retake the lock without parsing an account file under a DB writer."""
+        return self.acquire(timeout=timeout, require_loaded=True)
 
     @staticmethod
     def _safe_now():
@@ -82,7 +109,7 @@ class AccountStateLock:
         except BaseException:
             pass
 
-    def acquire(self, blocking=True, timeout=-1):
+    def acquire(self, blocking=True, timeout=-1, *, require_loaded=False):
         requested_at = self._safe_now()
         deadline = time.monotonic() + timeout if timeout >= 0 else None
         acquired = self.lock.acquire(blocking, timeout)
@@ -108,7 +135,16 @@ class AccountStateLock:
                 flock_acquired_at = self._safe_now()
                 flock_wait_ms = self._milliseconds(flock_requested_at, flock_acquired_at)
                 reload_ms = 0.0
-                if hasattr(self.owner, "_accounts"):
+                if require_loaded:
+                    if (self._loaded_file is None or self._loaded_file != self._file_version()
+                            or getattr(self.owner, "_account_commit_uncertain", False)):
+                        os.close(self.local.fd)
+                        del self.local.fd
+                        self.lock.release()
+                        return False
+                elif hasattr(self.owner, "_accounts"):
+                    self._loaded_file = None
+                    version = self._file_version()
                     reload_started_at = flock_acquired_at
                     previous = self.owner._accounts
                     fresh = self.owner._load_accounts()
@@ -121,6 +157,7 @@ class AccountStateLock:
                             if count:
                                 self.owner._image_inflight[next_token] = self.owner._image_inflight.get(next_token, 0) + count
                     self.owner._accounts = fresh
+                    self._loaded_file = version
                     reload_ms = self._milliseconds(reload_started_at, self._safe_now())
             else:
                 flock_wait_ms = reload_ms = 0.0

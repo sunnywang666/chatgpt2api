@@ -6,11 +6,9 @@ All acceptance and dependency updates are made under TaskStore's transaction.
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import re
-from urllib.parse import unquote, urlsplit
 
 from services.openai_backend_api import OpenAIBackendAPI
 
@@ -50,31 +48,16 @@ def input_fields(payload):
 
 def saved_image_bytes(task, index=0):
     """Read only an output recorded on this receipt, never fetch its URL."""
+    from services.image_result import saved_image_source
     from services.image_storage_service import image_storage_service
     data = task.get("data")
     if task.get("status") != "success" or not isinstance(data, list) or not 0 <= index < len(data):
         raise ImageThreadError("IMAGE_THREAD_SOURCE_UNAVAILABLE")
-    item = data[index]
-    if not isinstance(item, dict):
-        raise ImageThreadError("IMAGE_THREAD_SOURCE_UNAVAILABLE")
-    if item.get("b64_json"):
-        try:
-            result = base64.b64decode(item["b64_json"], validate=True)
-        except (ValueError, TypeError):
-            raise ImageThreadError("IMAGE_THREAD_SOURCE_UNAVAILABLE") from None
-    else:
-        url = str(item.get("url") or "")
-        public_base = str(image_storage_service.settings().get("public_base_url") or "").rstrip("/")
-        if public_base and url.startswith(public_base + "/"):
-            relative = unquote(urlsplit(url[len(public_base) + 1:]).path)
-        elif "/images/" in urlsplit(url).path:
-            relative = unquote(urlsplit(url).path.split("/images/", 1)[1])
-        else:
-            raise ImageThreadError("IMAGE_THREAD_SOURCE_UNAVAILABLE")
-        try:
-            result = image_storage_service.get_bytes(relative)
-        except Exception:
-            raise ImageThreadError("IMAGE_THREAD_SOURCE_UNAVAILABLE") from None
+    try:
+        source = saved_image_source(data[index])
+        result = source if isinstance(source, bytes) else image_storage_service.get_bytes(source)
+    except Exception:
+        raise ImageThreadError("IMAGE_THREAD_SOURCE_UNAVAILABLE") from None
     if not result:
         raise ImageThreadError("IMAGE_THREAD_SOURCE_UNAVAILABLE")
     return result

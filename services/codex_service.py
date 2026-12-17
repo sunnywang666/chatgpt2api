@@ -20,7 +20,7 @@ from typing import Callable, Iterable, Iterator, Mapping
 
 from curl_cffi import requests
 
-from services.account_service import account_service
+from services.account_service import account_service, read_account_snapshot
 from services.config import config
 from services.conversation_binding_service import ConversationBindingError
 from services.proxy_service import proxy_settings
@@ -450,7 +450,7 @@ class CodexService:
 
     def resource_snapshot(self) -> dict:
         # Never refresh credentials or probe the upstream merely for a dashboard.
-        rows = [item for item in self.accounts.list_accounts() if not item.get("managed_disabled")
+        rows = [item for item in read_account_snapshot(self.accounts) if not item.get("managed_disabled")
                 and self.account_projection(item)["authorization_status"] == "saved"]
         observed = 0
         for item in rows:
@@ -547,7 +547,7 @@ class CodexService:
         by_id: dict[str, dict] = {}
         newest: str | None = None
         seen_accounts: set[str] = set()
-        for account in self.accounts.list_accounts():
+        for account in read_account_snapshot(self.accounts):
             from services.pool_admission import account_clock_key
             key = account_clock_key(account)
             if key in seen_accounts:

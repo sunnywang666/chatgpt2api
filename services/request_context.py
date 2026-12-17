@@ -129,6 +129,11 @@ def operation_deadline(deadline):
         current_operation_deadline.reset(token)
 
 
+def account_read_window():
+    """Limit an unstarted admission or a read-only view to one scheduler tick."""
+    return operation_deadline(time.monotonic() + 1.0)
+
+
 def operation_budget(seconds):
     """Bound a synchronous operation without abandoning a background writer."""
     def decorate(function):

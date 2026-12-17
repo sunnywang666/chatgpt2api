@@ -287,6 +287,7 @@ def test_exact_recovered_final_retires_original_turn_after_sender_exits_or_expir
         # A sender which already ran its finally block keeps only its normal
         # attribution claim; it is no longer a turn owner.
         assert saved["_executing"] is False and saved["_claim_id"] == "old-sender"
+        assert saved["_claim_until"] == 0
     restarted = TextTaskService(service.store.path, admission=service.admission, clock=service.clock,
                                 recovery_reader=lambda _row: (_ for _ in ()).throw(AssertionError("no reread")))
     assert restarted.read("owner", original["request_id"])["status"] == "succeeded"
@@ -538,6 +539,7 @@ def test_sender_finally_marker_rejects_late_claim_content_cursor_or_identity_cha
     receipt[field] = value
     assert not TextTaskService.retire_recovered_final_after_sender_exit(receipt, "sender-claim")
     assert receipt["_turn_reserved"] is True
+    assert receipt["_claim_until"] == 2000
 
 
 def test_marker_saved_before_sender_finally_requires_a_fresh_read_after_sender_crash(tmp_path):
@@ -573,8 +575,10 @@ def test_marker_saved_before_sender_finally_requires_a_fresh_read_after_sender_c
     assert recovered["_claim_id"] is None and "_recovered_final_sender" not in recovered
 
 
-@pytest.mark.parametrize("block", ["missing_binding", "missing_account", "missing_client", "reader_lease", "paused", "suppressed"])
-def test_sender_finally_marker_keeps_reserved_for_missing_identity_or_protected_recovery(block):
+@pytest.mark.parametrize("block", ["missing_binding", "missing_account", "missing_client", "reader_lease", "paused",
+                                   "suppressed", "_send_hold", "upstream_unfinished", "_upstream_terminal"])
+@pytest.mark.parametrize("reserved", [True, False])
+def test_sender_finally_marker_keeps_reserved_for_missing_identity_or_protected_recovery(block, reserved):
     receipt = {
         "status": "succeeded", "content": "exact saved final", "upstream_outcome": "completed",
         "error_code": None, "_route": "chat", "_operation": "text", "_submission_started": True,
@@ -591,6 +595,7 @@ def test_sender_finally_marker_keeps_reserved_for_missing_identity_or_protected_
         TURN_END_EVIDENCE_FIELD: dict(receipt[TURN_END_EVIDENCE_FIELD]),
     }
     receipt["_recovered_final_sender"] = TextTaskService._recovered_final_sender_marker(receipt, recovered)
+    receipt["_turn_reserved"] = reserved
     if block == "missing_binding":
         receipt.pop("provider_binding_id")
     elif block == "missing_account":
@@ -602,10 +607,12 @@ def test_sender_finally_marker_keeps_reserved_for_missing_identity_or_protected_
                        recovery_lease_until=2000, recovery_phase="read_text_request")
     elif block == "paused":
         receipt["_recovery_paused"] = True
-    else:
+    elif block == "suppressed":
         receipt["_recovery_suppressed"] = True
+    else:
+        receipt[block] = block != "_upstream_terminal"
     assert not TextTaskService.retire_recovered_final_after_sender_exit(receipt, "sender-claim")
-    assert receipt["_turn_reserved"] is True
+    assert receipt["_turn_reserved"] is reserved and receipt["_claim_until"] == 2000
 
 
 @pytest.mark.parametrize("field", ["provider_binding_id", "provider_account_identity", "client_conversation_id"])

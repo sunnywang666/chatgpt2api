@@ -130,7 +130,7 @@ class WaitingRequest:
     operation: str
     payload_saved: bool
     state: State = 'queued'
-    ready_at: float = 0.0
+    ready_at: float | None = 0.0  # None keeps an unreadable deadline as an order barrier.
     bound_account: str | None = None
     order_group: str | None = None
     # Scheduled work may rotate within one authenticated source.  Legacy
@@ -146,7 +146,8 @@ class WaitingRequest:
         for value in (self.source, self.route, self.model, self.operation):
             _name(value)
         _integer(self.sequence)
-        _number(self.ready_at)
+        if self.ready_at is not None:
+            _number(self.ready_at)
         if type(self.payload_saved) is not bool or self.state not in _STATES:
             raise InvalidSnapshot('invalid request state')
         for value in (self.bound_account, self.order_group, self.fair_group, self.fair_subgroup):
@@ -350,7 +351,9 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
             group = (request.ref.owner, request.order_group)
             if order_head[group].ref != request.ref:
                 reasons.add('earlier_group_request_unfinished')
-        if request.ready_at > now:
+        if request.ready_at is None:
+            reasons.add('invalid_scheduling_time')
+        elif request.ready_at > now:
             reasons.add('request_wait_until')
         if reasons:
             wake = request.ready_at if reasons == {'request_wait_until'} else None

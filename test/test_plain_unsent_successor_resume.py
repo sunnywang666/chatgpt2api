@@ -191,6 +191,9 @@ def test_plain_no_final_unsent_successor_resumes_once_without_changing_frozen_id
     {"_claim_id": "synthetic-live-lease", "_claim_until": 2000},
     {"_recovery_paused": True},
     {"_execution_timeline": [{"stage": "send_guard_passed"}]},
+    {"_execution_timeline": [{"stage": "execution_claimed"}, {"stage": "task_finished", "task_status": "unknown"}]},
+    {"_execution_timeline": [{"stage": "execution_claimed"}, {"stage": "task_finished", "task_status": "succeeded"}]},
+    {"_execution_timeline": [{"stage": "execution_claimed"}, {"stage": "task_finished", "task_status": "failed", "image_count": 1}]},
 ])
 def test_plain_no_final_resume_rejects_missing_proof_or_any_send_ambiguity(task, bound_chat, changes):
     h = failed_plain_no_final_successor(task, bound_chat)
@@ -290,10 +293,16 @@ def test_plain_no_final_exhaustion_requires_stopped_unsent_lineage(task, bound_c
     assert "send" not in bound_chat.calls
 
 
-def test_plain_no_final_resume_sends_once_from_the_verified_tail_and_preserves_original(task, bound_chat, monkeypatch):
+@pytest.mark.parametrize("record_local_finish", [False, True])
+def test_plain_no_final_resume_sends_once_from_the_verified_tail_and_preserves_original(
+        task, bound_chat, monkeypatch, record_local_finish):
     import services.conversation_binding_service as module
 
     h = failed_plain_no_final_successor(task, bound_chat)
+    if record_local_finish:
+        timeline = row(h.service, "successor")["_execution_timeline"]
+        update(h.service, "successor", _execution_timeline=[
+            *timeline, {"stage": "task_finished", "task_status": "failed", "at": h.clock()}])
     before = deepcopy(row(h.service, "successor"))
     original_before = deepcopy(row(h.service, "old"))
     frozen_input = h.service.store.load_input(before["_input_ref"])

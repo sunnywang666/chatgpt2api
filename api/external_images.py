@@ -10,13 +10,14 @@ import base64
 import asyncio
 import threading
 import time
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.concurrency import run_in_threadpool
 
 from api.support import require_identity
+from services.image_result import saved_image_source
 from services.image_storage_service import image_storage_service
 from services.image_thread import input_fields, ImageThreadError
 from services.work_lifecycle import WorkLifecycleError
@@ -206,6 +207,12 @@ def validate_external_input(request: Request, payload: dict, *, synchronous: boo
         raise HTTPException(400, detail={"error": "synchronous image service uses b64_json; use image-tasks for downloadable results"})
 
 
+def task_image_links(task: dict, prefix: str = "") -> list[dict[str, str]]:
+    """Preserve the indexes used by the existing owner-scoped image endpoint."""
+    route = f"{prefix}/api/image-tasks/{quote(str(task['id']), safe='')}/images/"
+    return [{"url": f"{route}{index}"} for index in range(len(task["data"]))]
+
+
 def client_task(task: dict, request: Request, identity: dict | None = None) -> dict:
     from services.request_context import trusted_source
     trusted_handoff = (not is_external(request) and isinstance(identity, dict)
@@ -224,39 +231,23 @@ def client_task(task: dict, request: Request, identity: dict | None = None) -> d
         prefix = request.headers.get("x-forwarded-prefix", "").rstrip("/")
         if prefix and (not re.fullmatch(r"/[A-Za-z0-9/_-]+", prefix) or prefix.startswith("//")):
             prefix = ""
-        result["data"] = [
-            {"url": f"{prefix}/api/image-tasks/{quote(str(task['id']), safe='')}/images/{index}"}
-            for index, _ in enumerate(result["data"])
-        ]
+        result["data"] = task_image_links(result, prefix)
     if result.get("error"):
         result["error"] = "Image task did not complete; inspect error_code and resume only the original task."
     result.pop("progress", None)
     return result
 
 
-def task_image_bytes(task: dict, index: int) -> bytes:
+def task_image_bytes(task: dict, index: int, *, verify_saved_replica: bool = False) -> bytes:
     data = task.get("data")
     if task.get("status") != "success" or not isinstance(data, list) or index < 0 or index >= len(data):
         raise HTTPException(404, detail={"error": "image not found"})
-    item = data[index]
-    if isinstance(item, dict) and item.get("b64_json"):
-        try:
-            return base64.b64decode(item["b64_json"], validate=True)
-        except (ValueError, TypeError):
-            raise HTTPException(502, detail={"error": "stored image is invalid"}) from None
-    url = str(item.get("url") or "") if isinstance(item, dict) else ""
-    path = urlsplit(url).path
-    # Resolve only a Provider-owned image recorded by this exact task. Never
-    # fetch a receipt URL over the network or accept a caller-supplied path.
-    marker = "/images/"
-    public_base = str(image_storage_service.settings().get("public_base_url") or "").rstrip("/")
-    if public_base and url.startswith(public_base + "/"):
-        relative = unquote(urlsplit(url[len(public_base) + 1:]).path)
-    elif marker in path:
-        relative = unquote(path.split(marker, 1)[1])
-    else:
-        raise HTTPException(404, detail={"error": "image not found"})
-    return image_storage_service.get_bytes(relative)
+    source = saved_image_source(data[index])
+    if isinstance(source, bytes):
+        return source
+    if verify_saved_replica:
+        return image_storage_service.get_saved_replica_bytes(source)
+    return image_storage_service.get_bytes(source)
 
 
 def client_sync_result(result, request: Request):

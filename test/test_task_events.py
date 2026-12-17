@@ -41,7 +41,7 @@ def runtime(tmp_path, monkeypatch):
 
 def test_current_saved_result_and_reconnect_are_read_only_and_redacted(runtime):
     client, put, _, store = runtime
-    put(status='success', data=[{'url': 'private-signed-url'}], access_token='secret')
+    put(status='success', data=[{'url': 'private-signed-url', 'b64_json': 'YQ=='}], access_token='secret')
     for _ in range(2):
         response = client.get('/api/image-tasks/original/events')
         assert response.status_code == 200
@@ -63,7 +63,7 @@ def test_running_to_committed_result_and_revocation(runtime, monkeypatch):
         nonlocal calls
         calls += 1
         if calls == 2:
-            put(status='success', data=[{'url': 'saved'}])
+            put(status='success', data=[{'url': 'saved', 'b64_json': 'YQ=='}])
         return identity.copy()
     monkeypatch.setattr(events, 'require_identity', authenticate)
     result = client.get('/api/image-tasks/original/events')
@@ -91,7 +91,7 @@ def test_image_stages_emit_state_changes_without_exposing_assets(runtime, monkey
         {'status': 'running', 'result_file_ids': ['private-asset'],
          '_execution_timeline': [{'stage': 'upstream_terminal', 'known': True}]},
         {'status': 'running', '_pending_image_output': {'output_ref': 'private-ref', 'coverage': {}}},
-        {'status': 'success', 'data': [{'url': 'private-result'}]},
+        {'status': 'success', 'data': [{'url': 'private-result', 'b64_json': 'YQ=='}]},
     ])
     calls = 0
     def authenticate(*args, **kwargs):
@@ -167,7 +167,7 @@ def test_policy_reduction_during_stream_never_releases_ready_result(runtime, mon
         nonlocal calls
         calls += 1
         if calls > 1:
-            put(status='success', data=[{'url': 'saved'}])
+            put(status='success', data=[{'url': 'saved', 'b64_json': 'YQ=='}])
             identity['policy'] = make_policy(['codex'], revision=2).to_record()
         return identity.copy()
     monkeypatch.setattr(events, 'require_identity', authenticate)
@@ -190,7 +190,7 @@ def test_original_recovery_error_keeps_waiting_until_result_is_saved(runtime, mo
         nonlocal calls
         calls += 1
         if calls == 2:
-            put(status='success', data=[{'url': 'private-result'}])
+            put(status='success', data=[{'url': 'private-result', 'b64_json': 'YQ=='}])
         return identity.copy()
     monkeypatch.setattr(events, 'require_identity', authenticate)
     response = client.get('/api/image-tasks/original/events')
@@ -231,7 +231,7 @@ def test_claimed_unsent_resource_failure_waits_for_original_requeue(runtime, mon
         if calls == 2:
             put(kind=kind, status="queued", _submission_started=False)
         elif calls == 3:
-            put(kind=kind, **({"status": "success", "data": [{"url": "private"}]}
+            put(kind=kind, **({"status": "success", "data": [{"url": "private", "b64_json": "YQ=="}]}
                              if kind == "image" else {"status": "succeeded", "content": "private"}))
         return identity.copy()
     monkeypatch.setattr(events, "require_identity", authenticate)
@@ -278,7 +278,7 @@ def test_automatic_unsent_notification_survives_all_same_id_handoff_windows(runt
         original,
         {**original, '_completion': {'state': 'checking_original', 'automatic_failure_retry': True, 'next_at': 1}},
         {'status': 'queued', '_completion': {'same_request_retry': True}},
-        {'status': 'success', 'data': [{'url': 'private-result'}]},
+        {'status': 'success', 'data': [{'url': 'private-result', 'b64_json': 'YQ=='}]},
     ])
     calls = 0
     def authenticate(*args, **kwargs):

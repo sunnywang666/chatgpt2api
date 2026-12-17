@@ -76,6 +76,10 @@ def test_background_read_ends_local_wait_but_preserves_original_and_session_orde
     assert claimed.request_id == "waiting"
     assert admission.claim_next() is None
     _, _, restarted = build(tmp_path, admission.clock)
+    # Preparation is owned but does not consume a model turn before the send guard.
+    assert restarted.resource_snapshot()["chat_turn"]["inflight"] == 0
+    assert restarted.claim_next() is None
+    claimed.before_send()
     assert restarted.resource_snapshot()["chat_turn"]["inflight"] == 1
     assert restarted.claim_next() is None
     assert saved(service) == row
@@ -114,7 +118,10 @@ def test_existing_qualified_evidence_is_applied_atomically_on_restart(tmp_path, 
     waiter(service)
     _, _, restarted = build(tmp_path, admission.clock)
     assert restarted.resource_snapshot()["chat_turn"]["inflight"] == 1
-    assert restarted.claim_next().request_id == "waiting"
+    claimed = restarted.claim_next()
+    assert claimed.request_id == "waiting"
+    assert restarted.resource_snapshot()["chat_turn"]["inflight"] == 0
+    claimed.before_send()
     assert saved(service)["status"] == "failed"
     assert saved(service)["upstream_outcome"] == "unknown"
     assert restarted.resource_snapshot()["chat_turn"]["inflight"] == 1

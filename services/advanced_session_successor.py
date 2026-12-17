@@ -22,21 +22,23 @@ def client_conversation_id(original_id, child_id):
     return "advanced-session:" + hashlib.sha256((original_id + "\0" + child_id).encode()).hexdigest()
 
 
+def has_independent_hold(receipt):
+    """A sender's deadline or exit cannot retire another owner or hold."""
+    return (any(receipt.get(k) for k in (
+                "_recovery_paused", "_recovery_suppressed", "_send_hold", "_completion", "_completion_of",
+                "recovery_claim_id", "_recovery_claim_id"))
+            or receipt.get("recovery_lease_until") is not None
+            or receipt.get("_recovery_claim_until") is not None)
+
+
 def _idle(receipt, now):
-    if receipt.get("_executing") is not False or receipt.get("_turn_reserved") is not False:
+    if (receipt.get("_executing") is not False or receipt.get("_turn_reserved") is not False
+            or has_independent_hold(receipt)):
         return False
-    if any(receipt.get(k) for k in ("_recovery_paused", "_recovery_suppressed", "_send_hold", "_completion", "_completion_of")):
-        return False
-    for claim, until in (("_claim_id", "_claim_until"), ("recovery_claim_id", "recovery_lease_until"),
-                         ("_recovery_claim_id", "_recovery_claim_until")):
-        value = receipt.get(until)
-        if claim != "_claim_id" and (receipt.get(claim) or value is not None):
-            return False
-        if receipt.get(claim) and (type(value) not in (int, float) or not math.isfinite(value) or value > now):
-            return False
-        if value is not None and (type(value) not in (int, float) or not math.isfinite(value) or value > now):
-            return False
-    return True
+    until = receipt.get("_claim_until")
+    if until is None:
+        return not receipt.get("_claim_id")
+    return type(until) in (int, float) and math.isfinite(until) and until <= now
 
 
 def _evidence(receipt):

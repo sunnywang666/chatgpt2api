@@ -1037,7 +1037,7 @@ def create_router() -> APIRouter:
                     text_task_service.queued_handoff_messages, owner, request_id, payload, source=source)
             else:
                 original = await run_in_threadpool(text_task_service.read_account_handoff,
-                                                   owner, request_id, source=source)
+                                                   owner, request_id, source=source, for_submission=True)
                 model = original["model"]
             preview = request_text(checked.get("filtered_messages", body.messages))
             await filter_or_log(LoggedCall(identity,

@@ -211,6 +211,7 @@ def test_async_images_keep_one_dispatch_per_scan_and_do_not_block_text(recovery,
             r.store.write_receipt(db, "image", "owner", rid, {
                 "id": rid, "owner_id": "owner", "status": "error", "error_code": "CONVERSATION_OUTCOME_UNKNOWN",
                 "provider_account_identity": "account-0", "conversation_id": rid,
+                "provider_binding_id": "binding-0", "client_conversation_id": f"client-{i}",
                 "request_message_id": f"message-{i}", "next_poll_at": 0})
     r.original("text")
     text_started = threading.Event()
@@ -767,6 +768,74 @@ def prepare_explicit_recovery(recovery, monkeypatch):
     r.text.recovery_reader = reader
     r.admission.recoveries["text"] = r.text.read
     return pacing, calls
+
+
+@pytest.mark.parametrize("entry", ["explicit", "advanced", "background"])
+def test_original_rechecks_defer_under_contention_without_blocking_or_claiming(recovery, monkeypatch, entry):
+    r = recovery
+    explicit_original(r, "waiting-original")
+    _, calls = prepare_explicit_recovery(r, monkeypatch)
+    with r.store.connect() as db:
+        before = db.execute("SELECT request_hash,receipt FROM requests WHERE id=?", ("waiting-original",)).fetchone()
+        receipt = r.store.read_receipt(db, "text", "owner", "waiting-original")
+    if entry == "background":
+        for i in range(16):
+            explicit_original(r, f"other-{i}", i % 2)
+
+    diagnostic = {}
+    def check():
+        if entry == "background":
+            return r.admission.recover_one(background=True)
+        if entry == "explicit":
+            return r.text.recover("owner", "waiting-original")
+        return r.admission.read_original_if_ready(
+            "owner", "waiting-original", lambda *_: pytest.fail("read without account authority"), receipt,
+            reservation_scope="advanced-preaccept", wait_for_ready_seconds=0.04, diagnostic=diagnostic)
+
+    with ThreadPoolExecutor(1) as executor:
+        with r.admission.accounts.admission_transaction():
+            result = executor.submit(check).result(timeout=1.5)
+        if entry == "explicit":
+            assert result["recovery_deferred"] is True
+            assert result["recovery_deferred_reason"] == "account_authority_busy"
+        elif entry == "advanced":
+            assert result is False and diagnostic["reason"] == "account_authority_busy"
+        assert not r.admission._original_reads and not r.admission._advanced_preaccept_waits
+        assert not calls
+        with r.store.connect() as db:
+            assert db.execute("SELECT request_hash,receipt FROM requests WHERE id=?", ("waiting-original",)).fetchone() == before
+        assert r.text.recover("owner", "waiting-original")["content"] == "original final"
+
+
+def test_advanced_reader_releases_private_ticket_without_reacquiring_busy_account_lock(recovery, monkeypatch):
+    r = recovery
+    explicit_original(r, "held-reader")
+    pacing, calls = prepare_explicit_recovery(r, monkeypatch)
+    _, clock = pacing._clock_for_account("upstream-0")
+    clock.request(lambda *_a, **_k: SimpleNamespace(status_code=200, headers={}),
+                  "GET", "https://provider/conversation/earlier")
+    with r.store.connect() as db:
+        receipt = r.store.read_receipt(db, "text", "owner", "held-reader")
+    waiting, stop = threading.Event(), threading.Event()
+
+    def wait(_timeout):
+        waiting.set()
+        assert stop.wait(3)
+        return True
+
+    monkeypatch.setattr(r.admission._stop, "wait", wait)
+    with ThreadPoolExecutor(1) as executor:
+        future = executor.submit(r.admission.read_original_if_ready, "owner", "held-reader",
+                                 lambda *_: pytest.fail("not due"), receipt,
+                                 reservation_scope="advanced-preaccept", wait_for_ready_seconds=120)
+        assert waiting.wait(2)
+        with r.admission.accounts.admission_transaction():
+            assert len(clock.ordinary_read_queue) == 1
+            stop.set()
+            assert future.result(timeout=1.5) is False
+            assert not r.admission._advanced_preaccept_waits
+            assert not clock.ordinary_read_queue
+    assert not calls
 
 
 def test_explicit_recover_defers_without_claim_and_background_adopts_same_fifo_ticket(recovery, monkeypatch):
