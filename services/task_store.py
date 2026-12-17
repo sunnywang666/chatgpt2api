@@ -144,6 +144,7 @@ def recovery_control(receipt, kind="text"):
             "version": version if type(version) is int and version >= 0 else None}
 
 
+EXECUTION_TIMELINE_LIMIT = 32
 _SEND_EVIDENCE_STAGES = frozenset({
     "send_guard_passed", "send_call_started", "response_headers_received", "first_output", "task_finished",
     "stream_finished", "stream_handoff", "artifact_saved", "upstream_terminal",
@@ -484,13 +485,21 @@ def original_send_uncertain(kind, receipt):
     return _has_send_evidence(receipt, image_preparation=kind == "image")
 
 
+def has_prior_image_slot(receipt):
+    # A later slot can fail before its own send. It cannot clear an earlier
+    # generation's evidence, even in a legacy row missing its send timeline.
+    sequence = receipt.get("_send_sequence")
+    return receipt.get("_completed_slot") is not None or (
+        sequence is not None and (type(sequence) is not int or sequence != 0))
+
+
 def _has_send_evidence(receipt, *, image_preparation=False):
     timeline = receipt.get("_execution_timeline")
     nonzero_or_invalid = lambda value: value is not None and (type(value) is not int or value != 0)
     return bool(
         receipt.get("_submission_started") is True
         or receipt.get("_last_sent_sequence") is not None
-        or nonzero_or_invalid(receipt.get("_send_sequence"))
+        or has_prior_image_slot(receipt)
         or nonzero_or_invalid(receipt.get("send_count"))
         or receipt.get("upstream_submission_started") is True
         or receipt.get("upstream_outcome") not in (None, "not_sent", "not_submitted")

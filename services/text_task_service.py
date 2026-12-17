@@ -47,7 +47,8 @@ from services.conversation_binding_service import (
 )
 
 
-from services.task_store import (TaskStore, failed_before_send_timeline, incomplete_recovery_stopped, recovery_control,
+from services.task_store import (EXECUTION_TIMELINE_LIMIT, TaskStore, failed_before_send_timeline,
+                                 incomplete_recovery_stopped, recovery_control,
                                  recovery_lease_available, scheduling_time, send_hold_control)
 from services.request_context import current_request, AdmissionLost, safe_account_ref
 from services.account_service import account_service
@@ -4327,7 +4328,7 @@ class TextTaskService:
                 def log_preaccept_deferred(reason, diagnostic=None):
                     allowed = {
                         "admission_unavailable", "stopped", "account_unavailable", "configured_pacing",
-                        "physical_read_inflight", "ticket_invalid", "clock_invalid", "clock_unavailable",
+                        "physical_read_inflight", "ticket_invalid", "clock_invalid", "clock_unavailable", "account_authority_busy",
                         "clock_lock_busy", "fifo_other", "scan_blocked", "fifo_not_head", "clock_not_due",
                         "local_slot_busy", "preaccept_read_deadline",
                     }
@@ -6848,7 +6849,7 @@ class TextTaskService:
                                     current["_bound_successor_resume_count"] = 1
                                 current.pop("finished_at", None)
                                 current["_execution_timeline"] = [*current["_execution_timeline"],
-                                    {"stage": "known_unsent_successor_resumed", "at": self._now()}][-32:]
+                                    {"stage": "known_unsent_successor_resumed", "at": self._now()}][-EXECUTION_TIMELINE_LIMIT:]
                                 self.store.write_receipt(db, "text", owner, child["request_id"], current)
                             db.commit()
                         self.admission.wake()
@@ -7395,7 +7396,7 @@ class TextTaskService:
                 updated.pop(key, None)
             updated.update(status="queued", boot=self.boot, updated_at=self._now(),
                 _bound_successor_resume_count=1, _executing=False, _turn_reserved=False, _submission_started=False)
-            updated["_execution_timeline"] = [*receipt["_execution_timeline"], {"stage": "known_unsent_successor_resumed", "at": self._now()}][-32:]
+            updated["_execution_timeline"] = [*receipt["_execution_timeline"], {"stage": "known_unsent_successor_resumed", "at": self._now()}][-EXECUTION_TIMELINE_LIMIT:]
             self.store.write_receipt(db, "text", owner, request_id, updated)
         self.admission.wake()
         return self._public(updated)
@@ -7654,7 +7655,7 @@ class TextTaskService:
                        "recovery_requires_new_conversation": False,
                        "_missing_successor_resume": marker}
             updated["_execution_timeline"] = [*(receipt.get("_execution_timeline") or []),
-                                                {"stage": "missing_successor_resume_reserved", "at": now}][-32:]
+                                                {"stage": "missing_successor_resume_reserved", "at": now}][-EXECUTION_TIMELINE_LIMIT:]
             self.store.write_receipt(db, "text", owner, request_id, updated)
         self.admission.wake()
         return self._public(updated)
@@ -7746,7 +7747,7 @@ class TextTaskService:
                            _executing=False, _turn_reserved=False, _submission_started=False)
             timeline = list(updated.get("_execution_timeline") or [])
             timeline.append({"stage": "known_unsent_resumed", "at": self._now()})
-            updated["_execution_timeline"] = timeline[-32:]
+            updated["_execution_timeline"] = timeline[-EXECUTION_TIMELINE_LIMIT:]
             self.store.write_receipt(db, "text", owner, request_id, updated)
         if self.admission is not None:
             self.admission.wake()

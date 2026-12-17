@@ -1370,6 +1370,28 @@ class GenerationCompletionService:
         due = self._original_check_at(kind, root, now)
         return due is not None and due <= now and (kind != "text" or recovery_lease_available(root, now))
 
+    @classmethod
+    def _bounded_read_failed(cls, root, previous_attempt, now):
+        """Only end local waiting after a fresh, attempted original GET.
+
+        The default backoff written by that GET is not an external cooldown.
+        No transport failure can authorize another generation.
+        """
+        error = root.get("recovery_last_read_error")
+        attempt = root.get("recovery_attempt")
+        if (type(previous_attempt) is not int or type(attempt) is not int or attempt != previous_attempt + 1
+                or root.get("recovery_claim_id") or root.get("_executing") or root.get("_attempt_finished_at")
+                or root.get("status") not in {"unknown", "failed"} or not unresolved(root)
+                or not root.get("conversation_id") or not root.get("request_message_id")
+                or root.get("recovery_error_code") not in {"RECOVERY_TRANSPORT_FAILED", "RECOVERY_READ_FAILED"}
+                or root.get("recovery_retry_after_seconds") is not None or not isinstance(error, dict)
+                or error.get("phase") != "conversation_detail" or error.get("read_stage") != "transport_started"
+                or error.get("category") not in {"transport", "timeout"} or error.get("http_status") is not None
+                or error.get("retry_after_seconds") is not None):
+            return False
+        anchor = cls._age_anchor(root)
+        return anchor is not None and now >= anchor + cls.STALL_SECONDS + cls.INVESTIGATION_SECONDS
+
     def advance(self, kind, owner, request_id, *, explicit_original_read=False):
         now = float(self.clock())
         with self.store.transaction() as db:
@@ -1405,6 +1427,7 @@ class GenerationCompletionService:
                 elif state.get("next_at") is None:
                     return
             checked_before = root.get("_result_last_checked_at")
+            attempt_before = root.get("recovery_attempt", 0)
             state["next_at"] = now + self.RECHECK_SECONDS
             self.store.write_receipt(db, kind, owner, request_id, root)
         # Existing exact-original readers preserve Retry-After/backoff and errors.
@@ -1428,7 +1451,9 @@ class GenerationCompletionService:
                 fresh_text = (kind == "text" and root.get("recovery_error_code") == "UPSTREAM_OUTCOME_UNKNOWN"
                               and root.get("_result_last_checked_at") != checked_before
                               and (scheduling_time(root.get("_result_last_checked_at")) or 0) >= now)
-                if (state.get("automatic_failure_retry") and not fresh_text
+                failed_read = (kind == "text" and state.get("automatic_failure_retry")
+                               and self._bounded_read_failed(root, attempt_before, now))
+                if (state.get("automatic_failure_retry") and not fresh_text and not failed_read
                         and not self._check_due(kind, root, float(self.clock()))):
                     state.update(state="checking_original", reason="COMPLETION_ORIGINAL_READ_UNAVAILABLE")
                     self.store.write_receipt(db, kind, owner, request_id, root)
@@ -1440,6 +1465,8 @@ class GenerationCompletionService:
                     work = self.store.runtime(db, root.get("_work_key")) if root.get("_work_key") else None
                     if work and work.get("state") != "active":
                         raise CompletionError("COMPLETION_WORK_NOT_ACTIVE")
+                    if failed_read:
+                        raise CompletionError("COMPLETION_ORIGINAL_READ_UNAVAILABLE")
                     not_sent = (root.get("upstream_outcome") in {"not_sent", "not_submitted"}
                                 and root.get("_submission_started") is not True
                                 and root.get("upstream_submission_started") is not True)

@@ -11,6 +11,7 @@ import os
 import uuid
 
 from services.request_context import AdmissionLost, current_request, executing
+from services.task_store import EXECUTION_TIMELINE_LIMIT
 
 
 PROTOCOLS = {"openai_v1_image_generations", "openai_v1_image_edit", "openai_v1_chat_complete", "openai_v1_response"}
@@ -62,6 +63,8 @@ def prepare(context, request):
     if (context.kind != "text" or receipt.get("_route") != "chat"
             or receipt.get("_forward_protocol") not in PROTOCOLS or receipt.get("_operation") != "image"):
         return False
+    if receipt.get("_image_recovery") and receipt["_image_recovery"].get("n") != request.n:
+        raise AdmissionLost("original image request count changed")
     if not receipt.get("_image_recovery"):
         from services.protocol.conversation import count_text_tokens
         from utils.image_tokens import count_image_content_tokens
@@ -89,9 +92,96 @@ def _load_outputs(store, slot):
         return [ImageOutput(**value) for value in json.load(handle)]
 
 
+def _slot_message_id(owner, request_id, receipt, index):
+    if index == 0:
+        return receipt["request_message_id"]
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, owner + ":" + request_id + ":" + str(index)))
+
+
+def can_resume_unsent_slot(kind, owner, request_id, receipt, *, before_send=False):
+    """A recovered multi-image call can send only its next, never-submitted slot.
+
+    Keep the whole request classified as previously sent everywhere else. This
+    check runs on the current receipt in the claim and send transactions. The
+    worker also reads each saved output before it gets to the next send.
+    """
+    if (kind != "text" or not isinstance(receipt.get("_forward_protocol"), str) or not supported(receipt)
+            or receipt.get("request_id") != request_id or not isinstance(receipt.get("request_message_id"), str)
+            or not receipt["request_message_id"].strip()
+            or not receipt.get("provider_binding_id") or not receipt.get("provider_account_identity")
+            or receipt.get("status") not in ("queued", "running")
+            or before_send and receipt["status"] != "running"
+            or receipt.get("_submission_started") is not False
+            or receipt.get("upstream_submission_started") not in (None, False)
+            or receipt.get("upstream_outcome") != "generated" or receipt.get("upstream_unfinished") is not False
+            or receipt.get("_upstream_terminal") is not False
+            or any(receipt.get(key) for key in ("recovery_claim_id", "content", "data", "result",
+                                               "result_file_ids", "result_sediment_ids"))):
+        return False
+    # Streaming forwards publish local SSE headers before iterating saved
+    # outputs. Only that in-process response is valid here, never a queued one.
+    head = receipt.get("_wire_head")
+    if head is not None and not (receipt["status"] == "running" and isinstance(head, dict)
+                                 and head.get("stream") is True and head.get("status") == 200):
+        return False
+    count, last = receipt.get("_expected_sends"), receipt.get("_last_sent_sequence")
+    metadata, slots = receipt["_image_recovery"], receipt.get("_image_slots")
+    if (any(type(i) is not int for i in (count, last, metadata.get("n"), receipt.get("_completed_slot"),
+                                         receipt.get("_send_sequence")))
+            or not 2 <= count <= 4 or metadata["n"] != count or not 0 <= last < count - 1
+            or receipt["_completed_slot"] != last or not isinstance(slots, dict)):
+        return False
+    timeline = receipt.get("_execution_timeline")
+    if (not isinstance(timeline, list) or any(not isinstance(e, dict) or not isinstance(e.get("stage"), str)
+                                               for e in timeline)
+            or receipt.get("send_count") not in (None, last + 1)):
+        return False
+    # Only a rolling tail survives long streams. The durable per-slot IDs,
+    # send boundary and outputs below are required even if older events rolled off.
+    guards = sum(e["stage"] == "send_guard_passed" for e in timeline)
+    truncated = len(timeline) == EXECUTION_TIMELINE_LIMIT and not any(e["stage"] == "accepted" for e in timeline)
+    if guards > last + 1 or (guards < last + 1 and not truncated):
+        return False
+    # A restart may leave the next message ID prepared, but never an extra
+    # conversation, result or send marker. IDs belong to this owner and call.
+    prepared = str(last + 1) in slots
+    if ((before_send and not prepared) or receipt["_send_sequence"] not in (last + int(prepared), last + 1)
+            or set(slots) != {str(i) for i in range(last + 1 + int(prepared))}):
+        return False
+    refs = set()
+    for index in range(len(slots)):
+        slot = slots[str(index)]
+        if (not isinstance(slot, dict)
+                or slot.get("request_message_id") != _slot_message_id(owner, request_id, receipt, index)):
+            return False
+        if index > last:
+            return set(slot) <= {"request_message_id", "progress"}
+        ref = slot.get("output_ref")
+        if (slot.get("completed") is not True or not isinstance(ref, str) or len(ref) != 36
+                or not ref.endswith(".bin") or any(c not in "0123456789abcdef" for c in ref[:-4]) or ref in refs):
+            return False
+        refs.add(ref)
+    return True
+
+
+def _saved_outputs(store, receipt, index):
+    slot = _slot(receipt, index)
+    outputs = _load_outputs(store, slot)
+    if not outputs or any(item.index != index + 1 or item.total != receipt["_expected_sends"]
+                          or item.kind not in ("result", "message")
+                          or item.kind == "result" and not item.data
+                          or item.kind == "message" and not item.text
+                          or item.conversation_id and slot.get("conversation_id")
+                          and item.conversation_id != slot["conversation_id"] for item in outputs):
+        raise AdmissionLost("original image slot output does not match this request")
+    return outputs
+
+
 def cached_slot(context, index):
-    slot = _slot(context.receipt(), index)
-    return _load_outputs(context.admission.store, slot) if slot.get("completed") else None
+    receipt = context.receipt()
+    if not _slot(receipt, index).get("completed"):
+        return None
+    return _saved_outputs(context.admission.store, receipt, index)
 
 
 def slot_request(context, request, index):
@@ -100,8 +190,7 @@ def slot_request(context, request, index):
     # persisted send boundary must still forbid replay after that reset.
     if "_last_sent_sequence" in receipt and index <= receipt["_last_sent_sequence"]:
         raise AdmissionLost("original image slot must be recovered before continuing")
-    message_id = receipt["request_message_id"] if index == 0 else str(uuid.uuid5(
-        uuid.NAMESPACE_URL, context.owner + ":" + context.request_id + ":" + str(index)))
+    message_id = _slot_message_id(context.owner, context.request_id, receipt, index)
     context.admission.update_claim(context, **_slot_changes(receipt, index, request_message_id=message_id))
     def update(**changes):
         context.admission.update_claim(context, **_slot_changes(context.receipt(), index, **changes))
@@ -163,7 +252,7 @@ def _format(service, receipt, spec):
     from services.durable_forward import publish_recovered_wire
     from utils.image_tokens import image_usage, count_image_output_items_tokens
     metadata, identity = receipt["_image_recovery"], receipt.get("_wire_identity") or {}
-    outputs = [output for index in range(metadata["n"]) for output in _load_outputs(service.store, _slot(receipt, index))]
+    outputs = [output for index in range(metadata["n"]) for output in _saved_outputs(service.store, receipt, index)]
     result = collect_image_outputs(outputs)
     model, protocol = metadata["model"], receipt["_forward_protocol"]
     usage = image_usage(input_text_tokens=metadata["input_text_tokens"], input_image_tokens=metadata["input_image_tokens"],
@@ -338,8 +427,16 @@ def _recover(service, owner, receipt, context):
     if index < metadata["n"]:
         # Every preceding submitted slot is complete and saved. The original
         # scheduler will choose this source/account again before any next send.
-        return {"status": "queued", "_claim_id": None, "_executing": False, "_submission_started": False,
-                "_turn_reserved": False, "_upstream_terminal": False, "_wire_head": None,
-                "upstream_unfinished": False, "upstream_outcome": "generated", "_ready_at": service._now()}
+        queued = {"status": "queued", "_claim_id": None, "_executing": False, "_submission_started": False,
+                  "_turn_reserved": False, "_upstream_terminal": False, "_wire_head": None,
+                  "upstream_unfinished": False, "upstream_outcome": "generated", "_ready_at": service._now()}
+        # Reject damaged prefixes here, before they can bounce between an
+        # immediately due queue and the original reader. No disk I/O in claim.
+        candidate = {**receipt, **queued, "recovery_claim_id": None}
+        if not can_resume_unsent_slot("text", owner, context.request_id, candidate):
+            raise AdmissionLost("original image slot history needs reconciliation")
+        for previous in range(index):
+            _saved_outputs(service.store, receipt, previous)
+        return queued
     context.set_phase("format_image_response")
     return {"status": "succeeded", **_format(service, receipt, spec)}

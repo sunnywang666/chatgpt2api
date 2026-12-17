@@ -168,9 +168,11 @@ def check_send_window(scheduling, already_started, now):
         raise AdmissionLost('SCHEDULING_NOT_BEFORE')
 
 
-def before_send(store, db, receipt, now):
+def before_send(store, db, receipt, now, *, continuing_slots=False):
     scheduling = receipt.get('_scheduling') or {}
-    check_send_window(scheduling, receipt.get('_submission_started'), now)
+    # wait_deadline limits first submission, even when a recovered multi-image
+    # request uses a new execution claim. All other scheduling checks remain.
+    check_send_window(scheduling, receipt.get('_submission_started') or continuing_slots, now)
     work = store.runtime(db, receipt.get('_work_key', ''), {})
     if work and (work.get('state', 'active') != 'active' or not work.get('slot_held')):
         raise AdmissionLost('WORK_NOT_ACTIVE')

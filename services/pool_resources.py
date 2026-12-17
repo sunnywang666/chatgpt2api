@@ -1,13 +1,14 @@
 """Management-only observations from the existing pool and original task ledger."""
 from datetime import datetime, timezone
 
+from services.account_service import read_account_snapshot
 from services.config import config
 from services.owned_accounts import chat_projection, observed_capacity, image_dispatch_capacity
 
 
 def resource_snapshot(accounts, image_tasks, codex) -> dict:
     admission = getattr(image_tasks, "admission", None)
-    rows = [row for row in accounts.list_accounts()
+    rows = [row for row in read_account_snapshot(accounts)
             if chat_projection(row)["authorization_status"] == "saved"]
     settings = config.resource_settings()
     # Admission owns the durable image occupancy in its shared snapshot.  Its

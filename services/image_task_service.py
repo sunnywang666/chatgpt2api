@@ -18,7 +18,7 @@ from fastapi import HTTPException
 
 from services.config import DATA_DIR, config
 from services.task_store import (TaskStore, recovery_control, pending_image_result_ids,
-                                 image_poll_window, lease_may_be_live, scheduling_time)
+                                 image_poll_window, lease_may_be_live, scheduling_time, has_prior_image_slot)
 from services.pool_admission import image_result_stage
 from contextlib import contextmanager
 from services.request_context import (current_request, AdmissionLost, bounded_lock, operation_budget,
@@ -159,7 +159,7 @@ _IMAGE_THREAD_FAILURE_CODES = frozenset({
 _BINDING_FAILURE_REASONS = frozenset({
     "binding_id_required", "bound_account_missing", "bound_image_capability_unavailable",
     "image_capacity_disabled", "image_capacity_auth_required", "image_capacity_limited",
-    "image_capacity_read_failed", "image_capacity_stale",
+    "image_capacity_read_failed", "image_capacity_stale", "account_authority_busy",
 })
 
 
@@ -2083,7 +2083,10 @@ class ImageTaskService:
             )
             error_code = _clean(getattr(exc, "code", ""))
             upstream_submitted = getattr(exc, "upstream_submitted", None)
-            known_not_submitted = upstream_submitted is False
+            # The current call can prove only its own send did not happen.
+            # Preserve completed slots and saved results of the whole request.
+            prior_slot = has_prior_image_slot(current)
+            known_not_submitted = upstream_submitted is False and not result_captured and not prior_slot
             if (known_not_submitted and error_code == "IMAGE_THREAD_PREVIOUS_UNCONFIRMED"
                     and self.admission is not None and payload.get("_admission_claim")
                     and current.get("_submission_started") is False):
@@ -2139,7 +2142,8 @@ class ImageTaskService:
                                       "next_poll_at": time.time() + (
                                           retry_after if retry_after is not None else 0
                                       ),
-                                      **({"upstream_outcome": "generated"} if result_captured else {}),
+                                      **({"upstream_outcome": "generated"} if result_captured else
+                                         {"upstream_outcome": "unknown"} if prior_slot else {}),
                                   }
                                   if error_code == "CONVERSATION_OUTCOME_UNKNOWN"
                                   else {

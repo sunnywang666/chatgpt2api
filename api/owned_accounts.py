@@ -165,6 +165,17 @@ async def chat_login_operation(handler, *args):
         raise HTTPException(status, detail={"code": exc.code}) from None
 
 
+def _pool_observation(read, *args):
+    from services.account_request_pacing import AccountRequestDeadlineExceeded
+    from services.pool_admission import AccountAuthorityBusy
+    try:
+        return read(*args)
+    except (AccountAuthorityBusy, AccountRequestDeadlineExceeded):
+        # A busy catalog has no authoritative count. Never advertise zero
+        # or a cached number as currently runnable.
+        raise HTTPException(503, detail={"code": "ACCOUNT_AUTHORITY_BUSY"}) from None
+
+
 def _private_no_store(response: Response) -> None:
     # Includes one-time Key material and login URLs on successful responses.
     # The public Workbench bridge already applies the same response policy.
@@ -190,7 +201,7 @@ def create_router() -> APIRouter:
     @router.get("/pool/accounts")
     async def pool_accounts(authorization: str | None = Header(default=None), x_workbench_account_owner: str | None = Header(default=None)):
         owner_scope(authorization, x_workbench_account_owner)
-        return {"items": await run_in_threadpool(account_service.list_pool_accounts)}
+        return {"items": await run_in_threadpool(_pool_observation, account_service.list_pool_accounts)}
 
     @router.get("/pool/resources")
     async def pool_resources(authorization: str | None = Header(default=None), x_workbench_account_owner: str | None = Header(default=None)):
@@ -198,7 +209,7 @@ def create_router() -> APIRouter:
         from services.pool_resources import resource_snapshot
         from services.image_task_service import image_task_service
         from services.codex_service import codex_service
-        return await run_in_threadpool(resource_snapshot, account_service, image_task_service, codex_service)
+        return await run_in_threadpool(_pool_observation, resource_snapshot, account_service, image_task_service, codex_service)
 
     @router.post("/pool/resource-settings")
     async def resource_settings(body: ResourceSettings, authorization: str | None = Header(default=None), x_workbench_account_owner: str | None = Header(default=None)):
@@ -534,7 +545,7 @@ def create_router() -> APIRouter:
     async def models(authorization: str | None = Header(default=None), x_workbench_account_owner: str | None = Header(default=None)):
         owner_scope(authorization, x_workbench_account_owner)
         from services.codex_service import codex_service
-        return await run_in_threadpool(codex_service.management_models)
+        return await run_in_threadpool(_pool_observation, codex_service.management_models)
 
     @router.get("/keys")
     async def keys(authorization: str | None = Header(default=None), x_workbench_account_owner: str | None = Header(default=None)):

@@ -143,10 +143,13 @@ def test_new_failure_automatically_retries_once_and_exhaustion_releases_only_its
     assert service.text.recovery_reader.call_count == 0
 
 
-def test_failed_query_ends_bounded_investigation_without_fabricating_not_sent(setup):
+@pytest.mark.parametrize("error_type", [ConnectionError, TimeoutError])
+def test_failed_query_ends_bounded_investigation_without_fabricating_not_sent(setup, error_type):
     service, admission, calls = setup
     patch_row(service, _automatic_generation_recovery=True)
-    service.text.recovery_reader = Mock(side_effect=ConnectionError('controlled read failure'))
+    failure = error_type('controlled read failure')
+    failure._original_result_get_attempted = True
+    service.text.recovery_reader = Mock(side_effect=failure)
     service.process_one()
     result = service.read('text', IDENTITY, 'old-0')
     assert result['reason'] == 'COMPLETION_ORIGINAL_READ_UNAVAILABLE'
@@ -154,6 +157,44 @@ def test_failed_query_ends_bounded_investigation_without_fabricating_not_sent(se
     assert row(service)['upstream_outcome'] == 'unknown' and not calls
     with service.store.connect() as db:
         assert not service.store.runtime(db, row(service)['_work_key'])['slot_held']
+    assert service.text.recovery_reader.call_count == 1
+    admission.clock.now += 300
+    service.process_one()
+    assert service.text.recovery_reader.call_count == 1 and not calls
+    assert "replacement_id" not in result
+    # A result saved after local investigation ended still belongs to this ID.
+    patch_row(service, status="succeeded", content="late original", _upstream_terminal=True,
+              upstream_outcome="completed")
+    assert service.read("text", IDENTITY, "old-0")["selected_id"] == "old-0"
+    assert not calls
+
+
+@pytest.mark.parametrize("stage", ["before_get", "local_wait", "too_young", "quota", "auth", "retry_after"])
+def test_unavailable_original_retains_cooldown_and_never_grants_a_send(setup, stage):
+    service, admission, calls = setup
+    patch_row(service, _automatic_generation_recovery=True)
+    failure = ConnectionError("controlled read failure")
+    if stage == "local_wait":
+        failure._account_read_diagnostic = {"read_stage": "before_account_request"}
+    elif stage != "before_get":
+        failure._original_result_get_attempted = True
+    if stage == "too_young":
+        patch_row(service, _execution_timeline=[{"stage": "send_call_started", "at": 1950}])
+    if stage in {"quota", "auth", "retry_after"}:
+        failure.status_code = {"quota": 429, "auth": 401, "retry_after": 503}[stage]
+        failure.retry_after = 180
+    service.text.recovery_reader = Mock(side_effect=failure)
+    service.process_one()
+    result = service.read("text", IDENTITY, "old-0")
+    assert result["original_attempt_state"] == "active"
+    assert not row(service).get("_attempt_finished_at")
+    assert row(service)["upstream_outcome"] == "unknown" and not calls
+    assert result.get("replacement_id") is None
+    due = row(service)["recovery_next_at"]
+    assert due > admission.clock.now
+    admission.clock.now = due - 0.1
+    service.process_one()
+    assert service.text.recovery_reader.call_count == 1 and not calls
 
 
 def test_pause_neither_retires_child_nor_consumes_its_retry(setup):

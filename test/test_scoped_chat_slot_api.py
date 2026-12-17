@@ -17,6 +17,30 @@ from test.test_pool_admission import build, Clock
 from test.test_queued_combined_copy_compaction import queued_copy_body
 
 
+def test_capacity_and_model_snapshots_return_temporary_unavailability_while_catalog_locked(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from services.codex_service import codex_service
+    from services.image_task_service import image_task_service
+
+    accounts, _, admission = build(tmp_path)
+    app = FastAPI()
+    app.include_router(owned_accounts.create_router())
+    with patch.object(owned_accounts, "owner_scope", return_value="fixture"), \
+         patch.object(owned_accounts, "account_service", accounts), \
+         patch.object(codex_service, "accounts", accounts), \
+         patch.object(image_task_service, "admission", admission), \
+         TestClient(app) as client, ThreadPoolExecutor(3) as executor:
+        routes = ["/api/workbench/ai/pool/resources", "/api/workbench/ai/models", "/api/workbench/ai/pool/accounts"]
+        with accounts.admission_transaction():
+            pending = [executor.submit(client.get, route) for route in routes]
+            for future in pending:
+                response = future.result(timeout=3)
+                assert response.status_code == 503
+                assert response.json()["detail"]["code"] == "ACCOUNT_AUTHORITY_BUSY"
+        for route in routes:
+            assert client.get(route).status_code == 200
+
+
 def test_internal_admin_arms_only_a_durable_bound_original_and_can_clear_it(tmp_path: Path):
     row = {"access_token": "fixture-token", "account_id": "upstream-account",
            "provider_account_identity": "account_fixture", "type": "Plus",

@@ -4847,6 +4847,192 @@ class AdmissionTests(unittest.TestCase):
         self.assertIsNone(self.admission.claim_next())
         self.assertEqual(len(self.calls), 1)
 
+    def test_mixed_model_probe_cannot_hold_the_admission_loop_on_a_busy_account_file(self):
+        self.submit("chat")
+        self.submit("native")
+        self.text._update("happy", "native", _route="codex")
+        self.admission.codex = SimpleNamespace()
+        with ThreadPoolExecutor(1) as executor:
+            with self.accounts.admission_transaction():
+                self.assertIsNone(executor.submit(self.admission.claim_next).result(timeout=1.5))
+        self.assertEqual(self.admission._next_codex_probe, 0)
+        for key in ("chat", "native"):
+            row = self.read("text", "happy", key)
+            self.assertEqual(row["status"], "queued")
+            self.assertFalse(row.get("_submission_started"))
+        self.assertFalse(self.calls)
+
+    def test_waiting_image_probe_does_not_consume_refresh_window_on_account_contention(self):
+        self.image("queued-image")
+        with ThreadPoolExecutor(1) as executor:
+            with self.accounts.admission_transaction():
+                self.assertFalse(executor.submit(self.admission._refresh_waiting_image_capabilities).result(timeout=1.5))
+        self.assertEqual(self.admission._next_image_probe, 0)
+        self.assertEqual(self.read("image", "happy", "queued-image")["status"], "queued")
+
+    def test_bound_image_defers_before_backend_if_account_file_locks_after_identity_read(self):
+        from services.protocol import conversation
+        self.image("image-check")
+        context = self.admission.claim_next()
+        request = conversation.ConversationRequest(model="gpt-image-2", prompt="fixture",
+            client_conversation_id="fixture-image", provider_binding_id="binding-0",
+            provider_account_identity="account-0", retain_conversation=True)
+        identity_read, next_step = threading.Event(), threading.Event()
+        get_identity = self.accounts.get_bound_account_identity
+
+        def identify(binding):
+            result = get_identity(binding)
+            identity_read.set()
+            self.assertTrue(next_step.wait(4))
+            return result
+
+        def run():
+            with executing(context):
+                with self.assertRaises(conversation.ImageGenerationError) as caught:
+                    conversation._generate_bound_single_image(request, 1, 1)
+                return caught.exception
+
+        with patch.object(conversation, "account_service", self.accounts), \
+             patch.object(self.accounts, "get_bound_account_identity", side_effect=identify), \
+             patch.object(conversation, "OpenAIBackendAPI") as backend, ThreadPoolExecutor(1) as executor:
+            future = executor.submit(run)
+            self.assertTrue(identity_read.wait(2))
+            with self.accounts.admission_transaction():
+                next_step.set()
+                error = future.result(timeout=2)
+            self.assertEqual(error.code, "CONVERSATION_BINDING_UNAVAILABLE")
+            self.assertIs(error.upstream_submitted, False)
+            self.assertEqual(error.binding_reason, "account_authority_busy")
+            backend.assert_not_called()
+
+    def test_legacy_completed_slot_alone_is_not_an_unsent_image_after_restart(self):
+        from services.task_store import original_send_uncertain
+        row = {"status": "queued", "data": [], "_submission_started": False,
+               "_send_sequence": 0, "upstream_outcome": "not_submitted"}
+        self.assertFalse(original_send_uncertain("image", row))
+        self.assertTrue(original_send_uncertain("image", {**row, "_completed_slot": 0}))
+
+    def test_second_image_binding_failure_cannot_make_the_first_generation_unsent(self):
+        from services.protocol.conversation import ImageGenerationError
+        sends = []
+        def generate(payload):
+            ctx = current_request.get()
+            self.admission.update_claim(ctx, _expected_sends=2)
+            ctx.image_slot(0)
+            ctx.before_send()
+            sends.append(ctx.request_id)
+            ctx.image_slot_complete(0)
+            ctx.image_slot(1)
+            error = ImageGenerationError("catalog busy before second image",
+                provider_binding_id=payload["provider_binding_id"],
+                provider_account_identity=payload["provider_account_identity"],
+                code="CONVERSATION_BINDING_UNAVAILABLE", upstream_submitted=False)
+            error.binding_reason = "account_authority_busy"
+            raise error
+
+        self.images = ImageTaskService(self.root / "image_tasks.json", admission=self.admission,
+                                       store=self.store, generation_handler=generate)
+        self.admission.register("image", lambda ctx, body: self.images._run_task(
+            ctx.owner + ":" + ctx.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+        self.image("partial")
+        ctx = self.admission.claim_next()
+        self.admission.execute(ctx)
+        saved = ctx.receipt()
+        self.assertEqual(sends, ["partial"])
+        self.assertEqual(saved["_completed_slot"], 0)
+        self.assertEqual(saved["_last_sent_sequence"], 0)
+        self.assertEqual(saved["upstream_outcome"], "unknown")
+        self.assertEqual(saved["error_code"], "CONVERSATION_OUTCOME_UNKNOWN")
+        self.assertTrue(saved["_submission_started"])
+        self.assertNotEqual(saved["status"], "queued")
+        self.clock.now += self.admission.CLAIM_SECONDS + 1
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(sends, ["partial"])
+
+    def test_locked_image_binding_releases_its_worker_and_daemon_resumes_same_request_once(self):
+        from services.protocol import conversation
+        from queue import Queue
+        # Use elapsed wall time for both the busy lock and the no-send backoff.
+        self.admission.clock = time.time
+        identity_read, proceed = threading.Event(), threading.Event()
+        attempts, sent, finished = [], [], Queue()
+        get_identity = self.accounts.get_bound_account_identity
+
+        def identify(binding):
+            value = get_identity(binding)
+            identity_read.set()
+            assert proceed.wait(5)
+            return value
+
+        def generate(payload):
+            ctx = current_request.get()
+            attempts.append((ctx.request_id, ctx.claim, payload["provider_account_identity"]))
+            if len(attempts) == 1:
+                request = conversation.ConversationRequest(model="gpt-image-2", prompt="fixture",
+                    client_conversation_id="fixture-image", provider_binding_id=payload["provider_binding_id"],
+                    provider_account_identity=payload["provider_account_identity"], retain_conversation=True)
+                return conversation._generate_bound_single_image(request, 1, 1)
+            ctx.before_send()
+            sent.append(ctx.request_id)
+            return {"data": [{"b64_json": "aGVsbG8="}], "_provider_binding_id": payload["provider_binding_id"],
+                    "_provider_account_identity": payload["provider_account_identity"],
+                    "_conversation_id": "original", "_parent_message_id": "complete"}
+
+        self.images = ImageTaskService(self.root / "image_tasks.json", admission=self.admission,
+                                       store=self.store, generation_handler=generate)
+        self.admission.register("image", lambda ctx, body: self.images._run_task(
+            ctx.owner + ":" + ctx.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+        execute = self.admission.execute
+        def observe(ctx):
+            execute(ctx)
+            finished.put(ctx.receipt())
+        self.admission.execute = observe
+        self.image("original")
+        with patch.object(conversation, "account_service", self.accounts), \
+             patch.object(self.accounts, "get_bound_account_identity", side_effect=identify), \
+             patch.object(conversation, "OpenAIBackendAPI") as backend:
+            try:
+                self.admission.start()
+                self.assertTrue(identity_read.wait(4))
+                with self.accounts.admission_transaction():
+                    proceed.set()
+                    waiting = finished.get(timeout=3)
+                    self.assertEqual(waiting["status"], "queued")
+                    self.assertFalse(waiting.get("_submission_started"))
+                    self.assertFalse(waiting.get("_executing"))
+                    self.assertFalse(waiting.get("_turn_reserved"))
+                    self.assertFalse(sent)
+                saved = finished.get(timeout=6)
+                self.assertEqual(saved["status"], "success")
+                self.assertEqual(saved["data"], [{"b64_json": "aGVsbG8="}])
+                self.assertEqual(sent, ["original"])
+                self.assertEqual([a[0] for a in attempts], ["original", "original"])
+                self.assertEqual(attempts[0][2], attempts[1][2])
+                self.assertNotEqual(attempts[0][1], attempts[1][1])
+                backend.assert_not_called()
+            finally:
+                proceed.set()
+                self.admission.stop()
+                if self.admission._recovery_thread is not None:
+                    self.admission._recovery_thread.join(2)
+
+    def test_busy_image_capability_preflight_returns_to_send_fence_without_holding_the_worker(self):
+        self.image("preflight-image")
+        ctx = self.admission.claim_next()
+        with ThreadPoolExecutor(1) as executor:
+            with self.accounts.admission_transaction():
+                self.assertIsNone(executor.submit(ctx.image_capability_refresh).result(timeout=1.5))
+                with self.assertRaises(AdmissionLost):
+                    executor.submit(ctx.before_send).result(timeout=1.5)
+        waiting = ctx.receipt()
+        self.assertFalse(waiting.get("_submission_started"))
+        self.assertEqual(waiting["waiting"]["reasons"], ["account_authority_busy"])
+        self.assertIsNone(self.admission.claim_next())
+        self.clock.now += 2  # Respect the original no-send deferral.
+        resumed = self.admission.claim_next()
+        self.assertEqual(resumed.request_id, ctx.request_id)
+        self.assertNotEqual(resumed.claim, ctx.claim)
+
     def test_daemon_reclaims_expired_unsent_after_account_lock_opens_without_consumer_poll(self):
         self.submit("interrupted")
         stale = self.admission.claim_next()

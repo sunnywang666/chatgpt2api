@@ -2,9 +2,11 @@
 import asyncio
 import base64
 import hashlib
+from datetime import datetime, timezone
 from io import BytesIO
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -52,6 +54,8 @@ def fixture_upstream(runtime, monkeypatch, *, fail_slot=1, saved_ids=False, curs
         assert original(runtime)["_image_slots"][str(index - 1)]["request_message_id"] == message_id
         ctx.before_send()
         observed.sends.append((index, message_id))
+        for _ in range(getattr(observed, "handoff_count", 0)):
+            ctx.record_stage("stream_handoff")
         cid = "image-conversation-" + str(index)
         if cursor:
             callback.record_conversation_id(cid)
@@ -117,7 +121,7 @@ def fixture_upstream(runtime, monkeypatch, *, fail_slot=1, saved_ids=False, curs
     return observed
 
 
-def execute(runtime, protocol, *, stream=False, n=1):
+def execute(runtime, protocol, *, stream=False, n=1, scheduling=None):
     data = {"model": "gpt-image-2", "stream": stream, "n": n, "prompt": "original prompt"}
     if protocol == "openai_v1_image_edit":
         data["images"] = [(image_bytes(0), "reference.png", "image/png")]
@@ -127,6 +131,8 @@ def execute(runtime, protocol, *, stream=False, n=1):
         data["input"] = "original prompt"
         data["tools"] = [{"type": "image_generation"}]
     runtime.service.submit(WHO["id"], durable_forward.envelope(WHO, data, request(), protocol, operation="image"))
+    if scheduling:
+        runtime.service._update(WHO["id"], "original-wire", _scheduling=scheduling)
     context = runtime.admission.claim_next()
     assert context is not None, original(runtime)
     runtime.admission.execute(context)
@@ -222,6 +228,187 @@ def test_recovery_requeues_only_unsent_slots_and_keeps_original_account(runtime,
         assert before["_wire_identity"]["id"].encode() in wire
 
 
+@pytest.mark.parametrize("corruption", [
+    "missing_ref", "foreign_message", "different_count", "duplicate_ref", "missing_slot",
+    "later_send", "extra_conversation", "hold", "no_guard", "wrong_owner",
+])
+def test_contradictory_saved_prefix_never_authorizes_another_send(runtime, monkeypatch, corruption):
+    observed = fixture_upstream(runtime, monkeypatch, fail_slot=2)
+    execute(runtime, "openai_v1_image_generations", n=3)
+    assert recover(runtime)["status"] == "queued"
+    receipt = original(runtime)
+    slots = receipt["_image_slots"]
+    changes = {}
+    if corruption == "missing_ref":
+        slots["0"].pop("output_ref")
+    elif corruption == "foreign_message":
+        slots["0"]["request_message_id"] = "unrelated"
+    elif corruption == "different_count":
+        changes["_image_recovery"] = {**receipt["_image_recovery"], "n": 4}
+    elif corruption == "duplicate_ref":
+        slots["0"]["output_ref"] = slots["1"]["output_ref"]
+    elif corruption == "missing_slot":
+        slots.pop("0")
+    elif corruption == "later_send":
+        changes["_last_sent_sequence"] = 2
+    elif corruption == "extra_conversation":
+        from services.durable_image_forward import _slot_message_id
+        slots["2"] = {"request_message_id": _slot_message_id(WHO["id"], "original-wire", receipt, 2),
+                      "conversation_id": "may-already-have-sent"}
+        changes["_send_sequence"] = 2
+    elif corruption == "hold":
+        changes["_send_hold"] = True
+    elif corruption == "no_guard":
+        changes["_execution_timeline"] = []
+    else:
+        from services.durable_image_forward import _slot_message_id
+        slots["1"]["request_message_id"] = _slot_message_id("other-owner", "original-wire", receipt, 1)
+    runtime.service._update(WHO["id"], "original-wire", _image_slots=slots, **changes)
+    assert runtime.admission.claim_next() is None
+    assert [index for index, _ in observed.sends] == [1, 2]
+    assert original(runtime)["_image_slots"] == slots
+    if corruption != "hold":
+        assert recover(runtime)["status"] != "queued"
+        assert runtime.admission.claim_next() is None
+        assert [index for index, _ in observed.sends] == [1, 2]
+
+
+@pytest.mark.parametrize("changed", ["before_send", "missing_file", "wrong_output", "empty_file"])
+def test_read_saved_slots_and_revalidate_after_claim(runtime, monkeypatch, changed):
+    observed = fixture_upstream(runtime, monkeypatch, fail_slot=2)
+    execute(runtime, "openai_v1_image_generations", n=3)
+    assert recover(runtime)["status"] == "queued"
+    ctx = runtime.admission.claim_next()
+    assert ctx is not None
+    slots = original(runtime)["_image_slots"]
+    if changed == "before_send":
+        send = ctx.before_send
+        def corrupt():
+            latest = original(runtime)["_image_slots"]
+            latest["2"]["conversation_id"] = "conflicting-conversation"
+            runtime.admission.update_claim(ctx, _image_slots=latest)
+            send()
+        monkeypatch.setattr(ctx, "before_send", corrupt)
+    elif changed == "missing_file":
+        (runtime.store.input_dir / slots["1"]["output_ref"]).unlink()
+    elif changed == "empty_file":
+        (runtime.store.input_dir / slots["1"]["output_ref"]).write_bytes(b"[]")
+    else:
+        slots["0"]["output_ref"], slots["1"]["output_ref"] = slots["1"]["output_ref"], slots["0"]["output_ref"]
+        runtime.admission.update_claim(ctx, _image_slots=slots)
+    runtime.admission.execute(ctx)
+    assert [index for index, _ in observed.sends] == [1, 2]
+    assert original(runtime)["status"] == "unknown"
+    assert original(runtime)["upstream_outcome"] == "generated"
+    assert recover(runtime)["status"] == "unknown"
+    assert original(runtime)["recovery_next_at"] > runtime.clock.now
+    assert original(runtime)["_image_slots"]["0"]["output_ref"] == slots["0"]["output_ref"]
+    if changed in {"empty_file", "missing_file"}:
+        assert original(runtime)["_turn_reserved"] is False
+    if changed == "before_send":
+        assert original(runtime)["_image_slots"]["2"]["conversation_id"] == "conflicting-conversation"
+
+
+@pytest.mark.parametrize("flag", ["_send_hold", "_recovery_paused", "_recovery_suppressed"])
+def test_paused_saved_prefix_keeps_its_place_until_released(runtime, monkeypatch, flag):
+    observed = fixture_upstream(runtime, monkeypatch, fail_slot=1)
+    execute(runtime, "openai_v1_image_generations", n=2)
+    assert recover(runtime)["status"] == "queued"
+    runtime.service._update(WHO["id"], "original-wire", **{flag: True})
+    saved = original(runtime)["_image_slots"]
+    for _ in range(2):
+        assert runtime.admission.claim_next() is None
+        assert original(runtime)["status"] == "queued"
+        assert original(runtime)["_image_slots"] == saved
+    runtime.service._update(WHO["id"], "original-wire", **{flag: False})
+    ctx = runtime.admission.claim_next()
+    assert ctx is not None
+    runtime.admission.execute(ctx)
+    assert original(runtime)["status"] == "succeeded"
+    assert [i for i, _ in observed.sends] == [1, 2]
+
+
+def test_saved_slots_survive_rolling_diagnostic_timeline(runtime, monkeypatch):
+    observed = fixture_upstream(runtime, monkeypatch, fail_slot=3)
+    observed.handoff_count = 12
+    execute(runtime, "openai_v1_image_generations", n=4)
+    assert recover(runtime)["status"] == "queued"
+    timeline = original(runtime)["_execution_timeline"]
+    assert len(timeline) == 32 and sum(e["stage"] == "send_guard_passed" for e in timeline) < 3
+    ctx = runtime.admission.claim_next()
+    assert ctx is not None
+    runtime.admission.execute(ctx)
+    assert original(runtime)["status"] == "succeeded"
+    assert [i for i, _ in observed.sends] == [1, 2, 3, 4]
+
+
+def test_first_send_deadline_does_not_restart_after_a_verified_original_image(runtime, monkeypatch):
+    observed = fixture_upstream(runtime, monkeypatch)
+    deadline = datetime.fromtimestamp(runtime.clock.now + 1, timezone.utc).isoformat()
+    execute(runtime, "openai_v1_image_generations", n=2,
+            scheduling={"wait_deadline": deadline, "workflow_id": "multi-image"})
+    runtime.clock.now += 10
+    assert recover(runtime)["status"] == "queued"
+    ctx = runtime.admission.claim_next()
+    assert ctx is not None
+    runtime.admission.execute(ctx)
+    assert original(runtime)["status"] == "succeeded"
+    assert original(runtime)["_scheduling"]["wait_deadline"] == deadline
+    assert [i for i, _ in observed.sends] == [1, 2]
+
+
+@pytest.mark.parametrize("interrupt", ["claim", "sequence", "identity"])
+def test_lost_claim_for_next_slot_uses_saved_prefix_after_restart(runtime, monkeypatch, interrupt):
+    observed = fixture_upstream(runtime, monkeypatch, fail_slot=1)
+    execute(runtime, "openai_v1_image_generations", n=2)
+    assert recover(runtime)["status"] == "queued"
+    stale = runtime.admission.claim_next()
+    assert stale is not None
+    if interrupt != "claim":
+        stale.image_slot(1)
+    if interrupt == "identity":
+        from services.durable_image_forward import _slot_message_id
+        receipt = original(runtime)
+        slots = receipt["_image_slots"]
+        slots["1"] = {"request_message_id": _slot_message_id(WHO["id"], "original-wire", receipt, 1)}
+        runtime.admission.update_claim(stale, _image_slots=slots)
+    runtime.clock.now += runtime.admission.CLAIM_SECONDS + 2
+    runtime.admission.start()
+    try:
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline and original(runtime)["status"] != "succeeded":
+            time.sleep(0.02)
+        assert original(runtime)["status"] == "succeeded", original(runtime).get("waiting")
+        assert [i for i, _ in observed.sends] == [1, 2]
+        from services.request_context import AdmissionLost
+        with pytest.raises(AdmissionLost):
+            stale.before_send()
+        assert original(runtime)["status"] == "succeeded"
+    finally:
+        runtime.admission.stop()
+
+
+def test_daemon_recovers_original_then_dispatches_only_remaining_slots(runtime, monkeypatch):
+    observed = fixture_upstream(runtime, monkeypatch, fail_slot=2)
+    execute(runtime, "openai_v1_image_generations", n=4, stream=True)
+    receipt = original(runtime)
+    first = receipt["_image_slots"]["0"]["output_ref"]
+    runtime.clock.now = max(runtime.clock.now, receipt.get("recovery_next_at") or 0) + 1
+    runtime.admission.start()
+    try:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and original(runtime)["status"] != "succeeded":
+            time.sleep(0.02)  # Observe the stored receipt only. No read/claim/wake callback.
+        after = original(runtime)
+        assert after["status"] == "succeeded", after.get("waiting")
+        assert after["_image_slots"]["0"]["output_ref"] == first
+        assert after["provider_binding_id"] == receipt["provider_binding_id"]
+        assert [index for index, _ in observed.sends] == [1, 2, 3, 4]
+        assert observed.downloads == [2]
+    finally:
+        runtime.admission.stop()
+
+
 def test_expired_recovery_worker_cannot_overwrite_new_claim_or_requeue_twice(runtime, monkeypatch):
     observed = fixture_upstream(runtime, monkeypatch, saved_ids=True)
     execute(runtime, "openai_v1_image_generations", n=2)
@@ -251,7 +438,9 @@ def test_expired_recovery_worker_cannot_overwrite_new_claim_or_requeue_twice(run
         release.set()
         assert reading.result(timeout=2)["status"] == "queued"
     assert original(runtime)["_image_slots"]["0"]["output_ref"] == new_ref
-    runtime.admission.execute(runtime.admission.claim_next())
+    admitted = runtime.admission.claim_next()
+    assert admitted is not None
+    runtime.admission.execute(admitted)
     assert original(runtime)["status"] == "succeeded"
     assert [index for index, _ in observed.sends] == [1, 2]
 

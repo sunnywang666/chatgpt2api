@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 
 from services.request_context import AdmissionLost, current_request, trusted_source
+from services.task_store import has_prior_image_slot
 from utils.upstream_error import safe_upstream_error, safe_upstream_response_ids
 
 
@@ -470,7 +471,10 @@ def run(service, owner, request_id, body):
         current = raw_receipt(service, owner, request_id)
         code = getattr(exc, "code", None)
         not_sent = not current.get("_submission_started")
-        if not_sent and (isinstance(exc, AdmissionLost) or code in {
+        # A failed read of an earlier output is not proof that the entire
+        # original request was never sent. Keep its slots on the original.
+        partial_image = current.get("_operation") == "image" and has_prior_image_slot(current)
+        if not_sent and (partial_image or isinstance(exc, AdmissionLost) or code in {
                 "codex_busy", "codex_bound_account_unavailable", "codex_transport_failed",
                 "CONVERSATION_BINDING_UNAVAILABLE", "IMAGE_RESOURCE_UNAVAILABLE"}):
             deferred = True

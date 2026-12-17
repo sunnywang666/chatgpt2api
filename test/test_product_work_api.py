@@ -499,6 +499,29 @@ def test_capability_logging_failure_does_not_change_read(services, monkeypatch):
     assert response.json()["product_count_limit"] == 0
 
 
+def test_capacity_api_does_not_block_settings_or_report_false_zero_while_accounts_are_locked(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from test.test_pool_admission import build
+    accounts, store, admission = build(tmp_path)
+    service = ProductWorkService(SimpleNamespace(admission=admission, store=store), None)
+    monkeypatch.setattr(product_works, "require_identity", lambda *a, **k: IDENTITY)
+    monkeypatch.setattr(product_works, "get_product_work_service", lambda: service)
+    app = FastAPI()
+    app.include_router(product_works.create_router())
+    with TestClient(app) as client, ThreadPoolExecutor(1) as executor:
+        def request():
+            return client.get("/api/product-works/capabilities", headers={"x-workbench-consumer": "wb-to-ozon"})
+
+        with accounts.admission_transaction():
+            response = executor.submit(request).result(timeout=2)
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "PRODUCT_WORK_UNAVAILABLE"
+        assert "product_count_limit" not in response.json()
+        resumed = request()
+        assert resumed.status_code == 200
+        assert resumed.json()["product_count_limit"] == 0  # The actual empty file has now been read.
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_capability_probe_preserves_no_argument_legacy_capacity_reader(monkeypatch, wrapped):
     calls = []
