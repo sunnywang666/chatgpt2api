@@ -4301,6 +4301,38 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(finished[0]["queue_wait_seconds"], 0)
         self.assertEqual(len(self.calls), 1)
 
+    def test_saved_text_is_idle_for_immediate_account_handoff_before_bookkeeping(self):
+        from services.advanced_session_successor import _idle
+
+        self.submit("copy", source="internal:listing")
+        ctx = self.admission.claim_next()
+        saved = []
+        stage = ctx.record_stage
+
+        def observe(name, **extra):
+            if name == "artifact_saved":
+                saved.append(ctx.receipt())
+            return stage(name, **extra)
+
+        ctx.record_stage = observe
+        self.admission.execute(ctx)
+        self.assertEqual(len(saved), 1)
+        row = saved[0]
+        self.assertEqual((row["status"], row["content"], row["_claim_id"]),
+                         ("succeeded", "done", ctx.claim))
+        self.assertTrue(_idle(row, self.clock()), "saved copy still blocks its next image until lease expiry")
+        self.assertTrue(_idle(ctx.receipt(), self.clock()))
+        self.assertEqual(len(self.calls), 1)
+        for key in ("_recovery_paused", "_send_hold", "_turn_reserved", "_executing",
+                    "recovery_claim_id", "_recovery_claim_id"):
+            with self.subTest(key=key):
+                self.assertFalse(_idle({**row, key: True}, self.clock()))
+        with self.assertRaises(AdmissionLost):
+            self.admission.renew_claim(ctx)
+        stages = [s.get("stage") for s in ctx.receipt()["_execution_timeline"]]
+        self.assertIn("artifact_saved", stages)
+        self.assertIn("task_finished", stages)
+
     def test_terminal_commit_wakes_independent_claim_before_slow_outcome_observation(self):
         first_saved, outcome_started, release_outcome, next_started = (
             threading.Event(), threading.Event(), threading.Event(), threading.Event())

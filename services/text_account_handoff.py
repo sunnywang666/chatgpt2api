@@ -1003,7 +1003,7 @@ def _queued_source(store, db, owner, rid, digest, old, child_id):
 def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
            allow_late_original=False, prepare_copy=False, failed_copy_result=None, gallery_preview=None,
            gallery_child_id=None, gallery_read=False, allow_queued=False, registered_child=None):
-    from services.advanced_session_successor import _idle
+    from services.advanced_session_successor import _idle, has_independent_hold
     from services.product_work import admission_control
     from services.text_task_service import TextTaskService
 
@@ -1043,7 +1043,6 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
             or original.get("status") not in ({"unknown", "failed", "succeeded"}
                 if unavailable and (allow_late_original or correction) else {"unknown", "failed"}
                 if unavailable else {"succeeded", "failed"})
-            or not _idle(original, now) and not allow_late_original
             or original.get("upstream_unfinished") and not (allow_late_original
                 or unavailable and original.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL")
             or original.get("upstream_outcome") == "unknown" and not unavailable
@@ -1077,6 +1076,24 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
             or {"kind": "text", "owner": owner, "request_id": original_id,
                 "step_ref": original["_product_work"].get("step_ref")} not in parent["members"]):
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+    if not _idle(original, now) and not allow_late_original:
+        # The preview may race a previous version's still-live lease, or
+        # a verified recovery reader may finish ahead of its sender. Never
+        # admit a child here. Only advertise a temporary read failure for
+        # that exact, finite sender window, with no independent hold.
+        until, claim = original.get("_claim_until"), original.get("_claim_id")
+        if (prepare_copy and not unavailable and original.get("status") == "succeeded"
+                and original.get("upstream_outcome") == "completed"
+                and original.get("_submission_started") is True
+                and isinstance(claim, str) and claim and type(until) in (int, float)
+                and math.isfinite(until) and now < until
+                and (original.get("_executing") is False and original.get("_turn_reserved") is False
+                     or original.get("_executing") is True
+                     and isinstance(original.get("_recovered_final_sender"), dict)
+                     and original["_recovered_final_sender"].get("claim_id") == claim)
+                and not has_independent_hold(original)):
+            reject("CHAT_SUPERSEDE_READ_UNAVAILABLE")
+        reject()
     if mode == UNAVAILABLE_SESSION_MODE:
         active = parent.get("active_session")
         prior_sends = _prior_redo_sends(store, db, owner, original, parent, now,

@@ -2098,6 +2098,40 @@ def test_malformed_proof_and_ambiguous_failure_fail_closed(h):
         service.submit_account_handoff("owner", "first", payload(target, digest, context), source="internal:listing")
 
 
+def test_live_saved_sender_is_retryable_only_for_preview_and_never_authorizes_a_send(h, monkeypatch):
+    service, store, target, digest, context = h
+    monkeypatch.setattr(ai, "text_task_service", service)
+    monkeypatch.setattr(ai, "require_identity", lambda *_a, **_k: {"role": "admin", "id": "owner"})
+    monkeypatch.setattr(ai, "trusted_source", lambda *_a: "internal:listing")
+    app = FastAPI()
+    app.include_router(ai.create_router())
+    with store.transaction() as db:
+        saved = store.read_receipt(db, "text", "owner", "first")
+        saved.update(_claim_id="sender", _claim_until=service._now() + 15)
+        store.write_receipt(db, "text", "owner", "first", saved)
+    with TestClient(app) as client:
+        url = "/api/conversation-bindings/text-requests/first/account-handoff"
+        response = client.get(url)
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "CHAT_SUPERSEDE_READ_UNAVAILABLE"
+        rejected = client.post(url, json=payload(target, digest, context))
+        assert rejected.status_code == 409
+        assert rejected.json()["detail"]["code"] == "CHAT_ACCOUNT_HANDOFF_INVALID"
+        with pytest.raises(ConversationBindingError):
+            service.submit_account_handoff("owner", "first", payload(target, digest, context), source="internal:listing")
+        for flag in ("_recovery_paused", "_send_hold", "recovery_claim_id", "_turn_reserved"):
+            with store.transaction() as db:
+                store.write_receipt(db, "text", "owner", "first", {**saved, flag: True})
+            assert client.get(url).status_code == 409, flag
+        with store.transaction() as db:
+            assert store.read_receipt(db, "text", "owner", "child") is None
+            store.write_receipt(db, "text", "owner", "first", saved)
+        service.clock.now += 16
+        ready = client.get(url)
+        assert ready.status_code == 200
+        assert ready.json()["original_input_hash"] == digest and ready.json()["existing"] is None
+
+
 def test_trusted_http_get_and_post(h, monkeypatch):
     service, _store, target, digest, context = h
     monkeypatch.setattr(ai, "text_task_service", service)

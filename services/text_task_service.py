@@ -472,7 +472,7 @@ class TextTaskService:
         return True
 
     @classmethod
-    def _completed_reserved_original_recheck(cls, receipt, now=None):
+    def _completed_reserved_original_recheck(cls, receipt, now=None, *, sender_exit=False):
         """Whether a legacy saved success needs one exact original GET.
 
         Earlier writers could durably save a recovered answer while retaining
@@ -491,7 +491,11 @@ class TextTaskService:
                 or receipt.get("status") != "succeeded"
                 or receipt.get("upstream_outcome") != "completed"
                 or receipt.get("error_code") is not None
-                or receipt.get("_turn_reserved") is not True
+                # The original stream can already have released the turn
+                # before the recovery reader saved the exact final. Only
+                # the verified sender exit may consume that proof too.
+                or (receipt.get("_turn_reserved") is not True
+                    and not (sender_exit and receipt.get("_turn_reserved") is False))
                 or not isinstance(receipt.get("content"), str) or not receipt["content"].strip()
                 or receipt.get("_recovery_paused") is True or receipt.get("_recovery_suppressed") is True
                 or receipt.get("_completion") or receipt.get("_completion_of")
@@ -577,6 +581,17 @@ class TextTaskService:
             "final_message_id": evidence["final_message_id"],
         }
 
+    @staticmethod
+    def _release_verified_original_turn(receipt):
+        """Called only after an exact terminal GET or a proven sender exit."""
+        receipt["_turn_reserved"] = False
+        receipt.pop("_recovered_final_sender", None)
+        until = receipt.get("_claim_until")
+        if (receipt.get("_executing") is False and not receipt.get("_send_hold")
+                and isinstance(receipt.get("_claim_id"), str) and receipt["_claim_id"]
+                and type(until) in (int, float) and math.isfinite(until)):
+            receipt["_claim_until"] = 0
+
     @classmethod
     def retire_recovered_final_after_sender_exit(cls, receipt, claim):
         """Release a completed original only from that sender's real finally."""
@@ -587,10 +602,11 @@ class TextTaskService:
             TURN_END_EVIDENCE_FIELD: receipt.get(TURN_END_EVIDENCE_FIELD),
         }, require_reader_identity=False)
         if (marker is None or marker != receipt.get("_recovered_final_sender")
-                or not cls._completed_reserved_original_recheck(receipt)):
+                or receipt.get("_send_hold") or receipt.get("upstream_unfinished")
+                or receipt.get("_upstream_terminal") is False
+                or not cls._completed_reserved_original_recheck(receipt, sender_exit=True)):
             return False
-        receipt.update(_turn_reserved=False)
-        receipt.pop("_recovered_final_sender", None)
+        cls._release_verified_original_turn(receipt)
         return True
 
     @staticmethod
@@ -2126,11 +2142,8 @@ class TextTaskService:
                             and self._recovered_original_final_retires_turn(
                                 current, {**updated, **(recovered or {})}, recovered,
                                 expired_execution=expired_execution)):
-                        updated.update(
-                            _turn_reserved=False,
-                            **{TURN_END_EVIDENCE_FIELD: dict(recovered[TURN_END_EVIDENCE_FIELD])},
-                        )
-                        updated.pop("_recovered_final_sender", None)
+                        updated[TURN_END_EVIDENCE_FIELD] = dict(recovered[TURN_END_EVIDENCE_FIELD])
+                        self._release_verified_original_turn(updated)
                     elif (not error_code and current.get("_executing") is True
                           and not expired_execution):
                         marker = self._recovered_final_sender_marker(
@@ -2473,8 +2486,7 @@ class TextTaskService:
                 # reached one terminal final.  Retire only this completed
                 # original turn; a live sender, pause, successor recovery, or
                 # non-final observation remains protected above.
-                updated["_turn_reserved"] = False
-                updated.pop("_recovered_final_sender", None)
+                self._release_verified_original_turn(updated)
             elif (not error_code and current.get("_executing") is True
                   and not expired_execution):
                 marker = self._recovered_final_sender_marker(updated, recovered)
@@ -6631,7 +6643,7 @@ class TextTaskService:
                 "targets": [] if child else account_service.text_successor_targets(
                     original["model"], original["provider_account_identity"])}
 
-    def read_account_handoff(self, owner, original_id, *, source):
+    def read_account_handoff(self, owner, original_id, *, source, for_submission=False):
         """Read a known old turn and its one fresh-account next-step child."""
         from services.text_account_handoff import (source as handoff_source, FIELD, validate,
             original_bound_model_eligibility, _non_text_recognition, original_account_target,
@@ -6671,7 +6683,11 @@ class TextTaskService:
                             prepare_copy=child is None, allow_queued=True,
                             registered_child=child and child["request_id"])
                         unavailable = bool(original.get("_missing_copy_result"))
-                    except ConversationBindingError:
+                    except ConversationBindingError as exc:
+                        # Only GET may report the short preview window.
+                        # POST's preflight keeps the original conflict path.
+                        if exc.code == "CHAT_SUPERSEDE_READ_UNAVAILABLE" and not for_submission:
+                            raise
                         digest, original, _parent = handoff_source(self.store, db, owner, original_id,
                             self._now(), mode=UNAVAILABLE_SESSION_MODE, gallery_preview=gallery if not children else None)
                         unavailable = True
@@ -8032,11 +8048,24 @@ class TextTaskService:
                 # marker, leaving the canonical successor's history intact.
                 result.pop("request_parent_message_id", None)
                 result.pop("_submission_parent_message_id", None)
+            context = current_request.get()
+            if (claim and context is not None
+                    and (context.kind, context.owner, context.request_id, context.claim)
+                    == ("text", owner, request_id, claim)
+                    and not missing_attempt and not body.get("_editable")
+                    and receipt.get("_route", "chat") == "chat" and receipt.get("_operation", "text") == "text"
+                    and not receipt.get("_forward_protocol")
+                    and not result.get("upstream_unfinished") and result.get("_upstream_terminal") is not False
+                    and isinstance(result.get("content"), str) and result["content"].strip()):
+                # _update rechecks this claim under the same writer as the
+                # saved result. End only its execution deadline so the next
+                # handoff can observe idle without losing the sender identity
+                # used by outcome logging and late-result guards.
+                result = {**result, "_claim_until": 0}
             self._update(owner, request_id, **{**result, "status": "succeeded", "finished_at": self._now(),
                                               "_executing": False, "_turn_reserved": False})
             if missing_attempt:
                 self._mark_missing_successor_recovered(owner, request_id, missing_result_source)
-            context = current_request.get()
             if context is not None and hasattr(context, "record_stage"):
                 context.record_stage("artifact_saved")
         except ConversationBindingError as exc:

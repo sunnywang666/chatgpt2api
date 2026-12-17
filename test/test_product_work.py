@@ -474,7 +474,8 @@ def test_real_image_admission_retires_execution_but_keeps_claim_identity(tmp_pat
     assert result["state"] == "closing" and result["slot_held"] and result["cleanup_pending"]
 
 
-def test_real_text_admission_retires_turn_and_allows_product_close(tmp_path):
+@pytest.mark.parametrize("legacy_deadline", [False, True])
+def test_real_text_admission_retires_turn_and_allows_product_close(tmp_path, legacy_deadline):
     from datetime import datetime, timezone
     from services.request_context import current_request
     from services.text_task_service import TextTaskService
@@ -506,6 +507,8 @@ def test_real_text_admission_retires_turn_and_allows_product_close(tmp_path):
 
     context = admission.claim_next()
     assert context and context.kind == "text"
+    deadline = context.receipt()["_claim_until"]
+    assert deadline > clock.now
     product = ProductWorkService(text, SimpleNamespace(archive_product_work=lambda *args: None), clock=clock)
     with pytest.raises(WorkLifecycleError, match="TURN_UNFINISHED"):
         product.close(IDENTITY, "P")
@@ -513,13 +516,19 @@ def test_real_text_admission_retires_turn_and_allows_product_close(tmp_path):
     with store.connect() as db:
         receipt = store.read_receipt(db, "text", "owner", "text")
     assert receipt["status"] == "succeeded" and receipt["content"] == "saved normal text result"
-    assert receipt["_claim_id"] == context.claim and receipt["_claim_until"] > clock.now
+    assert receipt["_claim_id"] == context.claim and receipt["_claim_until"] == 0
+    if legacy_deadline:
+        # A pre-upgrade success may still have its old future deadline.
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "owner", "text", {**receipt, "_claim_until": deadline})
     assert receipt["_executing"] is False and receipt["_turn_reserved"] is False
     result = product.close(IDENTITY, "P")
     assert result["state"] == "closing" and result["slot_held"] and result["cleanup_pending"]
 
 
-def test_live_sender_exact_recovery_releases_only_from_same_finally_and_allows_close(tmp_path):
+@pytest.mark.parametrize("reserved", [True, False])
+def test_live_sender_exact_recovery_releases_only_from_same_finally_and_allows_close(tmp_path, reserved):
+    from services.advanced_session_successor import _idle
     from datetime import datetime, timezone
     from unittest.mock import Mock
     from services.conversation_binding_service import ConversationBindingService
@@ -552,9 +561,10 @@ def test_live_sender_exact_recovery_releases_only_from_same_finally_and_allows_c
                    "conversation_id": "conversation", "parent_message_id": "parent"})
         # The sender remains inside execute(); recovery saves the exact final
         # first, and this later callback must not replace that saved result.
-        text._update("owner", "live-recovered", status="unknown",
+        text._update("owner", "live-recovered", status="unknown", _turn_reserved=reserved,
                      error_code="CONVERSATION_OUTCOME_UNKNOWN", upstream_outcome="unknown")
         assert text.read("owner", "live-recovered")["content"] == "exact original final"
+        assert not _idle(current_request.get().receipt(), clock())
         live_product = ProductWorkService(text, SimpleNamespace(archive_product_work=lambda *args: None), clock=clock)
         assert live_product.get(IDENTITY, "P")["state"] == "active"
         with pytest.raises(WorkLifecycleError, match="TURN_UNFINISHED"):
@@ -580,6 +590,7 @@ def test_live_sender_exact_recovery_releases_only_from_same_finally_and_allows_c
     assert saved["parent_message_id"] != "late-final"
     assert saved["_executing"] is False and saved["_turn_reserved"] is False
     assert "_recovered_final_sender" not in saved and reads == ["live-recovered"] and sends == ["send"]
+    assert saved["_claim_id"] == context.claim and _idle(saved, clock())
 
     reopened = TextTaskService(store.path, admission=admission, clock=clock)
     product = ProductWorkService(reopened, SimpleNamespace(archive_product_work=lambda *args: None), clock=clock)
