@@ -4403,7 +4403,7 @@ class AdmissionTests(unittest.TestCase):
         admission = PoolAdmission.__new__(PoolAdmission)
         admission.store = DelayedCommitStore()
         admission.settings = lambda: {}
-        admission.accounts = SimpleNamespace(admission_transaction=nullcontext)
+        admission.accounts = SimpleNamespace(admission_transaction=nullcontext, list_accounts=lambda: [])
         context = TimingContext()
         with patch("services.pool_admission.time.monotonic", side_effect=lambda: now[0]):
             with admission._final_guard_transaction(context):
@@ -4629,6 +4629,329 @@ class AdmissionTests(unittest.TestCase):
                 self.assertEqual(failures[-1]["reason"], reason)
                 self.assertNotIn("fixture-token", "\n".join(captured.output))
                 self.assertNotIn("private image input", "\n".join(captured.output))
+
+    def _exercise_slow_account_reload(self, send):
+        self.write_accounts(2)
+        self.submit("slow-account-active")
+        active = self.admission.claim_next()
+        self.submit("slow-account-next", owner="second")
+        pending = self.admission.claim_next() if send else None
+        entered, release = threading.Event(), threading.Event()
+        original = self.accounts._load_accounts
+
+        def stopped_read():
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError("test did not release the account read")
+            return original()
+
+        with patch.object(self.accounts, "_load_accounts", side_effect=stopped_read), \
+                ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(pending.before_send if send else self.admission.claim_next)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.admission.renew_claim(active, busy_timeout_secs=.25)
+                self.assertFalse(future.done())
+            finally:
+                release.set()
+            result = future.result(timeout=2)
+        if send:
+            self.assertTrue(self.read("text", "second", "slow-account-next")["_submission_started"])
+        else:
+            self.assertEqual(result.request_id, "slow-account-next")
+        self.assertEqual(self.calls, [])
+
+    def test_account_reload_does_not_hold_the_writer_at_claim(self):
+        self._exercise_slow_account_reload(False)
+
+    def test_account_reload_does_not_hold_the_writer_at_send(self):
+        self._exercise_slow_account_reload(True)
+
+    def test_claim_timing_starts_after_slow_planning_on_the_original(self):
+        self.submit("planned")
+        original = self.admission._snapshot
+
+        def plan(*args, **kwargs):
+            snapshot = original(*args, **kwargs)
+            self.clock.now += self.admission.CLAIM_SECONDS + 1
+            return snapshot
+
+        with patch.object(self.admission, "_snapshot", side_effect=plan):
+            claimed = self.admission.claim_next()
+        self.assertEqual(claimed.claimed_at, self.clock())
+        self.assertEqual(self.read("text", "happy", "planned")["_claim_until"],
+                         self.clock() + self.admission.CLAIM_SECONDS)
+        self.admission.execute(claimed)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_heartbeat_cannot_restart_an_expired_unclaimed_turn(self):
+        self.submit("expired-stalled")
+        previous = self.admission.claim_next()
+        self.clock.now += self.admission.CLAIM_SECONDS + 1
+        with self.assertRaises(AdmissionLost):
+            self.admission.renew_claim(previous)
+        with self.assertRaises(AdmissionLost):
+            previous.before_send()
+        self.assertEqual(self.calls, [])
+
+    def test_heartbeat_cannot_restart_an_already_sent_unknown_turn(self):
+        self.submit("late-receipt")
+        claim = self.admission.claim_next()
+        result_pending, release = threading.Event(), threading.Event()
+
+        def runner(body, on_cursor):
+            current_request.get().before_send()
+            self.calls.append(("happy", "late-receipt", body))
+            result_pending.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release the original response")
+            return {"content": "late exact result"}
+
+        self.text.runner = runner
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            original = executor.submit(self.admission.execute, claim)
+            try:
+                self.assertTrue(result_pending.wait(2))
+                self.clock.now += self.admission.CLAIM_SECONDS + 1
+                self.assertIsNone(self.admission.claim_next())
+                before = self.read("text", "happy", "late-receipt")
+                self.assertEqual(before["status"], "unknown")
+                with self.assertRaises(AdmissionLost):
+                    self.admission.renew_claim(claim)
+                with self.assertRaises(AdmissionLost):
+                    claim.before_send()
+                self.assertEqual(before, self.read("text", "happy", "late-receipt"))
+            finally:
+                release.set()
+            original.result(timeout=2)
+        exact = self.read("text", "happy", "late-receipt")
+        self.assertEqual((exact["status"], exact["content"]), ("succeeded", "late exact result"))
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(len(self.calls), 1)
+
+    def test_daemon_reclaims_expired_unsent_after_account_lock_opens_without_consumer_poll(self):
+        self.submit("interrupted")
+        stale = self.admission.claim_next()
+        self.clock.now += self.admission.CLAIM_SECONDS + 1
+        self.submit("following")
+        ended = {key: threading.Event() for key in ("interrupted", "following")}
+        busy = threading.Event()
+        execute = self.admission.execute
+
+        def observe(context):
+            try:
+                execute(context)
+            finally:
+                ended[context.request_id].set()
+
+        def log(entry):
+            if entry.get("reason") == "account_authority_busy":
+                busy.set()
+
+        with patch.object(self.admission, "execute", side_effect=observe), \
+                patch.object(self.admission, "_start_image_capability_refresh", return_value=None), \
+                patch("services.pool_admission.logger.warning", side_effect=log):
+            try:
+                with self.accounts.admission_transaction():
+                    self.admission.start()
+                    self.assertTrue(busy.wait(2))
+                    self.assertEqual(self.calls, [])
+                # No wake, claim or public task read. Only the normal daemon runs.
+                for event in ended.values():
+                    self.assertTrue(event.wait(5))
+            finally:
+                self.admission.stop()
+                if self.admission._recovery_thread is not None:
+                    self.admission._recovery_thread.join(2)
+        with self.assertRaises(AdmissionLost):
+            stale.before_send()
+        self.assertEqual([entry[1] for entry in self.calls], ["interrupted", "following"])
+        for key in ended:
+            self.assertEqual(self.read("text", "happy", key)["status"], "succeeded")
+
+    def test_late_image_after_heartbeat_exhaustion_keeps_original_without_new_send(self):
+        pending, release, exhausted = threading.Event(), threading.Event(), threading.Event()
+        sends = []
+
+        def generate(payload):
+            context = current_request.get()
+            context.before_send()
+            sends.append(context.request_id)
+            pending.set()
+            if not release.wait(6):
+                raise TimeoutError("test did not release the late image")
+            return {"data": [{"b64_json": "aGVsbG8="}],
+                    "_provider_binding_id": payload["provider_binding_id"],
+                    "_provider_account_identity": payload["provider_account_identity"],
+                    "_conversation_id": "chat-late", "_parent_message_id": "image-final"}
+
+        def log(entry):
+            if entry.get("stage") == "claim_heartbeat_exhausted":
+                exhausted.set()
+
+        self.images = ImageTaskService(self.root / "image_tasks.json", admission=self.admission,
+                                       store=self.store, generation_handler=generate)
+        self.admission.register("image", lambda ctx, body: self.images._run_task(
+            ctx.owner + ":" + ctx.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+        self.image("image-late")
+        with patch.object(self.admission, "CLAIM_SECONDS", .3), \
+                patch.object(self.admission, "CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS", .02), \
+                patch.object(self.admission, "CLAIM_HEARTBEAT_RETRY_SECS", .01), \
+                patch("services.pool_admission.logger.warning", side_effect=log), \
+                ThreadPoolExecutor(max_workers=1) as executor:
+            claim = self.admission.claim_next()
+            worker = executor.submit(self.admission.execute, claim)
+            try:
+                self.assertTrue(pending.wait(2))
+                with self.store.transaction():
+                    self.assertTrue(exhausted.wait(2))
+                self.clock.now += 1
+                self.assertIsNone(self.admission.claim_next())
+                unknown = self.read("image", "happy", "image-late")
+                self.assertEqual(unknown["status"], "error")
+                self.assertEqual(unknown["error_code"], "CONVERSATION_OUTCOME_UNKNOWN")
+                self.assertTrue(unknown["_submission_started"])
+                with self.assertRaises(AdmissionLost):
+                    self.admission.renew_claim(claim)
+                with self.assertRaises(AdmissionLost):
+                    claim.before_send()
+                self.assertEqual(self.read("image", "happy", "image-late"), unknown)
+            finally:
+                release.set()
+            worker.result(timeout=2)
+        saved = self.read("image", "happy", "image-late")
+        self.assertEqual((saved["status"], saved["data"]), ("success", [{"b64_json": "aGVsbG8="}]))
+        self.assertEqual(saved["_input_ref"], unknown["_input_ref"])
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(sends, ["image-late"])
+
+    def test_external_account_replacement_aborts_both_claim_and_send(self):
+        peer, _, _ = build(self.root, self.clock)
+        self.submit("peer-disabled")
+        snapshot = self.admission._snapshot
+
+        def disable(*args, **kwargs):
+            result = snapshot(*args, **kwargs)
+            peer.update_account("fixture-token-0", {"managed_disabled": True}, quiet=True)
+            return result
+
+        with patch.object(self.admission, "_snapshot", side_effect=disable):
+            self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(self.read("text", "happy", "peer-disabled")["status"], "queued")
+        self.assertIsNone(self.admission.claim_next())
+        peer.update_account("fixture-token-0", {"managed_disabled": False, "status": "正常"}, quiet=True)
+        claim = self.admission.claim_next()
+        preload = self.admission._read_account_authority
+
+        def disable_before_writer():
+            old = preload()
+            peer.update_account("fixture-token-0", {"managed_disabled": True}, quiet=True)
+            return old
+
+        with patch.object(self.admission, "_read_account_authority", side_effect=disable_before_writer), \
+                self.assertRaisesRegex(AdmissionLost, "account authority busy"):
+            claim.before_send()
+        current = self.read("text", "happy", "peer-disabled")
+        self.assertFalse(current["_submission_started"])
+        self.assertEqual(current["status"], "queued")
+        self.clock.now += 2
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(self.calls, [])
+
+    def _exercise_busy_account_writer(self, stage):
+        self.write_accounts(2)
+        self.submit("still-active")
+        active = self.admission.claim_next()
+        self.submit("contender", owner="second")
+        sending = self.admission.claim_next() if stage.startswith("send") else None
+        if stage.startswith("send"):
+            self.assertIsNotNone(sending)
+        # Freeze the account authority at each acquisition independently, using
+        # the real AccountStateLock, its file lock and a separate SQLite writer.
+        at_guard, locked = threading.Event(), threading.Event()
+        guard = self.accounts.admission_transaction()
+        take = guard.acquire
+        nth = 2 if stage in ("commit", "send-commit") else 1
+
+        def intercept(*args, **kwargs):
+            nonlocal nth
+            if threading.current_thread().name.startswith("contender"):
+                nth -= 1
+                if nth == 0:
+                    at_guard.set()
+                    self.assertTrue(locked.wait(2))
+            return take(*args, **kwargs)
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="contender") as executor, \
+                patch.object(guard, "acquire", side_effect=intercept):
+            collision = executor.submit(sending.before_send if sending else self.admission.claim_next)
+            self.assertTrue(at_guard.wait(2))
+            with guard:
+                locked.set()
+                self.admission.renew_claim(active, busy_timeout_secs=.5)
+                if sending:
+                    with self.assertRaisesRegex(AdmissionLost, "account authority busy"):
+                        collision.result(timeout=1)
+                else:
+                    self.assertIsNone(collision.result(timeout=1))
+                waiting = self.read("text", "second", "contender")
+                self.assertEqual(waiting["status"], "queued")
+                self.assertFalse(waiting.get("_submission_started"))
+                if sending:
+                    self.assertEqual(waiting["waiting"]["reasons"], ["account_authority_busy"])
+                self.assertEqual(self.calls, [])
+        self.clock.now += 2
+        picked = self.admission.claim_next()
+        self.assertEqual((picked.request_id, picked.owner), ("contender", "second"))
+        if sending:
+            self.assertNotEqual(picked.claim, sending.claim)
+            with self.assertRaises(AdmissionLost):
+                sending.before_send()
+        self.admission.execute(active)
+        self.admission.execute(picked)
+        self.assertEqual([entry[1] for entry in self.calls], ["still-active", "contender"])
+        self.assertIsNone(self.admission.claim_next())
+
+    def test_busy_account_reader_releases_writer_before_planning(self):
+        self._exercise_busy_account_writer("plan")
+
+    def test_busy_account_reader_releases_writer_before_claim_commit(self):
+        self._exercise_busy_account_writer("commit")
+
+    def test_busy_account_reader_releases_writer_at_final_send_guard(self):
+        self._exercise_busy_account_writer("send")
+
+    def test_busy_account_reader_releases_writer_at_send_recheck(self):
+        self._exercise_busy_account_writer("send-commit")
+
+    def test_persistent_sqlite_contention_stops_heartbeat_and_fences_old_executor(self):
+        self.submit("one-original")
+        claim = self.admission.claim_next()
+        done = threading.Event()
+        with patch.object(self.admission, "CLAIM_SECONDS", .18), \
+                patch.object(self.admission, "CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS", .01), \
+                patch.object(self.admission, "CLAIM_HEARTBEAT_RETRY_SECS", .01), \
+                patch("services.pool_admission.logger.warning") as logged, self.store.transaction():
+            heart = self.admission._start_claim_heartbeat(claim, done, name="held-writer")
+            try:
+                heart.join(1)
+                self.assertFalse(heart.is_alive(), "a blocked writer must not cause endless retries")
+                events = [entry.args[0] for entry in logged.call_args_list]
+                self.assertEqual([e["stage"] for e in events],
+                                 ["claim_heartbeat_failed", "claim_heartbeat_exhausted"])
+                self.assertTrue(all(e["sqlite_errorcode"] == 5 for e in events))
+                self.assertNotIn("one-original", str(events))
+            finally:
+                done.set()
+                heart.join(1)
+        self.clock.now += self.admission.CLAIM_SECONDS + 1
+        recovered = self.admission.claim_next()
+        self.assertEqual(recovered.request_id, claim.request_id)
+        self.assertNotEqual(recovered.claim, claim.claim)
+        with self.assertRaises(AdmissionLost):
+            claim.before_send()
+        self.admission.execute(recovered)
+        self.assertEqual(len(self.calls), 1)
 
     def test_claim_renewal_uses_writer_acquisition_time_after_sqlite_contention(self):
         self.submit("heartbeat-contention")

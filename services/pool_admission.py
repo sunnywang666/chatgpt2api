@@ -588,7 +588,7 @@ def record_unsent_failure(context, receipt, at, error_type=None, reason=None):
     if error_type:
         entry["error_type"] = error_type
     if reason in {"claim_expired", "image_capacity_changed", "scheduling_changed",
-                  "work_not_active", "send_guard_rejected", "conversation_occupied", "account_unavailable",
+                  "work_not_active", "send_guard_rejected", "conversation_occupied", "account_unavailable", "account_authority_busy",
                   "image_capability_unavailable", "image_binding_changed"}:
         entry["reason"] = reason
     code = receipt.get("error_code")
@@ -1034,6 +1034,10 @@ def image_generation_active(kind, receipt, active):
     return not (generated or ended) and (receipt.get("upstream_unfinished") is True or active)
 
 
+class _AccountAuthorityBusy(AdmissionLost):
+    """The account view could not be verified inside a short writer window."""
+
+
 class PreparedCapacityBusy(AdmissionLost):
     """A known-unsent prepared request lost the final capacity race."""
 
@@ -1199,6 +1203,7 @@ class PoolAdmission:
     # wait: a queued admission transaction would then outlive this claim.
     CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS = 0.25
     CLAIM_HEARTBEAT_RETRY_SECS = 0.25
+    WRITER_ACCOUNT_WAIT_SECS = 0.05
     # Existing text executor's retained-input protection; waiting inputs live
     # on disk. This is an execution memory ceiling, not an account/user budget.
     MAX_ACTIVE_INPUT_BYTES = 256 * 1024 * 1024
@@ -1959,9 +1964,45 @@ class PoolAdmission:
         return getattr(self.accounts, "admission_transaction", nullcontext)()
 
     @contextmanager
+    def _bounded_account_guard(self, *, loaded=False):
+        """Read before the writer, then recheck without waiting on account I/O."""
+        guard = self._account_guard()
+        if not hasattr(guard, "acquire"):  # context-only synthetic adapters
+            with guard:
+                yield
+            return
+        # AccountStateLock budgets both its local RLock and the file lock.
+        # On contention abort the transaction. Never use a stale account view.
+        acquire = getattr(guard, "acquire_loaded", guard.acquire) if loaded else guard.acquire
+        # Preloading is outside SQLite, so let a concurrent short send finish.
+        # Do not wait that long while holding the single receipt writer.
+        budget = self.WRITER_ACCOUNT_WAIT_SECS if loaded else self.CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS
+        if not acquire(timeout=budget):
+            raise _AccountAuthorityBusy("account authority busy")
+        try:
+            yield
+        finally:
+            guard.release()
+
+    def _read_account_authority(self):
+        # Refresh and detach nested quotas and bindings without holding the
+        # only receipt writer. Neither this snapshot nor a cached account
+        # alone is authority to commit a claim or send.
+        with self._bounded_account_guard():
+            return copy.deepcopy(self._rows())
+
+    @staticmethod
+    def _same_account_authority(planned, current):
+        # Older rows without created_at synthesize it at load time.
+        def comparable(rows):
+            return [{k: v for k, v in row.items() if k != "created_at"} for row in rows]
+        return comparable(planned) == comparable(current)
+
+    @contextmanager
     def _final_guard_transaction(self, context):
         """Time the existing writer boundary without persisting telemetry."""
         with self._settings_guard():
+            accounts = self._read_account_authority()
             writer_requested_at = time.monotonic()
             writer_acquired_at = None
             record = getattr(context, "record_attempt_timing", None)
@@ -1973,7 +2014,9 @@ class PoolAdmission:
                             record(final_guard_writer_wait_secs=max(0.0, writer_acquired_at - writer_requested_at))
                         except Exception:
                             pass  # Optional diagnostics never affect the send guard.
-                    with self._account_guard():
+                    with self._bounded_account_guard(loaded=True):
+                        if not self._same_account_authority(accounts, self._rows()):
+                            raise _AccountAuthorityBusy("account authority busy")
                         yield db
             finally:
                 # This runs after Transaction.__exit__, so it includes the
@@ -3247,6 +3290,16 @@ class PoolAdmission:
         return targeted + [account for account in rows if account not in targeted]
 
     def claim_next(self):
+        try:
+            return self._claim_next()
+        except _AccountAuthorityBusy:
+            # The writer is rolled back and released. The regular admission
+            # loop polls again; no claim, cursor or allocation was committed.
+            logger.warning({"event": "task_admission_unavailable", "layer": "provider",
+                            "phase": "claim", "reason": "account_authority_busy"})
+            return None
+
+    def _claim_next(self):
         # Catalog lookup may perform a metadata read; never do that under the
         # database/account transaction or occupy an execution worker waiting.
         # UNKNOWN originals only need result recovery, never a new allocation.
@@ -3305,6 +3358,7 @@ class PoolAdmission:
                         break
                 if candidates:
                     self._codex_probe_index = (start + scanned) % len(candidates)
+        planning_rows = self._read_account_authority()
         with self._settings_guard(), ExitStack() as final_account_guard, self.store.transaction() as db:
             now = float(self.clock())
             # Keep completed result bodies out of the writer-held claim path.
@@ -3333,13 +3387,6 @@ class PoolAdmission:
             late_saved_children = {(kind, owner, request_id)
                 for kind, owner, request_id, receipt in receipts
                 if receipt.get("status") == "queued" and bounded_original_saved(kind, owner, receipt)}
-            # Keep the existing writer/settings transaction across selection
-            # and commit, but release account authority during the expensive
-            # receipt/history planner.  Account rows are deep-copied while
-            # locked: neither nested dictionaries nor list values may drift
-            # under the planner after the lock is released.
-            with self._account_guard():
-                planning_rows = copy.deepcopy(self._rows())
             # ReceiptProjection lazily loads completed bodies on mutation/copy.
             # Only queued Codex rows are changed by affinity planning; keep
             # every other detached projection intact and lazy.
@@ -3408,14 +3455,9 @@ class PoolAdmission:
             # may use the planning snapshot, while the dispatch below must
             # revalidate the complete account snapshot before any durable
             # affinity/claim write.
-            final_account_guard.enter_context(self._account_guard())
+            final_account_guard.enter_context(self._bounded_account_guard(loaded=True))
             final_rows = copy.deepcopy(self._rows())
-            # Legacy account rows without created_at synthesize it on reload.
-            # It is display metadata, never admission authority. Compare every
-            # other field (including nested quotas, identity and affinities).
-            authority = lambda rows: [{k: v for k, v in row.items() if k != "created_at"}
-                                      for row in rows]
-            if authority(final_rows) != authority(planning_rows):
+            if not self._same_account_authority(planning_rows, final_rows):
                 return None
             if self.codex is not None:
                 self._reconcile_queued_codex_bindings(final_rows, receipts, db=db)
@@ -3475,6 +3517,10 @@ class PoolAdmission:
                 binding = (self.accounts.admission_binding(pick.account)
                            if r.get("_route", "chat") == "chat" else None)
             rows = {a["provider_account_identity"]: a for a in final_rows}
+            # Planning and queue diagnostics can be slow. Start only this new
+            # claim's normal lease at allocation. The send guard still checks
+            # deadlines, current limits, controls and original identity.
+            now = float(self.clock())
             claim = uuid.uuid4().hex
             timeline = list(r.get("_execution_timeline") or [])
             timeline.append({"stage": "execution_claimed", "at": now})
@@ -3579,12 +3625,15 @@ class PoolAdmission:
         """Extend one live claim from the instant its SQLite writer is held."""
         timeout = (self.CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS
                    if busy_timeout_secs is None else busy_timeout_secs)
+        requested_at = float(self.clock())
         with self.store.transaction(busy_timeout_secs=timeout) as db:
             r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
             if r is None or r.get("_claim_id") != context.claim:
                 raise AdmissionLost("original task claim changed")
             if scheduling_time(r.get("_claim_until")) is None:
                 raise AdmissionLost("original task claim deadline is unconfirmed")
+            if r.get("status") != "running" or not _live_claim_deadline(r, requested_at):
+                raise AdmissionLost("original task claim expired")
             # `BEGIN IMMEDIATE` may have waited behind a broad admission pass.
             # Do not persist a deadline computed before that wait.
             r["_claim_until"] = float(self.clock()) + self.CLAIM_SECONDS
@@ -3700,11 +3749,13 @@ class PoolAdmission:
                         now = float(self.clock())
                         reasons = {"SCHEDULING_NOT_BEFORE": "not_before", "SCHEDULING_SEND_INTERVAL": "send_interval",
                                    "WORK_NOT_ACTIVE": "work_not_active",
+                                   "account authority busy": "account_authority_busy",
                                    "original Chat account capacity changed before send": "chat_capacity_changed"}
                         reason = reasons.get(str(exc), "send_constraints_changed")
                         from services.generation_completion import replacement_send_allowed
                         cancelled = not replacement_send_allowed(self.store, db, context.kind, context.owner, context.request_id, r)
                         diagnostic = {"original task claim expired": "claim_expired",
+                                      "account authority busy": "account_authority_busy",
                                       "original physical conversation is occupied before send": "conversation_occupied",
                                       "original image capacity decreased before send": "image_capacity_changed",
                                       "original Chat account capacity changed before send": "chat_capacity_changed",
@@ -4182,28 +4233,41 @@ class PoolAdmission:
         def heartbeat():
             interval = self.CLAIM_SECONDS / 3
             retry_delay = min(self.CLAIM_HEARTBEAT_RETRY_SECS, interval)
-            while not done.wait(interval):
+            request_ref = hashlib.sha256((context.owner + ":" + context.request_id).encode()).hexdigest()[:24]
+            while not done.is_set():
+                # A collision may be brief. Budget retries against one lease in
+                # monotonic time, even if the wall clock stalls or moves back.
+                deadline = time.monotonic() + self.CLAIM_SECONDS
+                if done.wait(interval):
+                    return
+                warned = False
                 while not done.is_set():
                     try:
                         self.renew_claim(context)
                         break
                     except Exception as exc:
                         # No exception message, input, credential or raw identity.
-                        # A short SQLite writer collision is not a lost claim:
-                        # retry only the exact BUSY/LOCKED codes. Other storage
-                        # failures remain visible and cannot be spun forever.
-                        logger.warning({"event": "pool_execution_stage", "stage": "claim_heartbeat_failed",
-                                        "at": float(self.clock()),
-                                        "request_ref": hashlib.sha256((context.owner + ":" + context.request_id).encode()).hexdigest()[:24],
-                                        "error_type": ("AdmissionLost" if isinstance(exc, AdmissionLost)
-                                                       else type(exc).__name__ if type(exc).__name__ in
-                                                       {"OperationalError", "DatabaseError", "TimeoutError", "OSError"}
-                                                       else "ClaimRefreshError")})
-                        if self._sqlite_lock_contention(exc):
-                            if done.wait(retry_delay):
-                                return
-                            continue
-                        return
+                        busy = self._sqlite_lock_contention(exc)
+                        failure = {"event": "pool_execution_stage", "stage": "claim_heartbeat_failed",
+                                   "at": float(self.clock()), "request_ref": request_ref,
+                                   "error_type": ("AdmissionLost" if isinstance(exc, AdmissionLost)
+                                                  else type(exc).__name__ if type(exc).__name__ in
+                                                  {"OperationalError", "DatabaseError", "TimeoutError", "OSError"}
+                                                  else "ClaimRefreshError")}
+                        if isinstance(exc, sqlite3.Error) and type(getattr(exc, "sqlite_errorcode", None)) is int:
+                            failure["sqlite_errorcode"] = exc.sqlite_errorcode
+                        if not warned or not busy:
+                            logger.warning(failure)
+                            warned = True
+                        if not busy:
+                            return
+                        remaining = deadline - time.monotonic()
+                        if remaining <= retry_delay or done.wait(retry_delay) or time.monotonic() >= deadline:
+                            if not done.is_set():
+                                # Leave the recorded claim untouched. Normal expiry
+                                # checks distinguish an unsent turn from a sent one.
+                                logger.warning({**failure, "stage": "claim_heartbeat_exhausted"})
+                            return
         heart = threading.Thread(target=heartbeat, name=name, daemon=True)
         heart.start()
         return heart

@@ -250,6 +250,7 @@ class AccountService:
             # Equality alone is insufficient: confirm_accounts_commit also
             # settles filesystem durability before returning this snapshot.
             self._account_commit_uncertain = False
+        self._lock.account_file_saved()
 
     @staticmethod
     def _is_image_account_available(account: dict) -> bool:
