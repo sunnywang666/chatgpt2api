@@ -886,7 +886,7 @@ class TaskStore:
             self._local_order.committed(changes)
 
     @contextmanager
-    def transaction(self, *, busy_timeout_secs=30.0):
+    def transaction(self, *, busy_timeout_secs=30.0, writer_deadline=None, cancelled=None):
         # SQLite retries a busy writer at increasing intervals. Repeated
         # planning can otherwise overtake an earlier heartbeat or result
         # between polls. Order only this database's local writers. Readers and
@@ -900,7 +900,19 @@ class TaskStore:
                 with order.condition:
                     turn = object()
                     order.turns.append(turn)
-                    if order.turns[0] is not turn:
+                    if writer_deadline is not None:
+                        # A heartbeat has one lease budget. Preserve its queue
+                        # position across short cancellation checks, but keep
+                        # the short SQLite timeout for a different process.
+                        while True:
+                            left = writer_deadline - time.monotonic()
+                            if left <= 0 or (cancelled is not None and cancelled.is_set()):
+                                raise LocalWriterBusy("local task writer wait ended")
+                            if order.turns[0] is turn:
+                                remaining = int(min(left, busy_timeout_secs) * 1000)
+                                break
+                            order.condition.wait(timeout=min(left, busy_timeout_secs))
+                    elif order.turns[0] is not turn:
                         deadline = time.monotonic() + busy_timeout_secs
                         if not order.condition.wait_for(lambda: order.turns[0] is turn, timeout=busy_timeout_secs):
                             raise LocalWriterBusy("local task writer wait expired")
@@ -908,6 +920,9 @@ class TaskStore:
                 if remaining is not None:
                     db.execute(f"PRAGMA busy_timeout={remaining}")
                 db.execute("BEGIN IMMEDIATE")
+                if writer_deadline is not None and (time.monotonic() >= writer_deadline
+                                                    or (cancelled is not None and cancelled.is_set())):
+                    raise LocalWriterBusy("task writer wait ended")
                 yield db
         finally:
             if turn is not None:
@@ -1383,7 +1398,7 @@ class TaskStore:
             _product_changed(db, "text", owner, request_id, receipt)
 
     @staticmethod
-    def write_receipt(db, kind, owner, request_id, receipt):
+    def write_receipt(db, kind, owner, request_id, receipt, *, lease_only=False):
         if isinstance(receipt, ReceiptProjection):
             receipt._hydrate()
         raw = json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
@@ -1395,4 +1410,5 @@ class TaskStore:
                        (owner + ":" + request_id, raw))
         else:
             raise ValueError("unsupported receipt kind")
-        _product_changed(db, kind, owner, request_id, receipt)
+        if not lease_only:
+            _product_changed(db, kind, owner, request_id, receipt)
