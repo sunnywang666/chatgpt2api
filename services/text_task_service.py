@@ -3476,7 +3476,10 @@ class TextTaskService:
             receipt = json.loads(row[0])
             original = dict(receipt) if changes.get("status") == "succeeded" else None
             context = current_request.get()
-            if context is not None and (context.kind, context.owner, context.request_id) == ("text", owner, request_id) and receipt.get("_claim_id") != context.claim:
+            # Even a wrapped preflight error must go through the original
+            # admission fence instead of recording an upstream failure.
+            if (context is not None and (context.kind, context.owner, context.request_id) == ("text", owner, request_id)
+                    and (receipt.get("_claim_id") != context.claim or getattr(context, "preparation_lost", False) is True)):
                 raise AdmissionLost("original text claim changed")
             if receipt.get("status") == "succeeded" or (
                 receipt.get("status") == "failed" and receipt.get("error_code") == "CHAT_RESPONSE_NOT_TEXT"

@@ -187,7 +187,7 @@ class AccountService:
             raise RuntimeError("conversation binding unavailable: binding id is required")
         conversation_key = str(client_conversation_id or "").strip()
         lock_key = f"{expected}:{conversation_key}" if conversation_key else expected
-        with bounded_lock(self._lock):
+        with bounded_lock(self._lock, stop_preparation=True):
             return self._conversation_binding_locks.setdefault(lock_key, Lock())
 
     def _get_cumulative_file(self) -> Path:
@@ -1961,7 +1961,7 @@ class AccountService:
         return binding_id, account_identity
 
     def get_bound_account_identity(self, binding_id: str) -> str:
-        with bounded_lock(self._lock):
+        with bounded_lock(self._lock, stop_preparation=True):
             access_token = self._bound_token_locked(binding_id)
             return self._provider_account_identity_for_token_locked(access_token)
 
@@ -2077,7 +2077,7 @@ class AccountService:
             from services.model_service import model_catalog_service
 
             route = model_catalog_service.route_for_model(model)
-        with bounded_lock(self._lock):
+        with bounded_lock(self._lock, stop_preparation=for_message):
             access_token = self._bound_token_locked(binding_id)
             account = self._accounts.get(access_token) or {}
             if for_message and not self._chat_authorization_saved(account):

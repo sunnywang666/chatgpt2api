@@ -2249,7 +2249,8 @@ class ImageTaskService:
             if task is None:
                 return
             context = current_request.get()
-            if context is not None and context.kind == "image" and key == _task_key(context.owner, context.request_id) and task.get("_claim_id") != context.claim:
+            if (context is not None and context.kind == "image" and key == _task_key(context.owner, context.request_id)
+                    and (task.get("_claim_id") != context.claim or getattr(context, "preparation_lost", False) is True)):
                 raise AdmissionLost("original image claim changed")
             if task.get("status") == TASK_STATUS_SUCCESS and updates.get("status") not in (None, TASK_STATUS_SUCCESS):
                 return

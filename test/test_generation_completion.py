@@ -215,8 +215,9 @@ def test_same_session_fresh_original_success_clears_active_error_and_preserves_h
     assert calls == []
 
 
-@pytest.mark.parametrize("read_available", [True, False])
-def test_successful_missing_result_read_allows_bounded_automatic_same_session_retry(setup, read_available):
+@pytest.mark.parametrize(("read_available", "lose_preparation"),
+                         [(True, False), (False, False), (True, True)])
+def test_successful_missing_result_read_allows_bounded_automatic_same_session_retry(setup, read_available, lose_preparation):
     from services.conversation_binding_service import ConversationBindingService
     from test.test_unknown_turn_recovery import document
     service, admission, calls = setup
@@ -253,6 +254,25 @@ def test_successful_missing_result_read_allows_bounded_automatic_same_session_re
     for key in ("conversation_id", "provider_account_identity", "provider_binding_id", "_work_key"):
         assert child[key] == original[key]
     assert child["parent_message_id"] == original["request_message_id"]
+    if lose_preparation:
+        def interrupted(original):
+            context = current_request.get()
+            assert context._renewal_ended.wait(2)
+            context.check_preparation_owner()
+
+        claim = admission.claim_next()
+        assert claim and claim.request_id == child_id
+        prior = row(service)
+        with (patch.object(service.text, "recovery_reader", side_effect=interrupted) as reader,
+              patch.object(admission, "renew_claim", side_effect=AdmissionLost("revoked")),
+              patch.object(admission, "CLAIM_SECONDS", .15)):
+            admission.execute(claim)
+        reader.assert_called_once()
+        assert not calls and row(service) == prior
+        saved = row(service, request_id=child_id)
+        assert saved["status"] == "queued" and not saved.get("_submission_started")
+        assert saved.get("error_code") != "COMPLETION_ORIGINAL_CURSOR_UNCONFIRMED"
+        admission.clock.now += 2
     admission.execute(admission.claim_next())
     assert len(calls) == 1
     assert service.read("text", IDENTITY, "old-0")["selected_id"] == child_id
