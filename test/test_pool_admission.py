@@ -928,6 +928,72 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertTrue(self.read("text", "happy", "single-snapshot")["_submission_started"])
 
+    def test_send_marker_reads_occupancy_and_finished_evidence_in_one_pass(self):
+        self.submit("one-pass")
+        context = self.admission.claim_next()
+        queries = []
+        connect = self.store._connect
+
+        def traced(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(queries.append)
+            return db
+
+        with patch.object(self.store, "_connect", side_effect=traced):
+            context.before_send_with_marker()
+        scans = [sql.split(" FROM ", 1)[1].split()[0] for sql in queries
+                 if sql.startswith("SELECT rowid,") and "_claim_receipt_projection" in sql]
+        self.assertEqual(scans, ["requests", "image_requests"])
+        self.assertTrue(self.read("text", "happy", "one-pass")["_submission_started"])
+
+    def test_unused_legacy_image_evidence_cannot_block_independent_text(self):
+        self.submit("own-text")
+        context = self.admission.claim_next()
+        with self.store.transaction() as db:
+            for key, field in (("old-retry", {"_same_session_retry_of": "unrelated"}),
+                               ("old-transfer", {"_advanced_session": {}})):
+                # These malformed terminal images have no owner or task ID.
+                # They are neither active nor part of a text-only correction.
+                db.execute("INSERT INTO image_requests VALUES(?,?)",
+                           (key, json.dumps({"status": "succeeded", **field})))
+        context.before_send_with_marker()
+        self.assertTrue(self.read("text", "happy", "own-text")["_submission_started"])
+
+    def test_guard_includes_overlapping_legacy_rows_in_the_right_sets(self):
+        statuses = ("queued", "not_started", "running", "unknown", "failed", "error")
+        variants = [
+            {"status": "running"}, {"status": "unknown", "_advanced_session": {}},
+            {"status": "succeeded", "_completion": {"state": "pending"}, "_same_session_retry_of": "a",
+             "_supersedes_incomplete": True},
+            {"status": "succeeded", "_terminal_empty_correction_of": None},
+            {"status": "succeeded", "_supersedes_incomplete": 1, "upstream_unfinished": "1"},
+            {"status": "success", "_completion": {}, "_advanced_session": []},
+            {"status": None, "upstream_unfinished": 1}, {"_completion": {"state": None}},
+            {"status": "succeeded", "_completion": {"state": "result_ready"}, "_advanced_session": {}},
+            {"status": "succeeded", "_same_session_retry_of": None, "upstream_unfinished": True},
+            {"status": "succeeded", "_completion": {"state": "completed"}, "_supersedes_incomplete": True},
+            {"status": "success", "_completion": "pending"}, {"_advanced_session": {}},
+            {"status": "failed", "_terminal_empty_correction_of": "a"}, {"status": "not_started"},
+        ]
+        def keys(rows):
+            return [(k, owner, rid) for k, owner, rid, _ in rows]
+
+        with self.store.transaction() as db:
+            for owner in ("second", "first"):
+                for i, variant in enumerate(variants):
+                    raw = json.dumps({**variant, "request_id": str(i), "id": str(i), "owner_id": owner,
+                                      "content": "saved text", "data": [{"b64_json": "saved image"}]})
+                    db.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, str(i), "hash", raw))
+                    db.execute("INSERT INTO image_requests VALUES(?,?)", (owner + ":" + str(i), raw))
+            actual = self.store.send_guard_receipts(db, statuses)
+            occupancy = self.store.receipts(db, statuses=statuses, include_pending_completion=True,
+                                            include_upstream_unfinished=True)
+            self.assertEqual(keys(actual[0]), keys(occupancy))
+            self.assertEqual(keys(actual[1]), [("text", "second", "3"), ("text", "first", "3")])
+            self.assertTrue(all(isinstance(row, ReceiptProjection) for group in actual for *_, row in group))
+            self.assertEqual(actual[1][0][3]["content"], "saved text")
+            self.assertEqual(actual[0][-1][3]["data"], [{"b64_json": "saved image"}])
+
     def test_final_guard_does_not_decode_unrelated_active_result_payloads(self):
         self.submit("ready-to-send")
         context = self.admission.claim_next()
@@ -977,6 +1043,10 @@ class AdmissionTests(unittest.TestCase):
                         queries = []
                         db.set_trace_callback(queries.append)
                         actual = self.store.claim_receipts(db, **kwargs)
+                        if statuses and completion and unfinished:
+                            guard, _ = self.store.send_guard_receipts(db, statuses)
+                            self.assertEqual([(k, o, i) for k, o, i, _ in guard],
+                                             [(k, o, i) for k, o, i, _ in expected])
                         db.set_trace_callback(None)
                         self.assertEqual({(k, o, i): dict(r) for k, o, i, r in actual},
                                          {(k, o, i): r for k, o, i, r in expected})
@@ -1043,6 +1113,87 @@ class AdmissionTests(unittest.TestCase):
         with patch("services.pool_admission.physical_conversation_key", side_effect=tracked):
             context.before_send()
         self.assertNotIn("succeeded-transfer-peer", checked)
+
+    def test_invalid_send_count_blocks_only_the_original_group_until_repaired(self):
+        self.submit("bad", client_conversation_id="reserved")
+        self.submit("later", client_conversation_id="reserved")
+        self.submit("other")
+        with self.store.transaction() as db:
+            first = self.store.read_receipt(db, "text", "happy", "bad")
+            first["_expected_sends"] = "unreadable"
+            self.store.write_receipt(db, "text", "happy", "bad", first)
+        independent = self.admission.claim_next()
+        self.assertEqual(independent.request_id, "other")
+        self.admission.execute(independent)
+        self.assertIsNone(self.admission.claim_next())
+        rejected = self.read("text", "happy", "bad")
+        self.assertIn("invalid_send_count", rejected["waiting"]["reasons"])
+        self.assertEqual(rejected["waiting"]["action"], "check_original_receipt")
+        self.assertEqual(rejected["_input_ref"], first["_input_ref"])
+        self.assertFalse(rejected.get("_submission_started"))
+        self.assertIn("earlier_group_request_unfinished", self.read("text", "happy", "later")["waiting"]["reasons"])
+        with self.store.transaction() as db:
+            rejected["_expected_sends"] = "1"
+            self.store.write_receipt(db, "text", "happy", "bad", rejected)
+        self.assertEqual(self.admission.claim_next().request_id, "bad")
+
+    def test_invalid_count_after_claim_cannot_release_or_send_a_turn(self):
+        self.image("in-flight")
+        claim = self.admission.claim_next()
+        self.admission.update_claim(claim, _expected_sends={"old": 2}, _turn_reserved=True)
+        claim.release_turn()
+        self.assertTrue(self.read("image", "happy", "in-flight")["_turn_reserved"])
+        with self.assertRaisesRegex(AdmissionLost, "send count"):
+            claim.before_send_with_marker()
+        saved = self.read("image", "happy", "in-flight")
+        # A failed final guard proves this preparation never sent. Release
+        # its local claim and retain the same blocked original, not a new job.
+        self.assertFalse(saved["_turn_reserved"])
+        self.assertEqual(saved["status"], "queued")
+        self.assertEqual(saved["waiting"]["reasons"], ["invalid_send_count"])
+        self.assertEqual(saved["waiting"]["action"], "check_original_receipt")
+        self.assertFalse(saved.get("_submission_started"))
+        self.assertFalse(any(e.get("stage") == "send_call_started" for e in saved.get("_execution_timeline", [])))
+
+    def test_legacy_send_count_keeps_absent_single_and_explicit_multi_slot(self):
+        from services.pool_admission import expected_send_count
+        self.assertEqual(expected_send_count({}), 1)
+        for value, count in (("01", 1), ("2", 2), (2.0, 2), (4, 4)):
+            self.assertEqual(expected_send_count({"_expected_sends": value}), count)
+
+    def test_unreadable_count_never_releases_a_possible_image_slot(self):
+        from services.pool_admission import image_generation_active, image_result_stage
+        for value in ("broken", 0, False, {}, [2], 1.5, "-3"):
+            with self.subTest(value=value):
+                row = {"status": "error", "_expected_sends": value, "upstream_unfinished": True,
+                       "_upstream_terminal": True, "request_message_id": "original"}
+                self.assertTrue(image_generation_active("image", row, False))
+                self.assertEqual(image_result_stage(dict(row, status="running")), "needs_attention")
+                self.assertEqual(image_result_stage(dict(row, status="running", result_file_ids=["saved"])),
+                                 "assets_discovered")
+                downloaded = dict(row, status="running", _pending_image_output={"output_ref": "saved", "coverage": {}})
+                self.assertEqual(image_result_stage(downloaded), "downloaded_waiting_original_confirmation")
+
+    def test_terminal_history_does_not_parse_old_dispatch_fields_or_hide_unfinished_images(self):
+        self.submit("independent")
+        old = {"id": "archived", "owner_id": "other", "status": "success",
+               "_account_resource": "legacy", "_expected_sends": "legacy-unknown",
+               "upstream_unfinished": False, "data": [{"b64_json": "saved"}]}
+        occupied = {"id": "awaiting", "owner_id": "other", "status": "success",
+                    "provider_account_identity": "account-0", "upstream_unfinished": True}
+        with self.store.transaction() as db:
+            for row in (old, occupied):
+                self.store.write_receipt(db, "image", "other", row["id"], row)
+        claim = self.admission.claim_next()
+        self.assertEqual(claim.request_id, "independent")
+        with self.store.connect() as db:
+            view = self.admission._snapshot(self.admission._rows(), self.store.claim_receipts(db),
+                                            self.admission.settings(), {}, self.clock(), {}, db=db,
+                                            capacity_only=True)
+            self.assertEqual(sum(r.occupied for r in view.resources if r.key.startswith("image:")), 1)
+        claim.before_send_with_marker()
+        self.assertEqual(self.read("image", "other", "archived"), old)
+        self.assertEqual(self.read("image", "other", "awaiting"), occupied)
 
     def test_send_guard_preserves_legacy_unfinished_image_capacity(self):
         self.image("new-image")

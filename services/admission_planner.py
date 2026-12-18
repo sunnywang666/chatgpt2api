@@ -141,6 +141,7 @@ class WaitingRequest:
     # Trusted product-parent classification from PoolAdmission.  Planner never
     # infers this from a workflow/fairness string supplied by another feature.
     product_lane: str | None = None
+    send_count_valid: bool = True
 
     def __post_init__(self) -> None:
         for value in (self.source, self.route, self.model, self.operation):
@@ -148,7 +149,7 @@ class WaitingRequest:
         _integer(self.sequence)
         if self.ready_at is not None:
             _number(self.ready_at)
-        if type(self.payload_saved) is not bool or self.state not in _STATES:
+        if type(self.payload_saved) is not bool or type(self.send_count_valid) is not bool or self.state not in _STATES:
             raise InvalidSnapshot('invalid request state')
         for value in (self.bound_account, self.order_group, self.fair_group, self.fair_subgroup):
             if value is not None:
@@ -347,6 +348,8 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
         reasons: set[str] = set()
         if not request.payload_saved:
             reasons.add('input_not_durable')
+        if not request.send_count_valid:
+            reasons.add('invalid_send_count')
         if request.order_group is not None:
             group = (request.ref.owner, request.order_group)
             if order_head[group].ref != request.ref:

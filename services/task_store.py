@@ -921,7 +921,7 @@ class TaskStore:
             yield "image", row["owner_id"], row["id"], row
 
     def claim_receipts(self, db, *, statuses=None, include_pending_completion=False,
-                       include_upstream_unfinished=False, dashboard=False):
+                       include_upstream_unfinished=False, dashboard=False, include_turn_corrections=False):
         """Return every receipt from its covering scheduling projection.
 
         ``content`` and ``data`` retain their ordinary mapping behavior, but
@@ -937,7 +937,8 @@ class TaskStore:
             # path, extract status from the indexed TEXT projection instead.
             # Keep the direct status index seek for status-only selection.
             status = (f"json_extract({_CLAIM_METADATA},'$.status')"
-                      if include_pending_completion or include_upstream_unfinished else _CLAIM_STATUS)
+                      if include_pending_completion or include_upstream_unfinished or include_turn_corrections
+                      else _CLAIM_STATUS)
             conditions.append(status + " IN (" + ",".join("?" for _ in values) + ")")
         # Read exceptional occupancy from the existing covering projection too.
         # Referring to canonical receipt here would parse every saved result
@@ -950,7 +951,14 @@ class TaskStore:
             conditions.append(f"json_extract({_CLAIM_METADATA},'$.upstream_unfinished')=1")
         where = (" WHERE (" + " OR ".join(conditions) + ")" if conditions
                  else " WHERE 0" if statuses is not None else "")
-        return self._projected_receipts(db, where, values, dashboard=dashboard)
+        # The send guard also needs a few successful text corrections. Never
+        # apply this text-only predicate to historical image metadata.
+        text_where = where
+        if include_turn_corrections and where:
+            text_where += (f" OR (json_extract({_CLAIM_METADATA},'$.status')='succeeded' AND "
+                           f"(json_type({_CLAIM_METADATA},'$._same_session_retry_of') IS NOT NULL OR "
+                           f"json_type({_CLAIM_METADATA},'$._terminal_empty_correction_of') IS NOT NULL))")
+        return self._projected_receipts(db, where, values, dashboard=dashboard, text_where=text_where)
 
     @staticmethod
     def _dashboard_rows(db, sql, values, columns):
@@ -1033,7 +1041,7 @@ class TaskStore:
                 (json.dumps(list(parents)),))}
         return rows, hashes
 
-    def _projected_receipts(self, db, where, values, *, dashboard=False, text_only=False):
+    def _projected_receipts(self, db, where, values, *, dashboard=False, text_only=False, text_where=None):
         rows = []
 
         def load_canonical(kind, owner, request_id):
@@ -1063,7 +1071,8 @@ class TaskStore:
         # JSON values.  Read rowid from the covering index and restore the same
         # order in Python using only small scalar references.
         text_sql = (f"SELECT rowid,owner,id,{_CLAIM_METADATA},{_CONTENT_TYPE},{_DATA_TYPE}" +
-                    " FROM requests INDEXED BY requests_claim_receipt_projection" + where.format(owner="owner"))
+                    " FROM requests INDEXED BY requests_claim_receipt_projection" +
+                    (text_where if text_where is not None else where).format(owner="owner"))
         text_rows = list(self._dashboard_rows(db, text_sql, values, "rid,owner,id,meta,ct,dt")
                          if dashboard else db.execute(text_sql, values))
         text_rows.sort(key=lambda row: row[0])
@@ -1083,13 +1092,22 @@ class TaskStore:
             rows.append(projected("image", compact_receipt["owner_id"], compact_receipt["id"], compact_receipt, content, data))
         return rows
 
-    def completed_turn_corrections(self, db):
-        # Only these successful text continuations participate in empty-turn
-        # transfer. They are not active physical/image occupancy candidates.
-        where = (f" WHERE json_extract({_CLAIM_METADATA},'$.status')='succeeded' AND "
-                 f"(json_type({_CLAIM_METADATA},'$._same_session_retry_of') IS NOT NULL OR "
-                 f"json_type({_CLAIM_METADATA},'$._terminal_empty_correction_of') IS NOT NULL)")
-        return self._projected_receipts(db, where, (), text_only=True)
+    def send_guard_receipts(self, db, statuses):
+        """Keep the old active order, then append corrections absent from it."""
+        rows = self.claim_receipts(db, statuses=statuses, include_pending_completion=True,
+                                   include_upstream_unfinished=True, include_turn_corrections=True)
+        active, corrections = [], []
+        for record in rows:
+            kind, _, _, row = record
+            if kind == "text" and row.get("status") == "succeeded" and "succeeded" not in statuses:
+                completion = row.get("_completion")
+                pending = (isinstance(completion, dict)
+                           and completion.get("state") not in ("completed", "result_ready"))
+                if not pending and row.get("upstream_unfinished") != 1:
+                    corrections.append(record)
+                    continue
+            active.append(record)
+        return active, corrections
 
     def capacity_transfer_candidates(self, db):
         # The send guard's occupancy rows omit successful children. Find
