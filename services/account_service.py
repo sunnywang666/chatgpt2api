@@ -920,35 +920,41 @@ class AccountService:
             if not account:
                 return access_token
             active_token = str(account.get("access_token") or resolved_token or access_token)
-            if not self._token_needs_refresh(active_token, force=force):
-                return active_token
-            refresh_token = str(account.get("refresh_token") or "").strip()
-            if not refresh_token:
-                return active_token
-            if not force and self._recent_token_refresh_error(account):
-                return active_token
-            try:
-                token_data = self._request_access_token_refresh(refresh_token, account)
-            except Exception as exc:
-                # A caller budget expiry is not a new credential failure.
-                operation_remaining(float("inf"))
-                error_str = str(exc or "")
-                self._record_token_refresh_error(active_token, event, error_str)
-                # 如果是 app_session_terminated 错误，尝试密码重新登录
-                if "app_session_terminated" in error_str.lower():
-                    # 获取账号信息（email, password）
-                    email = str(account.get("email") or "").strip()
-                    password = str(account.get("password") or "").strip()
-                    if email and password:
-                        # 创建新线程执行密码重新登录
-                        t = Thread(
-                            target=self._password_re_login_thread,
-                            args=(active_token, email, password, event),
-                            daemon=True,
-                        )
-                        t.start()
-                return active_token
-            return self._apply_refreshed_tokens(active_token, token_data, event)
+            return self._refresh_active_token_locked(active_token, account, force=force, event=event)
+
+    def _refresh_active_token_locked(
+        self, active_token: str, account: dict, *, force: bool, event: str,
+    ) -> str:
+        """Caller owns the exchange lock from account lookup through commit."""
+        if not self._token_needs_refresh(active_token, force=force):
+            return active_token
+        refresh_token = str(account.get("refresh_token") or "").strip()
+        if not refresh_token:
+            return active_token
+        if not force and self._recent_token_refresh_error(account):
+            return active_token
+        try:
+            token_data = self._request_access_token_refresh(refresh_token, account)
+        except Exception as exc:
+            # A caller budget expiry is not a new credential failure.
+            operation_remaining(float("inf"))
+            error_str = str(exc or "")
+            self._record_token_refresh_error(active_token, event, error_str)
+            # 如果是 app_session_terminated 错误，尝试密码重新登录
+            if "app_session_terminated" in error_str.lower():
+                # 获取账号信息（email, password）
+                email = str(account.get("email") or "").strip()
+                password = str(account.get("password") or "").strip()
+                if email and password:
+                    # 创建新线程执行密码重新登录
+                    t = Thread(
+                        target=self._password_re_login_thread,
+                        args=(active_token, email, password, event),
+                        daemon=True,
+                    )
+                    t.start()
+            return active_token
+        return self._apply_refreshed_tokens(active_token, token_data, event)
 
     def refresh_bound_chat_for_watch(self, binding_id: str, account_identity: str,
                                      expected_revision: str) -> dict[str, str]:
@@ -1602,8 +1608,16 @@ class AccountService:
         refreshed = 0
         errors = []
         for access_token in access_tokens:
-            before = self.resolve_access_token(access_token)
-            after = self.refresh_access_token(before, force=True, event="refresh_token_keepalive")
+            # The scheduled list is only a snapshot. A due observation can
+            # save a result before this turn, even without changing the key.
+            with maintenance_entry(self._token_refresh_lock, bounded=True):
+                before, current = self._get_account_for_token(access_token)
+                if (not current or before != access_token or
+                        self._refresh_token_keepalive_due_at(current, datetime.now(timezone.utc)) is None):
+                    continue
+                after = self._refresh_active_token_locked(
+                    before, current, force=True, event="refresh_token_keepalive",
+                )
             account = self.get_account(after)
             if account and str(account.get("last_token_refresh_error") or "").strip():
                 errors.append({

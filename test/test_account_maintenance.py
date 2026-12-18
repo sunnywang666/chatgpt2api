@@ -12,6 +12,47 @@ from services.storage.json_storage import JSONStorageBackend
 
 
 class AccountObservationTests(unittest.TestCase):
+    def test_scheduled_keepalive_rechecks_due_state_after_an_observation_saved_a_result(self):
+        workspace = "11111111-1111-4111-8111-111111111111"
+        for updated in ("new", "old"):
+            with self.subTest(updated=updated), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "accounts.json"
+                path.write_text(json.dumps([{
+                    "access_token": "old", "refresh_token": "saved", "user_id": "example",
+                    "account_id": workspace, "provider_account_identity": "same",
+                    "conversation_binding_ids": ["bound"], "source_type": "web",
+                    "created_at": "2020-01-01T00:00:00+00:00", "type": "Plus", "status": "异常",
+                }]))
+                service = AccountService(JSONStorageBackend(path))
+                pending = service.list_refresh_token_keepalive_tokens()
+                self.assertEqual(pending, ["old"])
+                revision = service.inspect_bound_chat_for_watch("bound", "same", "test")["revision"]
+                with (patch.object(service, "_request_access_token_refresh",
+                                   return_value={"access_token": updated, "refresh_token": "rotated"}) as exchange,
+                      patch.object(service, "_verified_chat_info", return_value=(("example", workspace), {"status": "正常"}))):
+                    self.assertEqual(service.refresh_bound_chat_for_watch("bound", "same", revision)["state"], "observed")
+                    self.assertEqual(service.list_refresh_token_keepalive_tokens(), [])
+                    self.assertEqual(service.keepalive_refresh_tokens(pending)["refreshed"], 0)
+                    exchange.assert_called_once()
+                self.assertEqual(AccountService(JSONStorageBackend(path)).get_account(updated)["refresh_token"], "rotated")
+
+    def test_still_due_keepalive_runs_once_and_preserves_result(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "accounts.json"
+            path.write_text(json.dumps([{
+                "access_token": "old", "refresh_token": "saved",
+                "created_at": "2020-01-01T00:00:00+00:00", "status": "正常",
+            }]))
+            service = AccountService(JSONStorageBackend(path))
+            pending = service.list_refresh_token_keepalive_tokens()
+            self.assertEqual(pending, ["old"])
+            with patch.object(service, "_request_access_token_refresh",
+                              return_value={"access_token": "new", "refresh_token": "rotated"}) as exchange:
+                self.assertEqual(service.keepalive_refresh_tokens(pending * 2)["refreshed"], 1)
+                self.assertEqual(service.keepalive_refresh_tokens(pending)["refreshed"], 0)
+                exchange.assert_called_once()
+            self.assertEqual(AccountService(JSONStorageBackend(path)).get_account("new")["refresh_token"], "rotated")
+
     def test_refresh_and_due_observation_cannot_exchange_the_same_revision_twice(self):
         from services.account_state_lock import AccountStateBusy, bounded_maintenance_waits
 
