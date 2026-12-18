@@ -618,6 +618,51 @@ def test_product_archive_signals_only_a_committed_complete_original_without_rese
         store.set_runtime(db, key, parent)
     assert not pending_turn_page(store, "one", "internal:listing", "org", "")
 
+@pytest.mark.parametrize("transition", ["receipt_hold", "parent_pause", "superseded", "unrelated_owner"])
+def test_product_stream_revokes_only_announced_wait_addresses(runtime, monkeypatch, transition):
+    from contextlib import aclosing
+    from api import product_works as api
+    from services.product_work import ProductWorkService
+    _, _, identity, store = runtime
+    identity.update(role="admin", _trusted_source="internal:listing")
+    service = ProductWorkService(SimpleNamespace(store=store), None)
+    async def connected():
+        return False
+    request = SimpleNamespace(headers={"x-workbench-consumer": "listing"}, state=SimpleNamespace(),
+                              query_params={"include_waiting": "true"}, is_disconnected=connected)
+    monkeypatch.setattr(api, "require_identity", lambda *a, **k: identity.copy())
+    image_key = "0d6ac26c-4b5f-4c9b-beb6-dfed19920af7"
+    original = _listing_turn(store, "image", "picture", step="direct-listing.content.image:" + image_key, status="queued")
+
+    async def receive():
+        async with aclosing(api.product_events(request, "auth", SimpleNamespace(store=store),
+                                               "one", "internal:listing", "org")) as stream:
+            assert "subscribed" in await anext(stream)
+            first = await anext(stream)
+            assert "product_wait" in first and '"waiting":true' in first and image_key in first
+            assert "caught_up" in await anext(stream)
+            if transition == "parent_pause":
+                service.admission_control(identity, "product-picture", True, 0)
+            elif transition == "superseded":
+                _listing_turn(store, "text", "new", product="product-picture", status="queued")
+            else:
+                if transition == "unrelated_owner":
+                    _listing_turn(store, "text", "another", status="running", org="another")
+                with store.transaction() as db:
+                    store.write_receipt(db, "image", "one", "picture", dict(original, _send_hold=True))
+            event = await asyncio.wait_for(anext(stream), 1)
+            if transition == "superseded" and '"request_id":"new"' in event:
+                event = await asyncio.wait_for(anext(stream), 1)
+            assert "product_wait" in event and '"waiting":false' in event
+            assert image_key in event and '"request_id":"picture"' in event
+            assert "private" not in event and "another" not in event
+            if transition == "parent_pause":
+                service.admission_control(identity, "product-picture", False, 1)
+                assert '"waiting":true' in await asyncio.wait_for(anext(stream), 1)
+    import asyncio
+    asyncio.run(receive())
+
+
 def test_product_waits_are_scoped_replayed_and_released_on_original_notifications(runtime, monkeypatch):
     import asyncio
     from contextlib import aclosing

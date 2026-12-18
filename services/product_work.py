@@ -1106,6 +1106,7 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
             "provider_account_identity": receipt["provider_account_identity"],
             "product_version": parent.get("version", 1),
             "session_epoch": max(len(parent["retired_sessions"]) + 1, prior_epoch + 1)}
+    store.invalidate_product_tail(db, parent)
     parent["members"].append(member)
     receipt.update(_product_work_key=key, _product_work=metadata)
     _save(store, db, parent)
@@ -4463,6 +4464,7 @@ class ProductWorkService:
             # AI completion releases product admission before archive or later
             # publication work.  The lifecycle slot stays intact until the
             # existing archive closeout decides otherwise.
+            self.store.invalidate_product_tail(db, parent)
             parent.update(state="closing", outcome=outcome, results_saved=True, results_saved_at=now,
                           cleanup_pending=bool(targets), updated_at=now,
                           admission_control={**control, "slot_held": False})
@@ -4513,6 +4515,7 @@ class ProductWorkService:
                     parent["admission_control"] = {
                         "state": "paused", "version": control["version"] + 1, "slot_held": False}
                     _save(self.store, db, parent)
+                    self.store.invalidate_product_tail(db, parent)
                 return self._admission_projection(parent, complete=False)
             if paused:
                 if control["state"] in {"pausing", "paused"}:
@@ -4549,7 +4552,9 @@ class ProductWorkService:
                     "state": "active", "version": control["version"] + 1, "slot_held": False,
                 }
             _save(self.store, db, parent)
-            if not paused:
+            if paused:
+                self.store.invalidate_product_tail(db, parent)
+            else:
                 self.store.signal_product_tail(db, parent)
             return self._projection(db, parent)
 

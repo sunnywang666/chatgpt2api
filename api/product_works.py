@@ -280,7 +280,7 @@ async def product_events(request, authorization, service, owner, source, organiz
     loop = asyncio.get_running_loop()
     changed = asyncio.Event()
     include_waiting = getattr(request, "query_params", {}).get("include_waiting") == "true"
-    waiting = set()
+    waiting = {}
     pending = {}
     overflow = False
 
@@ -339,6 +339,17 @@ async def product_events(request, authorization, service, owner, source, organiz
                     continue
                 turns = await run_in_threadpool(_ready_turns, service.store, current, owner, source,
                                                 organization_id, keys, include_waiting=include_waiting)
+                # A held receipt, paused product or replaced tail is no
+                # longer returned by current_turn. Retract only a hint that
+                # this very subscription already received. Never turn a
+                # missing/unauthorized receipt into a result or disclose it.
+                if waiting:
+                    current_keys = {(turn["kind"], turn["request_id"]) for turn in turns}
+                    for kind, rid in keys:
+                        key = (kind.removeprefix("archive:"), rid)
+                        if key in waiting and key not in current_keys:
+                            identity()
+                            yield _event("product_wait", {**waiting.pop(key), "waiting": False})
                 for turn in turns:
                     identity()
                     key = (turn["kind"], turn["request_id"])
@@ -346,12 +357,12 @@ async def product_events(request, authorization, service, owner, source, organiz
                         if turn["waiting"] == (key in waiting):
                             continue
                         if turn["waiting"]:
-                            waiting.add(key)
+                            waiting[key] = turn
                         else:
-                            waiting.discard(key)
+                            waiting.pop(key, None)
                         yield _event("product_wait", turn)
                     else:
-                        waiting.discard(key)
+                        waiting.pop(key, None)
                         yield _event("product_step", turn)
         except (WorkLifecycleError, HTTPException):
             yield _event("access_lost", {})

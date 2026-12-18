@@ -831,6 +831,18 @@ class TaskStore:
         db.product_keys.setdefault((parent["owner"], parent["source"]), {})[
             ("archive:" + member["kind"], member["request_id"])] = (parent["key"], None)
 
+    @staticmethod
+    def invalidate_product_tail(db, parent):
+        """Re-evaluate a prior subscription hint only after this transaction commits."""
+        if (not isinstance(db, _ReceiptConnection) or not parent.get("members")
+                or parent.get("source") != "internal:listing"):
+            return
+        tail = parent["members"][-1]
+        if db.product_keys is None:
+            db.product_keys = {}
+        db.product_keys.setdefault((parent["owner"], parent["source"]), {})[
+            (tail["kind"], tail["request_id"])] = (parent["key"], None)
+
     def signal_product_tail(self, db, parent):
         if not parent.get("members"):
             return
