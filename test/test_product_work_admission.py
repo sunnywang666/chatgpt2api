@@ -258,6 +258,41 @@ def test_pausing_waits_for_proven_end_of_the_original_lease(runtime, kind, deadl
         assert parent(runtime, row)["admission_control"] == {"state": "paused", "version": 1, "slot_held": False}
 
 
+@pytest.mark.parametrize("drift", ["absent", "missing-key", "wrong-source", "retired-session"])
+@pytest.mark.parametrize("kind", ["text", "image"])
+def test_broken_product_parent_does_not_prevent_an_independent_claim(runtime, drift, kind):
+    _, _, store, admission, _, _ = runtime
+    submit = text_submit if kind == "text" else image_submit
+    submit(runtime, "bad", product="bad")
+    submit(runtime, "good", product="good")
+    old = receipt(runtime, kind, "owner-a", "bad")
+    key = old["_product_work_key"]
+    with store.transaction() as db:
+        if drift == "missing-key":
+            assert old.get("_product_work")
+            old.pop("_product_work_key")
+            store.write_receipt(db, kind, "owner-a", "bad", old)
+        elif drift == "absent":
+            db.execute("DELETE FROM task_runtime WHERE name=?", (key,))
+        else:
+            value = store.runtime(db, key)
+            if drift == "wrong-source":
+                value["source"] = SOURCE_B
+            else:
+                value["active_session"] = {"client_conversation_id": "other-session",
+                                           "provider_binding_id": "other-binding",
+                                           "provider_account_identity": "other-account"}
+            store.set_runtime(db, key, value)
+    claim = admission.claim_next()
+    assert claim and claim.request_id == "good" and claim.kind == kind
+    assert admission.claim_next() is None
+    blocked = receipt(runtime, kind, "owner-a", "bad")
+    assert blocked["status"] == "queued" and not blocked.get("_submission_started")
+    assert blocked["_input_ref"] == old["_input_ref"]
+    limits = blocked["waiting"]["admission_diagnostics"]["resource_limits"]
+    assert any(limit["family"] == "product_parent_state" for limit in limits)
+
+
 def test_mixed_text_image_share_one_parent_and_continuation_skips_new_slot(runtime):
     text_submit(runtime, "text")
     image_submit(runtime, "image", step="image")

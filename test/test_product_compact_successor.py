@@ -146,6 +146,72 @@ def advanced_to_own_successor(h, monkeypatch, *, workbench=False):
     return original, row(h.service, "successor")
 
 
+@pytest.mark.parametrize("conflict", ["other-account", "foreign-chat", "fallback", "descendant"])
+def test_compact_capacity_keeps_terminal_conflicts_outside_filtered_guard(product_no_final, monkeypatch, conflict):
+    h = product_no_final
+    original, child = advanced_to_own_successor(h, monkeypatch)
+    store = h.admission.store
+    with store.transaction() as db:
+        def occupied(final):
+            rows = store.claim_receipts(db, statuses=("unknown", "running", "queued") if final else None)
+            if final:
+                assert all(rid != "successor" for _, _, rid, _ in rows)
+            with monkeypatch.context() as deny:
+                def no_history(*args, **kwargs):
+                    pytest.fail("repeated full history while checking a compact successor")
+                deny.setattr(store, "claim_receipts", no_history)
+                deny.setattr(store, "receipts", no_history)
+                snapshot = h.admission._snapshot(h.admission._rows(), rows, h.admission.settings(),
+                                                  {}, h.clock(), {}, db=db, capacity_only=final)
+                return sum(r.occupied for r in snapshot.resources if r.key.startswith("chat_turn:"))
+
+        assert [occupied(False), occupied(True)] == [0, 0]
+        if conflict in {"fallback", "descendant"}:
+            field, target = (("_codex_fallback_of", "old") if conflict == "fallback"
+                             else ("_supersedes_request_id", "successor"))
+            other = {"request_id": "other", "status": "succeeded", field: target, "content": "unrelated"}
+            db.execute("INSERT INTO requests VALUES(?,?,?,?)", ("owner", "other", "hash", json.dumps(other)))
+        else:
+            other = {"id": "image", "owner_id": "elsewhere", "status": "success",
+                     "conversation_id": child["conversation_id"], "provider_binding_id": child["provider_binding_id"],
+                     "data": [{"b64_json": "old image"}]}
+            if conflict == "other-account":
+                other["provider_account_identity"] = "other-account"
+            db.execute("INSERT INTO image_requests VALUES(?,?)", ("elsewhere:image", json.dumps(other)))
+        expected = 0 if conflict == "other-account" else 1
+        assert [occupied(False), occupied(True)] == [expected, expected]
+        assert store.read_receipt(db, "text", "owner", "old") == original
+
+
+def test_waiting_continuation_reuses_conflicts_only_within_snapshot(product_no_final, monkeypatch):
+    from unittest.mock import patch
+    h = product_no_final
+    original, saved = advanced_to_own_successor(h, monkeypatch)
+    store = h.admission.store
+
+    def before_claim():
+        with store.transaction() as db:
+            def count_scans():
+                rows = store.claim_receipts(db)
+                with patch.object(store, "conversation_receipts", wraps=store.conversation_receipts) as scans:
+                    view = h.admission._snapshot(h.admission._rows(), rows, h.admission.settings(),
+                                                  {}, h.clock(), {}, db=db)
+                    assert scans.call_count == 1
+                return sum(r.occupied for r in view.resources if r.key.startswith("chat_turn:"))
+            assert count_scans() == 0
+            # A different owner can register an older terminal receipt after
+            # planning. The next snapshot must recheck it before sending.
+            db.execute("INSERT INTO requests VALUES(?,?,?,?)", ("other", "foreign", "fixture", json.dumps({
+                "request_id": "foreign", "conversation_id": saved["conversation_id"],
+                "provider_account_identity": saved["provider_account_identity"],
+                "status": "succeeded", "content": "saved",
+            })))
+            assert count_scans() == 1
+    blocked = add_completed_tail(h, before_claim=before_claim, expect_claim=False)
+    assert blocked["status"] == "queued" and not blocked.get("_submission_started")
+    assert row(h.service) == original
+
+
 def test_invalid_advanced_successor_evidence_does_not_clear_unfinished(product_no_final):
     h = product_no_final
     compact(h, True, workbench=True)

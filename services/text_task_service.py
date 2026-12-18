@@ -96,8 +96,9 @@ def bind_waiting_public_sessions(store, db, receipts):
                 continue
         elif previous.get("status") in {"unknown", "failed"}:
             reason = "CHAT_PREVIOUS_REQUEST_UNKNOWN" if previous.get("status") == "unknown" or previous.get("upstream_outcome") == "unknown" else "CHAT_PREVIOUS_REQUEST_FAILED"
-        receipt["_public_previous_waiting_reason"] = reason
-        store.write_receipt(db, kind, owner, request_id, receipt)
+        if receipt.get("_public_previous_waiting_reason") != reason:
+            receipt["_public_previous_waiting_reason"] = reason
+            store.write_receipt(db, kind, owner, request_id, receipt)
 
 
 def _retained_size(value, seen=None):
@@ -5428,6 +5429,9 @@ class TextTaskService:
 
     @staticmethod
     def _supersede_order_link(previous, successor, *, rejected_model=None):
+        """A server-registered successor releases only its own predecessor's order head."""
+        if not isinstance(previous, dict) or not isinstance(successor, dict):
+            return False
         if successor.get("_confirmed_terminal_successor") is not None:
             from services.confirmed_terminal_attempt import FIELD, saved_text_terminal_kind
             marker = successor[FIELD]
@@ -5440,7 +5444,6 @@ class TextTaskService:
                 and all(successor.get(k) == previous.get(k) and previous.get(k) for k in (
                     "provider_binding_id", "provider_account_identity", "client_conversation_id",
                     "conversation_id", "model")))
-        """A server-registered successor releases only its own predecessor's order head."""
         if successor.get("_text_account_successor") is not None:
             from services.text_account_successor import order_link
             return order_link(previous, successor)
