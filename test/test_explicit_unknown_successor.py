@@ -266,6 +266,15 @@ def test_real_paced_send_checks_after_cooldown_and_saves_only_own_result(task, b
         fake_time.sleep(seconds)
         return False
     monkeypatch.setattr(h.admission._stop, "wait", wait)
+
+    # Pre-send reads now wait for either shutdown or claim revocation.
+    # Advance the same simulated time for both interruptible wait paths.
+    def wait_for(predicate, timeout):
+        if not predicate():
+            wait(timeout)
+        return predicate()
+
+    monkeypatch.setattr(h.admission._capacity_condition, "wait_for", wait_for)
     monkeypatch.setattr(type(config), "account_request_interval_secs", property(lambda _: 2))
     monkeypatch.setattr(type(config), "account_message_interval_secs", property(lambda _: 60))
     pace = pacing.AccountRequestClock("fixture", h.root / "clock.json")
