@@ -348,12 +348,23 @@ class WorkLifecycleService:
             # Read account identities before the receipt transaction, following
             # admission's account -> store lock order. Never hold the recovery
             # worker waiting on a known account cooldown or HTTP pacing slot.
-            accounts = getattr(getattr(self.text, "admission", None), "accounts", None)
+            accounts = getattr(admission, "accounts", None)
             account_rows = {}
             if accounts is not None:
-                with getattr(accounts, "admission_transaction", nullcontext)():
-                    read = getattr(accounts, "admission_accounts", None) or accounts.list_accounts
-                    account_rows = {a["provider_account_identity"]: a for a in read() if a.get("provider_account_identity")}
+                if background and hasattr(admission, "_read_account_authority"):
+                    # Contention is local. Yield before touching the archive
+                    # intent so the same loop can still check original results.
+                    from services.pool_admission import AccountAuthorityBusy
+                    try:
+                        rows = admission._read_account_authority()
+                    except AccountAuthorityBusy:
+                        self._operation_slots.release()
+                        return False
+                else:
+                    with getattr(accounts, "admission_transaction", nullcontext)():
+                        read = getattr(accounts, "admission_accounts", None) or accounts.list_accounts
+                        rows = read()
+                account_rows = {a["provider_account_identity"]: a for a in rows if a.get("provider_account_identity")}
             with self.store.transaction() as db:
                 work = None
                 reservations = {}

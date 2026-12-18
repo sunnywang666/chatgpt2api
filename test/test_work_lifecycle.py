@@ -127,6 +127,39 @@ def test_waiting_archive_does_not_block_another_account_or_overlap_same_account(
     assert service.process_one(target_key=keys["A2-2"])
 
 
+def test_busy_account_does_not_trap_archive_scans_or_consume_the_next_claim(runtime, tmp_path):
+    from services.account_service import AccountService
+    from services.pool_admission import PoolAdmission
+    from services.storage.json_storage import JSONStorageBackend
+
+    service, store, now, calls, _, add = runtime
+    add("A-1")
+    service.update("text", {"id": "one"}, "A-1", "completed", True)
+    accounts = AccountService(JSONStorageBackend(tmp_path / "accounts.json"))
+    admission = service.text.admission = PoolAdmission(store, accounts, clock=lambda: now[0])
+    admission.CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS = .025
+    results = []
+
+    def scan():
+        # More rounds than the four archive positions, all under contention.
+        for _ in range(5):
+            results.append(service.process_one(background=True))
+
+    with accounts.admission_transaction():
+        running = admission._start_worker("test-recovery", scan)
+        running.join(2)
+        blocked = running.is_alive()
+    running.join(3)
+    assert not blocked
+    assert results == [False] * 5 and calls == []
+    intent = service.get("text", {"id": "one"}, "A-1")["archive"]
+    assert intent["status"] == "pending" and intent["attempts"] == 0
+    assert service.process_one(background=True)
+    assert admission.stop(timeout=3)
+    assert calls == [("one", "A-1", True)]
+    assert service.get("text", {"id": "one"}, "A-1")["archive"]["status"] == "confirmed"
+
+
 def test_shutdown_drains_the_actual_archive_thread_before_reporting_idle(runtime):
     from services.pool_admission import PoolAdmission
     service, store, now, calls, _, add = runtime
