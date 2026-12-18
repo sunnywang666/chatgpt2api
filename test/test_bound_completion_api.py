@@ -179,7 +179,9 @@ def test_admin_recover_cannot_opt_into_unknown_resend(boundary, path):
     assert_no_attempt(service)
 
 
-def test_admin_explicit_recover_can_read_late_original_after_automatic_reads_end(setup, monkeypatch):
+@pytest.mark.parametrize("ended", ["completion", "unknown", "failed"])
+def test_admin_explicit_recover_can_read_late_original_after_automatic_reads_end(setup, monkeypatch, ended):
+    from api import task_results
     from services.conversation_binding_service import ConversationBindingService
     from test.test_stalled_text_diagnostics import completed_tool_chain
     from test.test_unknown_turn_recovery import document
@@ -192,10 +194,18 @@ def test_admin_explicit_recover_can_read_late_original_after_automatic_reads_end
         original.pop("route", None)
         original.pop("_public_session_ref", None)
         original.pop("_work_key", None)
-        original.update(_attempt_finished_at=1, _attempt_reason=reason, _completion={
-            "state": "needs_attention", "reason": reason, "next_at": None,
-            "allow_unconfirmed_retry": False, "max_extra_requests": 0,
-        })
+        if ended == "completion":
+            original.update(_attempt_finished_at=1, _attempt_reason=reason, _completion={
+                "state": "needs_attention", "reason": reason, "next_at": None,
+                "allow_unconfirmed_retry": False, "max_extra_requests": 0,
+            })
+        else:
+            original.update(
+                status=ended, upstream_outcome="unknown", _turn_reserved=False,
+                error_code="RESULT_UNRECOVERABLE" if ended == "failed" else "CONVERSATION_OUTCOME_UNKNOWN",
+                _attempt_finished_at=1, _attempt_reason="ORIGINAL_RESULT_NO_FINAL",
+                _product_work={"product_ref": "prod-0", "step_ref": "source-facts"},
+            )
         db.execute("UPDATE requests SET owner='admin' WHERE owner='owner' AND id='old-0'")
         service.store.write_receipt(db, "text", "admin", "old-0", original)
     reads = []
@@ -208,7 +218,7 @@ def test_admin_explicit_recover_can_read_late_original_after_automatic_reads_end
         return ConversationBindingService._read_text_request_result(None, receipt, document=saved_document)
 
     service.text.recovery_reader = original_reader
-    assert service.text.recover("admin", "old-0")["status"] == "unknown"
+    assert service.text.recover("admin", "old-0")["status"] == ("failed" if ended == "failed" else "unknown")
     assert reads == []
     monkeypatch.setattr(api, "get_generation_completion_service", lambda: service)
     monkeypatch.setattr(api, "require_identity", lambda *_a, **_kw: admin)
@@ -217,11 +227,24 @@ def test_admin_explicit_recover_can_read_late_original_after_automatic_reads_end
     app = FastAPI()
     app.middleware("http")(external_images.external_image_boundary)
     app.include_router(api.create_router("text"))
+    monkeypatch.setattr(task_results, "text_task_service", service.text)
+    monkeypatch.setattr(task_results, "require_identity", lambda *_a, **_kw: admin)
+    monkeypatch.setattr(task_results, "require_chat_text_policy", lambda *_a, **_kw: None)
+    app.include_router(task_results.create_router())
     client = TestClient(app)
+    before = client.get("/api/task-results/text/old-0").json()
+    assert before["status"] == "unknown" and before["result_ready"] is False and not reads and not sends
+    if ended == "completion":
+        assert "original_read_stop_reason" not in before
+    else:
+        assert before["original_read_stop_reason"] == "ORIGINAL_RESULT_NO_FINAL"
     response = client.post("/api/chat-requests/old-0/completion", json={"action": "recover"})
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "succeeded", (response.text, reads)
     assert response.json()["content"] == "original calculated stock review"
+    after = client.get("/api/task-results/text/old-0").json()
+    assert after["result_ready"] and after["result"]["content"] == "original calculated stock review"
+    assert "original_read_stop_reason" not in after
     assert reads == ["old-0"] and sends == []
     with service.store.connect() as db:
         assert service.store.read_receipt(db, "text", "admin", "old-0")["content"] == "original calculated stock review"
