@@ -374,7 +374,7 @@ class AdmissionTests(unittest.TestCase):
         clock = AccountRequestClock("fixture")
         clock.cooldown_until = time.monotonic() + 120
         contexts, attempted = [], []
-        original_wait = self.admission._stop.wait
+        original_wait = self.admission._capacity_condition.wait
 
         def observe(timeout=None):
             if timeout and timeout > 60:
@@ -389,7 +389,7 @@ class AdmissionTests(unittest.TestCase):
                 finished.set()
 
         self.text.runner = prepare
-        with patch.object(self.admission._stop, "wait", side_effect=observe):
+        with patch.object(self.admission._capacity_condition, "wait", side_effect=observe):
             self.admission.start()
             try:
                 self.assertTrue(waiting.wait(3))
@@ -643,7 +643,7 @@ class AdmissionTests(unittest.TestCase):
             self.assertTrue(clock.lock.acquire(blocking=False))
             return True
 
-        with (executing(context), patch.object(self.admission._stop, "wait", side_effect=stop_and_hold)):
+        with (executing(context), patch.object(self.admission._capacity_condition, "wait", side_effect=stop_and_hold)):
             try:
                 with self.assertRaisesRegex(AdmissionLost, "PROVIDER_STOPPING"):
                     clock.request(lambda *a, **kw: self.fail("sent"), "GET",
@@ -680,7 +680,7 @@ class AdmissionTests(unittest.TestCase):
 
         backend = SimpleNamespace(close=lambda: closed.append(1), _get_conversation=fetch)
         self.text.runner = run
-        original_wait = self.admission._stop.wait
+        original_wait = self.admission._capacity_condition.wait
 
         def notify(delay=None):
             if delay and delay > 5:
@@ -692,7 +692,7 @@ class AdmissionTests(unittest.TestCase):
               patch.object(binding.account_service, "conversation_binding_lock",
                            side_effect=self.accounts.conversation_binding_lock),
               patch.object(binding, "OpenAIBackendAPI", return_value=backend),
-              patch.object(self.admission._stop, "wait", side_effect=notify)):
+              patch.object(self.admission._capacity_condition, "wait", side_effect=notify)):
             self.admission.start()
             try:
                 self.assertTrue(registered.wait(3))
@@ -701,6 +701,226 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual((closed, sends), ([1], []))
         self.assertFalse(clock.ordinary_read_queue)
         self._assert_drained_original(contexts[0])
+
+    def test_lost_heartbeat_releases_stale_binding_and_fifo_without_stopping_the_pool(self):
+        from services.account_request_pacing import AccountRequestClock
+        from services.request_context import bounded_lock
+        self.submit("lost-during-prepare")
+        claim = self.admission.claim_next()
+        self.admission.CLAIM_SECONDS = .6
+        clock = AccountRequestClock("long-queue")
+        clock.cooldown_until = time.monotonic() + 900
+        binding = threading.Lock()
+        registered = threading.Event()
+        sends = []
+        original = clock._ordinary_read_turn
+
+        def ticket(*args, **kwargs):
+            result = original(*args, **kwargs)
+            registered.set()
+            return result
+
+        def waiting(body, on_cursor):
+            with bounded_lock(binding, stop_preparation=True):
+                clock.request(lambda *a, **kw: sends.append("GET"), "GET",
+                              "https://provider/backend-api/conversation/old")
+                current_request.get().before_send_with_marker()
+                sends.append("POST")
+
+        self.text.runner = waiting
+        with patch.object(clock, "_ordinary_read_turn", side_effect=ticket):
+            worker = self.admission._start_worker("test-old-preparation", self.admission.execute, claim)
+            try:
+                self.assertTrue(registered.wait(3))
+                self.assertTrue(binding.locked())
+                self.clock.now += 35
+                successor = self.admission.claim_next()
+                self.assertIsNotNone(successor)
+                self.assertNotEqual(claim.claim, successor.claim)
+                snapshot = successor.receipt()
+                worker.join(2)
+                self.assertFalse(worker.is_alive(), "stale owner kept its binding after renewal was rejected")
+                self.assertFalse(binding.locked())
+                self.assertFalse(clock.ordinary_read_queue)
+                self.assertFalse(self.admission._stop.is_set())
+                self.assertEqual(successor.receipt(), snapshot)
+                self.assertEqual(sends, [])
+                def succeed(body, on_cursor):
+                    with bounded_lock(binding, stop_preparation=True):
+                        current_request.get().before_send_with_marker()
+                        sends.append("POST")
+                        return {"content":"new owner"}
+                self.text.runner = succeed
+                self.admission.execute(successor)
+                self.assertEqual(sends, ["POST"])
+                self.assertEqual(successor.receipt()["content"], "new owner")
+            finally:
+                self.admission.stop(timeout=3)
+
+    def test_failed_heartbeat_honours_last_committed_lease_then_interrupts_fifo(self):
+        from services.account_request_pacing import AccountRequestClock
+        self.submit("interrupted-renewal")
+        updates = []
+        update = self.text._update
+
+        def collect(*args, **changes):
+            result = update(*args, **changes)
+            updates.append(changes.get("status"))
+            return result
+
+        self.admission.CLAIM_SECONDS = .75
+        claim = self.admission.claim_next()
+        clock = AccountRequestClock("interrupted-renewal")
+        clock.cooldown_until = time.monotonic() + 900
+        entered = threading.Event()
+        sends = []
+        original = clock._ordinary_read_turn
+
+        def ticket(*args, **kwargs):
+            result = original(*args, **kwargs)
+            entered.set()
+            return result
+
+        def waiting(body, on_cursor):
+            clock.request(lambda *a, **kw: sends.append("GET"), "GET",
+                          "https://provider/backend-api/conversation/old")
+            current_request.get().before_send_with_marker()
+            sends.append("POST")
+
+        self.text.runner = waiting
+        with (patch.object(clock, "_ordinary_read_turn", side_effect=ticket),
+              patch.object(self.text, "_update", side_effect=collect),
+              patch.object(self.admission, "renew_claim", side_effect=OSError("storage unavailable"))):
+            worker = self.admission._start_worker("test-interrupted-renewal", self.admission.execute, claim)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(claim._renewal_ended.wait(2))
+                self.assertTrue(worker.is_alive())
+                self.assertEqual(len(clock.ordinary_read_queue), 1)
+                # The test wall clock is frozen. Even then the last known
+                # lease must expire, without waiting for the 900s cooldown.
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+                self.assertFalse(clock.ordinary_read_queue)
+                self.assertFalse(sends)
+                self.assertFalse(self.admission._stop.is_set())
+                saved = claim.receipt()
+                self.assertFalse(saved.get("_submission_started"))
+                self.assertEqual(saved["status"], "queued")
+                self.assertNotIn("unknown", updates)
+                self.assertIsNone(saved.get("_claim_id"))
+                self.clock.now += 2
+                successor = self.admission.claim_next()
+                self.assertEqual(successor.request_id, claim.request_id)
+                self.assertNotEqual(successor.claim, claim.claim)
+
+                def finish(body, on_cursor):
+                    current_request.get().before_send_with_marker()
+                    sends.append("POST")
+                    return {"content": "resumed"}
+
+                self.text.runner = finish
+                self.admission.execute(successor)
+                self.assertEqual(sends, ["POST"])
+                self.assertEqual(successor.receipt()["content"], "resumed")
+            finally:
+                self.admission.stop(timeout=3)
+
+    def test_lost_heartbeat_wrapped_binding_error_keeps_unsent_original_in_both_handlers(self):
+        from services.conversation_binding_service import ConversationBindingError
+        from services.request_context import bounded_lock
+        received = []
+
+        def blocked(*args, **kw):
+            context = current_request.get()
+            self.assertTrue(context._renewal_ended.wait(2))
+            try:
+                with bounded_lock(threading.Lock(), stop_preparation=True):
+                    received.append("stale upstream call")
+            except AdmissionLost as exc:
+                received.append(context.kind)
+                raise ConversationBindingError("read aborted", code="CONVERSATION_OUTCOME_UNKNOWN") from exc
+
+        self.text.runner = blocked
+        self.images.generation_handler = blocked
+        self.admission.register("image", lambda ctx, body: self.images._run_task(
+            ctx.owner + ":" + ctx.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+        with patch.object(self.admission, "renew_claim", side_effect=AdmissionLost("claim expired")):
+            for kind, submit in (("text", self.submit), ("image", self.image)):
+                with self.subTest(kind=kind):
+                    submit(f"unsent-wrapped-{kind}")
+                    context = self.admission.claim_next()
+                    self.assertEqual(context.kind, kind)
+                    with patch.object(self.admission, "CLAIM_SECONDS", .15):
+                        self.admission.execute(context)
+                    receipt = context.receipt()
+                    self.assertEqual(receipt["status"], "queued")
+                    self.assertEqual(receipt["upstream_outcome"], "not_sent")
+                    self.assertFalse(receipt.get("_submission_started"))
+                    self.assertIsNone(receipt.get("_claim_id"))
+                    self.assertNotEqual(receipt.get("error_code"), "CONVERSATION_OUTCOME_UNKNOWN")
+        self.assertEqual(received, ["text", "image"])
+
+    def test_lost_heartbeat_during_terminal_image_proof_keeps_original_pending(self):
+        from services.image_thread import ImageThreadError
+        self.image("terminal-recheck")
+        context = self.admission.claim_next()
+        marker = {"proof_kind": "confirmed", "previous_request_id": "original"}
+        self.admission.update_claim(context, _confirmed_terminal_successor=marker)
+        self.admission.register("image", lambda ctx, body: self.images._run_task(
+            ctx.owner + ":" + ctx.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+
+        def interrupted(identity, request_id):
+            self.assertTrue(context._renewal_ended.wait(2))
+            try:
+                context.check_preparation_owner()
+            except AdmissionLost as exc:
+                raise ImageThreadError("IMAGE_THREAD_READ_UNAVAILABLE") from exc
+
+        with (patch.object(self.images, "failure_continuation", side_effect=interrupted) as reader,
+              patch.object(self.admission, "renew_claim", side_effect=AdmissionLost("revoked")),
+              patch.object(self.admission, "CLAIM_SECONDS", .15)):
+            self.admission.execute(context)
+        reader.assert_called_once()
+        saved = context.receipt()
+        self.assertEqual(saved["status"], "queued")
+        self.assertEqual(saved["_confirmed_terminal_successor"], marker)
+        self.assertIsNone(saved.get("_claim_id"))
+        self.assertFalse(saved.get("_submission_started"))
+        self.assertNotEqual(saved.get("error_code"), "COMPLETION_CONFIRMED_IMAGE_UNAVAILABLE")
+        self.clock.now += 2
+        self.assertEqual(self.admission.claim_next().request_id, context.request_id)
+
+    def test_lost_heartbeat_abandons_waiting_lock_without_releasing_its_holder(self):
+        from services.request_context import bounded_lock
+        self.submit("lost-at-lock")
+        claim = self.admission.claim_next()
+        self.admission.CLAIM_SECONDS = .6
+        binding = threading.Lock()
+        registration = threading.Event()
+        acquired = []
+
+        def waiting(body, on_cursor):
+            registration.set()
+            with bounded_lock(binding, stop_preparation=True):
+                acquired.append("stale")
+
+        self.text.runner = waiting
+        with binding:
+            worker = self.admission._start_worker("test-lost-binding", self.admission.execute, claim)
+            try:
+                self.assertTrue(registration.wait(3))
+                self.clock.now += 35
+                successor = self.admission.claim_next()
+                self.assertIsNotNone(successor)
+                saved = successor.receipt()
+                worker.join(2)
+                self.assertFalse(worker.is_alive(), "lost worker waited for someone else's lock")
+                self.assertTrue(binding.locked())
+                self.assertEqual(saved, successor.receipt())
+                self.assertFalse(acquired)
+            finally:
+                self.admission.stop(timeout=3)
 
     def _image_for_drain(self):
         self.image("image-original")

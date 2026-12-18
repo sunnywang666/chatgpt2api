@@ -535,6 +535,8 @@ class AccountRequestClock:
             return float(deadline_at) - time.monotonic()
 
         def check_stopped():
+            if preparing is not None:
+                preparing.check_preparation_owner()
             if stop is not None and stop.is_set():
                 if preparing is not None:
                     preparing.reject_stopped_preparation()
@@ -608,7 +610,8 @@ class AccountRequestClock:
             if reason == "read_concurrency":
                 self.read_capacity_changed.wait(delay)
             elif stop is not None:
-                if stop.wait(delay):
+                wait = preparing.wait_during_preparation if preparing is not None else stop.wait
+                if wait(delay):
                     check_stopped()
             else:
                 time.sleep(delay)
@@ -1360,7 +1363,7 @@ class AccountRequestClock:
                 cleanup_held = False
                 try:
                     remaining = remaining_budget()
-                    if preparing is not None and stop.is_set():
+                    if preparing is not None and (stop.is_set() or preparing._renewal_ended.is_set()):
                         # A peer can still be saving its response. Do not block
                         # shutdown on it. This owner's ticket also has a lease.
                         remaining = .2 if remaining is None else min(.2, remaining)

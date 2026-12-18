@@ -1111,12 +1111,46 @@ class ExecutionContext:
         self.claimed_at = claimed_at
         self._attempt_timing = {}
         self._send_committed = False
+        self.preparation_lost = False
+        self._renewal_ended = threading.Event()
+        self._preparation_until = None
+        if claimed_at is not None:
+            self.remember_lease(claimed_at + admission.CLAIM_SECONDS)
+
+    def remember_lease(self, expires):
+        # Used only when renewal is interrupted. The durable claim remains
+        # the authority before every send, even during this last live lease.
+        self._preparation_until = (expires, time.monotonic() + max(0., expires - float(self.admission.clock())))
 
     def is_preparing(self):
         # The readback path also uses an ExecutionContext, without claimed_at.
         return self.claimed_at is not None and not self._send_committed
 
+    def check_preparation_owner(self):
+        # Never acquire SQLite under the account clock. An unrelated storage
+        # error stops renewal but does not revoke the last committed lease.
+        if self._renewal_ended.is_set() and self.is_preparing():
+            if self._preparation_until is not None:
+                wall, monotonic = self._preparation_until
+                remaining = min(wall - float(self.admission.clock()), monotonic - time.monotonic())
+                if remaining > 0:
+                    return remaining
+            self.preparation_lost = True
+            raise AdmissionLost("original task claim expired")
+
+    def wait_during_preparation(self, delay):
+        end = time.monotonic() + delay
+        with self.admission._capacity_condition:
+            self.admission._capacity_condition.wait_for(
+                lambda: self._renewal_ended.is_set() or self.admission._stop.is_set(), delay)
+        remaining = self.check_preparation_owner()
+        if remaining is not None:
+            self.admission._stop.wait(max(0., min(remaining, end - time.monotonic())))
+            self.check_preparation_owner()
+        return self.admission._stop.is_set()
+
     def begin_transport(self):
+        self.check_preparation_owner()
         # Serialize the launch decision with stop(), in the actual I/O
         # thread. Neither network I/O nor receipt writes hold this lock.
         with self.admission._worker_lock:
@@ -3883,6 +3917,8 @@ class PoolAdmission:
             # Ownership is unchanged. No capacity was freed and no new
             # product result is available to the subscriber.
             self.store.write_receipt(db, context.kind, context.owner, context.request_id, r, lease_only=True)
+        if isinstance(context, ExecutionContext) and context.is_preparing():
+            context.remember_lease(r["_claim_until"])
         return True
 
     _sqlite_lock_contention = staticmethod(sqlite_writer_busy)
@@ -3951,6 +3987,8 @@ class PoolAdmission:
             try:
                 if self._stop.is_set():
                     raise AdmissionLost("PROVIDER_STOPPING")
+                if isinstance(context, ExecutionContext):
+                    context.check_preparation_owner()
                 if force_prepared_timeout:
                     raise PreparedCapacityBusy("original Chat account capacity changed before send")
                 # A prepared turn waiting for the receipt writer is not a
@@ -4546,6 +4584,7 @@ class PoolAdmission:
                 while not done.is_set():
                     try:
                         if self.renew_claim(context, writer_deadline=deadline, cancelled=done) is False:
+                            context._preparation_until = None
                             return
                         break
                     except Exception as exc:
@@ -4565,6 +4604,8 @@ class PoolAdmission:
                             logger.warning(failure)
                             warned = True
                         if not busy:
+                            if isinstance(exc, AdmissionLost):
+                                context._preparation_until = None
                             return
                         # A real SQLite busy error can use the remaining part
                         # of the budget. Do not queue a final attempt with less
@@ -4576,7 +4617,19 @@ class PoolAdmission:
                                 # checks distinguish an unsent turn from a sent one.
                                 logger.warning({**failure, "stage": "claim_heartbeat_exhausted"})
                             return
-        heart = threading.Thread(target=heartbeat, name=name, daemon=True)
+        def maintain():
+            try:
+                heartbeat()
+            finally:
+                # A previous owner must also leave local binding and FIFO
+                # waits when renewal ends. Temporary writer contention that
+                # recovers inside the lease never reaches this branch.
+                if not done.is_set() and context.claimed_at is not None:
+                    with self._capacity_condition:
+                        context._renewal_ended.set()
+                        self._capacity_condition.notify_all()
+
+        heart = threading.Thread(target=maintain, name=name, daemon=True)
         heart.start()
         return heart
 
@@ -4715,7 +4768,12 @@ class PoolAdmission:
                 return
             with executing(context):
                 self.handlers[context.kind](context, body)
+                if context.preparation_lost:
+                    raise AdmissionLost("original task claim expired")
         except Exception as exc:
+            if context.preparation_lost:
+                self._reject_before_send(context, AdmissionLost("original task claim expired"))
+                return
             with self.store.transaction() as db:
                 r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
                 if r and r.get("_claim_id") == context.claim and r.get("status") == "running":

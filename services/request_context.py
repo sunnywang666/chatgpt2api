@@ -182,6 +182,7 @@ def bounded_lock(lock, deadline_monotonic=None, *, stop_preparation=False):
             # (in particular, a write or a response being persisted).
             stop = context.admission._stop
             while not stop.is_set():
+                context.check_preparation_owner()
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     from services.account_request_pacing import AccountRequestDeadlineExceeded
@@ -189,6 +190,7 @@ def bounded_lock(lock, deadline_monotonic=None, *, stop_preparation=False):
                 if lock.acquire(timeout=.2 if remaining is None else min(.2, remaining)):
                     try:
                         if not stop.is_set():
+                            context.check_preparation_owner()
                             yield
                             return
                     finally:
