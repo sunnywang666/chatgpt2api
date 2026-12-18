@@ -3846,12 +3846,13 @@ class PoolAdmission:
             self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
         self.wake()
 
-    def renew_claim(self, context, *, busy_timeout_secs=None):
+    def renew_claim(self, context, *, busy_timeout_secs=None, writer_deadline=None, cancelled=None):
         """Extend a live claim. Return False when its own result already committed."""
         timeout = (self.CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS
                    if busy_timeout_secs is None else busy_timeout_secs)
         requested_at = float(self.clock())
-        with self.store.transaction(busy_timeout_secs=timeout) as db:
+        with self.store.transaction(busy_timeout_secs=timeout, writer_deadline=writer_deadline,
+                                    cancelled=cancelled) as db:
             r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
             if r is None or r.get("_claim_id") != context.claim:
                 raise AdmissionLost("original task claim changed")
@@ -3871,11 +3872,17 @@ class PoolAdmission:
                 raise AdmissionLost("original task claim deadline is unconfirmed")
             if r.get("status") != "running" or not _live_claim_deadline(r, requested_at):
                 raise AdmissionLost("original task claim expired")
-            # `BEGIN IMMEDIATE` may have waited behind a broad admission pass.
-            # Do not persist a deadline computed before that wait.
-            r["_claim_until"] = float(self.clock()) + self.CLAIM_SECONDS
-            self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
-        self.wake()
+            # A scheduled heartbeat can keep its queue position for the rest
+            # of its lease. Its thread may have started late, so the original
+            # receipt can expire before the independent monotonic budget.
+            # A one-shot renewal still uses its short SQLite request window.
+            acquired_at = float(self.clock())
+            if writer_deadline is not None and not _live_claim_deadline(r, acquired_at):
+                raise AdmissionLost("original task claim expired")
+            r["_claim_until"] = acquired_at + self.CLAIM_SECONDS
+            # Ownership is unchanged. No capacity was freed and no new
+            # product result is available to the subscriber.
+            self.store.write_receipt(db, context.kind, context.owner, context.request_id, r, lease_only=True)
         return True
 
     _sqlite_lock_contention = staticmethod(sqlite_writer_busy)
@@ -4538,10 +4545,12 @@ class PoolAdmission:
                 warned = False
                 while not done.is_set():
                     try:
-                        if self.renew_claim(context) is False:
+                        if self.renew_claim(context, writer_deadline=deadline, cancelled=done) is False:
                             return
                         break
                     except Exception as exc:
+                        if done.is_set():
+                            return
                         # No exception message, input, credential or raw identity.
                         busy = self._sqlite_lock_contention(exc)
                         failure = {"event": "pool_execution_stage", "stage": "claim_heartbeat_failed",
@@ -4557,8 +4566,11 @@ class PoolAdmission:
                             warned = True
                         if not busy:
                             return
-                        remaining = deadline - time.monotonic()
-                        if remaining <= retry_delay or done.wait(retry_delay) or time.monotonic() >= deadline:
+                        # A real SQLite busy error can use the remaining part
+                        # of the budget. Do not queue a final attempt with less
+                        # than one SQLite busy-timeout tick left.
+                        if (deadline - time.monotonic() <= retry_delay or done.wait(retry_delay)
+                                or deadline - time.monotonic() < .001):
                             if not done.is_set():
                                 # Leave the recorded claim untouched. Normal expiry
                                 # checks distinguish an unsent turn from a sent one.

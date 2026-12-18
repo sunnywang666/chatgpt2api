@@ -6050,6 +6050,162 @@ class AdmissionTests(unittest.TestCase):
             with self.store.transaction(busy_timeout_secs=.3) as db:
                 self.assertIsNone(self.store.runtime(db, "test-writer"))
 
+    def test_renewal_keeps_fifo_place_until_its_lease_budget_instead_of_rejoining(self):
+        # The scheduler loads many waiting receipts in one transaction. A later
+        # writer must not overtake a heartbeat on each short SQLite retry tick.
+        self.submit("fifo-live")
+        peer = TaskStore(self.store.path)
+        peer.initialize()
+        done = threading.Event()
+        order = peer._local_order
+
+        def wait_for_place(count):
+            until = time.monotonic() + 2
+            while time.monotonic() < until:
+                with order.condition:
+                    if len(order.turns) >= count:
+                        return
+                time.sleep(.001)
+            self.fail("writer did not join the original database queue")
+
+        def later_reader():
+            with peer.transaction() as db:
+                return peer.read_receipt(db, "text", "happy", "fifo-live")
+
+        with patch.object(self.admission, "CLAIM_SECONDS", 1.2), \
+                patch.object(self.admission, "CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS", .04), \
+                patch.object(self.admission, "CLAIM_HEARTBEAT_RETRY_SECS", .01), \
+                ThreadPoolExecutor(1) as workers:
+            claim = self.admission.claim_next()
+            self.clock.now += .4
+            with self.store.transaction():
+                heart = self.admission._start_claim_heartbeat(claim, done, name="fifo-lease")
+                self.addCleanup(done.set)
+                wait_for_place(2)
+                later = workers.submit(later_reader)
+                wait_for_place(3)
+                time.sleep(.12)
+            try:
+                row = later.result(timeout=2)
+                self.assertEqual(row["_claim_id"], claim.claim)
+                self.assertEqual(row["_claim_until"], self.clock.now + 1.2)
+                self.assertFalse(row["_submission_started"])
+            finally:
+                done.set()
+                heart.join(2)
+        self.assertFalse(heart.is_alive())
+        self.assertFalse(order.turns)
+        self.admission.execute(claim)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.read("text", "happy", "fifo-live")["status"], "succeeded")
+
+    def test_scheduled_renewal_cannot_extend_a_claim_that_expires_in_the_local_queue(self):
+        self.submit("local-expiry")
+        claim = self.admission.claim_next()
+        original = claim.receipt()
+        order = self.store._local_order
+        self.clock.now = original["_claim_until"] - .05
+        with ThreadPoolExecutor(1) as workers:
+            with self.store.transaction():
+                deadline = time.monotonic() + 3
+                renewal = workers.submit(self.admission.renew_claim, claim,
+                                          writer_deadline=deadline, busy_timeout_secs=.02)
+                while time.monotonic() < deadline:
+                    with order.condition:
+                        if len(order.turns) == 2:
+                            break
+                    time.sleep(.002)
+                else:
+                    self.fail("renewal never waited for the local writer")
+                self.clock.now += .1
+            with self.assertRaises(AdmissionLost):
+                renewal.result(timeout=1)
+        self.assertEqual(self.read("text", "happy", claim.request_id), original)
+        with self.assertRaises(AdmissionLost):
+            claim.before_send()
+        self.assertFalse(self.calls)
+        deferred = self.read("text", "happy", claim.request_id)
+        self.assertFalse(deferred["_submission_started"])
+        self.assertEqual(deferred["status"], "queued")
+        self.assertIsNone(self.admission.claim_next())
+        self.clock.now = deferred["waiting"]["next_check_at"]
+        current = self.admission.claim_next()
+        self.assertEqual(current.request_id, claim.request_id)
+        self.assertNotEqual(current.claim, claim.claim)
+        self.admission.execute(current)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_queued_text_and_image_renewals_keep_ownership_and_cancel_individually(self):
+        self.write_accounts(3)
+        self.admission.settings = lambda: {"chat_account_concurrency": 6, "image_account_concurrency": 2,
+                                           "codex_max_concurrency": 4}
+        for i in range(3):
+            self.image(f"busy-img-{i}")
+        claims = [self.admission.claim_next() for _ in range(3)]
+        for i in range(6):
+            self.submit(f"busy-text-{i}")
+        claims.extend(self.admission.claim_next() for _ in range(6))
+        self.assertEqual([c.kind for c in claims], ["image"] * 3 + ["text"] * 6)
+        old = [c.receipt() for c in claims]
+        self.clock.now += 10
+        finished = threading.Event()
+        order = self.store._local_order
+        with ThreadPoolExecutor(len(claims)) as workers:
+            with self.store.transaction() as db:
+                deadline = time.monotonic() + 5
+                pending = [workers.submit(self.admission.renew_claim, c, busy_timeout_secs=.02,
+                                          writer_deadline=deadline, cancelled=finished if i == 0 else None)
+                           for i, c in enumerate(claims)]
+                while time.monotonic() < deadline:
+                    with order.condition:
+                        if len(order.turns) == len(claims) + 1:
+                            break
+                    time.sleep(.002)
+                else:
+                    self.fail("text and image renewals were not waiting together")
+                finished.set()
+                from services.task_store import LocalWriterBusy
+                with self.assertRaises(LocalWriterBusy):
+                    pending[0].result(timeout=1)
+                # Reassign one different turn before the old heartbeat reaches
+                # the writer. A stale owner must never extend the replacement.
+                replaced = dict(old[1], _claim_id="new-image-owner")
+                self.store.write_receipt(db, "image", "happy", claims[1].request_id, replaced)
+                time.sleep(.06)
+                self.assertTrue(all(not job.done() for job in pending[1:]))
+            with self.assertRaises(AdmissionLost):
+                pending[1].result(timeout=1)
+            self.assertTrue(all(job.result(timeout=2) for job in pending[2:]))
+        self.assertFalse(order.turns)
+        for i, c in enumerate(claims):
+            saved = self.read(c.kind, "happy", c.request_id)
+            expected = (old[0] if i == 0 else replaced if i == 1
+                        else dict(old[i], _claim_until=self.clock.now + self.admission.CLAIM_SECONDS))
+            self.assertEqual(saved, expected)
+        with self.assertRaises(AdmissionLost):
+            claims[1].before_send()
+        self.assertFalse(self.calls)
+
+    def test_claim_renewal_does_not_publish_a_new_product_turn_or_wake_the_planner(self):
+        self.submit("lease-only", source="internal:listing",
+                    product_work={"product_ref": "lease-product", "step_ref": "lease-source"})
+        claim = self.admission.claim_next()
+        before = self.read("text", "happy", "lease-only")
+        generation = self.admission.capacity_generation()
+        changes = []
+        self.clock.now += 3
+        with self.store.product_changes("happy", "internal:listing", changes.append):
+            self.assertTrue(self.admission.renew_claim(claim))
+            self.assertEqual(changes, [])
+            self.assertEqual(self.admission.capacity_generation(), generation)
+            after = self.read("text", "happy", "lease-only")
+            self.assertEqual(after.pop("_claim_until"), before.pop("_claim_until") + 3)
+            self.assertEqual(after, before)
+            self.admission.execute(claim)
+        self.assertTrue(changes)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.read("text", "happy", "lease-only")["status"], "succeeded")
+
     def test_persistent_sqlite_contention_stops_heartbeat_and_fences_old_executor(self):
         # Bypass the process-wide turn queue as a separate SQLite writer would.
         @contextmanager
@@ -6158,8 +6314,8 @@ class AdmissionTests(unittest.TestCase):
         busy_seen, renewed = threading.Event(), threading.Event()
         renew = self.admission.renew_claim
 
-        def observed_renew(ctx):
-            result = renew(ctx)
+        def observed_renew(ctx, **kwargs):
+            result = renew(ctx, **kwargs)
             renewed.set()
             return result
 
@@ -6205,8 +6361,8 @@ class AdmissionTests(unittest.TestCase):
         busy_seen, renewed = threading.Event(), threading.Event()
         renew = self.admission.renew_claim
 
-        def observed_renew(ctx):
-            result = renew(ctx)
+        def observed_renew(ctx, **kwargs):
+            result = renew(ctx, **kwargs)
             renewed.set()
             return result
 
@@ -6313,7 +6469,7 @@ class AdmissionTests(unittest.TestCase):
         error = sqlite3.OperationalError("private credential and database path")
         error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
         failed = threading.Event()
-        def reject_renewal(ctx):
+        def reject_renewal(ctx, **kwargs):
             failed.set()
             raise error
         def capture(entry):
