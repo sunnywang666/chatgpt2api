@@ -120,7 +120,8 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
                 normal_tokens = account_service.list_normal_tokens()
                 expiring_tokens = account_service.list_expiring_access_tokens()
                 keepalive_tokens = account_service.list_refresh_token_keepalive_tokens()
-                tokens = list(dict.fromkeys([*limited_tokens, *normal_tokens, *expiring_tokens]))
+                routine = account_service.automatic_refresh_candidates([*limited_tokens, *normal_tokens])
+                tokens = list(dict.fromkeys([*routine, *expiring_tokens]))
                 expiring_token_set = set(expiring_tokens)
                 keepalive_tokens = [token for token in keepalive_tokens if token not in expiring_token_set]
                 if tokens and not stop_event.is_set():

@@ -90,6 +90,7 @@ on:
       - test/test_account_request_pacing.py
       - services/conversation_binding_service.py
       - services/pool_admission.py
+      - services/quota_wait.py
       - services/first_turn_allocation.py
       - services/product_work.py
       - services/task_store.py

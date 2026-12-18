@@ -281,6 +281,59 @@ def _key(source, owner, ref):
     return "product_work:" + hashlib.sha256(raw.encode()).hexdigest()
 
 
+def pending_turn_page(store, owner, source, organization_id, after, limit=32):
+    """Rejoin open tails and recent releases after a lost archive event.
+    A subscriber reconnects within 240 seconds. The original owner's durable
+    archive CHECK also covers an outage longer than this replay window.
+    """
+    with store.connect() as db:
+        return db.execute("""
+            SELECT name,CASE WHEN json_extract(value,'$.state')='completed' THEN 'archive:' ELSE '' END
+                   ||json_extract(value,'$.members[#-1].kind'),
+                   json_extract(value,'$.members[#-1].request_id')
+            FROM task_runtime WHERE name GLOB 'product_work:*' AND name>?
+              AND json_extract(value,'$.owner')=? AND json_extract(value,'$.source')=?
+              AND (json_extract(value,'$.state') IN ('active','queued') OR (
+                   json_extract(value,'$.state')='completed' AND json_extract(value,'$.outcome')='completed'
+                   AND json_type(value,'$.updated_at') IN ('real','integer') AND json_extract(value,'$.updated_at')>=?))
+              AND coalesce(json_extract(value,'$.admission_control.state'),'active')='active'
+              AND coalesce(json_extract(value,'$.fairness.organization_id'),?)=?
+            ORDER BY name LIMIT ?""", (after, owner, source, time.time() - 300, organization_id, organization_id, limit)).fetchall()
+
+
+def current_turn(store, db, owner, source, organization_id, kind, request_id, *, archived=False):
+    """A late notification never confers authority over a new session or another product."""
+    if kind not in ("text", "image") or not isinstance(request_id, str) or not request_id:
+        return None
+    receipt = store.read_receipt(db, kind, owner, request_id)
+    if not receipt or _source(receipt) != source or receipt.get("_recovery_paused") or receipt.get("_send_hold"):
+        return None
+    work = receipt.get("_product_work")
+    if (not isinstance(work, dict) or not isinstance(work.get("product_ref"), str)
+            or not isinstance(work.get("step_ref"), str)):
+        return None
+    key = _key(source, owner, work["product_ref"])
+    if receipt.get("_product_work_key") != key:
+        return None
+    parent = store.runtime(db, key)
+    if (not parent or parent.get("key") != key or parent.get("owner") != owner or parent.get("source") != source
+            or parent.get("product_ref") != work["product_ref"]
+            or parent.get("state") not in (("completed",) if archived else ("active", "queued"))
+            or admission_control(parent)["state"] != "active"
+            or parent.get("fairness") != work.get("fairness")
+            or (parent.get("fairness") or {}).get("organization_id", organization_id) != organization_id
+            or not current_product_session(parent, receipt) or not parent.get("members")):
+        return None
+    if archived and (parent.get("outcome") != "completed" or parent.get("results_saved") is not True
+                     or parent.get("slot_held") is not False or parent.get("cleanup_pending") is not False):
+        return None
+    tail = parent["members"][-1]
+    if (tail.get("owner"), tail.get("kind"), tail.get("request_id"), tail.get("step_ref")) != (
+            owner, kind, request_id, work["step_ref"]):
+        return None
+    return receipt
+
+
 def state_snapshot(store, db):
     return {key: json.loads(raw) for key, raw in db.execute(
         "SELECT name,value FROM task_runtime WHERE name LIKE 'product_work:%'")}
@@ -4496,6 +4549,8 @@ class ProductWorkService:
                     "state": "active", "version": control["version"] + 1, "slot_held": False,
                 }
             _save(self.store, db, parent)
+            if not paused:
+                self.store.signal_product_tail(db, parent)
             return self._projection(db, parent)
 
     def load_archive_target(self, db, child):
@@ -4541,3 +4596,4 @@ class ProductWorkService:
                for key in parent["archive_keys"]):
             parent.update(state=parent["outcome"], slot_held=False, cleanup_pending=False, updated_at=float(self.clock()))
             _save(self.store, db, parent)
+            self.store.signal_archive_complete(db, parent)

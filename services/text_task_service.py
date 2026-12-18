@@ -386,8 +386,7 @@ class TextTaskService:
                 continue
             if model != receipt.get("model"):
                 with self.store.transaction() as db:
-                    db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=? AND receipt=?",
-                               (json.dumps({**receipt, "model": model}), owner, request_id, raw))
+                    self.store.update_text_result(db, owner, request_id, {**receipt, 'model': model}, expected=raw)
 
     def _now(self):
         return float(self.clock())
@@ -2153,8 +2152,7 @@ class TextTaskService:
                     if expired_execution:
                         updated.update(_claim_id=None, _claim_until=None, _executing=False)
                     current = updated
-                    db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=? AND receipt=?",
-                               (json.dumps(current), owner, request_id, row[0]))
+                    self.store.update_text_result(db, owner, request_id, current, expected=row[0])
                 return self._public(current)
             if current.get("recovery_claim_id") != claim_id:
                 return self._public(current)
@@ -2534,8 +2532,7 @@ class TextTaskService:
                     "automatic_empty_retry": True}
             if updated.get(RECOVERY_CONVERSATION_SCAN_FIELD) == {} or not error_code:
                 updated.pop(RECOVERY_CONVERSATION_SCAN_FIELD, None)
-            db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=? AND receipt=?",
-                       (json.dumps(updated), owner, request_id, row[0]))
+            self.store.update_text_result(db, owner, request_id, updated, expected=row[0])
             return self._public(updated)
 
     def _update_recovery_claim(self, owner, receipt, **changes):
@@ -2546,7 +2543,7 @@ class TextTaskService:
             if not current.get("recovery_claim_id") or current["recovery_claim_id"] != receipt.get("recovery_claim_id"):
                 raise AdmissionLost("original image recovery claim changed")
             current.update(changes, updated_at=self._now())
-            db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(current), owner, request_id))
+            self.store.update_text_result(db, owner, request_id, current)
             return current
 
     def set_public_session_archived(self, owner: str, request_id: str, archived: bool) -> dict[str, object]:
@@ -3052,12 +3049,10 @@ class TextTaskService:
                 ended_wait = False if corrected else self._end_execution_wait(previous, now)
                 stopped_incomplete = self._end_stalled_incomplete_recovery(previous, now)
                 if corrected or self._end_no_final_recovery(previous, now) or stopped_incomplete or ended_wait:
-                    db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?",
-                               (json.dumps(previous), owner, request_id))
+                    self.store.update_text_result(db, owner, request_id, previous)
                     row = (json.dumps(previous),)
                 if self._retire_completed_recovery_claim(previous, now):
-                    db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=? AND receipt=?",
-                               (json.dumps(previous), owner, request_id, row[0]))
+                    self.store.update_text_result(db, owner, request_id, previous, expected=row[0])
                     row = (json.dumps(previous),)
                 if previous.get("_recovery_suppressed") is True:
                     # An explicit operator stop preserves the original
@@ -3075,14 +3070,14 @@ class TextTaskService:
                     # equally known-not-submitted and can reuse this receipt.
                     # Keep the same request hash and message id for recovery.
                     previous = {**previous, "status": "not_started", "updated_at": now}
-                    db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(previous), owner, request_id))
+                    self.store.update_text_result(db, owner, request_id, previous)
                     row = (json.dumps(previous),)
                 if (previous.get("_recovery_suppressed") is not True
                         and previous["status"] == "queued" and previous["boot"] != self.boot and not previous.get("_input_ref")):
                     # The atomic running claim never happened. Preserve identity
                     # and wait for the caller to supply the exact original body.
                     previous = {**previous, "status": "not_started", "updated_at": now}
-                    db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(previous), owner, request_id))
+                    self.store.update_text_result(db, owner, request_id, previous)
                     row = (json.dumps(previous),)
                 if (previous.get("_recovery_suppressed") is not True
                         and previous["status"] == "running" and previous["boot"] != self.boot and not previous.get("_claim_id")):
@@ -3090,7 +3085,7 @@ class TextTaskService:
                     # write failed. Preserve its cursor and make the receipt
                     # eligible for the read-only recovery path.
                     previous = {**previous, "status": "unknown", "error_code": "CONVERSATION_OUTCOME_UNKNOWN", "updated_at": now}
-                    db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(previous), owner, request_id))
+                    self.store.update_text_result(db, owner, request_id, previous)
                     row = (json.dumps(previous),)
                 completion = previous.get("_completion") or {}
                 # A caller can recheck an original after repairing a failed
@@ -3151,8 +3146,7 @@ class TextTaskService:
                             "attempt_reason": previous["_attempt_reason"],
                             "claim_id": claim_id,
                         }
-                    db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?",
-                               (json.dumps(recovery_claim[1]), owner, request_id))
+                    self.store.update_text_result(db, owner, request_id, recovery_claim[1])
                     recovery_target = self._missing_successor_recovery_receipt(recovery_claim[1]) or recovery_claim[1]
         if not row:
             return {"request_id": request_id, "status": "not_found"}
@@ -3472,10 +3466,7 @@ class TextTaskService:
                 "finished_at": now,
             }
             self._end_execution_wait(updated, now)
-            db.execute(
-                "UPDATE requests SET receipt=? WHERE owner=? AND id=? AND receipt=?",
-                (json.dumps(updated), owner, request_id, row[0]),
-            )
+            self.store.update_text_result(db, owner, request_id, updated, expected=row[0])
             return self._public(updated)
 
     def _update(self, owner, request_id, *, classify_before_send=False,
@@ -3619,7 +3610,7 @@ class TextTaskService:
                     and (context.kind, context.owner, context.request_id) == ("text", owner, request_id)
                     and isinstance(receipt.get("content"), str) and receipt["content"].strip()):
                 remember(context, original, receipt, row[1])
-            db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(receipt), owner, request_id))
+            self.store.update_text_result(db, owner, request_id, receipt)
 
     @staticmethod
     def _submission_identity(owner: str, body: dict) -> tuple[str, str]:
@@ -7136,7 +7127,7 @@ class TextTaskService:
                                    _input_bytes=_retained_size(body),
                                    _turn_reserved=False, _submission_started=False)
                 receipt.setdefault("_execution_timeline", [{"stage": "accepted", "at": self._now()}])
-                db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(receipt), owner, request_id))
+                self.store.update_text_result(db, owner, request_id, receipt)
                 schedule = True
             elif not previous:
                 if body.get("_codex_fallback_of"):
@@ -7253,7 +7244,7 @@ class TextTaskService:
                 if parent is None:
                     ensure_work(self.store, db, "text", owner, request_id, receipt,
                                 source=receipt["_source"], scheduling=receipt.get("_scheduling"))
-                db.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, request_id, request_hash, json.dumps(receipt)))
+                self.store.insert_text_request(db, owner, request_id, request_hash, receipt)
         if schedule and self.admission is not None:
             self.admission.wake()
         elif schedule:
@@ -7509,7 +7500,7 @@ class TextTaskService:
                 }
                 current["_missing_successor_resume"] = marker
                 current["updated_at"] = self._now()
-                db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(current), owner, request_id))
+                self.store.update_text_result(db, owner, request_id, current)
 
     def _mark_missing_successor_recovered(self, owner, request_id, source="replacement"):
         with self.store.transaction() as db:
@@ -7520,7 +7511,7 @@ class TextTaskService:
                 current["_missing_successor_resume"] = {**marker, "state": "recovered", "recovered_at": self._now(),
                                                           "result_source": source}
                 current["updated_at"] = self._now()
-                db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(current), owner, request_id))
+                self.store.update_text_result(db, owner, request_id, current)
 
     @staticmethod
     def _stopped_missing_successor(receipt):
@@ -7785,7 +7776,7 @@ class TextTaskService:
             elif receipt["status"] != "queued" or receipt["boot"] != self.boot:
                 return
             receipt = {**receipt, "status": "running", "started_at": self._now()}
-            db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(receipt), owner, request_id))
+            self.store.update_text_result(db, owner, request_id, receipt)
             if receipt.get("_requested_account_identity"):
                 body = {**body, "_requested_account_identity": receipt["_requested_account_identity"]}
             if receipt.get("_public_session_ref"):

@@ -16,6 +16,7 @@ import sqlite3
 import stat
 import threading
 import time
+from time import monotonic as handoff_time
 import uuid
 import weakref
 
@@ -593,10 +594,60 @@ def _unpack(value):
     raise ValueError("invalid durable input")
 
 
+class _ReceiptConnection(sqlite3.Connection):
+    """Only opaque wakeups travel between a transaction and local subscribers."""
+    product_keys = None
+
+
+def _product_changed(db, kind, owner, request_id, receipt):
+    if (not isinstance(db, _ReceiptConnection) or not receipt.get("_product_work_key")
+            or receipt.get("status") not in ("succeeded", "success", "error", "failed", "unknown", "queued", "running")):
+        return
+    source = receipt.get("_scheduling_owner") or receipt.get("_source")
+    if not isinstance(source, str) or not isinstance(request_id, str):
+        return
+    if db.product_keys is None:
+        db.product_keys = {}
+    account = receipt.get("provider_account_identity")
+    can_continue = (receipt.get("status") in ("succeeded", "success")
+                    and isinstance(account, str) and account and not receipt.get("_recovery_paused")
+                    and not receipt.get("_send_hold") and receipt.get("_route") != "codex"
+                    and (receipt.get("content") if kind == "text" else receipt.get("data")))
+    db.product_keys.setdefault((str(owner), source), {})[(kind, request_id)] = (
+        receipt["_product_work_key"], account if can_continue else None)
+
+
 class _LocalWriteOrder:
     def __init__(self):
         self.condition = threading.Condition()
         self.turns = []
+        self.product_listeners = {}
+        # Only bridge the live response-to-next-turn gap. No reservation
+        # survives a restart, a listener disconnect or an abandoned tail.
+        self.turn_handoffs = {}
+
+    def committed(self, changes):
+        for caller, keys in changes.items():
+            with self.condition:
+                listeners = tuple(self.product_listeners.get(caller, {}).values())
+                if listeners:
+                    for turn, (key, account) in keys.items():
+                        if turn[0] in {"archive:text", "archive:image"}:
+                            self.turn_handoffs.pop(key, None)
+                            continue
+                        if not isinstance(key, str) or not account:
+                            continue
+                        held = self.turn_handoffs.get(key)
+                        if held is None or held[:2] != (caller, turn):
+                            self.turn_handoffs[key] = (caller, turn, account, handoff_time() + 10.0)
+            for listener in listeners:
+                try:
+                    listener(frozenset(keys))
+                except Exception:
+                    # The write has committed. A failed listener can only
+                    # reconnect and catch up from the authoritative receipts.
+                    from utils.log import logger
+                    logger.warning({"event": "product_result_subscriber_lost"})
 
 
 class TaskStore:
@@ -698,7 +749,8 @@ class TaskStore:
             if stat.S_IMODE(mode) != 0o600:
                 os.chmod(self.path, 0o600, follow_symlinks=False)
         # If the private file disappears, SQLite must not create a replacement.
-        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=float(busy_timeout_secs))
+        db = sqlite3.connect(self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=float(busy_timeout_secs),
+                             factory=_ReceiptConnection)
         try:
             if not os.path.samestat(original, self.path.lstat()):
                 raise OSError("task database changed during connection")
@@ -751,6 +803,64 @@ class TaskStore:
             self._ready = True
 
     @contextmanager
+    def product_changes(self, owner, source, listener):
+        """Share wakeups across services on this DB. Never share result payloads."""
+        order, caller, token = self._local_order, (str(owner), source), object()
+        with order.condition:
+            order.product_listeners.setdefault(caller, {})[token] = listener
+        try:
+            yield
+        finally:
+            with order.condition:
+                listeners = order.product_listeners[caller]
+                del listeners[token]
+                if not listeners:
+                    del order.product_listeners[caller]
+                    order.turn_handoffs = {key: value for key, value in order.turn_handoffs.items()
+                                           if value[0] != caller}
+
+    def signal_archive_complete(self, db, parent):
+        # Queue a wakeup only, on the archive transaction itself. Do not
+        # acquire a new chat turn for an already released product.
+        if (not isinstance(db, _ReceiptConnection) or parent.get("state") != "completed"
+                or not parent.get("members") or parent.get("source") != "internal:listing"):
+            return
+        member = parent["members"][-1]
+        if db.product_keys is None:
+            db.product_keys = {}
+        db.product_keys.setdefault((parent["owner"], parent["source"]), {})[
+            ("archive:" + member["kind"], member["request_id"])] = (parent["key"], None)
+
+    def signal_product_tail(self, db, parent):
+        if not parent.get("members"):
+            return
+        member = parent["members"][-1]
+        kind, owner, rid = member["kind"], parent["owner"], member["request_id"]
+        row = self.read_receipt(db, kind, owner, rid)
+        if row and row.get("_product_work_key") == parent["key"]:
+            _product_changed(db, kind, owner, rid, row)
+
+    def product_handoffs(self, parents, now):
+        """Return live handoff deadlines by physical account. A new member
+        already has regular continuation priority and needs no reservation."""
+        order = self._local_order
+        deadlines = {}
+        tick = handoff_time()
+        with order.condition:
+            for key, (caller, turn, account, expires) in tuple(order.turn_handoffs.items()):
+                parent = parents.get(key) or {}
+                control = parent.get("admission_control") or {}
+                tail = (parent.get("members") or [{}])[-1]
+                if (parent.get("state") != "active" or control.get("state") != "active"
+                        or not control.get("slot_held") or parent.get("slot_held") is not True
+                        or (parent.get("owner"), parent.get("source")) != caller
+                        or (tail.get("kind"), tail.get("request_id")) != turn):
+                    del order.turn_handoffs[key]
+                elif expires > tick:
+                    deadlines.setdefault(account, []).append(now + expires - tick)
+        return deadlines
+
+    @contextmanager
     def connect(self, *, busy_timeout_secs=30.0):
         self.initialize()
         db = self._connect(busy_timeout_secs=busy_timeout_secs)
@@ -759,6 +869,9 @@ class TaskStore:
                 yield db
         finally:
             db.close()
+        # Exceptions (including a commit failure) never reach this point.
+        if changes := getattr(db, "product_keys", None):
+            self._local_order.committed(changes)
 
     @contextmanager
     def transaction(self, *, busy_timeout_secs=30.0):
@@ -830,6 +943,10 @@ class TaskStore:
                 ).fetchone() != (digest,):
                     raise
                 if current == after:
+                    # The first connection may have committed without ever
+                    # delivering its wakeup. Re-announce the exact verified
+                    # result after this read transaction closes. No rewrite.
+                    _product_changed(db, kind, owner, rid, current)
                     return
                 if current != before:
                     raise
@@ -1237,14 +1354,33 @@ class TaskStore:
         return json.loads(row[0]) if row else None
 
     @staticmethod
+    def insert_text_request(db, owner, request_id, request_hash, receipt):
+        db.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, request_id, request_hash, json.dumps(receipt)))
+        _product_changed(db, "text", owner, request_id, receipt)
+
+    @staticmethod
+    def update_text_result(db, owner, request_id, receipt, *, expected=None):
+        # Preserve the exact legacy serialization and the recovery CAS.
+        if expected is None:
+            cursor = db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?",
+                                (json.dumps(receipt), owner, request_id))
+        else:
+            cursor = db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=? AND receipt=?",
+                                (json.dumps(receipt), owner, request_id, expected))
+        if cursor.rowcount:
+            _product_changed(db, "text", owner, request_id, receipt)
+
+    @staticmethod
     def write_receipt(db, kind, owner, request_id, receipt):
         if isinstance(receipt, ReceiptProjection):
             receipt._hydrate()
         raw = json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
         if kind == "text":
-            db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (raw, owner, request_id))
+            if not db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (raw, owner, request_id)).rowcount:
+                return
         elif kind == "image":
             db.execute("INSERT INTO image_requests VALUES(?,?) ON CONFLICT(task_key) DO UPDATE SET receipt=excluded.receipt",
                        (owner + ":" + request_id, raw))
         else:
             raise ValueError("unsupported receipt kind")
+        _product_changed(db, kind, owner, request_id, receipt)

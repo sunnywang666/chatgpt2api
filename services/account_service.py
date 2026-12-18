@@ -81,8 +81,23 @@ class AccountService:
         self._conversation_binding_locks: dict[str, Lock] = {}
         self._token_aliases: dict[str, str] = {}
         self._pool_refresh_lock = Lock()
+        self._capacity_wake = None
+        self._quota_watch_held = None
         self._pool_refreshes: dict[str, tuple[tuple[tuple[str, ...], bool], Future]] = {}
         self._cumulative_total = self._load_cumulative_total()
+
+    def bind_capacity_watcher(self, wake, held):
+        self._capacity_wake, self._quota_watch_held = wake, held
+
+    def automatic_refresh_candidates(self, tokens):
+        # Only the general background poll yields to the dedicated depleted
+        # account clock. Expiring credentials and explicit reads remain live.
+        if self._quota_watch_held is None:
+            return tokens
+        from services.quota_wait import only_depleted_limits
+        with maintenance_entry(self._lock):
+            return [token for token in tokens if (row := self._accounts.get(token)) and not (
+                self._quota_watch_held(self._stable_account_identity(row)) and only_depleted_limits(row))]
 
     def admission_transaction(self):
         return self._lock
@@ -3587,6 +3602,10 @@ class AccountService:
                 return None
             self._accounts[access_token] = account
             self._save_accounts()
+            if self._capacity_wake and any(current.get(key) != account.get(key) for key in (
+                    "limits_progress", "quota", "status", "managed_disabled", "capacity_read_failed_at",
+                    "capacity_observed_at", "capacity_used_since_observation")):
+                self._capacity_wake()
             if not quiet:
                 log_service.add(LOG_TYPE_ACCOUNT, "更新账号",
                                 {"token": anonymize_token(access_token), "status": account.get("status")})

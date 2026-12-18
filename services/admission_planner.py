@@ -102,6 +102,7 @@ class Offer:
     # This stays in the in-process snapshot; the adapter is responsible for
     # publishing only its redacted projection on the original receipt.
     ineligible_reasons: tuple[str, ...] = ()
+    fresh_after: float | None = None
 
     def __post_init__(self) -> None:
         for value in (self.account, self.route, self.model, self.operation):
@@ -110,6 +111,8 @@ class Offer:
             raise InvalidSnapshot('invalid account offer')
         _unique_needs(self.needs)
         _integer(self.preference)
+        if self.fresh_after is not None:
+            _number(self.fresh_after)
         if (not isinstance(self.ineligible_reasons, tuple)
                 or any(not isinstance(reason, str) or not reason for reason in self.ineligible_reasons)
                 or len(set(self.ineligible_reasons)) != len(self.ineligible_reasons)):
@@ -394,6 +397,9 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
             _unique_needs(needs)
             blockers: set[str] = set()
             future_times: list[float] = []
+            if request.product_lane == "new" and offer.fresh_after is not None and offer.fresh_after > now:
+                blockers.add("product_continuation")
+                future_times.append(offer.fresh_after)
             reservations: list[tuple[str, float]] = []
             resource_blocks: list[ResourceBlock] = []
             for need in needs:
@@ -431,7 +437,7 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
             offer_diagnostics.append(OfferDiagnostic(offer.account, resource_blocks=tuple(resource_blocks)))
             # When occupancy is full/unknown, a release/readback is needed.
             # A guessed timer cannot promise that an in-flight job is done.
-            if blockers <= {'account_or_shared_pacing'} and future_times:
+            if blockers <= {'account_or_shared_pacing', 'product_continuation'} and future_times:
                 possible_wakeups.append(max(future_times))
         wake = min(possible_wakeups) if possible_wakeups else None
         deferred.append(Deferred(request.ref, tuple(sorted(reasons)), wake, tuple(offer_diagnostics)))

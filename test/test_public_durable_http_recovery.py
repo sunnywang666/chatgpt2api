@@ -20,13 +20,19 @@ import time
 import pytest
 
 
+# Keep the original 30s loopback test and also support a wall-clock run of
+# the production half-hour window. The latter uses the unmodified provider.
+_REAL_DEPLETION = os.environ.get("POOL_TEST_REAL_QUOTA_INTERVAL") == "1"
+_PROBE_INTERVAL = 1800 if _REAL_DEPLETION else 30
+
+
 def _wait(check, timeout=10):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         result = check()
         if result:
             return result
-        time.sleep(.02)
+        time.sleep(1 if timeout >= 1800 else .02)
     raise AssertionError("isolated HTTP fixture did not reach the expected state")
 
 
@@ -324,9 +330,7 @@ def test_image_http_selected_zero_quota_refresh_executes_original_and_saves_byte
         # Change only the controlled upstream observation, not the stored
         # account, managed flag, caller identity, original request or queue.
         (tmp_path / "quota-recovered").touch()
-        # Keep the real 30-second metadata probe interval: a shorter test
-        # timeout would mistake normal cooldown for a stalled durable queue.
-        _wait(lambda: item()["status"] == "success", timeout=40)
+        _wait(lambda: item()["status"] == "success", timeout=_PROBE_INTERVAL + 10)
         result = subprocess.run([sys.executable, str(Path(image_client.__file__)), "download",
                                  "--task-id", "selected-original", "--output", str(tmp_path / "actual.png")],
                                 env={**os.environ, "SERVER_ROOT": f"http://127.0.0.1:{port}", "CHATGPT2API_BEARER_TOKEN": key},
@@ -339,7 +343,7 @@ def test_image_http_selected_zero_quota_refresh_executes_original_and_saves_byte
                       "model": body["model"], "prompt": body["prompt"]}]
     probes = [json.loads(x) for x in (tmp_path / "metadata-reads.jsonl").read_text().splitlines()]
     assert len(probes) >= 2 and probes[0]["recovered"] is False and probes[1]["recovered"] is True
-    assert probes[1]["at"] - probes[0]["at"] >= 29.5
+    assert _PROBE_INTERVAL - .5 <= probes[1]["at"] - probes[0]["at"] < _PROBE_INTERVAL + 10
 
 
 def test_http_scheduling_survives_restart_and_deadline_never_sends(tmp_path):
@@ -559,7 +563,7 @@ def test_http_restored_account_wakes_original_id_without_starving_other_owner_wo
         def success(key, task_id):
             return _http(port, keys[key], "GET", "/api/image-tasks?ids=" + task_id)[1]["items"][0]["status"] == "success"
         (tmp_path / "healthy-recovered").touch()
-        _wait(lambda: success("same_two", "same-owner-healthy") and success("other", "other-owner-healthy"), timeout=45)
+        _wait(lambda: success("same_two", "same-owner-healthy") and success("other", "other-owner-healthy"), timeout=_PROBE_INTERVAL + 15)
         assert not success("same_one", "bound-recovery")
         # Keep both owners waiting when B actually returns. Two keys owned by
         # the first person must still receive just one top-level source turn.
@@ -572,7 +576,7 @@ def test_http_restored_account_wakes_original_id_without_starving_other_owner_wo
             assert _http(port, keys[key], "POST", "/api/image-tasks/generations", body(task_id, workflow, True))[0] == 200
         assert len((tmp_path / "image-sends.jsonl").read_text().splitlines()) == 2
         (tmp_path / "quota-recovered").touch()
-        _wait(lambda: success("same_one", "bound-recovery") and all(success(key, task_id) for key, task_id, _ in competing), timeout=45)
+        _wait(lambda: success("same_one", "bound-recovery") and all(success(key, task_id) for key, task_id, _ in competing), timeout=_PROBE_INTERVAL + 15)
     sends = [json.loads(line) for line in (tmp_path / "image-sends.jsonl").read_text().splitlines()]
     assert {row["request_id"] for row in sends[:2]} == {"same-owner-healthy", "other-owner-healthy"}
     assert len(sends) == len({row["request_id"] for row in sends}) == 8
@@ -601,6 +605,10 @@ def _serve_images(root, completion=False, fair_recovery=False, download_recovery
 
     patches = pytest.MonkeyPatch()
     rt = runtime.__wrapped__(root, patches)
+    from services import quota_wait
+    assert quota_wait.RECHECK_SECONDS == 1800
+    if not _REAL_DEPLETION:
+        patches.setattr(quota_wait, "RECHECK_SECONDS", _PROBE_INTERVAL)
     rt.admission.clock = time.time
     rt.update("B", status="限流", **fresh(0))
     if fair_recovery:
@@ -1017,6 +1025,9 @@ def _serve_draining(root):
         finally:
             (root / "probe-ended").touch()
 
+    # Run the token enumeration and the depleted-account filter against
+    # the same test authority, exactly as the normal watcher does.
+    support.account_service = accounts
     support.account_service.list_normal_tokens = lambda: ["fixture-token"]
     support.account_service.refresh_accounts = observe
     if (root / "hold-observation").exists():

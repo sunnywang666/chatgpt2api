@@ -384,3 +384,312 @@ def test_notification_omits_unrelated_or_stale_waiting_reasons(runtime, kind, st
     assert 'waiting_reasons' not in before
     put(kind, status=status, waiting={'reasons': reasons}, waiting_reasons=['earlier_group_request_unfinished'])
     assert events._snapshot(kind, service, identity, 'original') == before
+
+
+def test_product_delivery_only_after_commit_for_the_bound_caller(runtime):
+    """The subscriber may live on another handle, never another DB or owner."""
+    _, put, _, store = runtime
+    from services.product_work import ensure_product_work
+
+    other = TaskStore(store.path)
+    updates = []
+    put(kind="text", status="running", _source="internal:listing")
+    with store.transaction() as db:
+        row = store.read_receipt(db, "text", "one", "original")
+        ensure_product_work(store, db, "text", "one", "original", row,
+                            {"product_ref": "item", "step_ref": "copy"})
+        store.write_receipt(db, "text", "one", "original", row)
+    final = {**row, "status": "succeeded", "content": "private answer"}
+    def received(keys):
+        with other.connect() as db:
+            assert other.read_receipt(db, "text", "one", "original")["status"] == "succeeded"
+        updates.append(keys)
+    with other.product_changes("one", "internal:listing", received), \
+            other.product_changes("two", "internal:listing", lambda _: updates.append("other owner")), \
+            other.product_changes("one", "internal:content", lambda _: updates.append("other source")):
+        with pytest.raises(ValueError), store.transaction() as db:
+            store.write_receipt(db, "text", "one", "original", final)
+            raise ValueError("rolled back")
+        with store.transaction() as db:
+            store.write_receipt(db, "text", "one", "original", row)
+            store.write_receipt(db, "text", "one", "original", final)
+            store.write_receipt(db, "text", "one", "original", final)
+            assert updates == []
+        assert updates == [{("text", "original")}]
+    with store.transaction() as db:
+        store.write_receipt(db, "text", "one", "original", final)
+    assert updates == [{("text", "original")}]
+
+
+def test_product_notification_never_turns_a_committed_write_into_a_retry(runtime):
+    _, _, _, store = runtime
+    from services.product_work import ensure_product_work
+    from services.product_work import admission_control
+    def lost(_):
+        raise RuntimeError("subscriber was closed")
+    seen = []
+    with store.product_changes("one", "internal:listing", lost), \
+            store.product_changes("one", "internal:listing", seen.append), store.transaction() as db:
+        r = {"status": "success", "owner_id": "one", "_source": "internal:listing",
+             "id": "art", "data": [{"url": "image", "b64_json": "YQ=="}], "model": "gpt-image-2"}
+        parent = ensure_product_work(store, db, "image", "one", "art", r,
+                                     {"product_ref": "item", "step_ref": "image"})
+        assert admission_control(parent)["state"] == "active"
+        store.write_receipt(db, "image", "one", "art", r)
+    with store.connect() as db:
+        assert store.read_receipt(db, "image", "one", "art") == r
+    assert seen == [{("image", "art")}]
+
+
+def _listing_turn(store, kind, rid, *, source="internal:listing", owner="one",
+                  product=None, status="succeeded", org="org", step=None):
+    from services.product_work import ensure_product_work
+    row = {"owner_id": owner, "_source": source, "status": status,
+           "model": "gpt-image-2" if kind == "image" else "gpt-5-6-thinking"}
+    if kind == "image":
+        row.update(id=rid, data=[{"url": "private-url", "b64_json": "YQ=="}])
+    else:
+        row.update(request_id=rid, content="private answer")
+    with store.transaction() as db:
+        if kind == "text":
+            db.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, rid, "hash", "{}"))
+        ensure_product_work(store, db, kind, owner, rid, row, {
+            "product_ref": product or "product-" + rid, "step_ref": step or "direct-listing.copy:" + rid,
+            "fairness": {"organization_id": org, "subject_id": "private-user", "root_workflow_id": "root"}})
+        store.write_receipt(db, kind, owner, rid, row)
+    return row
+
+
+def test_product_stream_replays_real_ready_steps_and_wakes_without_a_timer(runtime, monkeypatch):
+    import asyncio
+    from contextlib import aclosing
+    from api import product_works as api
+    _, _, identity, store = runtime
+    identity.update(role="admin")
+    request = SimpleNamespace(headers={"x-workbench-consumer": "listing"}, state=SimpleNamespace())
+    async def connected():
+        return False
+    request.is_disconnected = connected
+    monkeypatch.setattr(api, "require_identity", lambda *a, **k: identity.copy())
+    service = SimpleNamespace(store=store)
+    _listing_turn(store, "text", "copy")
+    _listing_turn(store, "text", "foreign", owner="other")
+    _listing_turn(store, "text", "wrong-org", org="other")
+    _listing_turn(store, "text", "other-client", source="internal:content")
+    _listing_turn(store, "text", "busy", status="running")
+    paused = _listing_turn(store, "text", "paused")
+    with store.transaction() as db:
+        parent = store.runtime(db, paused["_product_work_key"])
+        parent["admission_control"]["state"] = "paused"
+        store.set_runtime(db, parent["key"], parent)
+    async def receive():
+        async with aclosing(api.product_events(request, "auth", service, "one", "internal:listing", "org")) as stream:
+            assert "subscribed" in await anext(stream)
+            replay = await anext(stream)
+            assert "product_step" in replay and '"request_id":"copy"' in replay and "private" not in replay
+            assert "caught_up" in await anext(stream)
+            # No intermediate GET, application tick or database scan starts the next turn.
+            wait = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+            await asyncio.to_thread(_listing_turn, TaskStore(store.path), "image", "photo", status="success")
+            live = await asyncio.wait_for(wait, timeout=1.5)
+            assert '"request_id":"photo"' in live and '"kind":"image"' in live and "private" not in live
+            identity["role"] = "user"
+            _listing_turn(store, "text", "revoked")
+            assert "access_lost" in await asyncio.wait_for(anext(stream), timeout=1.5)
+    asyncio.run(receive())
+    assert not store._local_order.product_listeners
+
+
+def test_product_events_route_requires_an_internal_identity(runtime, monkeypatch):
+    from api import product_works as api
+    _, _, identity, store = runtime
+    app = FastAPI()
+    app.include_router(api.create_router())
+    monkeypatch.setattr(api, "require_identity", lambda *a, **k: identity.copy())
+    monkeypatch.setattr(api, "get_product_work_service", lambda: SimpleNamespace(store=store))
+    with TestClient(app) as client:
+        assert client.get("/api/product-works/events?organization_id=org",
+                          headers={"x-workbench-consumer": "listing"}).status_code == 403
+        identity.update(role="admin")
+        assert client.get("/api/product-works/events?organization_id=org").status_code == 403
+
+
+def test_product_stream_correlates_external_image_task_with_exact_original_only(runtime):
+    from api.product_works import _ready_turns
+    _, _, identity, store = runtime
+    attempt = "41d2157c-4700-4be1-8d34-e809078b6ca0"
+    for index, prefix in enumerate(("direct-listing.content.image:", "other:", "direct-listing.content.image:bad:")):
+        _listing_turn(store, "image", f"external-{index}", status="success", step=prefix + attempt)
+    turns = _ready_turns(store, identity, "one", "internal:listing", "org",
+                         [("image", f"external-{i}") for i in range(3)])
+    assert [turn.get("write_attempt_id") for turn in turns] == [attempt, None, None]
+    assert turns[0]["request_id"] == "external-0"
+
+
+def test_product_heartbeat_ends_a_complete_frame_before_the_next_reply(runtime, monkeypatch):
+    import asyncio
+    from contextlib import aclosing
+    from api import product_works as api
+    _, _, identity, store = runtime
+    identity.update(role="admin")
+    async def connected():
+        return False
+    request = SimpleNamespace(headers={"x-workbench-consumer": "listing"}, state=SimpleNamespace(),
+                              is_disconnected=connected)
+    monkeypatch.setattr(api, "require_identity", lambda *a, **k: identity.copy())
+    async def idle(coro, timeout):
+        assert timeout == 10
+        coro.close()
+        raise asyncio.TimeoutError()
+    async def receive():
+        async with aclosing(api.product_events(request, "auth", SimpleNamespace(store=store),
+                                               "one", "internal:listing", "org")) as stream:
+            assert "subscribed" in await anext(stream)
+            assert "caught_up" in await anext(stream)
+            with monkeypatch.context() as patch:
+                patch.setattr(api.asyncio, "wait_for", idle)
+                heartbeat = await anext(stream)
+            assert heartbeat.startswith(":") and heartbeat.endswith("\n\n")
+            _listing_turn(store, "text", "after-idle")
+            assert "after-idle" in await asyncio.wait_for(anext(stream), timeout=1.5)
+    asyncio.run(receive())
+
+
+def test_ack_lost_but_committed_original_wakes_subscriber_after_verified_read(runtime):
+    import sqlite3
+    _, _, _, store = runtime
+    after = _listing_turn(store, "text", "uncertain-commit")
+    after.update(_claim_id="lease")
+    with store.transaction() as db:
+        store.write_receipt(db, "text", "one", "uncertain-commit", after)
+    before = {**after, "status": "running", "_submission_started": True}
+    ctx = SimpleNamespace(kind="text", owner="one", request_id="uncertain-commit", claim="lease")
+    observed = []
+    with store.product_changes("one", "internal:listing", observed.append):
+        with store.final_receipt_write() as remember:
+            remember(ctx, before, after, "hash")
+            failure = sqlite3.OperationalError("lost commit acknowledgement")
+            failure.sqlite_errorcode = sqlite3.SQLITE_IOERR_FSYNC
+            raise failure
+    assert observed == [frozenset({("text", "uncertain-commit")})]
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "one", "uncertain-commit") == after
+
+def test_product_archive_signals_only_a_committed_complete_original_without_reserving_a_slot(runtime):
+    from api.product_works import _ready_turns
+    from services.product_work import ProductWorkService
+    _, _, identity, store = runtime
+    row = _listing_turn(store, "text", "review")
+    key = row["_product_work_key"]
+    service = ProductWorkService(SimpleNamespace(store=store), None)
+    child = dict(key="archive:1", _product_archive_parent=key, kind="text")
+    seen = []
+    with store.product_changes("one", "internal:listing", seen.append):
+        with store.transaction() as db:
+            parent = store.runtime(db, key)
+            parent.update(state="closing", results_saved=True, outcome="completed", archive_keys=["archive:1", "archive:2"])
+            store.set_runtime(db, key, parent)
+            store.set_runtime(db, "archive:1", {"archive": {"status": "confirmed"}})
+            service.archive_confirmed(db, child)
+        assert not seen
+        with pytest.raises(ValueError), store.transaction() as db:
+            store.set_runtime(db, "archive:2", {"archive": {"status": "confirmed"}})
+            service.archive_confirmed(db, child)
+            raise ValueError("rollback")
+        assert not seen
+        with store.transaction() as db:
+            store.set_runtime(db, "archive:2", {"archive": {"status": "confirmed"}})
+            service.archive_confirmed(db, child)
+            assert not seen
+        assert seen == [{("archive:text", "review")}]
+        assert not store._local_order.turn_handoffs
+        assert _ready_turns(store, identity, "one", "internal:listing", "org", seen[0]) == [
+            {"kind": "text", "request_id": "review", "result_ready": True, "archived": True}]
+        assert not _ready_turns(store, identity, "one", "internal:listing", "other", seen[0])
+        assert not _ready_turns(store, identity, "one", "internal:listing", "org", [("text", "review")])
+    # Simulate a disconnect after commit and before receipt of the event.
+    from services.product_work import pending_turn_page
+    replay = pending_turn_page(store, "one", "internal:listing", "org", "")
+    assert [(kind, rid) for _, kind, rid in replay] == [("archive:text", "review")]
+    with store.transaction() as db:
+        parent = store.runtime(db, key)
+        parent.update(updated_at=1)
+        store.set_runtime(db, key, parent)
+    assert not pending_turn_page(store, "one", "internal:listing", "org", "")
+
+def test_product_waits_are_scoped_replayed_and_released_on_original_notifications(runtime, monkeypatch):
+    import asyncio
+    from contextlib import aclosing
+    from api import product_works as api
+    _, _, identity, store = runtime
+    identity.update(role="admin")
+    request = SimpleNamespace(headers={"x-workbench-consumer": "listing"}, state=SimpleNamespace(),
+                              query_params={"include_waiting": "true"})
+    async def connected():
+        return False
+    request.is_disconnected = connected
+    monkeypatch.setattr(api, "require_identity", lambda *a, **k: identity.copy())
+    _listing_turn(store, "text", "wrong-account", status="running", owner="other")
+    _listing_turn(store, "text", "wrong-tenant", status="running", org="other")
+    busy = _listing_turn(store, "text", "busy", status="queued")
+    async def receive():
+        async with aclosing(api.product_events(request, "auth", SimpleNamespace(store=store),
+                                               "one", "internal:listing", "org")) as stream:
+            assert "subscribed" in await anext(stream)
+            waiting = await anext(stream)
+            assert "product_wait" in waiting and '"request_id":"busy"' in waiting and '"waiting":true' in waiting
+            assert "private" not in waiting and "caught_up" in await anext(stream)
+            more = asyncio.create_task(anext(stream))
+            await asyncio.sleep(0)
+            key = "0d6ac26c-4b5f-4c9b-beb6-dfed19920af7"
+            _listing_turn(store, "image", "picture", step="direct-listing.content.image:" + key, status="queued")
+            other = await asyncio.wait_for(more, 1)
+            assert "product_wait" in other and key in other and '"request_id":"picture"' in other and "private" not in other
+            with store.transaction() as db:
+                store.write_receipt(db, "text", "one", "busy", dict(busy, status="unknown"))
+            released = await asyncio.wait_for(anext(stream), 1)
+            assert "product_wait" in released and '"waiting":false' in released
+            with store.transaction() as db:
+                store.write_receipt(db, "text", "one", "busy", dict(busy, status="succeeded"))
+            final = await asyncio.wait_for(anext(stream), 1)
+            assert "product_step" in final and '"result_ready":true' in final
+    asyncio.run(receive())
+
+
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_product_stream_interleaves_reconnect_backlog_with_a_full_live_page(runtime, monkeypatch, duplicate):
+    import asyncio
+    from contextlib import aclosing
+    from api import product_works as api
+    _, _, identity, store = runtime
+    identity.update(role="admin")
+    request = SimpleNamespace(headers={"x-workbench-consumer": "listing"}, state=SimpleNamespace())
+    async def connected():
+        return False
+    request.is_disconnected = connected
+    monkeypatch.setattr(api, "require_identity", lambda *a, **k: identity.copy())
+    _listing_turn(store, "text", "missed")
+    _listing_turn(store, "text", "now", org="elsewhere")
+    # Keep only the old tail in the replay page. A fresh large burst arrives
+    # after subscribing, but before scanning durable rows.
+    async def receive():
+        async with aclosing(api.product_events(request, "auth", SimpleNamespace(store=store),
+                                               "one", "internal:listing", "org")) as stream:
+            assert "subscribed" in await anext(stream)
+            wake, = store._local_order.product_listeners[("one", "internal:listing")].values()
+            keys = [("text", f"unrelated-{i}") for i in range(512)]
+            keys[0] = ("text", "now")
+            wake(keys)
+            if duplicate:
+                wake([keys[0]])
+            await asyncio.sleep(0)
+            assert '"request_id":"missed"' in await asyncio.wait_for(anext(stream), 2)
+            assert len(batches) == 2 and batches[0] == keys[:32]
+    batches = []
+    actual = api._ready_turns
+    def record(*args, **kwargs):
+        batches.append(list(args[-1]))
+        return actual(*args, **kwargs)
+    monkeypatch.setattr(api, "_ready_turns", record)
+    asyncio.run(receive())

@@ -1066,3 +1066,23 @@ def test_first_bound_product_waits_for_raw_archive_even_with_another_client_alia
         assert archiving.result(timeout=3).status_code == 200
         assert attaching.result(timeout=3)["product_work"]["product_ref"] == META["product_ref"]
     assert product.get(IDENTITY, META["product_ref"])["state"] == "queued"
+
+
+def test_protocol_only_negotiation_never_waits_for_account_capacity(monkeypatch):
+    calls = []
+    monkeypatch.setattr(product_works, "require_identity", lambda *a, **k: IDENTITY)
+    monkeypatch.setattr(product_works, "get_product_work_service", lambda: SimpleNamespace(
+        product_capacity_limit=lambda: calls.append(1) or 6))
+    app = FastAPI()
+    app.include_router(product_works.create_router())
+    with TestClient(app) as client:
+        path = "/api/product-works/capabilities"
+        headers = {"x-workbench-consumer": "listing"}
+        assert client.get(path + "?protocol_only=true").status_code == 403
+        contract = client.get(path + "?protocol_only=true", headers=headers)
+        assert contract.status_code == 200
+        assert contract.json()["protocol"] == "product-work-v1"
+        assert "product_count_limit" not in contract.json()
+        assert calls == []
+        assert client.get(path, headers=headers).json()["product_count_limit"] == 6
+        assert calls == [1]

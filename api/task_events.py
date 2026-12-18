@@ -69,6 +69,10 @@ def _snapshot(kind, service, identity, request_id):
         work = (service.store.runtime(db, receipt["_work_key"])
                 if kind == "image" and receipt and receipt.get("status") == "error"
                 and receipt.get("error_code") == "RESULT_UNRECOVERABLE" and receipt.get("_work_key") else None)
+    return receipt_state(kind, service, identity, request_id, receipt, work)
+
+
+def receipt_state(kind, service, identity, request_id, receipt, work=None):
     if receipt is None:
         raise HTTPException(404, detail={"code": "ORIGINAL_REQUEST_NOT_FOUND"})
     if kind == "image":
