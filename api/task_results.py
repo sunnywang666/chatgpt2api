@@ -6,6 +6,7 @@ derive work state, whereas this endpoint is a pure post-send result read.
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import Literal
 
@@ -16,6 +17,7 @@ from fastapi.responses import JSONResponse
 from api.external_images import client_task, is_external, task_image_links
 from api.key_policy import require_chat_text_policy, require_codex_endpoint, require_image_policy
 from api.support import require_identity
+from services.conversation_binding_service import COMPLETED_SUCCESSOR_EVIDENCE_FIELD
 from services.image_task_service import _public_task, image_task_service
 from services.public_chat_service import project_public_chat_receipt
 from services.text_task_service import TextTaskService, text_task_service
@@ -99,6 +101,40 @@ def _image_projection(receipt: dict, request: Request, *, private_bound: bool) -
     return public, data if ready else None, ready
 
 
+def _original_read_stop(receipt: dict, request_id: str) -> bool:
+    """Expose one verified ended observation, never permission to retry a generation.
+
+    Older text receipts retained status=unknown after the same no-final stop.
+    The public status and compatibility snapshot must stay unchanged. Only the
+    bound owner can inspect this fact. The recover command rechecks the lease.
+    """
+    ended = receipt.get("_attempt_finished_at")
+    return (
+        receipt.get("request_id") == request_id
+        and receipt.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"
+        and type(ended) in (int, float) and math.isfinite(ended) and ended > 0
+        and (receipt.get("status") == "unknown" or
+             receipt.get("status") == "failed" and receipt.get("error_code") == "RESULT_UNRECOVERABLE")
+        and receipt.get("upstream_outcome") == "unknown" and receipt.get("_submission_started") is True
+        and receipt.get("_route", "chat") == "chat" and receipt.get("_operation", "text") == "text"
+        and isinstance(receipt.get("_product_work"), dict) and bool(receipt["_product_work"])
+        and all(isinstance(receipt.get(key), str) and receipt[key].strip() for key in (
+            "request_message_id", "request_parent_message_id", "provider_binding_id",
+            "provider_account_identity", "client_conversation_id", "conversation_id"))
+        and not any(receipt.get(key) for key in (
+            "_executing", "_claim_id", "_recovery_claim_id", "recovery_claim_id", "_turn_reserved",
+            "_send_hold", "_recovery_suppressed", "_recovery_paused", "_upstream_terminal",
+            "_completion", "_completion_of", "_forward_protocol", "manual_result", "content", "result", "data",
+            "_supersedes_request_id", "_retry_unsent_of", "_superseded_by_request_id", "_supersedes_no_final",
+            "_supersedes_incomplete", "_same_session_retry_of", "_terminal_empty_correction_of", "_derived_input",
+            "_text_account_handoff", "_text_account_successor", "_codex_origin_request_id",
+            "_missing_successor_resume", COMPLETED_SUCCESSOR_EVIDENCE_FIELD,
+            "supersedes_request_id", "retry_unsent_request_id", "continue_after_no_final", "continue_after_incomplete",
+        ))
+        and TextTaskService._recovery_due(receipt, text_task_service._now())
+    )
+
+
 def create_router() -> APIRouter:
     router = APIRouter()
 
@@ -144,6 +180,9 @@ def create_router() -> APIRouter:
             "request_id": request_id,
             "status": _status(kind, receipt),
             "result_ready": result_ready,
+            **({"original_read_stop_reason": "ORIGINAL_RESULT_NO_FINAL"}
+               if private_bound and kind == "text" and not result_ready and _original_read_stop(receipt, request_id)
+               else {}),
             "result": {"content": result} if kind == "text" and result_ready else (
                 {"data": result} if kind == "image" and result_ready else None
             ),

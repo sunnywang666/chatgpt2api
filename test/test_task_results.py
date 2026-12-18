@@ -222,6 +222,72 @@ def test_company_leading_dot_result_download_is_allowed_and_consumable(result_ap
     assert download.status_code == 200 and download.content == b"hello"
 
 
+def _ended_original(**changes):
+    return {
+        "status": "unknown", "error_code": "CONVERSATION_OUTCOME_UNKNOWN", "upstream_outcome": "unknown",
+        "_attempt_finished_at": 1000.0, "_attempt_reason": "ORIGINAL_RESULT_NO_FINAL",
+        "_submission_started": True, "_turn_reserved": False,
+        "provider_binding_id": "binding", "provider_account_identity": "account",
+        "conversation_id": "original-chat", "request_message_id": "original-message",
+        "request_parent_message_id": "original-parent",
+        "_product_work": {"product_ref": "original-product", "step_ref": "procurement"},
+        **changes,
+    }
+
+
+@pytest.mark.parametrize("status,code", [
+    ("unknown", "CONVERSATION_OUTCOME_UNKNOWN"), ("failed", "RESULT_UNRECOVERABLE"),
+])
+def test_private_original_read_stop_reports_the_exact_ended_request_without_advancing_it(result_api, status, code):
+    owner = result_api.admin_item["id"]
+    receipt = _put_text(result_api.text, owner, "original", **_ended_original(status=status, error_code=code))
+    result_api.text.recovery_reader = Mock(side_effect=AssertionError("result GET must not perform recovery"))
+    for _ in range(2):
+        reply = result_api.client.get("/api/task-results/text/original", headers=result_api.headers(result_api.admin))
+        assert reply.status_code == 200
+        result = reply.json()
+        assert result["status"] == "unknown" and not result["result_ready"] and result["result"] is None
+        assert result["receipt"]["status"] == status
+        assert result["original_read_stop_reason"] == "ORIGINAL_RESULT_NO_FINAL"
+        assert result["receipt"] == TextTaskService._public(receipt)
+    assert result_api.client.get("/api/task-results/text/original", headers=result_api.headers()).status_code == 404
+    _put_text(result_api.text, result_api.owner_a["id"], "ordinary", **_ended_original())
+    public = result_api.client.get("/api/task-results/text/ordinary", headers=result_api.headers())
+    assert public.status_code == 200 and "original_read_stop_reason" not in public.json()
+    with result_api.text.store.connect() as db:
+        assert result_api.text.store.read_receipt(db, "text", owner, "original") == receipt
+    result_api.text.recovery_reader.assert_not_called()
+    result_api.text.runner.assert_not_called()
+
+
+@pytest.mark.parametrize("changes", [
+    {"_attempt_reason": "ORIGINAL_RESULT_INCOMPLETE"}, {"_attempt_reason": "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"},
+    {"_attempt_finished_at": None}, {"_attempt_finished_at": True}, {"_attempt_finished_at": -1},
+    {"status": "running"}, {"upstream_outcome": "not_sent"}, {"_submission_started": False},
+    {"request_message_id": ""}, {"request_parent_message_id": None}, {"conversation_id": " "},
+    {"provider_account_identity": ""}, {"_product_work": None}, {"_route": "other"},
+    {"_completion": {"state": "needs_attention"}}, {"_completion_of": "other"},
+    {"_send_hold": True}, {"_recovery_paused": True}, {"_recovery_suppressed": True},
+    {"_executing": True}, {"_turn_reserved": True}, {"recovery_claim_id": "busy"},
+    {"recovery_next_at": 9999999999}, {"recovery_next_at": "tomorrow"},
+    {"supersedes_request_id": "earlier"}, {"retry_unsent_request_id": "other"},
+    {"_forward_protocol": "other"}, {"_upstream_terminal": True}, {"content": "already answered"},
+    {"result": {"content": "answer"}}, {"data": ["already answered"]},
+    {"_attempt_reason": None, "original_read_stop_reason": "ORIGINAL_RESULT_NO_FINAL"},
+    {"_supersedes_request_id": "parent"}, {"_retry_unsent_of": "parent"},
+    {"_superseded_by_request_id": "successor"}, {"_completed_successor_evidence": {"request_id": "successor"}},
+    {"_text_account_handoff": {"request_id": "old"}}, {"_text_account_successor": {"request_id": "other"}},
+    {"_supersedes_no_final": True}, {"_supersedes_incomplete": True},
+    {"_terminal_empty_correction_of": "parent"}, {"_same_session_retry_of": "parent"},
+    {"_derived_input": {"source": "different"}}, {"manual_result": {"source": "manual_followup"}},
+    {"_codex_origin_request_id": "other"}, {"_missing_successor_resume": {"request_id": "other"}},
+])
+def test_private_original_read_stop_excludes_active_held_different_and_unproven_receipts(result_api, changes):
+    _put_text(result_api.text, result_api.admin_item["id"], "unproved", **_ended_original(**changes))
+    response = result_api.client.get("/api/task-results/text/unproved", headers=result_api.headers(result_api.admin))
+    assert response.status_code == 200 and "original_read_stop_reason" not in response.json()
+
+
 def test_task_result_private_admin_bound_receipts_match_snapshot(result_api):
     owner = result_api.admin_item["id"]
     _put_text(
