@@ -407,6 +407,13 @@ class EditableFileTaskRequest(BaseModel):
     client_task_id: str | None = None
 
 
+class OriginalProcurementRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prepared_at_ms: int = Field(strict=True, gt=0, lt=2**53)
+    previous_request_id: str | None = Field(min_length=1, max_length=200)
+    turn: ConversationBindingTextRequest
+
+
 async def filter_or_log(call: LoggedCall, text: str) -> None:
     try:
         await run_in_threadpool(check_request, text)
@@ -1131,6 +1138,41 @@ def create_router() -> APIRouter:
         except ConversationBindingError as exc:
             if body.accepted_request_id and exc.code == "CHAT_SUPERSEDE_READ_UNAVAILABLE":
                 raise HTTPException(503, detail={"code": exc.code}) from None
+            raise HTTPException(409, detail={"code": exc.code}) from None
+
+    @router.get("/api/conversation-bindings/text-requests/{request_id}/original-intake")
+    async def read_original_procurement(request_id: str, request: Request, response: Response,
+                                         authorization: str | None = Header(default=None)):
+        identity, _ = workbench_input_identity(request, authorization)
+        if not identity.get("id") or getattr(request.state, "company_identity", None) is not None:
+            raise HTTPException(404, detail={"code": "TASK_NOT_FOUND"})
+        response.headers["Cache-Control"] = "private, no-store"
+        proof = await run_in_threadpool(text_task_service.read_original_procurement, str(identity["id"]), request_id)
+        if not proof:
+            raise HTTPException(404, detail={"code": "PROCUREMENT_ORIGINAL_UNPROVEN"})
+        return proof
+
+    @router.post("/api/conversation-bindings/text-requests/{request_id}/admit-original")
+    async def admit_original_procurement(request_id: str, body: OriginalProcurementRequest, request: Request,
+                                         response: Response, authorization: str | None = Header(default=None)):
+        from services.original_procurement import validate_original
+        identity, source = workbench_input_identity(request, authorization)
+        if not identity.get("id") or getattr(request.state, "company_identity", None) is not None:
+            raise HTTPException(404, detail={"code": "TASK_NOT_FOUND"})
+        response.headers["Cache-Control"] = "private, no-store"
+        # Preserve the ordinary POST's canonical input and idempotency hash.
+        payload = body.turn.model_dump(mode="python")
+        if body.turn.supersedes_request_id is None:
+            payload.pop("supersedes_request_id", None)
+        try:
+            validate_original(payload, request_id, body.previous_request_id, source)
+            await run_in_threadpool(check_request, request_text(payload["messages"]), local_only=True)
+            return await run_in_threadpool(text_task_service.admit_original_procurement, str(identity["id"]),
+                                           payload, source=source, previous_id=body.previous_request_id,
+                                           prepared_at_ms=body.prepared_at_ms)
+        except WorkLifecycleError as exc:
+            raise HTTPException(exc.status, detail={"code": exc.code}) from None
+        except ConversationBindingError as exc:
             raise HTTPException(409, detail={"code": exc.code}) from None
 
     @router.post("/api/conversation-bindings/text")

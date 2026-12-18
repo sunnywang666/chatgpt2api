@@ -79,6 +79,7 @@ on:
       - test/test_product_fairness.py
       - test/test_product_work_api.py
       - test/test_product_work_admission.py
+      - test/test_original_procurement_intake.py
       - test/test_result_commit_recovery.py
       - test/test_admission_planner.py
       - test/test_bound_text_archive.py
@@ -93,6 +94,9 @@ on:
       - services/quota_wait.py
       - services/first_turn_allocation.py
       - services/product_work.py
+      - services/original_procurement.py
+      - scripts/review_original_procurement.py
+      - services/content_filter.py
       - services/task_store.py
       - services/text_task_service.py
       - services/public_chat_service.py
@@ -237,6 +241,7 @@ jobs:
             test/test_product_fairness.py \
             test/test_product_work_api.py \
             test/test_product_work_admission.py \
+            test/test_original_procurement_intake.py \
             test/test_result_commit_recovery.py \
             test/test_admission_planner.py \
             test/test_bound_text_archive.py \

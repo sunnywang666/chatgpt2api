@@ -147,7 +147,7 @@ def _resolve_fail_open(review: dict) -> bool:
     return bool(value)
 
 
-def check_request(text: str) -> None:
+def check_request(text: str, *, local_only: bool = False) -> None:
     text = str(text or "")
     if not text.strip():
         return
@@ -158,6 +158,9 @@ def check_request(text: str) -> None:
     review = config.ai_review
     if not review.get("enabled"):
         return
+    if local_only:
+        # A recovery probe must never cause a second external review call.
+        raise HTTPException(409, detail={"code": "PROCUREMENT_ORIGINAL_REVIEW_REQUIRED"})
     base_url = str(review.get("base_url") or "").strip().rstrip("/")
     api_key = str(review.get("api_key") or "").strip()
     model = str(review.get("model") or "").strip()
