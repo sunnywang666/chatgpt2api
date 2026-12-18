@@ -3481,10 +3481,11 @@ class TextTaskService:
 
     def _update(self, owner, request_id, *, classify_before_send=False,
                 sender_verified_incomplete=None, **changes):
-        with self._db() as db:
+        with self.store.final_receipt_write() as remember, self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
+            row = db.execute("SELECT receipt,request_hash FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             receipt = json.loads(row[0])
+            original = dict(receipt) if changes.get("status") == "succeeded" else None
             context = current_request.get()
             if context is not None and (context.kind, context.owner, context.request_id) == ("text", owner, request_id) and receipt.get("_claim_id") != context.claim:
                 raise AdmissionLost("original text claim changed")
@@ -3616,6 +3617,10 @@ class TextTaskService:
                 # Preserve the uncertain original, not an earlier unsent
                 # attempt's label. Terminal and claim guards already passed.
                 receipt["upstream_outcome"] = "unknown"
+            if (original and context is not None
+                    and (context.kind, context.owner, context.request_id) == ("text", owner, request_id)
+                    and isinstance(receipt.get("content"), str) and receipt["content"].strip()):
+                remember(context, original, receipt, row[1])
             db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(receipt), owner, request_id))
 
     @staticmethod

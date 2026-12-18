@@ -1661,6 +1661,186 @@ def test_unbound_work_uses_eligible_sibling_account(runtime, blocker):
     assert claimed.selected_account()["provider_account_identity"] == "account-1"
 
 
+def _capacity_refused_first_turn(runtime, *, native=False, bound=False):
+    from services.pool_admission import PreparedCapacityBusy
+
+    clock, accounts, _, admission, _, _ = runtime
+    settings = {"image_account_concurrency": 1, "codex_max_concurrency": 1, "chat_account_concurrency": 2}
+    admission.settings = lambda: dict(settings)
+    accounts.update_account("fixture-token-1", {"managed_disabled": True}, quiet=True)
+    text_submit(runtime, "working", product="working")
+    working = admission.claim_next()
+    working.before_send()
+    if native:
+        from api.ai import ConversationBindingTextRequest
+        body = ConversationBindingTextRequest(
+            client_request_id="waiting", client_conversation_id="session-waiting", model="fixture-text",
+            messages=[{"role": "user", "content": "synthetic"}],
+            product_work={"product_ref": "waiting", "step_ref": "waiting"},
+            **({"provider_binding_id": "binding-0", "provider_account_identity": "account-0"} if bound else {}))
+        payload = body.model_dump(mode="python")
+        payload.pop("supersedes_request_id", None)
+        runtime[4].submit("owner-a", payload, source=SOURCE_A)
+    else:
+        text_submit(runtime, "waiting", product="waiting")
+    waiting = admission.claim_next()
+    assert waiting and waiting.request_id == "waiting"
+    assert waiting.receipt()["provider_account_identity"] == "account-0"
+    settings["chat_account_concurrency"] = 1
+    with pytest.raises(PreparedCapacityBusy):
+        waiting.before_send()
+    unsent = receipt(runtime, "text", "owner-a", "waiting")
+    assert unsent["status"] == "queued" and unsent["upstream_outcome"] == "not_sent"
+    assert unsent["_submission_started"] is False
+    assert unsent["waiting"]["reasons"] == ["chat_capacity_changed"]
+    accounts.update_account("fixture-token-1", {"managed_disabled": False, "status": "正常"}, quiet=True)
+    assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 1
+    assert admission.claim_next() is None  # before the original deadline
+    clock.now += 2
+    return waiting, unsent
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_prepared_first_turn_can_refill_from_a_free_account_after_restart(runtime, tmp_path, native):
+    from services.pool_admission import AdmissionLost
+
+    waiting, original = _capacity_refused_first_turn(runtime, native=native)
+    _, _, restored = build(tmp_path, runtime[0])
+    restored.settings = runtime[3].settings
+    replacement = restored.claim_next()
+    assert replacement and replacement.request_id == waiting.request_id
+    assert replacement.claim != waiting.claim
+    saved = replacement.receipt()
+    for key in ("request_message_id", "_input_ref", "_sequence", "_product_work_key", "client_conversation_id"):
+        assert saved[key] == original[key]
+    assert saved["provider_account_identity"] == "account-1"
+    assert saved["provider_binding_id"] == "binding-1"
+    with pytest.raises(AdmissionLost):
+        waiting.before_send()
+    replacement.before_send()
+    assert replacement.selected_account()["provider_account_identity"] == "account-1"
+    assert restored.claim_next() is None
+
+
+@pytest.mark.parametrize("constraint", [
+    "request", "bound_input", "cursor", "active_session", "other_member", "shared_client_session",
+    "send_hold", "late_send", "original_read", "no_failure", "changed_hash", "unreadable_input",
+    "continuation", "predecessor", "gallery",
+])
+def test_prepared_first_turn_never_moves_a_bound_uncertain_or_held_request(runtime, constraint):
+    clock, _, store, admission, _, _ = runtime
+    _, row = _capacity_refused_first_turn(runtime, native=True, bound=constraint == "bound_input")
+    changes = {
+        "request": {"_requested_account_identity": "account-0"},
+        "continuation": {"_same_session_retry_of": "earlier"},
+        "predecessor": {"_previous_request_id": "prior"},
+        "gallery": {"_gallery_recognition": {"revision": 1}},
+        "cursor": {"conversation_id": "saved", "parent_message_id": "tail"},
+        "send_hold": {"_send_hold": True},
+        "late_send": {"_submission_started": True, "_send_sequence": 1},
+        "original_read": {"recovery_claim_id": "live", "recovery_lease_until": clock.now + 60},
+        "no_failure": {"_execution_timeline": row["_execution_timeline"][:-1]},
+        "unreadable_input": {"_input_ref": "0" * 32 + ".json"},
+    }
+    if constraint in changes:
+        update_receipt(runtime, "text", "owner-a", "waiting", **changes[constraint])
+    elif constraint in ("active_session", "other_member"):
+        with store.transaction() as db:
+            work = store.runtime(db, row["_product_work_key"])
+            if constraint == "active_session":
+                work["active_session"] = {"provider_account_identity": "account-0"}
+            else:
+                work["members"].append(dict(work["members"][0], request_id="prior", step_ref="prior"))
+            store.set_runtime(db, work["key"], work)
+    elif constraint == "shared_client_session":
+        text_submit(runtime, "prior", product="prior", conversation=row["client_conversation_id"])
+        finish(runtime, "text", "owner-a", "prior")
+    elif constraint == "changed_hash":
+        with store.transaction() as db:
+            db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?", ("0" * 64, "owner-a", "waiting"))
+    assert admission.claim_next() is None
+    after = receipt(runtime, "text", "owner-a", "waiting")
+    assert after["provider_account_identity"] == "account-0" and after["provider_binding_id"] == "binding-0"
+    assert not after.get("_claim_id")
+    assert after["status"] == ("unknown" if constraint == "late_send" else "queued")
+
+
+def test_preparation_probe_rechecks_holds_without_blocking_another_writer(runtime, tmp_path, monkeypatch):
+    from threading import Event
+
+    clock, _, store, admission, _, _ = runtime
+    _, original = _capacity_refused_first_turn(runtime, native=True)
+    _, other_store, other = build(tmp_path, clock)
+    other.settings = admission.settings
+    entered, resume = Event(), Event()
+    load = store.load_input
+
+    def slow_input(name):
+        result = load(name)
+        if name == original["_input_ref"]:
+            entered.set()
+            assert resume.wait(8)
+        return result
+
+    monkeypatch.setattr(store, "load_input", slow_input)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        paused = executor.submit(admission.claim_next)
+        try:
+            assert entered.wait(5)
+            with other_store.transaction(busy_timeout_secs=0.3) as db:
+                row = other_store.read_receipt(db, "text", "owner-a", "waiting")
+                row["_send_hold"] = True
+                other_store.write_receipt(db, "text", "owner-a", "waiting", row)
+            text_submit(runtime, "independent", product="independent")
+            claim = other.claim_next()
+            assert claim and claim.request_id == "independent"
+            claim.before_send()
+            finish(runtime, "text", "owner-a", "independent")
+        finally:
+            resume.set()
+        assert paused.result(timeout=5) is None
+    held = receipt(runtime, "text", "owner-a", "waiting")
+    assert held["_send_hold"] and not held.get("_claim_id")
+    assert held["provider_account_identity"] == "account-0"
+
+
+def test_due_preparation_checks_rotate_past_unreadable_originals(runtime, monkeypatch):
+    from services.pool_admission import PreparedCapacityBusy
+
+    clock, accounts, store, admission, _, _ = runtime
+    admission.settings = lambda: {"chat_account_concurrency": 1, "image_account_concurrency": 1,
+                                  "codex_max_concurrency": 1}
+    accounts.update_account("fixture-token-1", {"managed_disabled": True}, quiet=True)
+    for index in range(10):
+        rid = f"first-{index}"
+        text_submit(runtime, rid, product=rid)
+        claim = admission.claim_next()
+        assert claim.request_id == rid
+        with pytest.raises(PreparedCapacityBusy):
+            claim.expire_prepared_capacity()
+    text_submit(runtime, "busy", product="busy")
+    admission.claim_next().before_send()
+    accounts.update_account("fixture-token-1", {"managed_disabled": False, "status": "正常"}, quiet=True)
+    clock.now += 2
+    loads = []
+    load = store.load_input
+
+    def incomplete_disk(name):
+        if name not in loads:
+            loads.append(name)
+        if name in loads[:8]:
+            raise OSError("private synthetic read failure")
+        return load(name)
+
+    monkeypatch.setattr(store, "load_input", incomplete_disk)
+    assert admission.claim_next() is None
+    assert len(loads) == 8
+    available = admission.claim_next()
+    assert available and available.receipt()["provider_account_identity"] == "account-1"
+    assert len(loads) == 10
+    available.before_send()
+
+
 def test_multiple_released_chat_slots_refill_past_blocked_head(runtime):
     _, _, _, admission, _, _ = runtime
     admission.settings = lambda: {"image_account_concurrency": 4, "codex_max_concurrency": 4,

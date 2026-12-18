@@ -19,6 +19,20 @@ import time
 import uuid
 
 
+def sqlite_diagnostics(error):
+    """Expose only SQLite's numeric code and its matching built-in symbolic name."""
+    if not isinstance(error, sqlite3.Error):
+        return {}
+    code = getattr(error, "sqlite_errorcode", None)
+    if type(code) is not int or not 0 <= code <= 2147483647:
+        return {}
+    result = {"sqlite_errorcode": code}
+    name = getattr(error, "sqlite_errorname", None)
+    if isinstance(name, str) and name.startswith("SQLITE_") and getattr(sqlite3, name, None) == code:
+        result["sqlite_errorname"] = name
+    return result
+
+
 def scheduling_time(value, *, missing=None):
     """Parse legacy numeric clocks. Only a truly absent time may use the caller's default."""
     if value is None:
@@ -721,6 +735,51 @@ class TaskStore:
         with self.connect(busy_timeout_secs=busy_timeout_secs) as db:
             db.execute("BEGIN IMMEDIATE")
             yield db
+
+    @contextmanager
+    def final_receipt_write(self):
+        """Resolve one local commit ambiguity without running the producer again.
+
+        Arm only for the single-row write of validated output on a live sender.
+        The ordinary writer already checked the claim and business rules. After
+        an error its connection must be closed before opening a fresh transaction.
+        """
+        pending = None
+
+        def remember(context, before, after, request_hash=None):
+            nonlocal pending
+            if (not context or not before or before.get("status") != "running"
+                    or before.get("_submission_started") is not True
+                    or not context.claim or context.claim != before.get("_claim_id")
+                    or after.get("_claim_id") != context.claim
+                    or before.get("_execution_wait_ended_at") is not None):
+                return
+            pending = (context.kind, context.owner, context.request_id, before, dict(after), request_hash)
+
+        try:
+            yield remember
+        except sqlite3.OperationalError as exc:
+            details = sqlite_diagnostics(exc)
+            if not pending or details.get("sqlite_errorcode") not in (
+                    sqlite3.SQLITE_IOERR, sqlite3.SQLITE_IOERR_WRITE, sqlite3.SQLITE_IOERR_FSYNC,
+                    sqlite3.SQLITE_IOERR_DIR_FSYNC, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            from utils.log import logger
+            kind, owner, rid, before, after, digest = pending
+            logger.warning({"event": "task_result_commit_unconfirmed", "kind": kind, **details})
+            # No new claim, receipt, slot, upstream send or automatic loop.
+            # A committed write needs no repair. A changed row stays authoritative.
+            with self.transaction(busy_timeout_secs=1.0) as db:
+                current = self.read_receipt(db, kind, owner, rid)
+                if kind == "text" and db.execute(
+                        "SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, rid)
+                ).fetchone() != (digest,):
+                    raise
+                if current == after:
+                    return
+                if current != before:
+                    raise
+                self.write_receipt(db, kind, owner, rid, after)
 
     @staticmethod
     def runtime(db, name, default=None):

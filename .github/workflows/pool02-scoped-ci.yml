@@ -78,6 +78,7 @@ on:
       - test/test_product_fairness.py
       - test/test_product_work_api.py
       - test/test_product_work_admission.py
+      - test/test_result_commit_recovery.py
       - test/test_admission_planner.py
       - test/test_bound_text_archive.py
       - test/test_explicit_unknown_successor.py
@@ -88,6 +89,7 @@ on:
       - test/test_account_request_pacing.py
       - services/conversation_binding_service.py
       - services/pool_admission.py
+      - services/first_turn_allocation.py
       - services/product_work.py
       - services/task_store.py
       - services/text_task_service.py
@@ -210,6 +212,7 @@ jobs:
             test/test_product_fairness.py \
             test/test_product_work_api.py \
             test/test_product_work_admission.py \
+            test/test_result_commit_recovery.py \
             test/test_admission_planner.py \
             test/test_bound_text_archive.py \
             test/test_explicit_unknown_successor.py \

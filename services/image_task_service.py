@@ -2244,7 +2244,7 @@ class ImageTaskService:
         saved_count = None
         wake_image_generation = False
         nested = getattr(self._transaction_local, "db", None) is not None
-        with self._transaction(task_key=key):
+        with self.store.final_receipt_write() as remember, self._transaction(task_key=key):
             task = self._tasks.get(key)
             if task is None:
                 return
@@ -2256,6 +2256,7 @@ class ImageTaskService:
             if (task.get("status") != TASK_STATUS_SUCCESS and updates.get("status") == TASK_STATUS_SUCCESS
                     and isinstance(updates.get("data"), list) and updates["data"]):
                 saved_count = len(updates["data"])
+            original = dict(task) if saved_count and not nested else None
             task.update(updates)
             # Some providers return the final image directly, with no earlier
             # file-ID callback. Commit its turn release with the saved output.
@@ -2293,6 +2294,9 @@ class ImageTaskService:
             task["updated_ts"] = time.time()
             # Existing nested callers may have changed other receipts in their
             # outer transaction; preserve that transaction's save behavior.
+            if (original and context is not None and context.kind == "image"
+                    and key == _task_key(context.owner, context.request_id)):
+                remember(context, original, task)
             self._save_locked(task_key=None if nested else key)
             self._slot_condition.notify_all()
         if wake_image_generation and not nested and self.admission is not None:

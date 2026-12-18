@@ -24,9 +24,10 @@ import uuid
 from services.admission_planner import (Need, Resource, Offer, OfferDiagnostic,
                                         RequestRef, WaitingRequest, Snapshot,
                                         choose_next, fairness_lane, fairness_subgroup_key)
+from services.first_turn_allocation import inspect_preparations, provisional_allocations, refused_before_send
 from services.request_context import AdmissionLost, executing, safe_account_ref, reserving_original_read
 from services.task_store import (EXECUTION_TIMELINE_LIMIT, TaskStore, original_lookup_gap, original_send_uncertain,
-                                 pending_image_result_ids,
+                                 pending_image_result_ids, sqlite_diagnostics,
                                  recovery_lease_available, retire_unsent_image_failure, scheduling_time)
 from services import durable_image_forward, workflow_scheduling, product_work
 from utils.log import logger
@@ -622,7 +623,7 @@ def record_unsent_failure(context, receipt, at, error_type=None, reason=None):
              "request_ref": hashlib.sha256((context.owner + ":" + context.request_id).encode()).hexdigest()[:24]}
     if error_type:
         entry["error_type"] = error_type
-    if reason in {"claim_expired", "image_capacity_changed", "scheduling_changed",
+    if reason in {"claim_expired", "image_capacity_changed", "chat_capacity_changed", "scheduling_changed",
                   "work_not_active", "send_guard_rejected", "conversation_occupied", "account_unavailable", "account_authority_busy",
                   "image_capability_unavailable", "image_binding_changed"}:
         entry["reason"] = reason
@@ -1301,6 +1302,7 @@ class PoolAdmission:
         self._image_refresh_lock = threading.Lock()
         self._image_refresh_thread = None
         self._codex_probe_index = 0
+        self._preparation_probe_index = 0
 
     def register(self, kind, handler):
         self.handlers[kind] = handler
@@ -1350,11 +1352,12 @@ class PoolAdmission:
                     if claim is None:
                         break
                     threading.Thread(target=self.execute, args=(claim,), name="original-task-execute", daemon=True).start()
-            except Exception:
+            except Exception as exc:
                 # Invalid snapshots/storage are not permission to bypass
                 # admission. The existing receipt remains queryable.
                 from utils.log import logger
-                logger.warning({"event": "task_admission_unavailable", "layer": "provider", "phase": "claim"})
+                logger.warning({"event": "task_admission_unavailable", "layer": "provider", "phase": "claim",
+                                **sqlite_diagnostics(exc)})
             # Account/config changes in another worker are seen without a
             # client retry. Timed waits never occupy execution workers.
             self._event.wait(1.0)
@@ -1364,12 +1367,13 @@ class PoolAdmission:
         while not self._stop.is_set():
             try:
                 self.recover_one(background=True)
-            except Exception:
+            except Exception as exc:
                 # A malformed or transiently unreadable recovery candidate
                 # must not stop later due originals while claim admission is
                 # busy.  Preserve its receipt; the next bounded scan retries.
                 from utils.log import logger
-                logger.warning({"event": "task_admission_unavailable", "layer": "provider", "phase": "recovery"})
+                logger.warning({"event": "task_admission_unavailable", "layer": "provider", "phase": "recovery",
+                                **sqlite_diagnostics(exc)})
             # Keep the existing one-second recovery cadence even when wakeups
             # or a continuously productive claim loop are busy.
             if self._stop.wait(1.0):
@@ -3359,10 +3363,17 @@ class PoolAdmission:
         # Keeping their order fence must not continually refresh model metadata
         # (including after a completion child has finished) and starve archive
         # reads on the same account's paced HTTP clock.
+        models, preparations = set(), []
+        observed = float(self.clock())
         with self.store.connect() as db:
-            models = {str(r.get("model") or "auto") for kind, _, _, r in self._metadata_receipts(db, ("queued", "running", "not_started"))
-                      if kind == "text" and unfinished(kind, r) and not unknown_text_result(r)
-                      and r.get("_route", "chat") == "chat"}
+            for kind, owner, rid, r in self._metadata_receipts(db, ("queued", "running", "not_started")):
+                if (kind == "text" and unfinished(kind, r) and not unknown_text_result(r)
+                        and r.get("_route", "chat") == "chat"):
+                    models.add(str(r.get("model") or "auto"))
+                    if refused_before_send(owner, rid, r, observed):
+                        preparations.append((owner, rid, r))
+        proofs, self._preparation_probe_index = inspect_preparations(
+            self.store, preparations, self._preparation_probe_index)
         types = {}
         for model in models:
             try:
@@ -3462,6 +3473,16 @@ class PoolAdmission:
             settings = self._settings()
             workflow_state = workflow_scheduling.state_snapshot(self.store, db)
             product_state = product_work.state_snapshot(self.store, db)
+            provisional = provisional_allocations(
+                db, receipts, product_state, planning_rows, now, account_clock_key, proofs)
+            if provisional:
+                # Never clear a saved assignment just to look for capacity. Only the
+                # winning claim can atomically replace both local binding fields.
+                planning_receipts = [
+                    (kind, owner, rid, dict(r, provider_binding_id=None, provider_account_identity=None,
+                                            _account_resource=None))
+                    if kind == "text" and (owner, rid) in provisional else (kind, owner, rid, r)
+                    for kind, owner, rid, r in planning_receipts]
             snapshot = self._snapshot(planning_rows, planning_receipts, settings, types, now,
                                       self.store.runtime(db, "fairness", {}), workflow_state, product_state, db=db)
             selection = choose_next(snapshot, now)
@@ -3559,6 +3580,9 @@ class PoolAdmission:
             # After a known-unsent retry, preserve the child allocation already
             # returned to its caller. Only the first claim has no child binding.
             binding = r.get("provider_binding_id")
+            if (ref.kind == "text" and (ref.owner, ref.request_id) in provisional
+                    and pick.account != r.get("provider_account_identity")):
+                binding = None
             if not advanced_session and not binding:
                 binding = (self.accounts.admission_binding(pick.account)
                            if r.get("_route", "chat") == "chat" else None)
