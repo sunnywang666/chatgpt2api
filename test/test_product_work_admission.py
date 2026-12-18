@@ -1998,3 +1998,75 @@ def test_bound_acceptance_checks_all_owners_without_decoding_unrelated_results(r
     with pytest.raises(WorkLifecycleError, match=error):
         text.submit("owner-a", dict(body, client_request_id="blocked"), source=SOURCE_A)
     assert receipt(runtime, "text", "owner-a", "blocked") is None
+
+
+@pytest.mark.parametrize("end", ["next", "disconnect", "timeout", "pause", "close"])
+def test_subscribed_result_keeps_one_product_turn_until_continuation_or_release(runtime, end, monkeypatch):
+    from contextlib import ExitStack
+    import services.task_store as store_module
+    clock, _, store, admission, _, _ = runtime
+    tick = [1000.]
+    monkeypatch.setattr(store_module, "handoff_time", lambda: tick[0], raising=False)
+    admission.settings = lambda: {"chat_account_concurrency": 1, "image_account_concurrency": 1}
+    # Two genuine accounts, three products. A's saved reply must prevent C
+    # taking its place while the executor is deriving A's next step.
+    with ExitStack() as stack:
+        stack.enter_context(store.product_changes("owner-a", SOURCE_A, lambda keys: None))
+        text_submit(runtime, "first", product="a")
+        first = admission.claim_next()
+        first.before_send()
+        account = receipt(runtime, "text", "owner-a", "first")["provider_account_identity"]
+        text_submit(runtime, "second", product="b")
+        second = admission.claim_next()
+        second.before_send()
+        text_submit(runtime, "third", product="c")
+        update_receipt(runtime, "text", "owner-a", "first", content="ready")
+        finish(runtime, "text", "owner-a", "first")
+        assert admission.claim_next() is None
+        if end == "next":
+            text_submit(runtime, "next", product="a", step="copy")
+        elif end == "disconnect":
+            stack.close()
+        elif end == "timeout":
+            tick[0] += 60
+            # Writing a receipt again must not extend its reservation.
+            update_receipt(runtime, "text", "owner-a", "first", content="ready")
+        else:
+            original = receipt(runtime, "text", "owner-a", "first")
+            with store.transaction() as db:
+                parent_row = store.runtime(db, original["_product_work_key"])
+                if end == "pause":
+                    parent_row["admission_control"].update(state="paused", slot_held=False)
+                else:
+                    parent_row.update(state="closed", slot_held=False)
+                store.set_runtime(db, parent_row["key"], parent_row)
+        chosen = admission.claim_next()
+        assert chosen is not None and chosen.request_id == ("next" if end == "next" else "third")
+        assert chosen.receipt()["provider_account_identity"] == account
+
+
+def test_resume_redelivers_a_reply_saved_during_pause_only_on_transition(runtime):
+    text_submit(runtime, "delayed", product="paused-product")
+    request = runtime[3].claim_next()
+    assert request.request_id == "delayed"
+    service = ProductWorkService(runtime[4], runtime[5], clock=runtime[0])
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    service.admission_control(identity, "paused-product", True, 0)
+    finish(runtime, "text", "owner-a", "delayed")
+    events = []
+    with runtime[2].product_changes("owner-a", SOURCE_A, events.append):
+        service.admission_control(identity, "paused-product", False, 1)
+        service.admission_control(identity, "paused-product", False, 2)
+    assert events == [frozenset({("text", "delayed")})]
+
+
+def test_new_text_admission_notifies_the_live_subscription_while_still_queued(runtime):
+    _, _, store, _, _, _ = runtime
+    seen = []
+    with store.product_changes("owner-a", SOURCE_A, seen.append):
+        text_submit(runtime, "queued-first-turn")
+        assert receipt(runtime, "text", "owner-a", "queued-first-turn")["status"] == "queued"
+        assert seen == [{("text", "queued-first-turn")}]
+        text_submit(runtime, "queued-first-turn")
+        assert not store._local_order.turn_handoffs
+    assert all(part == {("text", "queued-first-turn")} for part in seen)

@@ -1,10 +1,12 @@
 """Opt-in Workbench product admission over the existing durable receipts."""
+import asyncio
 from typing import Literal
 import re
 import time
 
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api.support import require_identity
@@ -102,15 +104,18 @@ def capability_payload(request, authorization, observation=None):
             service = get_product_work_service()
         finally:
             timing["service_lookup_ms"] = max(0.0, (time.monotonic() - service_started) * 1000)
+        protocol = {"protocol": "product-work-v1", "shared_capacity_scope": "provider",
+                    "capacity_source": "eligible_chat_turn_total", "cross_kind": True,
+                    "close_after_archive": True, "adoption": True}
+        if getattr(request, "query_params", {}).get("protocol_only") == "true":
+            return protocol
         observed_read = getattr(service, "observe_product_capacity_limit", None)
         capacity = observed_read(timing) if callable(observed_read) else service.product_capacity_limit()
-        return {"protocol": "product-work-v1", "shared_capacity_scope": "provider",
-            "capacity_source": "eligible_chat_turn_total", "cross_kind": True,
-            "admission_scope": "product",
+        return {**protocol, "admission_scope": "product",
             # Existing clients require a numeric Chat capacity hint to use pause/resume.
             "product_count_limit": capacity,
             "retained_products_consume_capacity": False,
-            "close_after_archive": True, "adoption": True, "resume": True,
+            "resume": True,
             "cancel_unsent_text_step": True, "admission_control": True}
     except Exception as exc:
         status = exc.status if isinstance(exc, WorkLifecycleError) else (
@@ -221,6 +226,148 @@ class AdoptProductWork(BaseModel):
     members: list[AdoptMember] = Field(min_length=1, max_length=200)
 
 
+def _ready_turns(store, identity, owner, source, organization_id, keys, *, include_waiting=False):
+    from api.task_events import receipt_state
+    from services.product_work import current_turn
+    ready = []
+    with store.connect() as db:
+        db.execute("BEGIN")
+        for kind, request_id in keys:
+            try:
+                archived = kind in ("archive:text", "archive:image")
+                if archived:
+                    kind = kind.split(":", 1)[1]
+                receipt = current_turn(store, db, owner, source, organization_id, kind, request_id, archived=archived)
+                if receipt is None:
+                    continue
+                state = receipt_state(kind, None, identity, request_id, receipt)
+                terminal = (receipt.get("status") in ("success", "succeeded", "failed", "error") and (state["result_ready"] or (
+                    state["status"] in ("failed", "error") and receipt.get("upstream_outcome") == "failed"
+                    and receipt.get("upstream_unfinished") is False and not state["retrying_unsent"]
+                    and not state["recovering_original"])))
+                # Waiting is an opt-in hint for this subscription, never a
+                # result. An uncertain receipt releases the reader immediately.
+                if not terminal and (not include_waiting or archived):
+                    continue
+                turn = {"kind": kind, "request_id": request_id}
+                if terminal:
+                    turn["result_ready"] = state["result_ready"]
+                else:
+                    turn["waiting"] = receipt.get("status") in {"queued", "running"}
+                if archived:
+                    if not state["result_ready"]:
+                        continue
+                    turn["archived"] = True
+                if kind == "image":
+                    # Image jobs have their own physical task ID. The receiver
+                    # verifies both IDs against the same persisted write.
+                    match = re.fullmatch(r"direct-listing\.content\.image:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})",
+                                         receipt["_product_work"]["step_ref"])
+                    if match:
+                        turn["write_attempt_id"] = match[1]
+                ready.append(turn)
+            except (HTTPException, ValueError, TypeError, AttributeError, KeyError, WorkLifecycleError):
+                # One malformed legacy receipt cannot suppress other products.
+                continue
+    return ready
+
+
+async def product_events(request, authorization, service, owner, source, organization_id):
+    """Wake the attached product executor. No callback URLs or upstream requests."""
+    from api.task_events import _event
+    from services.product_work import pending_turn_page
+
+    loop = asyncio.get_running_loop()
+    changed = asyncio.Event()
+    include_waiting = getattr(request, "query_params", {}).get("include_waiting") == "true"
+    waiting = {}
+    pending = {}
+    overflow = False
+
+    def enqueue(keys):
+        nonlocal overflow
+        for key in keys:
+            if key in pending:
+                continue
+            if len(pending) >= 512:
+                overflow = True
+                break
+            pending[key] = None
+        changed.set()
+
+    def identity():
+        current = product_identity(require_identity(authorization, request=request), request)
+        if str(current["id"]) != owner or current["_trusted_source"] != source:
+            raise HTTPException(403)
+        return current
+
+    # Subscribe before the replay scan. A concurrent commit is visible in
+    # either or both paths. The original receipt is the only replay store.
+    after = ""
+    replay_due = False
+    deadline = loop.time() + 240
+    with service.store.product_changes(owner, source, lambda keys: loop.call_soon_threadsafe(enqueue, keys)):
+        yield _event("subscribed", {"protocol": "product-work-v1"})
+        try:
+            while not await request.is_disconnected():
+                current = identity()
+                if overflow or loop.time() >= deadline:
+                    yield _event("reconnect", {})
+                    return
+                # Alternate bounded pages so hot accounts cannot starve
+                # completions committed while this client was disconnected.
+                if pending and not replay_due:
+                    keys = list(pending)[:32]
+                    replay_due = after is not None
+                    for key in keys:
+                        del pending[key]
+                elif after is not None:
+                    replay_due = False
+                    page = await run_in_threadpool(pending_turn_page, service.store, owner, source, organization_id, after)
+                    if not page:
+                        after = None
+                        yield _event("caught_up", {})
+                        continue
+                    after = page[-1][0]
+                    keys = [(kind, rid) for _, kind, rid in page]
+                else:
+                    changed.clear()
+                    try:
+                        await asyncio.wait_for(changed.wait(), timeout=10)
+                    except asyncio.TimeoutError:
+                        yield ": product stream connected\n\n"
+                    continue
+                turns = await run_in_threadpool(_ready_turns, service.store, current, owner, source,
+                                                organization_id, keys, include_waiting=include_waiting)
+                # A held receipt, paused product or replaced tail is no
+                # longer returned by current_turn. Retract only a hint that
+                # this very subscription already received. Never turn a
+                # missing/unauthorized receipt into a result or disclose it.
+                if waiting:
+                    current_keys = {(turn["kind"], turn["request_id"]) for turn in turns}
+                    for kind, rid in keys:
+                        key = (kind.removeprefix("archive:"), rid)
+                        if key in waiting and key not in current_keys:
+                            identity()
+                            yield _event("product_wait", {**waiting.pop(key), "waiting": False})
+                for turn in turns:
+                    identity()
+                    key = (turn["kind"], turn["request_id"])
+                    if "waiting" in turn:
+                        if turn["waiting"] == (key in waiting):
+                            continue
+                        if turn["waiting"]:
+                            waiting[key] = turn
+                        else:
+                            waiting.pop(key, None)
+                        yield _event("product_wait", turn)
+                    else:
+                        waiting.pop(key, None)
+                        yield _event("product_step", turn)
+        except (WorkLifecycleError, HTTPException):
+            yield _event("access_lost", {})
+
+
 def create_router():
     router = APIRouter()
 
@@ -232,6 +379,19 @@ def create_router():
             return await run_in_threadpool(getattr(service, method), identity, *args, **kwargs)
         except WorkLifecycleError as exc:
             raise HTTPException(exc.status, detail={"code": exc.code}) from None
+
+    @router.get("/api/product-works/events")
+    async def events(request: Request, organization_id: str = Query(min_length=1, max_length=200),
+                     authorization: str | None = Header(default=None)):
+        try:
+            identity = product_identity(require_identity(authorization, request=request), request)
+            service = get_product_work_service()
+        except WorkLifecycleError as exc:
+            raise HTTPException(exc.status, detail={"code": exc.code}) from None
+        return StreamingResponse(product_events(request, authorization, service, str(identity["id"]),
+                                                identity["_trusted_source"], organization_id),
+                                 media_type="text/event-stream",
+                                 headers={"Cache-Control": "private, no-store", "X-Accel-Buffering": "no"})
 
     @router.get("/api/product-works/capabilities")
     async def capabilities(request: Request, response: Response, authorization: str | None = Header(default=None)):

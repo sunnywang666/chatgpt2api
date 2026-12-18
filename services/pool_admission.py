@@ -1356,6 +1356,10 @@ class PoolAdmission:
         self._thread = None
         self._next_codex_probe = 0.0
         self._next_image_probe = 0.0
+        self._quota_checks = {}
+        self._quota_exclusive = frozenset()
+        if hasattr(self.accounts, "bind_capacity_watcher"):
+            self.accounts.bind_capacity_watcher(self.wake, self._quota_watch_held)
         self._image_probe_index = 0
         self._image_refresh_lock = threading.Lock()
         self._image_refresh_thread = None
@@ -2375,6 +2379,8 @@ class PoolAdmission:
         from services.text_task_service import TextTaskService
         works, workflow_clocks = workflow_state or ({}, {})
         product_works = product_state or {}
+        handoffs = (self.store.product_handoffs(product_works, now)
+                    if db is not None and not capacity_only and not dashboard else {})
         # Product parents are opt-in and intentionally separate from generic
         # work rows: one product may contain both text and image originals.
         # Retained parents track ownership/closeout, not generation capacity.
@@ -2932,6 +2938,11 @@ class PoolAdmission:
             if can_overlap and image_prefetch and ("image", key) in slow_setup:
                 image_prefetch += 1
             resources[image_setup] = Resource(image_setup, image_prefetch, preparing.get(("image", key), 0), now)
+            # Hold only as many *fresh* product places as there are actual
+            # handoffs on this account. Other accounts and existing steps
+            # continue normally. Releasing one place admits one fresh product.
+            reserved = sorted(handoffs.get(identity, ()), reverse=True)
+            fresh_after = reserved[available-1] if 0 < available <= len(reserved) else None
             for route, model, operation in offer_variants:
                 image_operation = operation == "image" or operation.startswith("image-quota-failover:")
                 excluded = quota_failover_exclusions.get(operation)
@@ -2993,7 +3004,7 @@ class PoolAdmission:
                         enabled = False
                         ineligible.append("model_limit_zero")
                 offers.append(Offer(identity, "chat", model, operation, needs, enabled=bool(enabled),
-                                    ineligible_reasons=tuple(dict.fromkeys(ineligible))))
+                                    ineligible_reasons=tuple(dict.fromkeys(ineligible)), fresh_after=fresh_after))
         if capacity_only and not dashboard:
             return Snapshot(uuid.uuid4().hex, now, now + 1, tuple(resources.values()), (), ())
         if self.text_workers is None:
@@ -3295,6 +3306,13 @@ class PoolAdmission:
             if work.get("state", "active") == "active" and parent.get("state", "active") in {"queued", "active"}:
                 yield item
 
+    def _quota_watch_held(self, identity):
+        return not self._stop.is_set() and identity in self._quota_exclusive
+
+    def _quota_due(self):
+        now = float(self.clock())
+        return any(now >= due for due in self._quota_checks.values())
+
     def _start_image_capability_refresh(self):
         # Credential recovery and metadata clocks can wait before HTTP timeouts
         # apply. Keep them off the admission/recovery dispatcher, with one live
@@ -3310,7 +3328,7 @@ class PoolAdmission:
             if not self.store.path.is_file():
                 return
             with self.store.connect() as db:
-                waiting = any((kind == "image" or r.get("_operation") == "image")
+                waiting = self._quota_due() or any((kind == "image" or r.get("_operation") == "image")
                               and r.get("status") == "queued" and not r.get("_submission_started")
                               for kind, _, _, r in self._metadata_receipts(db, ("queued",)))
             if not waiting or self._stop.is_set():
@@ -3339,7 +3357,9 @@ class PoolAdmission:
             waiting = [r for kind, _, _, r in self._metadata_receipts(db, ("queued",))
                        if (kind == "image" or r.get("_operation") == "image")
                        and r.get("status") == "queued" and not r.get("_submission_started")]
-        if not waiting:
+        quota_checks = self._quota_checks
+        now = float(self.clock())
+        if not waiting and not any(due <= now for due in quota_checks.values()):
             return
         from services.owned_accounts import observed_capacity
         from utils.helper import is_codex_image_model
@@ -3347,7 +3367,9 @@ class PoolAdmission:
             rows = self._read_account_authority()
         except AccountAuthorityBusy:
             return False
-        self._next_image_probe = float(self.clock()) + 30
+        # Unknown balances retain the normal metadata cadence. Never use a
+        # product request to probe for quota, nor postpone a due half-hour read.
+        self._next_image_probe = min([now + 30, *(due for due in quota_checks.values() if due > now)])
         probes = 0
         start = self._image_probe_index % max(1, len(rows))
         for offset in range(len(rows)):
@@ -3360,10 +3382,18 @@ class PoolAdmission:
                 not (r.get("_requested_account_identity") or r.get("provider_account_identity"))
                 or (r.get("_requested_account_identity") or r.get("provider_account_identity")) == account.get("provider_account_identity"))
                 and (r.get("_route") == "codex" or is_codex_image_model(r.get("model", "gpt-image-2"))) == (account.get("source_type") == "codex")]
-            if not matching:
+            due = quota_checks.get(account.get("provider_account_identity"))
+            if due is not None and due > now:
+                # Text may be depleted while an unrelated image balance is
+                # still unknown. Keep its normal metadata discovery active.
+                from services.quota_wait import _zero
+                if not matching or _zero(account, "image_gen"):
+                    continue
+                due = None
+            if not matching and due is None:
                 continue
             capacity = observed_capacity(account)
-            if (account.get("source_type") != "codex" and capacity["state"] == "observed"
+            if (due is None and account.get("source_type") != "codex" and capacity["state"] == "observed"
                     and capacity["remaining"] is not None and capacity["remaining"] > 0
                     and account.get("status") not in {"异常", "限流"}):
                 continue
@@ -3600,6 +3630,8 @@ class PoolAdmission:
             snapshot = self._snapshot(planning_rows, planning_receipts, settings, types, now,
                                       self.store.runtime(db, "fairness", {}), workflow_state, product_state, db=db)
             selection = choose_next(snapshot, now)
+            from services.quota_wait import depleted_checks
+            quota_checks, quota_waits, quota_exclusive = depleted_checks(snapshot, planning_rows, now)
             waiting_active_work_counts = workflow_scheduling.active_work_counts(planning_receipts)
             for deferred in selection.deferred:
                 r = self.store.read_receipt(db, deferred.ref.kind, deferred.ref.owner, deferred.ref.request_id)
@@ -3627,6 +3659,9 @@ class PoolAdmission:
                             reason = "model_not_supported"
                         reasons.append("image_" + reason)
                 waiting = {"reasons": reasons, "next_check_at": deferred.next_at}
+                if deferred.ref in quota_waits:
+                    waiting.update(action="check_account_quota", next_check_at=quota_waits[deferred.ref],
+                                   reasons=list(dict.fromkeys([*reasons, "quota_exhausted"])))
                 for invalid in ("invalid_scheduling_time", "invalid_send_count"):
                     if invalid in deferred.reasons:
                         if invalid not in reasons:
@@ -3646,6 +3681,10 @@ class PoolAdmission:
                 if not _same_waiting_projection(r.get("waiting"), waiting):
                     r["waiting"] = waiting
                     self.store.write_receipt(db, deferred.ref.kind, deferred.ref.owner, deferred.ref.request_id, r)
+            # Publish only metadata scheduling hints; the planner still
+            # checks current authority for every claim, including early refill.
+            self._quota_checks = quota_checks
+            self._quota_exclusive = quota_exclusive
             # Deferred diagnostics never reserve an account or a slot.  They
             # may use the planning snapshot, while the dispatch below must
             # revalidate the complete account snapshot before any durable

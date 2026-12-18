@@ -101,6 +101,145 @@ class AdmissionTests(unittest.TestCase):
         return self.images.submit_generation({"id": owner, "role": "user", "external_image_client": True},
                                              client_task_id=name, prompt="private image input", model="gpt-image-2", size=None)
 
+    def test_depleted_peer_cannot_hide_an_unobserved_account(self):
+        from services.model_service import ModelRoute
+        self.clock.now = datetime.now(timezone.utc).timestamp()
+        self.write_accounts(2)
+        accounts, _, restarted = build(self.root, self.clock)
+        restarted.register("text", self.admission.handlers["text"])
+        accounts.update_account("fixture-token-0", {"limits_progress": [{"feature_name": "fixture-text", "remaining": 0}],
+            "capacity_observed_at": datetime.fromtimestamp(self.clock.now, timezone.utc).isoformat()}, quiet=True)
+        restarted.model_types = lambda _: ModelRoute(frozenset(["Plus"]), account_identities=frozenset(["account-0"]),
+                                                     observed_account_identities=frozenset(["account-0"]))
+        self.submit("unobserved-peer", source="internal:listing")
+        self.assertIsNone(restarted.claim_next())
+        self.assertEqual(restarted._quota_checks, {})
+        restarted.model_types = lambda _: ModelRoute(frozenset(["Plus"]), account_identities=frozenset(["account-0"]),
+                                                     observed_account_identities=frozenset(["account-0", "account-1"]))
+        self.assertIsNone(restarted.claim_next())
+        self.assertIn("account-0", restarted._quota_checks)  # peer explicitly did not list this model
+
+    def test_depleted_clock_does_not_suppress_unrelated_account_health_or_capacity_refresh(self):
+        self.clock.now = datetime.now(timezone.utc).timestamp()
+        token = "fixture-token-0"
+        for other, expected in [(0, []), (7, [token]), (None, [token])]:
+            self.accounts.update_account(token, {"limits_progress": [{"feature_name": "fixture-text", "remaining": 0},
+                {"feature_name": "image_gen", "remaining": other}],
+                "capacity_observed_at": datetime.fromtimestamp(self.clock.now, timezone.utc).isoformat()}, quiet=True)
+            if other == 0:
+                self.submit("wait-for-text", source="internal:listing")
+            self.assertIsNone(self.admission.claim_next())
+            self.assertIn("account-0", self.admission._quota_checks)
+            self.assertEqual(self.accounts.automatic_refresh_candidates([token]), expected)
+        self.assertEqual(self.calls, [])
+
+    def test_depleted_rows_do_not_infer_zero_for_an_absent_image_or_another_waiting_model(self):
+        self.clock.now = datetime.now(timezone.utc).timestamp()
+        token = "fixture-token-0"
+        limits = [{"feature_name": "fixture-text", "remaining": 0}]
+        self.accounts.update_account(token, {"limits_progress": limits,
+            "capacity_observed_at": datetime.fromtimestamp(self.clock.now, timezone.utc).isoformat()}, quiet=True)
+        self.submit("text-is-empty", source="internal:listing")
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(self.accounts.automatic_refresh_candidates([token]), [token])
+        self.accounts.update_account(token, {"limits_progress": [*limits, {"feature_name": "image_gen", "remaining": 0}]}, quiet=True)
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(self.accounts.automatic_refresh_candidates([token]), [])
+        self.submit("unknown-model", model="fixture-other", source="internal:listing")
+        self.assertEqual(self.admission.claim_next().request_id, "unknown-model")
+        self.assertEqual(self.accounts.automatic_refresh_candidates([token]), [token])
+
+    def test_depleted_chat_queue_rechecks_each_account_once_per_half_hour_and_recovers_originals(self):
+        self.clock.now = datetime.now(timezone.utc).timestamp()
+        start = self.clock.now
+        checked = []
+
+        def observe(remaining):
+            self.accounts.update_account("fixture-token-0", {
+                "limits_progress": [{"feature_name": "fixture-text", "remaining": remaining},
+                                    {"feature_name": "image_gen", "remaining": remaining}],
+                "capacity_observed_at": datetime.fromtimestamp(self.clock.now, timezone.utc).isoformat(),
+                "quota": remaining}, quiet=True)
+
+        observe(0)
+        for n in range(14):
+            self.submit(f"waiting-{n}", source="internal:listing")
+        self.image("waiting-image")
+        self.assertIsNone(self.admission.claim_next())
+        with self.store.connect() as db:
+            waiting = self.store.read_receipt(db, "text", "happy", "waiting-0")["waiting"]
+            self.assertEqual(waiting["action"], "check_account_quota")
+            self.assertEqual(waiting["next_check_at"], start + 1800)
+        def refresh(ref):
+            checked.append(ref)
+            observe(0 if len(checked) == 1 else 2)
+        self.accounts.refresh_image_capability = refresh
+        for delta in (1, 30, 1799):
+            self.clock.now = start + delta
+            self.admission._refresh_waiting_image_capabilities()
+            self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(checked, [])
+        self.clock.now = start + 1800
+        self.assertTrue(self.admission._refresh_waiting_image_capabilities())
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(len(checked), 1)
+        self.assertEqual(self.calls, [])
+        self.clock.now = start + 3599
+        self.admission._refresh_waiting_image_capabilities()
+        self.assertEqual(len(checked), 1)
+        self.clock.now = start + 3600
+        self.assertTrue(self.admission._refresh_waiting_image_capabilities())
+        self.assertEqual(len(checked), 2)
+        first = self.admission.claim_next()
+        self.assertIsNotNone(first)
+        self.assertIn(first.request_id, {"waiting-0", "waiting-image"})
+        self.assertFalse(first.receipt().get("_submission_started"))
+        self.assertEqual(self.calls, [])
+
+    def test_text_only_depleted_watch_survives_restart_and_never_guesses_an_unknown_balance(self):
+        self.clock.now = datetime.now(timezone.utc).timestamp()
+        start = self.clock.now
+        self.accounts.update_account("fixture-token-0", {
+            "limits_progress": [{"feature_name": "fixture-text", "remaining": 0}],
+            "capacity_observed_at": datetime.fromtimestamp(start, timezone.utc).isoformat()}, quiet=True)
+        self.submit("original-chat", source="internal:listing")
+        self.assertIsNone(self.admission.claim_next())
+        self.clock.now += 1720
+        accounts, store, restarted = build(self.root, self.clock)
+        restarted.register("text", self.admission.handlers["text"])
+        calls = []
+        def refresh(ref):
+            calls.append(ref)
+            accounts.update_account("fixture-token-0", {"limits_progress": [{"feature_name": "fixture-text", "remaining": 3}],
+                "capacity_observed_at": datetime.fromtimestamp(self.clock.now, timezone.utc).isoformat()}, quiet=True)
+        accounts.refresh_image_capability = refresh
+        self.assertIsNone(restarted.claim_next())
+        restarted._refresh_waiting_image_capabilities()
+        self.assertEqual(calls, [])
+        self.clock.now += 80
+        restarted._start_image_capability_refresh()
+        self.assertIsNotNone(restarted._image_refresh_thread)
+        restarted._image_refresh_thread.join(timeout=2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(restarted.claim_next().request_id, "original-chat")
+        self.assertEqual(self.calls, [])
+
+    def test_depleted_model_does_not_block_another_model_or_early_capacity_update(self):
+        self.clock.now = datetime.now(timezone.utc).timestamp()
+        self.accounts.update_account("fixture-token-0", {
+            "limits_progress": [{"feature_name": "fixture-text", "remaining": 0}],
+            "capacity_observed_at": datetime.fromtimestamp(self.clock.now, timezone.utc).isoformat()}, quiet=True)
+        self.submit("limited", source="internal:listing")
+        self.assertIsNone(self.admission.claim_next())
+        self.submit("other", model="fixture-other", source="internal:listing")
+        chosen = self.admission.claim_next()
+        self.assertEqual(chosen.request_id, "other")
+        self.admission.execute(chosen)
+        before = self.admission.capacity_generation()
+        self.accounts.update_account("fixture-token-0", {"limits_progress": [{"feature_name": "fixture-text", "remaining": 4}]}, quiet=True)
+        self.assertGreater(self.admission.capacity_generation(), before)
+        self.assertEqual(self.admission.claim_next().request_id, "limited")
+
     def test_drain_late_claim_is_not_handed_to_a_handler_and_restarts_on_the_same_id(self):
         self.submit("stopped-during-claim")
         claimed, called = [], threading.Event()
