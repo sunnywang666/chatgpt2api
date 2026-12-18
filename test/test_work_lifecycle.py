@@ -127,6 +127,32 @@ def test_waiting_archive_does_not_block_another_account_or_overlap_same_account(
     assert service.process_one(target_key=keys["A2-2"])
 
 
+def test_shutdown_drains_the_actual_archive_thread_before_reporting_idle(runtime):
+    from services.pool_admission import PoolAdmission
+    service, store, now, calls, _, add = runtime
+    add("A-1")
+    service.update("text", {"id": "one"}, "A-1", "completed", True)
+    admission = service.text.admission = PoolAdmission(store, None, clock=lambda: now[0])
+    entered, release = threading.Event(), threading.Event()
+    archive = service.text.set_public_session_archived
+
+    def held(*args, **kwargs):
+        entered.set()
+        assert release.wait(4)
+        return archive(*args, **kwargs)
+
+    service.text.set_public_session_archived = held
+    assert service.process_one(background=True)
+    try:
+        assert entered.wait(2)
+        assert admission.stop(timeout=.05) is False
+    finally:
+        release.set()
+        assert admission.stop(timeout=2)
+    assert calls == [("one", "A-1", True)]
+    assert service.get("text", {"id": "one"}, "A-1")["archive"]["status"] == "confirmed"
+
+
 def test_background_archive_does_not_occupy_original_result_recovery(runtime):
     from services.pool_admission import PoolAdmission
     from services.request_context import current_archive_guard, current_archive_read_owner

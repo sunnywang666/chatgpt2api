@@ -101,23 +101,9 @@ def test_explicit_recovery_reports_real_sqlite_writer_contention_without_claim(t
 
 def test_explicit_recovery_does_not_translate_other_database_errors(tmp_path, monkeypatch):
     service, _, _, _ = migration(tmp_path)
-    original_db = service._db
-    calls = 0
-
-    @contextmanager
-    def failing_db():
-        nonlocal calls
-        calls += 1
-        with original_db() as db:
-            if calls == 2:
-                class BrokenBegin:
-                    def execute(self, _sql):
-                        raise sqlite3.OperationalError("disk I/O error")
-                yield BrokenBegin()
-            else:
-                yield db
-
-    monkeypatch.setattr(service, "_db", failing_db)
+    # Fail writer entry, after the ordinary read-only snapshot.
+    monkeypatch.setattr(service.store, "transaction",
+                        Mock(side_effect=sqlite3.OperationalError("disk I/O error")))
     with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
         service.recover("owner", "old-0")
 

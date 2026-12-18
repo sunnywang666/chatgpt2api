@@ -22,7 +22,7 @@ import sys
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from services.config import DATA_DIR
@@ -49,7 +49,7 @@ from services.conversation_binding_service import (
 
 from services.task_store import (EXECUTION_TIMELINE_LIMIT, TaskStore, failed_before_send_timeline,
                                  incomplete_recovery_stopped, recovery_control,
-                                 recovery_lease_available, scheduling_time, send_hold_control)
+                                 recovery_lease_available, scheduling_time, send_hold_control, sqlite_writer_busy)
 from services.request_context import current_request, AdmissionLost, safe_account_ref
 from services.account_service import account_service
 from utils.log import logger
@@ -385,7 +385,7 @@ class TextTaskService:
             except (OSError, ValueError, TypeError, KeyError, ConversationBindingError):
                 continue
             if model != receipt.get("model"):
-                with self._db() as db:
+                with self.store.transaction() as db:
                     db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=? AND receipt=?",
                                (json.dumps({**receipt, "model": model}), owner, request_id, raw))
 
@@ -2080,8 +2080,7 @@ class TextTaskService:
         observed_read_status=None, stale_copy_scope=None,
     ):
         now = self._now()
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as db:
             row = db.execute("SELECT receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             if not row:
                 return {"request_id": request_id, "status": "not_found"}
@@ -2540,8 +2539,7 @@ class TextTaskService:
             return self._public(updated)
 
     def _update_recovery_claim(self, owner, receipt, **changes):
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as db:
             request_id = receipt["request_id"]
             row = db.execute("SELECT receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             current = json.loads(row[0]) if row else {}
@@ -2676,8 +2674,9 @@ class TextTaskService:
 
     def cancel_ordinary_unsent(self, owner, request_id, *, source, mode, expected_request_hash, expected_binding, reason):
         """Serialize with the original claim. A lost acknowledgement reuses the same receipt."""
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE" if mode == "apply" else "BEGIN")
+        with (self.store.transaction() if mode == "apply" else self._db()) as db:
+            if mode != "apply":
+                db.execute("BEGIN")
             row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
                              (owner, request_id)).fetchone()
             if not row or source != "internal:listing":
@@ -3032,12 +3031,12 @@ class TextTaskService:
                 if receipt.get("_product_unsent_cancelled"):
                     return self.read_snapshot(owner, request_id)
                 return self._public(receipt)
-        with self._db() as db:
+        with ExitStack() as writer:
             try:
-                db.execute("BEGIN IMMEDIATE")
+                db = writer.enter_context(self.store.transaction())
             except sqlite3.OperationalError as exc:
-                code = getattr(exc, "sqlite_errorcode", None)
-                if _explicit_recovery and code is not None and (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                # Only a busy entry is a proven no-lease/no-read response.
+                if _explicit_recovery and sqlite_writer_busy(exc):
                     raise TextRecoveryLeaseBusy() from exc
                 raise
             row = db.execute("SELECT receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
@@ -3436,8 +3435,7 @@ class TextTaskService:
         if observed.get("status") != "unknown":
             return observed
         now = self._now()
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as db:
             row = db.execute(
                 "SELECT receipt FROM requests WHERE owner=? AND id=?", (owner, request_id),
             ).fetchone()
@@ -3482,8 +3480,7 @@ class TextTaskService:
 
     def _update(self, owner, request_id, *, classify_before_send=False,
                 sender_verified_incomplete=None, **changes):
-        with self.store.final_receipt_write() as remember, self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.final_receipt_write() as remember, self.store.transaction() as db:
             row = db.execute("SELECT receipt,request_hash FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             receipt = json.loads(row[0])
             original = dict(receipt) if changes.get("status") == "succeeded" else None
@@ -5722,8 +5719,9 @@ class TextTaskService:
                 reject()
             proof = {"accepted_request_id": accepted_request_id, "accepted_content_sha256": accepted_content_sha256,
                      "original_request_id": original_request_id}
-            with self._db() as db:
-                db.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+            with (self._db() if dry_run else self.store.transaction()) as db:
+                if dry_run:
+                    db.execute("BEGIN")
                 child = self.store.read_receipt(db, "text", owner, request_id) or {}
                 existing = "_gallery_recognition" in child
                 if child.get("request_id") != request_id:
@@ -5747,11 +5745,9 @@ class TextTaskService:
             return {"request_id": request_id, "original_request_id": original_request_id,
                     "type": "queued_successor_reconciliation", "eligible": True,
                     "reconciled": existing or not dry_run, "dry_run": dry_run}
-        with self._db() as db:
+        with (self._db() if dry_run else self.store.transaction()) as db:
             if dry_run:
                 db.execute("BEGIN")
-            else:
-                db.execute("BEGIN IMMEDIATE")
             try:
                 child_row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
                                        (owner, request_id)).fetchone()
@@ -6858,14 +6854,13 @@ class TextTaskService:
                         # Replay the same frozen request only after its old
                         # result read has settled. The original, child ID,
                         # binding and input hash remain unchanged.
-                        with locking_product_conversations([expected]):
-                            db.execute("BEGIN IMMEDIATE")
-                            current = self.store.read_receipt(db, "text", owner, child["request_id"])
+                        with locking_product_conversations([expected]), self.store.transaction() as writer:
+                            current = self.store.read_receipt(writer, "text", owner, child["request_id"])
                             if not current:
                                 raise ConversationBindingError("account handoff input changed",
                                                                code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
                             if resumable_failed_handoff(current, self._now()):
-                                validate(self.store, db, owner, current, self._now())
+                                validate(self.store, writer, owner, current, self._now())
                                 current.update(status="queued", error_code=None, upstream_outcome="not_sent",
                                                waiting=None, _ready_at=self._now(),
                                                _claim_id=None, _claim_until=None)
@@ -6874,8 +6869,7 @@ class TextTaskService:
                                 current.pop("finished_at", None)
                                 current["_execution_timeline"] = [*current["_execution_timeline"],
                                     {"stage": "known_unsent_successor_resumed", "at": self._now()}][-EXECUTION_TIMELINE_LIMIT:]
-                                self.store.write_receipt(db, "text", owner, child["request_id"], current)
-                            db.commit()
+                                self.store.write_receipt(writer, "text", owner, child["request_id"], current)
                         self.admission.wake()
                         child = current
                     return {"protocol": "text-account-handoff-v1", "existing": True,
@@ -7096,8 +7090,7 @@ class TextTaskService:
                    "request_parent_message_id": str(body.get("parent_message_id") or "").strip(),
                    "status": "queued", "boot": self.boot, "created_at": self._now(), "updated_at": self._now(),
                    "_execution_timeline": [{"stage": "accepted", "at": self._now()}]}
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as db:
             previous = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             if previous and previous[0] != request_hash:
                 raise ConversationBindingError("request identity already has different input", code="CONVERSATION_REQUEST_CONFLICT")
@@ -7394,8 +7387,7 @@ class TextTaskService:
             raise ConversationBindingError("original successor envelope required", code="CHAT_UNSENT_SUCCESSOR_NOT_RESUMABLE")
         expanded = self.submission_input(owner, envelope)
         identity = self._submission_identity(owner, expanded)
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as db:
             row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             if not row:
                 raise ConversationBindingError("successor not found", code="CHAT_REQUEST_NOT_FOUND")
@@ -7497,8 +7489,7 @@ class TextTaskService:
 
     def _update_missing_successor_cursor(self, owner, request_id, marker_id, cursor):
         """Keep new-attempt cursor evidence private to its one-use marker."""
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as db:
             row = db.execute("SELECT receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             current = json.loads(row[0]) if row else None
             marker = self._missing_successor_attempt(current or {})
@@ -7521,8 +7512,7 @@ class TextTaskService:
                 db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(current), owner, request_id))
 
     def _mark_missing_successor_recovered(self, owner, request_id, source="replacement"):
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as db:
             row = db.execute("SELECT receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             current = json.loads(row[0]) if row else None
             marker = self._missing_successor_attempt(current or {})
@@ -7644,8 +7634,7 @@ class TextTaskService:
         """
         if self.admission is None:
             raise ConversationBindingError("durable admission is unavailable", code="CHAT_MISSING_SUCCESSOR_NOT_RESUMABLE")
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as db:
             row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             if not row:
                 raise ConversationBindingError("successor not found", code="CHAT_REQUEST_NOT_FOUND")
@@ -7747,8 +7736,7 @@ class TextTaskService:
             raise ConversationBindingError("original result read unavailable", code="CHAT_TERMINAL_EMPTY_READ_UNAVAILABLE") from None
         if not self._fresh_terminal_empty_continuation(previous, receipt, proven):
             raise ConversationBindingError("original terminal proof changed", code="CHAT_TERMINAL_EMPTY_UNVERIFIED")
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as db:
             current_row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
                                      (owner, request_id)).fetchone()
             if not current_row or current_row[0] != request_hash:
@@ -7785,8 +7773,7 @@ class TextTaskService:
         # root in its durable receipt, even though this one upstream attempt
         # is sent from that predecessor's verified no-final tail.
         preserve_submission_parent = False
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.transaction() as db:
             row = db.execute("SELECT receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             receipt = json.loads(row[0])
             claim = body.get("_admission_claim")

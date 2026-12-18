@@ -239,7 +239,8 @@ def test_uninitialized_store_does_not_start_metadata_worker(runtime):
     assert not store.path.exists()
 
 
-def test_real_metadata_clock_wait_releases_account_state_for_other_claims(runtime):
+@pytest.mark.parametrize("stop_while_waiting", [False, True])
+def test_real_metadata_clock_wait_releases_account_state_for_other_claims(runtime, stop_while_waiting):
     r = runtime
     pace = AccountRequestClock("metadata-fixture", r.root / "metadata-clock.json")
     at_clock = threading.Event()
@@ -292,11 +293,16 @@ def test_real_metadata_clock_wait_releases_account_state_for_other_claims(runtim
             assert len(r.accounts.list_accounts()) == 2
             assert transports == []
             assert r.generation == ["other-clock-account"]
-            r.admission.stop()
+            if stop_while_waiting:
+                r.admission.stop()
+                join_refresh(r)  # the stop signal must suffice even while the lock stays held
             pace.lock.release()
             clock_held = False
             join_refresh(r)
-            assert sorted(method for method, _ in transports) == ["GET", "GET", "POST"]
+            if stop_while_waiting:
+                assert transports == []
+            else:
+                assert sorted(method for method, _ in transports) == ["GET", "GET", "POST"]
             assert all("/conversation" not in url or url.endswith("/conversation/init") for _, url in transports)
     finally:
         if clock_held:

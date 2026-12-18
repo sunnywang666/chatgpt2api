@@ -256,7 +256,12 @@ def test_min_interval_applies_to_actual_slots_of_one_partial_multi_image_request
     clock=[1000]
     rt.admission.clock=lambda:clock[0]
     waits=[]
-    monkeypatch.setattr('services.pool_admission.time.sleep',lambda seconds:(waits.append(seconds),clock.__setitem__(0,clock[0]+seconds)))
+    def advance(seconds):
+        assert not rt.admission._stop.is_set()
+        waits.append(seconds)
+        clock[0] += seconds
+        return False
+    monkeypatch.setattr(rt.admission._stop, 'wait', advance)
     ctx.image_slot(1)
     assert sum(waits)==3
     ctx.before_send()
@@ -468,7 +473,7 @@ def test_multi_image_final_interval_race_waits_same_next_slot_without_false_unkn
     waits=[];sent=[];generated=[]
     def sleep(seconds):
         waits.append(seconds);clock[0]+=seconds
-    monkeypatch.setattr('services.pool_admission.time.sleep',sleep)
+    monkeypatch.setattr(rt.admission._stop, 'wait', sleep)
     def generate(request,index,total):
         assert current_request.get() is original
         generated.append(index)

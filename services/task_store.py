@@ -17,10 +17,20 @@ import stat
 import threading
 import time
 import uuid
+import weakref
 
 
 class LocalWriterBusy(sqlite3.OperationalError):
     """A same-process receipt writer did not get its turn within the SQLite wait budget."""
+
+
+def sqlite_writer_busy(error):
+    """Recognize only actual local or SQLite contention, never an I/O error."""
+    if isinstance(error, LocalWriterBusy):
+        return True
+    code = getattr(error, "sqlite_errorcode", None)
+    return (isinstance(error, sqlite3.OperationalError) and type(code) is int
+            and (code & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
 
 
 def sqlite_diagnostics(error):
@@ -583,8 +593,15 @@ def _unpack(value):
     raise ValueError("invalid durable input")
 
 
+class _LocalWriteOrder:
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.turns = []
+
+
 class TaskStore:
     _creation_lock = threading.Lock()
+    _write_orders = weakref.WeakValueDictionary()
 
     def set_recovery_paused(self, kind, owner, request_id, paused, expected_version=None):
         # Serialize with both original-result claim paths. Never touch leases,
@@ -646,8 +663,15 @@ class TaskStore:
         self.path = Path(path)
         self.input_dir = self.path.parent / (self.path.stem + "_inputs")
         self._schema_lock = threading.Lock()
-        self._write_order = threading.Condition()
-        self._writers = []
+        # Text, image and admission services may open distinct handles to
+        # the same database. Share only their local writer order, never a
+        # SQLite connection or the lifetime of an unrelated store.
+        key = (os.getpid(), self.path.resolve())
+        with self._creation_lock:
+            order = self._write_orders.get(key)
+            if order is None:
+                self._write_orders[key] = order = _LocalWriteOrder()
+        self._local_order = order
         self._ready = False
 
     def _connect(self, *, busy_timeout_secs=30.0):
@@ -740,19 +764,20 @@ class TaskStore:
     def transaction(self, *, busy_timeout_secs=30.0):
         # SQLite retries a busy writer at increasing intervals. Repeated
         # planning can otherwise overtake an earlier heartbeat or result
-        # between polls. Order only this store's local writers; readers and
+        # between polls. Order only this database's local writers. Readers and
         # other processes still use SQLite directly. Never hold the condition
         # across a database call, and charge queue time to the original wait.
+        order = self._local_order
         turn = None
         try:
             with self.connect(busy_timeout_secs=busy_timeout_secs) as db:
                 remaining = None
-                with self._write_order:
+                with order.condition:
                     turn = object()
-                    self._writers.append(turn)
-                    if self._writers[0] is not turn:
+                    order.turns.append(turn)
+                    if order.turns[0] is not turn:
                         deadline = time.monotonic() + busy_timeout_secs
-                        if not self._write_order.wait_for(lambda: self._writers[0] is turn, timeout=busy_timeout_secs):
+                        if not order.condition.wait_for(lambda: order.turns[0] is turn, timeout=busy_timeout_secs):
                             raise LocalWriterBusy("local task writer wait expired")
                         remaining = max(0, int((deadline - time.monotonic()) * 1000))
                 if remaining is not None:
@@ -761,9 +786,9 @@ class TaskStore:
                 yield db
         finally:
             if turn is not None:
-                with self._write_order:
-                    self._writers.remove(turn)
-                    self._write_order.notify_all()
+                with order.condition:
+                    order.turns.remove(turn)
+                    order.condition.notify_all()
 
     @contextmanager
     def final_receipt_write(self):

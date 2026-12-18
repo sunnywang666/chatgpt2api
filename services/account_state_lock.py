@@ -14,8 +14,33 @@ from utils.log import logger
 _limit_maintenance_waits = ContextVar("limit_account_maintenance_waits", default=None)
 
 
+# Account maintenance fans out to nested executors. Propagate only the
+# caller's stop event, never a foreground task's execution context.
+background_read_stop = ContextVar("account_background_read_stop", default=None)
+
+
+def background_read(function, stop_event=None):
+    stop_event = stop_event if stop_event is not None else background_read_stop.get()
+    if stop_event is None:
+        return function
+
+    def call(*args, **kwargs):
+        if stop_event.is_set():
+            raise BackgroundReadStopped("background observation stopped")
+        token = background_read_stop.set(stop_event)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            background_read_stop.reset(token)
+    return call
+
+
 class AccountStateBusy(TimeoutError):
     """Maintenance could not acquire account state; no lock was taken."""
+
+
+class BackgroundReadStopped(AccountStateBusy):
+    """A local drain interrupted a probe, not a provider failure."""
 
 
 @contextmanager

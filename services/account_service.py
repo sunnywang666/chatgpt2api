@@ -10,14 +10,14 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Condition, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from typing import Any
 from urllib.parse import urlencode
 
 from services.config import config
 from services.request_context import bounded_lock, operation_remaining
 from services.account_state_lock import (
-    AccountStateBusy, AccountStateLock, bounded_maintenance_waits, maintenance_entry,
+    AccountStateBusy, AccountStateLock, background_read, bounded_maintenance_waits, maintenance_entry,
 )
 from services.log_service import (
     LOG_TYPE_ACCOUNT,
@@ -1600,7 +1600,7 @@ class AccountService:
         due_items.sort(key=lambda item: item[0])
         return [token for _, token in due_items[: self._REFRESH_TOKEN_KEEPALIVE_BATCH_SIZE]]
 
-    def keepalive_refresh_tokens(self, access_tokens: list[str]) -> dict[str, Any]:
+    def keepalive_refresh_tokens(self, access_tokens: list[str], *, stop_event: Event | None = None) -> dict[str, Any]:
         access_tokens = list(dict.fromkeys(token for token in access_tokens if token))
         if not access_tokens:
             return {"refreshed": 0, "errors": [], "items": self.list_accounts()}
@@ -1608,6 +1608,8 @@ class AccountService:
         refreshed = 0
         errors = []
         for access_token in access_tokens:
+            if stop_event is not None and stop_event.is_set():
+                break
             # The scheduled list is only a snapshot. A due observation can
             # save a result before this turn, even without changing the key.
             with maintenance_entry(self._token_refresh_lock, bounded=True):
@@ -1615,6 +1617,10 @@ class AccountService:
                 if (not current or before != access_token or
                         self._refresh_token_keepalive_due_at(current, datetime.now(timezone.utc)) is None):
                     continue
+                # Stop between accounts, never discard a result from an
+                # update already in progress.
+                if stop_event is not None and stop_event.is_set():
+                    break
                 after = self._refresh_active_token_locked(
                     before, current, force=True, event="refresh_token_keepalive",
                 )
@@ -3885,7 +3891,7 @@ class AccountService:
 
         # ThreadPoolExecutor does not inherit the caller's context. A worker
         # waiting forever for a file lock would also prevent process exit.
-        refresh = bounded_maintenance_waits()(self.fetch_remote_info)
+        refresh = background_read(bounded_maintenance_waits()(self.fetch_remote_info))
         executor = ThreadPoolExecutor(max_workers=max_workers)
         try:
             futures = {

@@ -116,6 +116,49 @@ class ModelCatalogServiceTests(unittest.TestCase):
             observed_clock=lambda: self.now,
         )
 
+    def test_admission_shutdown_reaches_model_workers_without_caching_a_provider_failure(self):
+        from services.account_state_lock import AccountStateBusy, background_read, background_read_stop
+        from services.account_request_pacing import AccountRequestClock
+
+        stop, ready, finish = Event(), Event(), Event()
+        seen, upstream = [], []
+        original = self.outcomes.copy()
+
+        def probe():
+            clock = AccountRequestClock("catalog-test")
+            clock.cooldown_until = time.monotonic() + 180
+            event = background_read_stop.get()
+            seen.append(event)
+            if len(seen) == 2:
+                ready.set()
+            if event is not stop:
+                return model_list("wrong-scope")
+            return clock.request(lambda *a, **k: upstream.append(1), "GET", "https://chatgpt.com/backend-api/models")
+
+        self.outcomes.update({key: probe for key in self.outcomes})
+
+        def refresh():
+            try:
+                background_read(self.catalog.list_models, stop)()
+            except AccountStateBusy:
+                finish.set()
+
+        worker = Thread(target=refresh)
+        worker.start()
+        try:
+            self.assertTrue(ready.wait(2))
+        finally:
+            stop.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(finish.is_set())
+        self.assertTrue(all(event is stop for event in seen))
+        self.assertEqual(upstream, [])
+        self.assertEqual(self.catalog._model_observations, {})
+        self.outcomes.update(original)
+        self.assertIn("pro-only", [row["id"] for row in self.catalog.list_models()["data"]])
+        self.assertIsNone(background_read_stop.get())
+
     def test_catalog_unions_anonymous_and_each_active_account_type(self) -> None:
         result = self.catalog.list_models()
 

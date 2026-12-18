@@ -1330,15 +1330,15 @@ def test_absent_edit_qualified_reads_then_one_same_session_completion(runtime, m
             thread = original_thread(*args, **kwargs)
             if kwargs.get('name', '').startswith('image-resume-'):
                 threads.append(thread)
-                start_thread = thread.start
-                def start_and_join():
-                    start_thread(); thread.join(5)
-                    assert not thread.is_alive()
-                thread.start = start_and_join
             return thread
         monkeypatch.setattr(threading, 'Thread', recording_thread)
-        for _ in range(3 if case == 'ended_before_reads' else 1):
+        for turn in range(3 if case == 'ended_before_reads' else 1):
             completion.start('image', WHO, 'absent-edit', allow_unconfirmed_retry=True)
+            # The recovery thread is registered before the original claim is
+            # committed. Wait after start returns and releases the writer.
+            assert len(threads) == turn + 1
+            threads[turn].join(5)
+            assert not threads[turn].is_alive()
             now += 31
         assert len(threads) == (3 if case == 'ended_before_reads' else 1)
         reread = r.read('absent-edit')

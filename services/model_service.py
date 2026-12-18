@@ -9,6 +9,7 @@ from threading import RLock
 from typing import Any
 
 from services.account_service import AccountService, account_service, read_account_snapshot
+from services.account_state_lock import BackgroundReadStopped, background_read, background_read_stop
 from services.openai_backend_api import OpenAIBackendAPI
 from utils.helper import UpstreamHTTPError
 from utils.log import logger
@@ -283,8 +284,16 @@ class ModelCatalogService:
         }
         anonymous_models = dict(self._anonymous_models)
 
+        def interrupted(future):
+            return (future is not None and future.done() and not future.cancelled()
+                    and isinstance(future.exception(), BackgroundReadStopped))
+
+        # A locally interrupted background probe must not poison a subsequent
+        # foreground API lookup even if its future settled after the drain.
+        if interrupted(self._anonymous_inflight):
+            self._anonymous_inflight = None
         for identity, (future, probe_type, probe_fingerprint) in list(self._inflight_accounts.items()):
-            if (identity not in accounts or accounts[identity][2] != "active"
+            if (interrupted(future) or identity not in accounts or accounts[identity][2] != "active"
                     or accounts[identity][1] != probe_type or accounts[identity][3] != probe_fingerprint):
                 future.cancel()
                 self._inflight_accounts.pop(identity, None)
@@ -293,7 +302,7 @@ class ModelCatalogService:
         anonymous_is_new = False
         if self._anonymous_due(now):
             if self._anonymous_inflight is None:
-                self._anonymous_inflight = self._executor.submit(self._fetch_models)
+                self._anonymous_inflight = self._executor.submit(background_read(self._fetch_models))
                 anonymous_is_new = True
             anonymous_future = self._anonymous_inflight
 
@@ -307,7 +316,7 @@ class ModelCatalogService:
             future = probe[0] if probe is not None else None
             is_new = False
             if future is None:
-                future = self._executor.submit(self._fetch_account_models, access_token)
+                future = self._executor.submit(background_read(self._fetch_account_models), access_token)
                 self._inflight_accounts[identity] = (future, account_type, fingerprint)
                 is_new = True
                 new_futures.append(future)
@@ -315,6 +324,9 @@ class ModelCatalogService:
 
         if new_futures:
             wait(new_futures, timeout=self.DISCOVERY_BUDGET_SECONDS)
+        stop = background_read_stop.get()
+        if stop is not None and stop.is_set():
+            raise BackgroundReadStopped("model observation stopped")
         # Credentials or account state can change during the bounded wait.
         # A completed read must still belong to the current physical account.
         accounts = self._active_accounts()
@@ -489,6 +501,8 @@ class ModelCatalogService:
             return {"state": "unknown", "reason": "account_unavailable", "retry_after": None}
         try:
             models, read_at, observed_at = self._fetch_models(access_token)
+        except BackgroundReadStopped:
+            raise
         except Exception as exc:
             retry_after = getattr(exc, "retry_after", None)
             if (getattr(exc, "status_code", None) != 429

@@ -41,6 +41,36 @@ def _watch(h, monkeypatch):
     return service, store, body, calls, catalog
 
 
+def test_interrupted_catalog_probe_releases_only_its_watch_and_resumes_immediately(h, monkeypatch):
+    from services.account_state_lock import background_read_stop, BackgroundReadStopped
+    service, store, body, calls, _catalog = _watch(h, monkeypatch)
+    watch = service.eligibility_watch
+    watch.register("owner", "first", body, source="internal:listing")
+    stop = Event()
+    with monkeypatch.context() as patch:
+        def interrupted(_token):
+            assert background_read_stop.get() is stop
+            stop.set()
+            raise BackgroundReadStopped("drain")
+
+        patch.setattr(model_catalog_service, "observe_bound_model_for_watch",
+                      type(model_catalog_service).observe_bound_model_for_watch.__get__(model_catalog_service))
+        patch.setattr(model_catalog_service, "_active_accounts",
+                      lambda: {"old-account": ("old-token", "Plus", "active", "fixture")})
+        patch.setattr(model_catalog_service, "_fetch_models", interrupted)
+        assert watch.observe_due(stop_event=stop) == 0
+    assert stop.is_set() and background_read_stop.get() is None
+    assert watch.observe_due(stop_event=stop) == 0
+    assert calls == []
+    assert watch.read("owner", "first", source="internal:listing")["ready_version"] == 0
+    assert watch.observe_due(stop_event=Event()) == 1
+    assert calls == [("old-token", "old-account", "fixture-model")]
+    assert watch.read("owner", "first", source="internal:listing")["ready_version"] == 1
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
+        assert store.read_receipt(db, "text", "owner", "first")["content"] == "saved recognition"
+
+
 def test_registered_original_observes_once_and_wakes_once(h, monkeypatch):
     service, store, body, calls, _catalog = _watch(h, monkeypatch)
     watch = service.eligibility_watch
@@ -552,7 +582,13 @@ def test_short_watch_wakes_do_not_repeat_legacy_all_account_refresh(monkeypatch)
     monkeypatch.setattr(support.account_service, "list_normal_tokens", lambda: ["one"])
     monkeypatch.setattr(support.account_service, "list_expiring_access_tokens", lambda: [])
     monkeypatch.setattr(support.account_service, "list_refresh_token_keepalive_tokens", lambda: [])
-    monkeypatch.setattr(support.account_service, "refresh_accounts", lambda tokens: calls.append(tuple(tokens)))
+    refreshed = Event()
+
+    def refresh(tokens):
+        calls.append(tuple(tokens))
+        refreshed.set()
+
+    monkeypatch.setattr(support.account_service, "refresh_accounts", refresh)
     monkeypatch.setattr(text_task_service.eligibility_watch, "observe_due",
                         lambda **_kwargs: calls.append("watch"))
     monkeypatch.setattr(text_task_service.eligibility_watch, "next_due_at", lambda: None)
@@ -561,6 +597,10 @@ def test_short_watch_wakes_do_not_repeat_legacy_all_account_refresh(monkeypatch)
         def is_set(self):
             return self.count >= 3
         def wait(self, _seconds):
+            # Give the background refresh its first turn before advancing
+            # through the remaining simulated ticks and stopping the watcher.
+            if not self.count:
+                refreshed.wait(2)
             self.count += 1
     worker = support.start_limited_account_watcher(ThreeTicks())
     worker.join(timeout=3)

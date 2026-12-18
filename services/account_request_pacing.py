@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from curl_cffi import CurlInfo
 
 from services.config import DATA_DIR, config
+from services.account_state_lock import BackgroundReadStopped, background_read_stop
 from utils.log import logger
 from services.request_context import (current_request, current_archive_guard, current_archive_read_owner,
                                       current_archive_observation, current_archive_step,
@@ -533,11 +534,28 @@ class AccountRequestClock:
                 return None
             return float(deadline_at) - time.monotonic()
 
+        def check_stopped():
+            if stop is not None and stop.is_set():
+                if preparing is not None:
+                    preparing.reject_stopped_preparation()
+                raise BackgroundReadStopped("background observation stopped")
+
         def acquire_with_budget(lock) -> None:
             nonlocal local_stage
             local_stage = "account_wait"
             started = time.monotonic()
             try:
+                if stop is not None:
+                    # A metadata or unsent preparation thread must be able to
+                    # leave a busy local mutex *or* a cross-process flock.
+                    while True:
+                        check_stopped()
+                        remaining = remaining_budget()
+                        if remaining is not None and remaining <= 0:
+                            raise AccountRequestDeadlineExceeded("account request deadline elapsed before upstream send")
+                        if lock.acquire(timeout=.2 if remaining is None else min(.2, remaining)):
+                            local_stage = "before_http"
+                            return
                 remaining = remaining_budget()
                 if remaining is None:
                     lock.acquire()
@@ -589,6 +607,9 @@ class AccountRequestClock:
             started_wait = time.monotonic()
             if reason == "read_concurrency":
                 self.read_capacity_changed.wait(delay)
+            elif stop is not None:
+                if stop.wait(delay):
+                    check_stopped()
             else:
                 time.sleep(delay)
             elapsed = max(0.0, time.monotonic() - started_wait)
@@ -648,6 +669,14 @@ class AccountRequestClock:
         text_stream = (native_post and url == "https://chatgpt.com/backend-api/conversation"
                        and bool(transport_model) and kwargs.get("stream") is True)
         concurrent_io = is_conversation_read or metadata_kind is not None or text_preparation or text_stream
+        # Only abort a new observation or a proven pre-send wait. Receipts,
+        # ongoing reads and an already-submitted turn still have to settle.
+        from services.pool_admission import ExecutionContext
+        preparing = (context if isinstance(context, ExecutionContext) and context.is_preparing()
+                     and not is_conversation_read and phase in ("account_read", "prepare", "conversation") else None)
+        observation = metadata_kind is not None or (str(method).upper() == "GET" and path.endswith("/models"))
+        stop = (preparing.admission._stop if preparing is not None else
+                background_read_stop.get() if observation else None)
         archive_guard = current_archive_guard.get() if phase in {
             "conversation_read", "conversation_archive", "conversation_restore"} else None
         read_owner = current_archive_read_owner.get() if archive_guard is not None else None
@@ -708,9 +737,6 @@ class AccountRequestClock:
             # Count actual transport attempts, including metadata/preflight GETs.
             # Never log URLs, request bodies/headers, response bodies or exception
             # messages: conversation URLs and signed downloads can contain secrets.
-            started_at, started = time.time(), time.monotonic()
-            if is_conversation_read:
-                transport_started_monotonic = started
             endpoint = urlparse(str(send_url)).path.rstrip("/")
             endpoint_kind = metadata_kind or send_phase
             if "/attachment/" in endpoint:
@@ -729,6 +755,14 @@ class AccountRequestClock:
             transport_error = None
             transport_code = None
             transport_snapshot = {}
+            if preparing is not None:
+                preparing.begin_transport()
+            else:
+                check_stopped()
+            started = time.monotonic()
+            started_at = time.time()
+            if is_conversation_read:
+                transport_started_monotonic = started
             try:
                 if read_started is not None:
                     read_started(started)
@@ -849,7 +883,10 @@ class AccountRequestClock:
                 # A legal metadata/preparation request can run while this
                 # turn alone is waiting for its later message interval.
                 turn_only_wait = text_stream and self.next_turn > max(now, self.next_request, self.cooldown_until)
-                if not yield_to_read and not turn_only_wait:
+                # A provider-wide Retry-After can be minutes long. Keep the
+                # durable floor, not the shared clock, while it is in force.
+                # Reacquire and reload: a peer may have extended it meanwhile.
+                if not yield_to_read and not turn_only_wait and self.cooldown_until <= now:
                     if delay > 0:
                         wait_for_pace(delay, message)
                     return
@@ -858,6 +895,8 @@ class AccountRequestClock:
                 wait_for_pace(delay, message)
                 acquire_with_budget(self.lock)
                 clock_held = True
+                check_stopped()
+                self._expire_backoff()
 
         try:
             while True:
@@ -928,7 +967,7 @@ class AccountRequestClock:
             marker_persisted = False
             post_guard_started = None
             try:
-                from services.pool_admission import ExecutionContext, PreparedCapacityDeferred
+                from services.pool_admission import PreparedCapacityDeferred
                 prepared_message_id = (_prepared_message_id(kwargs)
                     if isinstance(context, ExecutionContext) and is_turn
                     and path.endswith("/conversation") else None)
@@ -936,8 +975,10 @@ class AccountRequestClock:
                 while True:
                     generation = context.admission.capacity_generation() if prepared_message_id else None
                     try:
+                        check_stopped()
                         self._expire_backoff()
                         wait_for_send_edge("account request deadline elapsed during cooldown wait")
+                        check_stopped()
                         refresh = (getattr(context, "image_capability_refresh", lambda: None)()
                                    if context is not None and is_turn else None)
                         if refresh is not None:
@@ -1030,6 +1071,8 @@ class AccountRequestClock:
                         clock_held = True
                         continue
                     break
+                if preparing is None:
+                    check_stopped()
                 if callable(before_send):
                     before_send()
                 if archive_guard is not None:

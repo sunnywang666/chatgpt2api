@@ -53,6 +53,28 @@ class AccountObservationTests(unittest.TestCase):
                 exchange.assert_called_once()
             self.assertEqual(AccountService(JSONStorageBackend(path)).get_account("new")["refresh_token"], "rotated")
 
+    def test_keepalive_finishes_started_update_but_does_not_start_the_next_after_stop(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "accounts.json"
+            path.write_text(json.dumps([{
+                "access_token": name, "refresh_token": name + "-saved",
+                "created_at": "2020-01-01T00:00:00+00:00", "status": "正常",
+            } for name in ("first", "second")]))
+            service = AccountService(JSONStorageBackend(path))
+            stop = threading.Event()
+
+            def complete(*_args, **_kwargs):
+                stop.set()
+                return {"access_token": "rotated", "refresh_token": "new"}
+
+            with patch.object(service, "_request_access_token_refresh", side_effect=complete) as exchange:
+                result = service.keepalive_refresh_tokens(["first", "second"], stop_event=stop)
+                self.assertEqual(result["refreshed"], 1)
+                exchange.assert_called_once()
+            saved = AccountService(JSONStorageBackend(path))
+            self.assertEqual(saved.get_account("rotated")["refresh_token"], "new")
+            self.assertEqual(saved.get_account("second")["refresh_token"], "second-saved")
+
     def test_refresh_and_due_observation_cannot_exchange_the_same_revision_twice(self):
         from services.account_state_lock import AccountStateBusy, bounded_maintenance_waits
 
@@ -108,6 +130,99 @@ class AccountObservationTests(unittest.TestCase):
                     self.assertEqual(exchanged, ["saved"])
                     persisted = AccountService(JSONStorageBackend(path))
                     self.assertEqual(persisted.get_account("new")["refresh_token"], "rotated")
+
+    def test_watcher_drain_interrupts_nested_metadata_cooldown_and_mutex_wait(self):
+        """Exercise watcher -> refresh pool -> user-info pool -> account clock."""
+        import time
+        from api import support
+        from services.account_request_pacing import AccountRequestClock
+        from services.openai_backend_api import OpenAIBackendAPI
+        from services.text_task_service import text_task_service
+
+        for busy in (False, True):
+            with self.subTest(busy=busy):
+                stop, waiting, finished = (threading.Event() for _ in range(3))
+                calls = []
+                clock = AccountRequestClock("watcher-drain")
+                clock.cooldown_until = time.monotonic() + 1.5
+                original = clock.lock.acquire
+                if busy:
+                    self.assertTrue(original())
+                def observe_acquire(*args, **kwargs):
+                    waiting.set()
+                    return original(*args, **kwargs)
+
+                def profile():
+                    try:
+                        clock.request(lambda *_a, **_kw: calls.append("http"), "GET",
+                                      "https://local.invalid/backend-api/me")
+                    finally:
+                        finished.set()
+
+                def refresh(*_):
+                    backend = object.__new__(OpenAIBackendAPI)
+                    backend.access_token = "fixture"
+                    backend._get_me = profile
+                    backend._get_conversation_init = lambda: {}
+                    backend._get_default_account = lambda: {}
+                    return backend.get_user_info()
+
+                with (patch.object(clock.lock, "acquire", observe_acquire),
+                      patch.object(support.account_service, "list_limited_tokens", return_value=[]),
+                      patch.object(support.account_service, "list_normal_tokens", return_value=["fixture"]),
+                      patch.object(support.account_service, "list_expiring_access_tokens", return_value=[]),
+                      patch.object(support.account_service, "list_refresh_token_keepalive_tokens", return_value=[]),
+                      patch.object(support.account_service, "fetch_remote_info", refresh),
+                      patch.object(support.account_service, "list_accounts", return_value=[]),
+                      patch.object(text_task_service.eligibility_watch, "observe_due"),
+                      patch.object(text_task_service.eligibility_watch, "next_due_at", return_value=None)):
+                    worker = support.start_limited_account_watcher(stop)
+                    try:
+                        self.assertTrue(waiting.wait(2))
+                        stop.set()
+                        self.assertTrue(finished.wait(.7), "shutdown still waits for the account clock")
+                        if busy:
+                            self.assertTrue(clock.lock.locked(), "another owner's clock must stay held")
+                    finally:
+                        stop.set()
+                        if busy:
+                            clock.lock.release()
+                        worker.join(3)
+                    self.assertFalse(worker.is_alive())
+                    self.assertFalse(calls)
+                    self.assertFalse(clock.lock.locked())
+
+    def test_watcher_drain_leaves_queued_probes_for_the_next_start(self):
+        from api import support
+        from services.text_task_service import text_task_service
+
+        stop, release = threading.Event(), threading.Event()
+        ten = threading.Barrier(11)
+        started = []
+        def refresh(token, *_):
+            started.append(token)
+            if len(started) <= 10:
+                ten.wait(3)
+                release.wait(3)
+            return None
+
+        with (patch.object(support.account_service, "list_limited_tokens", return_value=[]),
+              patch.object(support.account_service, "list_normal_tokens", return_value=[f"fixture-{i}" for i in range(25)]),
+              patch.object(support.account_service, "list_expiring_access_tokens", return_value=[]),
+              patch.object(support.account_service, "list_refresh_token_keepalive_tokens", return_value=[]),
+              patch.object(support.account_service, "fetch_remote_info", refresh),
+              patch.object(support.account_service, "list_accounts", return_value=[]),
+              patch.object(text_task_service.eligibility_watch, "observe_due"),
+              patch.object(text_task_service.eligibility_watch, "next_due_at", return_value=None)):
+            worker = support.start_limited_account_watcher(stop)
+            try:
+                ten.wait(3)
+            finally:
+                stop.set()
+                release.set()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(started), 10, "only already-entered probes can finish")
 
     def test_stop_between_refresh_and_keepalive_prevents_a_new_operation(self):
         from api import support
@@ -249,7 +364,7 @@ class AccountObservationTests(unittest.TestCase):
             worker = support.start_limited_account_watcher(stop)
             worker.join(timeout=3)
             self.assertFalse(worker.is_alive())
-            observe.assert_called_once_with(max_groups=2)
+            observe.assert_called_once_with(max_groups=2, stop_event=stop)
 
     def test_refresh_worker_leaves_a_busy_account_to_its_owner_without_starting_remote_work(self):
         # Like a scheduled refresh, use its real executor. Stand in for the

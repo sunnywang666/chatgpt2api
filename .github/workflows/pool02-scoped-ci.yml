@@ -13,6 +13,7 @@ on:
       - tools/ci/provider-company-queue-fallback.sh
       - api/product_works.py
       - api/ai.py
+      - api/app.py
       - api/chat_requests.py
       - api/company_requests.py
       - api/external_images.py
@@ -104,6 +105,11 @@ on:
       - test/test_workflow_scheduling.py
       - test/test_background_original_reads.py
       - test/test_pool_admission.py
+      - test/test_text_task_service.py
+      - test/test_adopted_gallery.py
+      - test/test_raw_image_original_recovery.py
+      - test/test_public_durable_http_recovery.py
+      - test/test_image_thread_continuity.py
       - test/test_stalled_text_diagnostics.py
       - test/test_sent_outcome_consistency.py
       - test/test_recovery_control.py
@@ -198,6 +204,10 @@ jobs:
             test/test_proxy_runtime_api.py \
             test/test_text_eligibility_watch.py \
             test/test_pool_admission.py \
+            test/test_adopted_gallery.py \
+            test/test_raw_image_original_recovery.py \
+            test/test_public_durable_http_recovery.py::test_server_sigterm_during_metadata_wait_drains_submitted_original_and_restarts \
+            test/test_public_durable_http_recovery.py::test_server_sigterm_waits_for_account_observation_commit_without_active_tasks \
             test/test_auth_tls_verification.py \
             test/test_stalled_text_diagnostics.py \
             test/test_sent_outcome_consistency.py \

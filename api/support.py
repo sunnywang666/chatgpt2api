@@ -8,7 +8,7 @@ import time
 from fastapi import HTTPException, Request
 
 from services.account_service import account_service
-from services.account_state_lock import bounded_maintenance_waits
+from services.account_state_lock import AccountStateBusy, background_read, bounded_maintenance_waits
 from services.auth_service import auth_service
 from services.config import config
 
@@ -130,12 +130,15 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
                         f"{len(normal_tokens)} normal accounts, "
                         f"{len(expiring_tokens)} expiring access tokens"
                     )
-                    account_service.refresh_accounts(tokens)
+                    background_read(account_service.refresh_accounts, stop_event)(tokens)
                 if keepalive_tokens and not stop_event.is_set():
                     print(f"[account-watcher] keepalive {len(keepalive_tokens)} refresh tokens")
-                    result = account_service.keepalive_refresh_tokens(keepalive_tokens)
+                    result = account_service.keepalive_refresh_tokens(keepalive_tokens, stop_event=stop_event)
                     if result.get("errors"):
                         print(f"[account-watcher] keepalive errors: {result['errors']}")
+        except AccountStateBusy:
+            if not stop_event.is_set():
+                print("[account-watcher] account state busy")
         except Exception as exc:
             print(f"[account-watcher] account refresh failed {exc}")
 
@@ -156,7 +159,9 @@ def start_limited_account_watcher(stop_event: Event) -> Thread:
                     # this bounded, leased, no-send observation lane. It never
                     # invokes refresh_accounts or the owner account-management API.
                     from services.text_task_service import text_task_service
-                    text_task_service.eligibility_watch.observe_due(max_groups=2)
+                    text_task_service.eligibility_watch.observe_due(max_groups=2, stop_event=stop_event)
+                    if stop_event.is_set():
+                        break
                     next_watch_due = text_task_service.eligibility_watch.next_due_at()
                 except Exception as exc:
                     print(f"[account-watcher] fail {exc}")
