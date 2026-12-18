@@ -6,7 +6,7 @@ import math
 import re
 import time
 from copy import deepcopy
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import datetime
 from enum import Enum
 from typing import Any
@@ -3434,7 +3434,7 @@ class ConversationBindingService:
             except Exception:
                 pass  # Optional diagnostics never affect a continuation.
         binding_lock_requested_at = time.monotonic()
-        with ExitStack() as binding_locks:
+        with ExitStack() as binding_locks, closing(backend):
             lock_keys = {(binding_id, client_conversation_id)}
             advanced_original = body.get("_advanced_session_original")
             gallery_source = getattr(context, "gallery_handoff_original", None)
@@ -3448,7 +3448,8 @@ class ConversationBindingService:
                                                    code="CHAT_ADVANCED_SESSION_CHANGED")
                 lock_keys.add((advanced_original["provider_binding_id"], advanced_original["client_conversation_id"]))
             for lock_binding, lock_client in sorted(lock_keys):
-                binding_locks.enter_context(account_service.conversation_binding_lock(lock_binding, lock_client))
+                lock = account_service.conversation_binding_lock(lock_binding, lock_client)
+                binding_locks.enter_context(bounded_lock(lock, stop_preparation=True))
             if callable(record_timing):
                 try:
                     record_timing(binding_lock_wait_secs=max(0.0, time.monotonic() - binding_lock_requested_at))
@@ -4012,8 +4013,6 @@ class ConversationBindingService:
                     **(_text_http_diagnostic(exc)
                        if isinstance(exc, UpstreamHTTPError) and failure_phase == "stream_open" else {}),
                 ) from exc
-            finally:
-                backend.close()
 
 
 conversation_binding_service = ConversationBindingService()

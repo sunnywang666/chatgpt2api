@@ -672,8 +672,10 @@ class AccountRequestClock:
         # Only abort a new observation or a proven pre-send wait. Receipts,
         # ongoing reads and an already-submitted turn still have to settle.
         from services.pool_admission import ExecutionContext
+        binding_read = (is_conversation_read and current_original_read_owner.get() is None
+                        and current_archive_guard.get() is None and current_archive_read_owner.get() is None)
         preparing = (context if isinstance(context, ExecutionContext) and context.is_preparing()
-                     and not is_conversation_read and phase in ("account_read", "prepare", "conversation") else None)
+                     and (binding_read or phase in ("account_read", "prepare", "conversation")) else None)
         observation = metadata_kind is not None or (str(method).upper() == "GET" and path.endswith("/models"))
         stop = (preparing.admission._stop if preparing is not None else
                 background_read_stop.get() if observation else None)
@@ -932,6 +934,14 @@ class AccountRequestClock:
                                     reservation_deadline = value
                             except Exception:
                                 pass
+                        if preparing is not None:
+                            # Renew a preparation ticket while waiting, keeping
+                            # the same FIFO position and real provider floors.
+                            # A crash or a contended cleanup cannot leave a
+                            # dead owner in front for an entire long cooldown.
+                            read_delay = min(read_delay, 10.0)
+                            reservation_deadline = (now + 30 if reservation_deadline is None
+                                                    else min(reservation_deadline, now + 30))
                         ordinary_turn = self._ordinary_read_turn(
                             ordinary_owner, now, read_delay, deadline=reservation_deadline,
                         )
@@ -1350,6 +1360,10 @@ class AccountRequestClock:
                 cleanup_held = False
                 try:
                     remaining = remaining_budget()
+                    if preparing is not None and stop.is_set():
+                        # A peer can still be saving its response. Do not block
+                        # shutdown on it. This owner's ticket also has a lease.
+                        remaining = .2 if remaining is None else min(.2, remaining)
                     cleanup_held = (self.lock.acquire() if remaining is None else
                                     self.lock.acquire(timeout=remaining) if remaining > 0 else
                                     self.lock.acquire(blocking=False))

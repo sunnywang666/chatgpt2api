@@ -166,11 +166,34 @@ def operation_request_options(maximum):
 
 
 @contextmanager
-def bounded_lock(lock, deadline_monotonic=None):
+def bounded_lock(lock, deadline_monotonic=None, *, stop_preparation=False):
     """Wait only within the caller's budget; never release another owner's lock."""
     inherited = operation_effective_deadline()
     deadline = (inherited if deadline_monotonic is None else deadline_monotonic
                 if inherited is None else min(inherited, deadline_monotonic))
+    if (stop_preparation and not isinstance(lock, nullcontext) and current_request.get() is not None
+            and current_original_read_owner.get() is None and current_archive_guard.get() is None
+            and current_archive_read_owner.get() is None):
+        from services.pool_admission import ExecutionContext
+
+        context = current_request.get()
+        if isinstance(context, ExecutionContext) and context.is_preparing():
+            # Check only at acquisition. Never interrupt the protected work
+            # (in particular, a write or a response being persisted).
+            stop = context.admission._stop
+            while not stop.is_set():
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    from services.account_request_pacing import AccountRequestDeadlineExceeded
+                    raise AccountRequestDeadlineExceeded("original session lock deadline exhausted")
+                if lock.acquire(timeout=.2 if remaining is None else min(.2, remaining)):
+                    try:
+                        if not stop.is_set():
+                            yield
+                            return
+                    finally:
+                        lock.release()
+            context.reject_stopped_preparation()
     if deadline is None or isinstance(lock, nullcontext):
         with lock:
             yield
