@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import io
 import json
 import re
@@ -17,6 +18,7 @@ from pydantic import BaseModel, Field
 from services.auth_service import auth_service
 
 from api.support import (
+    read_account_view,
     require_admin,
     sanitize_cpa_pool,
     sanitize_cpa_pools,
@@ -24,6 +26,7 @@ from api.support import (
     sanitize_sub2api_servers,
 )
 from services.account_service import account_service
+from services.account_state_lock import AccountStateBusy, bounded_maintenance_waits
 from services.cpa_service import cpa_config, cpa_import_service, list_remote_files
 from services.oauth_login_service import OAuthLoginError, oauth_login_service
 from services.sub2api_service import (
@@ -157,6 +160,17 @@ def _account_zip_bytes(items: list[dict[str, str]]) -> bytes:
     return buf.getvalue()
 
 
+@contextmanager
+def _account_update():
+    # A later read can contend after a successful update. Never label the
+    # entire request as safe to retry or replay the mutation automatically.
+    try:
+        with bounded_maintenance_waits(edit=True):
+            yield
+    except AccountStateBusy:
+        raise HTTPException(409, detail={"code": "ACCOUNT_UPDATE_RESULT_UNKNOWN"}) from None
+
+
 def create_router() -> APIRouter:
     router = APIRouter()
 
@@ -208,50 +222,52 @@ def create_router() -> APIRouter:
         return {"items": auth_service.list_keys(role="user")}
 
     @router.get("/api/accounts")
-    async def get_accounts(authorization: str | None = Header(default=None)):
+    def get_accounts(authorization: str | None = Header(default=None)):
         require_admin(authorization)
-        return {"items": account_service.list_accounts()}
+        return {"items": read_account_view(account_service.list_accounts)}
 
     @router.post("/api/accounts")
-    async def create_accounts(body: AccountCreateRequest, authorization: str | None = Header(default=None)):
+    def create_accounts(body: AccountCreateRequest, authorization: str | None = Header(default=None)):
         require_admin(authorization)
-        account_payloads = [item for item in body.accounts if isinstance(item, dict)]
-        payload_tokens = [_account_payload_token(item) for item in account_payloads]
-        tokens = _unique_tokens([*body.tokens, *payload_tokens])
-        if not tokens:
-            raise HTTPException(status_code=400, detail={"error": "tokens is required"})
-        if account_payloads:
-            result = account_service.add_account_items(account_payloads)
-            payload_token_set = set(_unique_tokens(payload_tokens))
-            extra_tokens = [token for token in tokens if token not in payload_token_set]
-            if extra_tokens:
-                extra_result = account_service.add_accounts(extra_tokens)
-                result["added"] = int(result.get("added") or 0) + int(extra_result.get("added") or 0)
-                result["skipped"] = int(result.get("skipped") or 0) + int(extra_result.get("skipped") or 0)
-        else:
-            result = account_service.add_accounts(tokens)
-        refresh_result = account_service.refresh_accounts(tokens)
-        return {
-            **result,
-            "refreshed": refresh_result.get("refreshed", 0),
-            "errors": refresh_result.get("errors", []),
-            "items": refresh_result.get("items", result.get("items", [])),
-        }
+        with _account_update():
+            account_payloads = [item for item in body.accounts if isinstance(item, dict)]
+            payload_tokens = [_account_payload_token(item) for item in account_payloads]
+            tokens = _unique_tokens([*body.tokens, *payload_tokens])
+            if not tokens:
+                raise HTTPException(status_code=400, detail={"error": "tokens is required"})
+            if account_payloads:
+                result = account_service.add_account_items(account_payloads)
+                payload_token_set = set(_unique_tokens(payload_tokens))
+                extra_tokens = [token for token in tokens if token not in payload_token_set]
+                if extra_tokens:
+                    extra_result = account_service.add_accounts(extra_tokens)
+                    result["added"] = int(result.get("added") or 0) + int(extra_result.get("added") or 0)
+                    result["skipped"] = int(result.get("skipped") or 0) + int(extra_result.get("skipped") or 0)
+            else:
+                result = account_service.add_accounts(tokens)
+            refresh_result = account_service.refresh_accounts(tokens)
+            return {
+                **result,
+                "refreshed": refresh_result.get("refreshed", 0),
+                "errors": refresh_result.get("errors", []),
+                "items": refresh_result.get("items", result.get("items", [])),
+            }
 
     @router.delete("/api/accounts")
-    async def delete_accounts(body: AccountDeleteRequest, authorization: str | None = Header(default=None)):
+    def delete_accounts(body: AccountDeleteRequest, authorization: str | None = Header(default=None)):
         require_admin(authorization)
-        tokens = [str(token or "").strip() for token in body.tokens if str(token or "").strip()]
-        if not tokens:
-            raise HTTPException(status_code=400, detail={"error": "tokens is required"})
-        return account_service.delete_accounts(tokens)
+        with _account_update():
+            tokens = [str(token or "").strip() for token in body.tokens if str(token or "").strip()]
+            if not tokens:
+                raise HTTPException(status_code=400, detail={"error": "tokens is required"})
+            return account_service.delete_accounts(tokens)
 
     @router.post("/api/accounts/refresh")
     async def refresh_accounts(body: AccountRefreshRequest, authorization: str | None = Header(default=None)):
         require_admin(authorization)
         access_tokens = [str(token or "").strip() for token in body.access_tokens if str(token or "").strip()]
         if not access_tokens:
-            access_tokens = account_service.list_tokens()
+            access_tokens = await run_in_threadpool(read_account_view, account_service.list_tokens)
         if not access_tokens:
             raise HTTPException(status_code=400, detail={"error": "access_tokens is required"})
 
@@ -304,10 +320,10 @@ def create_router() -> APIRouter:
         return progress
 
     @router.post("/api/accounts/export")
-    async def export_accounts(body: AccountExportRequest, authorization: str | None = Header(default=None)):
+    def export_accounts(body: AccountExportRequest, authorization: str | None = Header(default=None)):
         require_admin(authorization)
         access_tokens = _unique_tokens(body.access_tokens)
-        items = account_service.build_export_items(access_tokens)
+        items = read_account_view(account_service.build_export_items, access_tokens)
         if not items:
             raise HTTPException(
                 status_code=400,
@@ -331,18 +347,19 @@ def create_router() -> APIRouter:
         )
 
     @router.post("/api/accounts/update")
-    async def update_account(body: AccountUpdateRequest, authorization: str | None = Header(default=None)):
+    def update_account(body: AccountUpdateRequest, authorization: str | None = Header(default=None)):
         require_admin(authorization)
-        access_token = str(body.access_token or "").strip()
-        if not access_token:
-            raise HTTPException(status_code=400, detail={"error": "access_token is required"})
-        updates = {key: value for key, value in {"type": body.type, "status": body.status, "quota": body.quota, "proxy": body.proxy}.items() if value is not None}
-        if not updates:
-            raise HTTPException(status_code=400, detail={"error": "还没有检测到改动，请修改后再保存"})
-        account = account_service.update_account(access_token, updates)
-        if account is None:
-            raise HTTPException(status_code=404, detail={"error": "account not found"})
-        return {"item": account, "items": account_service.list_accounts()}
+        with _account_update():
+            access_token = str(body.access_token or "").strip()
+            if not access_token:
+                raise HTTPException(status_code=400, detail={"error": "access_token is required"})
+            updates = {key: value for key, value in {"type": body.type, "status": body.status, "quota": body.quota, "proxy": body.proxy}.items() if value is not None}
+            if not updates:
+                raise HTTPException(status_code=400, detail={"error": "还没有检测到改动，请修改后再保存"})
+            account = account_service.update_account(access_token, updates)
+            if account is None:
+                raise HTTPException(status_code=404, detail={"error": "account not found"})
+            return {"item": account, "items": account_service.list_accounts()}
 
     @router.post("/api/accounts/oauth/start")
     async def start_oauth_login(

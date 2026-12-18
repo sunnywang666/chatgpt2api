@@ -2,12 +2,13 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
-from api.support import require_admin, require_identity, resolve_image_base_url
+from api.support import read_account_view, require_admin, require_identity, resolve_image_base_url
 from services.backup_service import BackupError, backup_service
 from services.config import config
 from services.image_service import (
@@ -293,10 +294,17 @@ def create_router(app_version: str) -> APIRouter:
         require_admin(authorization)
         return await run_in_threadpool(delete_to_target, target_free_mb, dry_run)
 
+    # A full pool of regular HTTP workers must not queue health checks
+    # behind those requests. Keep probe concurrency small and independent.
+    probe_limit = CapacityLimiter(2)
+
     @router.get("/health", response_model=None)
     async def health_dashboard(format: str = Query(default="html")):
+        return await to_thread.run_sync(_health_dashboard, format, limiter=probe_limit)
+
+    def _health_dashboard(format: str):
         from services.account_service import account_service as acct_svc
-        stats = acct_svc.get_stats()
+        stats = read_account_view(acct_svc.get_stats)
         storage = config.get_storage_backend()
         storage_health = storage.health_check()
         healthy = stats["active"] > 0
