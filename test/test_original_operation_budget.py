@@ -829,10 +829,12 @@ def test_token_refresh_mutex_also_consumes_original_operation_budget():
         account._token_refresh_lock.release()
 
 
-@pytest.mark.parametrize("success", [False, True])
-def test_refresh_deadline_bounds_error_record_but_preserves_rotated_credentials(success):
+@pytest.mark.parametrize("success, maintenance", [(False, False), (True, False), (True, True)])
+def test_refresh_deadline_bounds_error_record_but_preserves_rotated_credentials(success, maintenance):
+    from contextlib import nullcontext
+    from services.account_state_lock import AccountStateLock, bounded_maintenance_waits
     account = AccountService.__new__(AccountService)
-    account._lock = threading.RLock()
+    account._lock = AccountStateLock(account) if maintenance else threading.RLock()
     account._image_slot_condition = threading.Condition(account._lock)
     account._token_refresh_lock = threading.Lock()
     account._accounts = {"old": {"access_token": "old", "refresh_token": "old-refresh"}}
@@ -843,7 +845,9 @@ def test_refresh_deadline_bounds_error_record_but_preserves_rotated_credentials(
     account._save_accounts = lambda: saved.append(deepcopy(account._accounts))
     response_ready, return_response = threading.Event(), threading.Event()
     results, errors = [], []
+    exchanges = []
     def refresh(*args):
+        exchanges.append(1)
         response_ready.set()
         assert return_response.wait(2)
         if not success:
@@ -852,7 +856,7 @@ def test_refresh_deadline_bounds_error_record_but_preserves_rotated_credentials(
     account._request_access_token_refresh = refresh
     def run():
         try:
-            with operation_deadline(time.monotonic() + .15):
+            with (bounded_maintenance_waits() if maintenance else nullcontext()), operation_deadline(time.monotonic() + .15):
                 results.append(account.refresh_access_token("old", force=True))
         except Exception as exc:
             errors.append(exc)
@@ -862,13 +866,14 @@ def test_refresh_deadline_bounds_error_record_but_preserves_rotated_credentials(
         assert response_ready.wait(1)
         with account._lock:
             return_response.set()
-            worker.join(.3)
+            worker.join(1.25 if maintenance else .3)
             assert worker.is_alive() is success
             assert saved == []
     finally:
         return_response.set()
         worker.join(2)
     assert not worker.is_alive()
+    assert len(exchanges) == 1
     if success:
         assert not errors and results == ["new"]
         assert account._token_aliases == {"old": "new"}

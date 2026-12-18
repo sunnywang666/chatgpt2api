@@ -40,6 +40,16 @@ on:
       - test/test_advanced_session_binding.py
       - test/test_advanced_session_product_work.py
       - services/account_request_pacing.py
+      - api/accounts.py
+      - api/owned_accounts.py
+      - api/support.py
+      - api/system.py
+      - services/account_state_lock.py
+      - services/text_eligibility_watch.py
+      - test/test_account_maintenance.py
+      - test/test_codex_dual_authorization.py
+      - test/test_proxy_runtime_api.py
+      - test/test_text_eligibility_watch.py
       - services/account_service.py
       - services/oauth_login_service.py
       - utils/sentinel.py
@@ -68,6 +78,7 @@ on:
       - test/test_product_fairness.py
       - test/test_product_work_api.py
       - test/test_product_work_admission.py
+      - test/test_result_commit_recovery.py
       - test/test_admission_planner.py
       - test/test_bound_text_archive.py
       - test/test_explicit_unknown_successor.py
@@ -78,6 +89,7 @@ on:
       - test/test_account_request_pacing.py
       - services/conversation_binding_service.py
       - services/pool_admission.py
+      - services/first_turn_allocation.py
       - services/product_work.py
       - services/task_store.py
       - services/text_task_service.py
@@ -181,6 +193,10 @@ jobs:
           .venv/bin/python -m compileall -q api services utils test
           .venv/bin/python -c "import sqlite3, sys; print('Python:', sys.version); print('SQLite:', sqlite3.sqlite_version)"
           .venv/bin/python -m pytest -q \
+            test/test_account_maintenance.py \
+            test/test_codex_dual_authorization.py \
+            test/test_proxy_runtime_api.py \
+            test/test_text_eligibility_watch.py \
             test/test_pool_admission.py \
             test/test_auth_tls_verification.py \
             test/test_stalled_text_diagnostics.py \
@@ -196,6 +212,7 @@ jobs:
             test/test_product_fairness.py \
             test/test_product_work_api.py \
             test/test_product_work_admission.py \
+            test/test_result_commit_recovery.py \
             test/test_admission_planner.py \
             test/test_bound_text_archive.py \
             test/test_explicit_unknown_successor.py \

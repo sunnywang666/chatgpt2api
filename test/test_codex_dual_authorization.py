@@ -370,6 +370,37 @@ class CodexDualAuthorizationTests(unittest.TestCase):
         self.assertIsNotNone(current["last_codex_token_refresh_at"])
         self.assertIsNone(current["last_token_refresh_at"])
 
+    def test_maintenance_waits_for_storage_after_receiving_a_rotated_result(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from services.account_state_lock import bounded_maintenance_waits
+
+        primary = self.add_primary(codex_credentials=credentials("expired", exp=int(time.time()) - 10))
+        rotated = credentials("rotated", exp=int(time.time()) + 86400)
+        accepted, release, done = threading.Event(), threading.Event(), threading.Event()
+
+        def respond(*_args, **_kwargs):
+            accepted.set()
+            self.assertTrue(release.wait(3))
+            return {field: rotated[field] for field in ("access_token", "refresh_token", "id_token")}
+
+        def refresh():
+            with bounded_maintenance_waits():
+                return self.accounts.refresh_codex_access_token(primary)
+
+        with (patch.object(self.accounts, "_request_access_token_refresh", side_effect=respond) as request,
+              ThreadPoolExecutor(max_workers=1) as executor):
+            future = executor.submit(refresh)
+            future.add_done_callback(lambda _: done.set())
+            self.assertTrue(accepted.wait(2))
+            with self.accounts._lock:
+                release.set()
+                self.assertFalse(done.wait(1.25), "already accepted results must wait for storage")
+            self.assertEqual(future.result(timeout=3), primary)
+            request.assert_called_once()
+        reread = AccountService(JSONStorageBackend(self.path))
+        self.assertEqual(reread.get_account(primary)["codex_credentials"], rotated)
+
     def test_concurrent_attachment_wins_over_stale_expired_refresh(self):
         expired = credentials("expired", exp=int(time.time()) - 10)
         primary = self.add_primary(codex_credentials=expired)

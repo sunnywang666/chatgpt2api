@@ -19,6 +19,24 @@ import time
 import uuid
 
 
+class LocalWriterBusy(sqlite3.OperationalError):
+    """A same-process receipt writer did not get its turn within the SQLite wait budget."""
+
+
+def sqlite_diagnostics(error):
+    """Expose only SQLite's numeric code and its matching built-in symbolic name."""
+    if not isinstance(error, sqlite3.Error):
+        return {}
+    code = getattr(error, "sqlite_errorcode", None)
+    if type(code) is not int or not 0 <= code <= 2147483647:
+        return {}
+    result = {"sqlite_errorcode": code}
+    name = getattr(error, "sqlite_errorname", None)
+    if isinstance(name, str) and name.startswith("SQLITE_") and getattr(sqlite3, name, None) == code:
+        result["sqlite_errorname"] = name
+    return result
+
+
 def scheduling_time(value, *, missing=None):
     """Parse legacy numeric clocks. Only a truly absent time may use the caller's default."""
     if value is None:
@@ -628,6 +646,8 @@ class TaskStore:
         self.path = Path(path)
         self.input_dir = self.path.parent / (self.path.stem + "_inputs")
         self._schema_lock = threading.Lock()
+        self._write_order = threading.Condition()
+        self._writers = []
         self._ready = False
 
     def _connect(self, *, busy_timeout_secs=30.0):
@@ -718,9 +738,77 @@ class TaskStore:
 
     @contextmanager
     def transaction(self, *, busy_timeout_secs=30.0):
-        with self.connect(busy_timeout_secs=busy_timeout_secs) as db:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
+        # SQLite retries a busy writer at increasing intervals. Repeated
+        # planning can otherwise overtake an earlier heartbeat or result
+        # between polls. Order only this store's local writers; readers and
+        # other processes still use SQLite directly. Never hold the condition
+        # across a database call, and charge queue time to the original wait.
+        turn = None
+        try:
+            with self.connect(busy_timeout_secs=busy_timeout_secs) as db:
+                remaining = None
+                with self._write_order:
+                    turn = object()
+                    self._writers.append(turn)
+                    if self._writers[0] is not turn:
+                        deadline = time.monotonic() + busy_timeout_secs
+                        if not self._write_order.wait_for(lambda: self._writers[0] is turn, timeout=busy_timeout_secs):
+                            raise LocalWriterBusy("local task writer wait expired")
+                        remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                if remaining is not None:
+                    db.execute(f"PRAGMA busy_timeout={remaining}")
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+        finally:
+            if turn is not None:
+                with self._write_order:
+                    self._writers.remove(turn)
+                    self._write_order.notify_all()
+
+    @contextmanager
+    def final_receipt_write(self):
+        """Resolve one local commit ambiguity without running the producer again.
+
+        Arm only for the single-row write of validated output on a live sender.
+        The ordinary writer already checked the claim and business rules. After
+        an error its connection must be closed before opening a fresh transaction.
+        """
+        pending = None
+
+        def remember(context, before, after, request_hash=None):
+            nonlocal pending
+            if (not context or not before or before.get("status") != "running"
+                    or before.get("_submission_started") is not True
+                    or not context.claim or context.claim != before.get("_claim_id")
+                    or after.get("_claim_id") != context.claim
+                    or before.get("_execution_wait_ended_at") is not None):
+                return
+            pending = (context.kind, context.owner, context.request_id, before, dict(after), request_hash)
+
+        try:
+            yield remember
+        except sqlite3.OperationalError as exc:
+            details = sqlite_diagnostics(exc)
+            if not pending or details.get("sqlite_errorcode") not in (
+                    sqlite3.SQLITE_IOERR, sqlite3.SQLITE_IOERR_WRITE, sqlite3.SQLITE_IOERR_FSYNC,
+                    sqlite3.SQLITE_IOERR_DIR_FSYNC, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            from utils.log import logger
+            kind, owner, rid, before, after, digest = pending
+            logger.warning({"event": "task_result_commit_unconfirmed", "kind": kind, **details})
+            # No new claim, receipt, slot, upstream send or automatic loop.
+            # A committed write needs no repair. A changed row stays authoritative.
+            with self.transaction(busy_timeout_secs=1.0) as db:
+                current = self.read_receipt(db, kind, owner, rid)
+                if kind == "text" and db.execute(
+                        "SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, rid)
+                ).fetchone() != (digest,):
+                    raise
+                if current == after:
+                    return
+                if current != before:
+                    raise
+                self.write_receipt(db, kind, owner, rid, after)
 
     @staticmethod
     def runtime(db, name, default=None):
@@ -994,6 +1082,53 @@ class TaskStore:
             compact_receipt = json.loads(raw)
             rows.append(projected("image", compact_receipt["owner_id"], compact_receipt["id"], compact_receipt, content, data))
         return rows
+
+    def completed_turn_corrections(self, db):
+        # Only these successful text continuations participate in empty-turn
+        # transfer. They are not active physical/image occupancy candidates.
+        where = (f" WHERE json_extract({_CLAIM_METADATA},'$.status')='succeeded' AND "
+                 f"(json_type({_CLAIM_METADATA},'$._same_session_retry_of') IS NOT NULL OR "
+                 f"json_type({_CLAIM_METADATA},'$._terminal_empty_correction_of') IS NOT NULL)")
+        return self._projected_receipts(db, where, (), text_only=True)
+
+    def capacity_transfer_candidates(self, db):
+        # The send guard's occupancy rows omit successful children. Find
+        # possible transfers on both indexes, never from their status alone.
+        where = (f" WHERE json_type({_CLAIM_METADATA},'$._advanced_session')='object' OR "
+                 f"(json_type({_CLAIM_METADATA},'$._supersedes_incomplete')='true' AND "
+                 f"json_extract({_CLAIM_METADATA},'$.status')='succeeded')")
+        return self._projected_receipts(db, where, ())
+
+    @staticmethod
+    def text_successor_links(db):
+        # Same owner/parent predicates as the single-chain proof, including
+        # terminal, wrong-conversation and fallback children. One row matching
+        # both sides of the OR still counts only once.
+        links = {}
+        parent = f"json_extract({_CLAIM_METADATA},'$._supersedes_request_id')"
+        fallback = f"json_extract({_CLAIM_METADATA},'$._codex_fallback_of')"
+        for owner, rid, primary, alternate in db.execute(
+                f"SELECT owner,id,{parent},{fallback} FROM requests INDEXED BY requests_claim_receipt_projection "
+                f"WHERE {parent} IS NOT NULL OR {fallback} IS NOT NULL"):
+            for source in (primary, alternate):
+                if isinstance(source, str):
+                    links.setdefault((owner, source), set()).add(rid)
+        return links
+
+    def conversation_receipts(self, db, receipts):
+        """All owners and statuses in the named conversations. Compare identity in Python."""
+        conversations = set()
+        for receipt in receipts:
+            value = receipt.get("conversation_id")
+            if not value:
+                continue
+            if not isinstance(value, str) or "\x00" in value:
+                return self.claim_receipts(db)
+            conversations.add(value)
+        if not conversations:
+            return []
+        where = f" WHERE json_extract({_CLAIM_METADATA},'$.conversation_id') IN (SELECT value FROM json_each(?))"
+        return self._projected_receipts(db, where, (json.dumps(sorted(conversations)),))
 
     def work_binding_candidates(self, db, conversation, *, product):
         """Keep all owners, statuses and both kinds. Identity matching stays in Python."""

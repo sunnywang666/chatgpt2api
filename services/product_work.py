@@ -15,6 +15,7 @@ import math
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 
 from services.work_lifecycle import WorkLifecycleError, _blocked, _same_conversation
 from services.task_store import lease_may_be_live
@@ -322,7 +323,7 @@ def legacy_live_admission(parent, receipts, now):
             and any(_live_product_claim(receipt, now) for receipt in receipts))
 
 
-def reconcile_paused_admission_slots(store, db, receipts=None, *, now=None):
+def reconcile_paused_admission_slots(store, db, receipts=None, *, now=None, parents=None):
     """Finish an explicit pause once its already-live lease has ended.
 
     This is intentionally called from the existing admission transaction.  It
@@ -334,7 +335,8 @@ def reconcile_paused_admission_slots(store, db, receipts=None, *, now=None):
     by_member = {(kind, owner, request_id): receipt
                  for kind, owner, request_id, receipt in rows if isinstance(receipt, dict)}
     changed = 0
-    for key, parent in state_snapshot(store, db).items():
+    parents = state_snapshot(store, db) if parents is None else parents
+    for key, parent in parents.items():
         control = admission_control(parent)
         if ("admission_control" not in parent or control["state"] != "pausing"
                 or control["slot_held"] is not True):
@@ -364,7 +366,9 @@ def reconcile_paused_admission_slots(store, db, receipts=None, *, now=None):
 
 def _attached(store, db, receipt):
     key = receipt.get("_product_work_key")
-    if not key:
+    if not isinstance(key, str) or not key:
+        if receipt.get("_product_work") is not None:
+            raise WorkLifecycleError("PRODUCT_WORK_BINDING_CONFLICT")
         return None
     parent = store.runtime(db, key)
     if not parent or parent.get("source") != _source(receipt):
@@ -372,13 +376,16 @@ def _attached(store, db, receipt):
     return parent
 
 
+def current_product_session(parent, receipt):
+    active = parent.get("active_session")
+    return not isinstance(active, dict) or all(receipt.get(key) == active.get(key) for key in (
+        "client_conversation_id", "provider_binding_id", "provider_account_identity"))
+
+
 def before_send(store, db, receipt):
     parent = _attached(store, db, receipt)
-    if parent and isinstance(parent.get("active_session"), dict):
-        active = parent["active_session"]
-        if any(receipt.get(key) != active.get(key) for key in (
-                "client_conversation_id", "provider_binding_id", "provider_account_identity")):
-            raise WorkLifecycleError("PRODUCT_WORK_SESSION_RETIRED")
+    if parent and not current_product_session(parent, receipt):
+        raise WorkLifecycleError("PRODUCT_WORK_SESSION_RETIRED")
     if not parent and _has_physical(receipt):
         for _, _, _, other in store.product_work_conversation_receipts(db, receipt):
             if other.get("_product_work_key") and _same_conversation(receipt, other):
@@ -412,10 +419,8 @@ def before_send(store, db, receipt):
 
 def record_slot(store, db, receipt, held=True):
     parent = _attached(store, db, receipt)
-    if parent and held and isinstance(parent.get("active_session"), dict):
-        if any(receipt.get(key) != parent["active_session"].get(key) for key in (
-                "client_conversation_id", "provider_binding_id", "provider_account_identity")):
-            raise WorkLifecycleError("PRODUCT_WORK_SESSION_RETIRED")
+    if parent and held and not current_product_session(parent, receipt):
+        raise WorkLifecycleError("PRODUCT_WORK_SESSION_RETIRED")
     if parent and held and parent["state"] not in {"queued", "active"}:
         raise WorkLifecycleError("PRODUCT_WORK_NOT_ACTIVE")
     if parent and held:
@@ -1130,7 +1135,7 @@ def _rejected_without_conversation(kind, receipt):
     )
 
 
-def release_rejected_product_slots(store, db, receipts=None):
+def release_rejected_product_slots(store, db, receipts=None, *, parents=None):
     """Return only stale no-conversation model rejections to the product queue.
 
     This runs inside PoolAdmission's existing claim transaction.  It changes
@@ -1146,7 +1151,8 @@ def release_rejected_product_slots(store, db, receipts=None):
         if isinstance(key, str):
             attached.setdefault(key, []).append((kind, owner, request_id, receipt))
     released = 0
-    for key, parent in state_snapshot(store, db).items():
+    parents = state_snapshot(store, db) if parents is None else parents
+    for key, parent in parents.items():
         if (not isinstance(parent, dict) or parent.get("key") != key
                 or parent.get("state") != "active" or parent.get("slot_held") is not True
                 or parent.get("results_saved") is not False or parent.get("outcome") is not None
@@ -2611,28 +2617,26 @@ def completed_text_image_continuation(store, db, owner, image, child, now):
                 and previous.get("parent_message_id") == image.get("parent_message_id"))
 
 
-def advanced_continuation_chain(store, db, receipt, now, *, derived_child=None):
+def advanced_continuation_chain(store, db, receipt, now, *, derived_child=None, proof=None):
     """Read-only send proof for one new normal step after an owned completed chain."""
-    parent = store.runtime(db, receipt.get("_product_work_key", ""))
-    if (not parent or parent.get("state") != "active" or admission_control(parent)["state"] != "active"
-            or receipt.get("_supersedes_request_id")):
+    if receipt.get("_supersedes_request_id"):
         return None
-    members = []
-    for member in parent.get("members", []):
-        row = store.read_receipt(db, member["kind"], member["owner"], member["request_id"])
-        if not row or member["owner"] != parent["owner"] or _source(row) != parent["source"]:
-            return None
-        members.append((member, row))
+    key = receipt.get("_product_work_key", "")
+    if proof is None:
+        proof = compact_capacity_evidence(store, db, [key]).get(key)
+    if not proof or proof.parent["key"] != key or proof.parent["state"] != "active":
+        return None
+    parent, members = proof.parent, proof.members
     for _, candidate in members:
         if candidate.get("_supersedes_incomplete"):
             chain = _no_final_successor_chain(store, db, parent, candidate, members, now,
-                                              pending=receipt, derived_child=derived_child)
+                                              pending=receipt, derived_child=derived_child, capacity_proof=proof)
             if chain and chain["advanced_by_own_successor"]:
                 return chain
     return None
 
 
-def advanced_derived_continuation_chain(store, db, receipt, now):
+def advanced_derived_continuation_chain(store, db, receipt, now, *, proof=None):
     """Recheck a registered invalid-image child after an owned completed prefix."""
     from services.conversation_binding_service import ConversationBindingError
     from services.text_task_service import TextTaskService
@@ -2671,7 +2675,7 @@ def advanced_derived_continuation_chain(store, db, receipt, now):
     except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
         return None
     return advanced_continuation_chain(store, db, {**root, "status": "queued"}, now,
-                                       derived_child=receipt)
+                                       derived_child=receipt, proof=proof)
 
 
 def advanced_derived_continuation_required(store, db, receipt):
@@ -2705,27 +2709,57 @@ def advanced_derived_continuation_required(store, db, receipt):
         for member in parent.get("members", []))
 
 
-def advanced_capacity_originals(store, db, product_key, now):
+@dataclass(frozen=True)
+class _CompactProduct:
+    parent: dict
+    members: list
+    links: dict
+    conflicts: list
+
+
+def compact_capacity_evidence(store, db, product_keys):
+    """Recheck each registered prefix once against the same transaction's conflicts."""
+    products = []
+    for key in product_keys:
+        parent = store.runtime(db, key)
+        if (not parent or parent.get("key") != key or parent.get("state") not in {"active", "closing", "completed"}
+                or admission_control(parent)["state"] != "active"):
+            continue
+        members = []
+        for member in parent.get("members", []):
+            receipt = store.read_receipt(db, member["kind"], member["owner"], member["request_id"])
+            if (not receipt or member["owner"] != parent["owner"]
+                    or receipt.get("_product_work_key") != parent["key"] or _source(receipt) != parent["source"]):
+                break
+            members.append((member, receipt))
+        else:
+            if any(r.get("_supersedes_incomplete") is True and r.get("status") == "succeeded"
+                   for _, r in members):
+                products.append((parent, members))
+    if not products:
+        return {}
+    # Include every member's conversation, even an image tail on another
+    # account. A filtered send snapshot cannot prove absence of conflicts.
+    conflicts = store.conversation_receipts(db, (r for _, members in products for _, r in members))
+    links = store.text_successor_links(db)
+    return {parent["key"]: _CompactProduct(parent, members, links, conflicts)
+            for parent, members in products}
+
+
+def advanced_capacity_originals(store, db, product_key, now, *, proof=None):
     """Recompute completed-prefix capacity transfer without changing UNKNOWN."""
-    parent = store.runtime(db, product_key)
-    if not parent or parent.get("state") not in {"active", "closing", "completed"} or admission_control(parent)["state"] != "active":
+    if proof is None:
+        proof = compact_capacity_evidence(store, db, [product_key]).get(product_key)
+    if not proof or proof.parent["key"] != product_key:
         return set()
-    members = []
-    for member in parent.get("members", []):
-        receipt = store.read_receipt(db, member["kind"], member["owner"], member["request_id"])
-        if (not receipt or member["owner"] != parent["owner"]
-                or receipt.get("_product_work_key") != parent["key"] or _source(receipt) != parent["source"]):
-            return set()
-        members.append((member, receipt))
+    parent, members = proof.parent, proof.members
     released = set()
     for _, child in members:
-        if child.get("_supersedes_incomplete") is not True:
+        if child.get("_supersedes_incomplete") is not True or child.get("status") != "succeeded":
             continue
-        chain = _no_final_successor_chain(store, db, parent, child, members, now)
+        chain = _no_final_successor_chain(store, db, parent, child, members, now, capacity_proof=proof)
         if not chain and parent["state"] == "active":
-            # Only one registered sent leaf may be outside the last original
-            # GET's completed proof. All other foreign/later members still
-            # conflict in the shared frozen-chain validator.
+            # At most one registered sent leaf can follow the completed prefix.
             leaves = [leaf for member, leaf in members
                       if member["kind"] == "text" and leaf.get("_submission_started") is True
                       and not leaf.get("_supersedes_request_id")
@@ -2734,7 +2768,7 @@ def advanced_capacity_originals(store, db, product_key, now):
             leaves = [leaf for leaf in leaves if leaf["_sequence"] == latest]
             if len(leaves) == 1:
                 chain = _no_final_successor_chain(store, db, parent, child, members, now,
-                                                  capacity_tail=leaves[0])
+                                                  capacity_tail=leaves[0], capacity_proof=proof)
         if chain and chain["advanced_by_own_successor"]:
             released.add((parent["owner"], chain["original"]["request_id"]))
     return released
@@ -2894,7 +2928,7 @@ def advanced_session_close_chain(store, db, parent, receipt, members, now):
 
 
 def _no_final_successor_chain(store, db, parent, receipt, members, now, *, pending=None, capacity_tail=None,
-                              derived_child=None):
+                              derived_child=None, capacity_proof=None):
     """Resolve one saved successor using the exact original recovery proof.
 
     Close and archive re-read frozen inputs, hashes, ownership and live
@@ -3128,21 +3162,12 @@ def _no_final_successor_chain(store, db, parent, receipt, members, now, *, pendi
     elif incomplete or successor_body != {**original_body, "client_request_id": successor_id,
                             "supersedes_request_id": original_id, "continue_after_no_final": True}:
         return None
-    children = db.execute(
-        "SELECT id FROM requests WHERE owner=? AND "
-        "(json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?)",
-        (parent["owner"], original_id, original_id),
-    ).fetchall()
-    if len(children) != 1 or children[0][0] != successor_id:
+    # Include conflicting children and descendants even after they reach a
+    # terminal state. Non-admission callers always read the current transaction.
+    links = capacity_proof.links if capacity_proof is not None else store.text_successor_links(db)
+    if (links.get((parent["owner"], original_id)) != {successor_id}
+            or advanced_by_own_successor and links.get((parent["owner"], successor_id))):
         return None
-    if advanced_by_own_successor:
-        descendants = db.execute(
-            "SELECT id FROM requests WHERE owner=? AND "
-            "(json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?)",
-            (parent["owner"], successor_id, successor_id),
-        ).fetchall()
-        if descendants:
-            return None
     tail_rows = []
     retired_image_rows = []
     archive_member = next((member for member, row in members
@@ -3243,7 +3268,8 @@ def _no_final_successor_chain(store, db, parent, receipt, members, now, *, pendi
         if derived_child is not None:
             chain_ids.add(("text", parent["owner"], derived_child["request_id"]))
         registered = {(member["kind"], member["owner"], member["request_id"]) for member, _ in members}
-        all_rows = store.claim_receipts(db)
+        all_rows = (capacity_proof.conflicts if capacity_proof is not None else store.conversation_receipts(
+            db, [receipt, *(r for _, r in tail_rows)]))
         all_receipts = [other for _, _, _, other in all_rows]
         controls = ("_executing", "_turn_reserved", "recovery_claim_id", "_recovery_claim_id",
                     "_recovery_paused", "_recovery_suppressed", "_completion", "_completion_of")
@@ -3792,7 +3818,7 @@ class ProductWorkService:
                 and not business_failed_after_success
                 and not any(r.get("status") in {"failed", "error"} for r in receipts)):
             reasons.add("PRODUCT_WORK_FAILURE_REQUIRED")
-        for kind, owner, rid, receipt in self.store.receipts(db):
+        for kind, owner, rid, receipt in self.store.conversation_receipts(db, receipts):
             if any(_same_conversation(receipt, own) for own in receipts):
                 if receipt.get("_product_work_key") != parent["key"]:
                     # Archiving even another owner's completed conversation is
@@ -4147,7 +4173,7 @@ class ProductWorkService:
         def lock_scope(db, rows):
             # Include alternate saved bindings for the same physical conversation
             # so a legacy archive through an alias cannot race ownership adoption.
-            related = rows + [r for _, _, _, r in self.store.receipts(db)
+            related = rows + [r for _, _, _, r in self.store.conversation_receipts(db, rows)
                               if any(_same_conversation(r, own) for own in rows)]
             keys = _physical_lock_keys(related)
             anchors = [tuple(r.get(k) for k in ("provider_binding_id", "client_conversation_id",

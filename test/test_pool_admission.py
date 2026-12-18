@@ -2349,6 +2349,45 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.read("text", "happy", "sent"), before)
         self.assertEqual(self.calls, [])
 
+    def test_missing_successor_parent_does_not_abort_other_products_or_release_orphan(self):
+        self.submit("orphan")
+        self.submit("independent")
+        with self.store.transaction() as db:
+            child = self.store.read_receipt(db, "text", "happy", "orphan")
+            child.update(_supersedes_request_id="missing", _supersedes_incomplete=True)
+            self.store.write_receipt(db, "text", "happy", "orphan", child)
+        self.assertFalse(TextTaskService._supersede_order_link(None, child))
+        context = self.admission.claim_next()
+        self.assertEqual(context.request_id, "independent")
+        self.admission.execute(context)
+        self.assertEqual([item[1] for item in self.calls], ["independent"])
+        self.assertIsNone(self.admission.claim_next())
+        saved = self.read("text", "happy", "orphan")
+        self.assertEqual(saved["status"], "queued")
+        self.assertFalse(saved["_submission_started"])
+        self.assertEqual(saved["_supersedes_request_id"], "missing")
+
+    def test_claim_and_send_skip_unfinished_capacity_transfers_without_releasing_original(self):
+        self.submit("sent")
+        self.admission.claim_next().before_send()
+        self.text._update("happy", "sent", status="unknown", upstream_outcome="unknown", _executing=False)
+        self.submit("child")
+        with self.store.transaction() as db:
+            for name in ("sent", "child"):
+                receipt = self.store.read_receipt(db, "text", "happy", name)
+                receipt["_product_work_key"] = "product_work:untouched"
+                if name == "child":
+                    receipt.update(_supersedes_request_id="sent", _supersedes_incomplete=True,
+                                   status="failed", _submission_started=True)
+                self.store.write_receipt(db, "text", "happy", name, receipt)
+            full = self.store.claim_receipts(db)
+            with patch.object(product_work, "advanced_capacity_originals", side_effect=AssertionError("no success")), \
+                    patch.object(product_work, "advanced_session_capacity_originals", side_effect=AssertionError("no session")):
+                for final in (False, True):
+                    snapshot = self.admission._snapshot(self.admission._rows(), full, self.admission.settings(),
+                                                         {}, self.clock(), {}, db=db, capacity_only=final)
+                    self.assertEqual(sum(r.occupied for r in snapshot.resources if r.key.startswith("chat_turn:")), 1)
+
     def test_dashboard_skips_unfinished_transfer_proofs_without_releasing_original(self):
         self.submit("sent")
         self.admission.claim_next().before_send()
@@ -4834,6 +4873,35 @@ class AdmissionTests(unittest.TestCase):
     def test_image_send_commit_itself_crosses_wait_deadline(self):
         self._check_delayed_send_commit("image")
 
+    def test_heartbeat_finishes_on_its_saved_result_without_extending_the_lease(self):
+        self.submit("saved-before-exit")
+        context = self.admission.claim_next()
+        context.before_send()
+        self.admission.update_claim(context, status="succeeded", content="done", _turn_reserved=False,
+                                    upstream_outcome="completed", _upstream_terminal=True, upstream_unfinished=False)
+        saved = self.read("text", "happy", context.request_id)
+        self.assertIs(self.admission.renew_claim(context), False)
+        self.assertEqual(self.read("text", "happy", context.request_id), saved)
+        with self.assertRaises(AdmissionLost):
+            context.before_send()
+        self.admission.update_claim(context, _claim_id="different")
+        with self.assertRaises(AdmissionLost):
+            self.admission.renew_claim(context)
+
+    def test_heartbeat_stops_after_image_data_commit_without_assuming_a_text_outcome(self):
+        self.image("saved-image")
+        context = self.admission.claim_next()
+        context.before_send()
+        self.admission.update_claim(context, status="success", data=[{"b64_json": "b2s="}],
+                                    _turn_reserved=False, upstream_outcome="generated", upstream_unfinished=False)
+        saved = self.read("image", "happy", context.request_id)
+        self.assertIs(self.admission.renew_claim(context), False)
+        self.assertEqual(self.read("image", "happy", context.request_id), saved)
+        for inconsistent in ({"data": []}, {"data": [{"b64_json": "b2s="}], "upstream_unfinished": True}):
+            self.admission.update_claim(context, **inconsistent)
+            with self.assertRaises(AdmissionLost):
+                self.admission.renew_claim(context)
+
     def test_heartbeat_cannot_restart_an_expired_unclaimed_turn(self):
         self.submit("expired-stalled")
         previous = self.admission.claim_next()
@@ -5260,14 +5328,87 @@ class AdmissionTests(unittest.TestCase):
     def test_busy_account_reader_releases_writer_at_send_recheck(self):
         self._exercise_busy_account_writer("send-commit")
 
+    def test_pending_receipt_writer_precedes_later_admission_without_blocking_reads(self):
+        # SQLite's busy handler sleeps between polls. A later admission can
+        # otherwise repeatedly win the gap before a waiting receipt retries.
+        before_begin, release, later, overtook = (threading.Event() for _ in range(4))
+        original = self.store._connect
+        order = []
+        first = threading.local()
+
+        def observed(**kwargs):
+            db = original(**kwargs)
+            if getattr(first, "saving", False):
+                def trace(statement):
+                    if statement == "BEGIN IMMEDIATE":
+                        before_begin.set()
+                        release.wait(3)
+                db.set_trace_callback(trace)
+            return db
+
+        def write(saving):
+            first.saving = saving
+            if not saving:
+                later.set()
+            with self.store.transaction() as db:
+                order.append("receipt" if saving else "plan")
+                if not saving and not release.is_set():
+                    overtook.set()
+                self.store.set_runtime(db, "test-writer", order)
+
+        self.store.initialize()
+        with patch.object(self.store, "_connect", side_effect=observed), ThreadPoolExecutor(2) as workers:
+            save = workers.submit(write, True)
+            try:
+                self.assertTrue(before_begin.wait(2))
+                plan = workers.submit(write, False)
+                self.assertTrue(later.wait(2))
+                with self.store.connect() as reader:
+                    self.assertIsNone(self.store.runtime(reader, "test-writer"))
+                self.assertFalse(overtook.wait(.15))
+                # The first writer is descheduled before SQLite has the lock.
+                # Even an expired wait must not jump ahead into that gap.
+                import sqlite3
+                with self.assertRaises(sqlite3.OperationalError) as timed_out:
+                    with self.store.transaction(busy_timeout_secs=.02):
+                        self.fail("an expired waiter overtook the earlier receipt")
+                self.assertTrue(self.admission._sqlite_lock_contention(timed_out.exception))
+            finally:
+                release.set()
+            save.result(3)
+            plan.result(3)
+        self.assertEqual(order, ["receipt", "plan"])
+
+    def test_local_write_deadline_keeps_sqlite_busy_and_releases_turn_after_rollback(self):
+        import sqlite3
+        with ThreadPoolExecutor(1) as worker:
+            def waiting():
+                with self.store.transaction(busy_timeout_secs=.03):
+                    self.fail("concurrent write during original transaction")
+            with self.assertRaisesRegex(ValueError, "fixture rollback"):
+                with self.store.transaction() as db:
+                    self.store.set_runtime(db, "test-writer", ["discard"])
+                    with self.assertRaises(sqlite3.OperationalError) as failed:
+                        worker.submit(waiting).result(2)
+                    self.assertTrue(self.admission._sqlite_lock_contention(failed.exception))
+                    raise ValueError("fixture rollback")
+            with self.store.transaction(busy_timeout_secs=.3) as db:
+                self.assertIsNone(self.store.runtime(db, "test-writer"))
+
     def test_persistent_sqlite_contention_stops_heartbeat_and_fences_old_executor(self):
+        self._check_persistent_writer_contention(TaskStore(self.store.path))
+
+    def test_local_queue_timeout_also_stops_heartbeat_and_fences_old_executor(self):
+        self._check_persistent_writer_contention(self.store)
+
+    def _check_persistent_writer_contention(self, holder):
         self.submit("one-original")
         claim = self.admission.claim_next()
         done = threading.Event()
         with patch.object(self.admission, "CLAIM_SECONDS", .18), \
                 patch.object(self.admission, "CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS", .01), \
                 patch.object(self.admission, "CLAIM_HEARTBEAT_RETRY_SECS", .01), \
-                patch("services.pool_admission.logger.warning") as logged, self.store.transaction():
+                patch("services.pool_admission.logger.warning") as logged, holder.transaction():
             heart = self.admission._start_claim_heartbeat(claim, done, name="held-writer")
             try:
                 heart.join(1)
@@ -5275,7 +5416,11 @@ class AdmissionTests(unittest.TestCase):
                 events = [entry.args[0] for entry in logged.call_args_list]
                 self.assertEqual([e["stage"] for e in events],
                                  ["claim_heartbeat_failed", "claim_heartbeat_exhausted"])
-                self.assertTrue(all(e["sqlite_errorcode"] == 5 for e in events))
+                if holder is self.store:
+                    self.assertTrue(all(e["error_type"] == "LocalWriterBusy" and "sqlite_errorcode" not in e
+                                        for e in events))
+                else:
+                    self.assertTrue(all(e["sqlite_errorcode"] == 5 for e in events))
                 self.assertNotIn("one-original", str(events))
             finally:
                 done.set()

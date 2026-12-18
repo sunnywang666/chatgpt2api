@@ -16,7 +16,9 @@ from urllib.parse import urlencode
 
 from services.config import config
 from services.request_context import bounded_lock, operation_remaining
-from services.account_state_lock import AccountStateLock
+from services.account_state_lock import (
+    AccountStateBusy, AccountStateLock, bounded_maintenance_waits, maintenance_entry,
+)
 from services.log_service import (
     LOG_TYPE_ACCOUNT,
     log_service,
@@ -689,11 +691,11 @@ class AccountService:
     def resolve_access_token(self, access_token: str) -> str:
         if not access_token:
             return ""
-        with self._lock:
+        with maintenance_entry(self._lock):
             return self._resolve_access_token_locked(access_token)
 
     def _get_account_for_token(self, access_token: str) -> tuple[str, dict | None]:
-        with bounded_lock(self._lock):
+        with maintenance_entry(self._lock, bounded=True):
             resolved = self._resolve_access_token_locked(access_token)
             account = self._accounts.get(resolved)
             return resolved, self._copy_account(account) if account else None
@@ -913,40 +915,46 @@ class AccountService:
     def refresh_access_token(self, access_token: str, *, force: bool = False, event: str = "refresh_access_token") -> str:
         if not access_token:
             return ""
-        with bounded_lock(self._token_refresh_lock):
+        with maintenance_entry(self._token_refresh_lock, bounded=True):
             resolved_token, account = self._get_account_for_token(access_token)
             if not account:
                 return access_token
             active_token = str(account.get("access_token") or resolved_token or access_token)
-            if not self._token_needs_refresh(active_token, force=force):
-                return active_token
-            refresh_token = str(account.get("refresh_token") or "").strip()
-            if not refresh_token:
-                return active_token
-            if not force and self._recent_token_refresh_error(account):
-                return active_token
-            try:
-                token_data = self._request_access_token_refresh(refresh_token, account)
-            except Exception as exc:
-                # A caller budget expiry is not a new credential failure.
-                operation_remaining(float("inf"))
-                error_str = str(exc or "")
-                self._record_token_refresh_error(active_token, event, error_str)
-                # 如果是 app_session_terminated 错误，尝试密码重新登录
-                if "app_session_terminated" in error_str.lower():
-                    # 获取账号信息（email, password）
-                    email = str(account.get("email") or "").strip()
-                    password = str(account.get("password") or "").strip()
-                    if email and password:
-                        # 创建新线程执行密码重新登录
-                        t = Thread(
-                            target=self._password_re_login_thread,
-                            args=(active_token, email, password, event),
-                            daemon=True,
-                        )
-                        t.start()
-                return active_token
-            return self._apply_refreshed_tokens(active_token, token_data, event)
+            return self._refresh_active_token_locked(active_token, account, force=force, event=event)
+
+    def _refresh_active_token_locked(
+        self, active_token: str, account: dict, *, force: bool, event: str,
+    ) -> str:
+        """Caller owns the exchange lock from account lookup through commit."""
+        if not self._token_needs_refresh(active_token, force=force):
+            return active_token
+        refresh_token = str(account.get("refresh_token") or "").strip()
+        if not refresh_token:
+            return active_token
+        if not force and self._recent_token_refresh_error(account):
+            return active_token
+        try:
+            token_data = self._request_access_token_refresh(refresh_token, account)
+        except Exception as exc:
+            # A caller budget expiry is not a new credential failure.
+            operation_remaining(float("inf"))
+            error_str = str(exc or "")
+            self._record_token_refresh_error(active_token, event, error_str)
+            # 如果是 app_session_terminated 错误，尝试密码重新登录
+            if "app_session_terminated" in error_str.lower():
+                # 获取账号信息（email, password）
+                email = str(account.get("email") or "").strip()
+                password = str(account.get("password") or "").strip()
+                if email and password:
+                    # 创建新线程执行密码重新登录
+                    t = Thread(
+                        target=self._password_re_login_thread,
+                        args=(active_token, email, password, event),
+                        daemon=True,
+                    )
+                    t.start()
+            return active_token
+        return self._apply_refreshed_tokens(active_token, token_data, event)
 
     def refresh_bound_chat_for_watch(self, binding_id: str, account_identity: str,
                                      expected_revision: str) -> dict[str, str]:
@@ -956,8 +964,19 @@ class AccountService:
         credential, principal, disabled state or ambiguous binding fails closed.
         The caller never receives token material.
         """
+        # A periodic refresh and a due observation may now overlap. Acquire
+        # the existing exchange lock BEFORE reading the binding and revision,
+        # and retain it until any accepted result has been installed.
+        try:
+            with bounded_maintenance_waits(), maintenance_entry(self._token_refresh_lock):
+                return self._refresh_watched_binding(binding_id, account_identity, expected_revision)
+        except AccountStateBusy:
+            return {"state": "unknown", "reason": "authorization_refresh_unavailable"}
+
+    def _refresh_watched_binding(self, binding_id: str, account_identity: str,
+                                 expected_revision: str) -> dict[str, str]:
         identity = str(account_identity or "").strip()
-        with self._lock:
+        with maintenance_entry(self._lock):
             try:
                 token = self._bound_token_locked(binding_id)
             except RuntimeError:
@@ -1025,7 +1044,7 @@ class AccountService:
     def inspect_bound_chat_for_watch(self, binding_id: str, account_identity: str,
                                      model: str) -> dict[str, object]:
         """Return only local, non-secret evidence for one original binding."""
-        with self._lock:
+        with bounded_maintenance_waits(), maintenance_entry(self._lock):
             try:
                 token = self._bound_token_locked(binding_id)
             except RuntimeError:
@@ -1102,7 +1121,7 @@ class AccountService:
         if not access_token:
             return ""
         fallback = False
-        with self._token_refresh_lock:
+        with maintenance_entry(self._token_refresh_lock):
             resolved_token, account = self._get_account_for_token(access_token)
             if not account:
                 return access_token
@@ -1558,7 +1577,7 @@ class AccountService:
             session.close()
 
     def list_expiring_access_tokens(self) -> list[str]:
-        with self._lock:
+        with maintenance_entry(self._lock):
             return [
                 token
                 for account in self._accounts.values()
@@ -1572,7 +1591,7 @@ class AccountService:
     def list_refresh_token_keepalive_tokens(self) -> list[str]:
         now = datetime.now(timezone.utc)
         due_items: list[tuple[datetime, str]] = []
-        with self._lock:
+        with maintenance_entry(self._lock):
             for account in self._accounts.values():
                 due_at = self._refresh_token_keepalive_due_at(account, now)
                 token = str(account.get("access_token") or "").strip()
@@ -1589,8 +1608,16 @@ class AccountService:
         refreshed = 0
         errors = []
         for access_token in access_tokens:
-            before = self.resolve_access_token(access_token)
-            after = self.refresh_access_token(before, force=True, event="refresh_token_keepalive")
+            # The scheduled list is only a snapshot. A due observation can
+            # save a result before this turn, even without changing the key.
+            with maintenance_entry(self._token_refresh_lock, bounded=True):
+                before, current = self._get_account_for_token(access_token)
+                if (not current or before != access_token or
+                        self._refresh_token_keepalive_due_at(current, datetime.now(timezone.utc)) is None):
+                    continue
+                after = self._refresh_active_token_locked(
+                    before, current, force=True, event="refresh_token_keepalive",
+                )
             account = self.get_account(after)
             if account and str(account.get("last_token_refresh_error") or "").strip():
                 errors.append({
@@ -1609,7 +1636,7 @@ class AccountService:
         }
 
     def list_tokens(self) -> list[str]:
-        with self._lock:
+        with bounded_lock(self._lock):
             return list(self._accounts)
 
     def _list_ready_candidate_tokens(
@@ -2180,7 +2207,7 @@ class AccountService:
     def get_account(self, access_token: str) -> dict | None:
         if not access_token:
             return None
-        with self._lock:
+        with maintenance_entry(self._lock):
             access_token = self._resolve_access_token_locked(access_token)
             account = self._accounts.get(access_token)
             return self._copy_account(account) if account else None
@@ -2191,7 +2218,7 @@ class AccountService:
         image_inflight 为内存态并发计数(账号正在生成、尚未结束的图片数)。号池空闲时
         若某账号该值持续 > 0，说明其并发槽位泄漏、已被静默排除出调度，可借此在 UI 上诊断。
         """
-        with bounded_lock(self._lock):
+        with maintenance_entry(self._lock, bounded=True):
             result = []
             for item in self._accounts.values():
                 account = self._copy_account(item)
@@ -3354,7 +3381,7 @@ class AccountService:
             return public_owned_account(item)
 
     def list_limited_tokens(self) -> list[str]:
-        with self._lock:
+        with maintenance_entry(self._lock):
             return [
                 token
                 for item in self._accounts.values()
@@ -3363,7 +3390,7 @@ class AccountService:
             ]
 
     def list_normal_tokens(self) -> list[str]:
-        with self._lock:
+        with maintenance_entry(self._lock):
             return [
                 token
                 for item in self._accounts.values()
@@ -3427,7 +3454,7 @@ class AccountService:
         if not deduped:
             return {"added": 0, "skipped": 0, "items": self.list_accounts()}
 
-        with self._lock:
+        with maintenance_entry(self._lock, edit=True):
             added = 0
             skipped = 0
             for access_token, payload in deduped.items():
@@ -3469,7 +3496,7 @@ class AccountService:
         target_set = set(token for token in tokens if token)
         if not target_set:
             return {"removed": 0, "items": self.list_accounts()}
-        with self._lock:
+        with maintenance_entry(self._lock, edit=True):
             target_set = {self._resolve_access_token_locked(token) for token in target_set if token}
             removed = sum(self._accounts.pop(token, None) is not None for token in target_set)
             for token in target_set:
@@ -3526,7 +3553,7 @@ class AccountService:
     ) -> dict | None:
         if not access_token:
             return None
-        with self._lock:
+        with maintenance_entry(self._lock, edit=True):
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
             if current is None:
@@ -3834,6 +3861,7 @@ class AccountService:
         with self._relogin_progress_lock:
             self._relogin_progress.pop(progress_id, None)
 
+    @bounded_maintenance_waits()
     def refresh_accounts(
         self,
         access_tokens: list[str],
@@ -3855,10 +3883,13 @@ class AccountService:
         if progress_id:
             self.init_refresh_progress(progress_id, len(access_tokens))
 
+        # ThreadPoolExecutor does not inherit the caller's context. A worker
+        # waiting forever for a file lock would also prevent process exit.
+        refresh = bounded_maintenance_waits()(self.fetch_remote_info)
         executor = ThreadPoolExecutor(max_workers=max_workers)
         try:
             futures = {
-                executor.submit(self.fetch_remote_info, token, "refresh_accounts", defer_invalid_removal): token
+                executor.submit(refresh, token, "refresh_accounts", defer_invalid_removal): token
                 for token in access_tokens
             }
             for future in as_completed(futures):
@@ -3867,6 +3898,10 @@ class AccountService:
                     account = future.result()
                 except (KeyboardInterrupt, SystemExit):
                     executor.shutdown(wait=False, cancel_futures=True)
+                    raise
+                except AccountStateBusy:
+                    # Local contention says nothing about the account. Do not
+                    # count it as a remote failure or start follow-up work.
                     raise
                 except Exception as exc:
                     error_str = str(exc)
@@ -3884,6 +3919,9 @@ class AccountService:
             if progress_id:
                 self.finish_refresh_progress(progress_id, error="cancelled")
             executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        except Exception:
+            executor.shutdown(wait=True, cancel_futures=True)
             raise
         else:
             executor.shutdown(wait=True, cancel_futures=True)
@@ -3984,7 +4022,7 @@ class AccountService:
 
     def build_export_items(self, access_tokens: list[str] | None = None) -> list[dict[str, str]]:
         target_tokens = set(token for token in (access_tokens or []) if token)
-        with self._lock:
+        with bounded_lock(self._lock):
             accounts = [
                 dict(item)
                 for item in self._accounts.values()
@@ -4033,7 +4071,7 @@ class AccountService:
         return items
 
     def get_stats(self) -> dict:
-        with self._lock:
+        with bounded_lock(self._lock):
             items = list(self._accounts.values())
         total = len(items)
         active = sum(1 for a in items if a.get("status") == "正常")

@@ -1,11 +1,54 @@
 """Serialize the existing JSON account authority across local workers."""
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import fcntl
 import os
 import sys
 import threading
 import time
 
+from services.request_context import bounded_lock, operation_remaining
 from utils.log import logger
+
+
+_limit_maintenance_waits = ContextVar("limit_account_maintenance_waits", default=None)
+
+
+class AccountStateBusy(TimeoutError):
+    """Maintenance could not acquire account state; no lock was taken."""
+
+
+@contextmanager
+def bounded_maintenance_waits(*, edit=False):
+    # Limit only lock acquisition. A deadline around a whole refresh would
+    # also time out independent remote reads and final result persistence.
+    token = _limit_maintenance_waits.set("edit" if edit else "read")
+    try:
+        yield
+    finally:
+        _limit_maintenance_waits.reset(token)
+
+
+def maintenance_entry(lock, *, bounded=False, edit=False):
+    """Only bound admission to a read or a new edit, never a commit.
+
+    An upstream response (including a rotation) may already be irreversible.
+    Keep the ordinary lock on every persistence path even in a refresh worker.
+    """
+    scope = _limit_maintenance_waits.get()
+    if scope and (not edit or scope == "edit") and not isinstance(lock, nullcontext):
+        return _maintenance_acquire(lock)
+    return bounded_lock(lock) if bounded else lock
+
+
+@contextmanager
+def _maintenance_acquire(lock):
+    if not lock.acquire(timeout=operation_remaining(1.0)):
+        raise AccountStateBusy("account state busy")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 class AccountStateLock:

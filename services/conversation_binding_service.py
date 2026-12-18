@@ -4,7 +4,6 @@ import hashlib
 import json
 import math
 import re
-import sqlite3
 import time
 from copy import deepcopy
 from contextlib import ExitStack
@@ -24,6 +23,7 @@ from services.request_context import (ARCHIVE_OPERATION_BUDGET_SECONDS, bounded_
                                       manual_conversation_read_budget, operation_budget,
                                       operation_effective_deadline, current_operation_deadline,
                                       current_request)
+from services.task_store import sqlite_diagnostics
 from utils.helper import UpstreamHTTPError
 from utils.log import logger
 from utils.upstream_error import safe_upstream_error, safe_upstream_response_ids
@@ -926,14 +926,7 @@ def _log_bound_text_failure(exc, phase, *, request_ref=None, retry_step=None, el
         def safe(error):
             name = type(error).__name__
             result = {"error_type": name if name in allowed_types else "UnhandledError"}
-            if isinstance(error, sqlite3.Error):
-                code = getattr(error, "sqlite_errorcode", None)
-                name = getattr(error, "sqlite_errorname", None)
-                if type(code) is int and 0 <= code <= 2147483647:
-                    result["sqlite_errorcode"] = code
-                    if (isinstance(name, str) and name.startswith("SQLITE_")
-                            and getattr(sqlite3, name, None) == code):
-                        result["sqlite_errorname"] = name
+            result.update(sqlite_diagnostics(error))
             # Keep only a fixed repository file label and line, never frame
             # locals, exception messages, arbitrary filenames or source text.
             source_root = __file__.rsplit("/services/", 1)[0]

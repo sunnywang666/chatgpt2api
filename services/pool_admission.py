@@ -24,9 +24,10 @@ import uuid
 from services.admission_planner import (Need, Resource, Offer, OfferDiagnostic,
                                         RequestRef, WaitingRequest, Snapshot,
                                         choose_next, fairness_lane, fairness_subgroup_key)
+from services.first_turn_allocation import inspect_preparations, provisional_allocations, refused_before_send
 from services.request_context import AdmissionLost, executing, safe_account_ref, reserving_original_read
-from services.task_store import (EXECUTION_TIMELINE_LIMIT, TaskStore, original_lookup_gap, original_send_uncertain,
-                                 pending_image_result_ids,
+from services.task_store import (EXECUTION_TIMELINE_LIMIT, LocalWriterBusy, TaskStore, original_lookup_gap, original_send_uncertain,
+                                 pending_image_result_ids, sqlite_diagnostics,
                                  recovery_lease_available, retire_unsent_image_failure, scheduling_time)
 from services import durable_image_forward, workflow_scheduling, product_work
 from utils.log import logger
@@ -622,7 +623,7 @@ def record_unsent_failure(context, receipt, at, error_type=None, reason=None):
              "request_ref": hashlib.sha256((context.owner + ":" + context.request_id).encode()).hexdigest()[:24]}
     if error_type:
         entry["error_type"] = error_type
-    if reason in {"claim_expired", "image_capacity_changed", "scheduling_changed",
+    if reason in {"claim_expired", "image_capacity_changed", "chat_capacity_changed", "scheduling_changed",
                   "work_not_active", "send_guard_rejected", "conversation_occupied", "account_unavailable", "account_authority_busy",
                   "image_capability_unavailable", "image_binding_changed"}:
         entry["reason"] = reason
@@ -1301,6 +1302,7 @@ class PoolAdmission:
         self._image_refresh_lock = threading.Lock()
         self._image_refresh_thread = None
         self._codex_probe_index = 0
+        self._preparation_probe_index = 0
 
     def register(self, kind, handler):
         self.handlers[kind] = handler
@@ -1350,11 +1352,12 @@ class PoolAdmission:
                     if claim is None:
                         break
                     threading.Thread(target=self.execute, args=(claim,), name="original-task-execute", daemon=True).start()
-            except Exception:
+            except Exception as exc:
                 # Invalid snapshots/storage are not permission to bypass
                 # admission. The existing receipt remains queryable.
                 from utils.log import logger
-                logger.warning({"event": "task_admission_unavailable", "layer": "provider", "phase": "claim"})
+                logger.warning({"event": "task_admission_unavailable", "layer": "provider", "phase": "claim",
+                                **sqlite_diagnostics(exc)})
             # Account/config changes in another worker are seen without a
             # client retry. Timed waits never occupy execution workers.
             self._event.wait(1.0)
@@ -1364,12 +1367,13 @@ class PoolAdmission:
         while not self._stop.is_set():
             try:
                 self.recover_one(background=True)
-            except Exception:
+            except Exception as exc:
                 # A malformed or transiently unreadable recovery candidate
                 # must not stop later due originals while claim admission is
                 # busy.  Preserve its receipt; the next bounded scan retries.
                 from utils.log import logger
-                logger.warning({"event": "task_admission_unavailable", "layer": "provider", "phase": "recovery"})
+                logger.warning({"event": "task_admission_unavailable", "layer": "provider", "phase": "recovery",
+                                **sqlite_diagnostics(exc)})
             # Keep the existing one-second recovery cadence even when wakeups
             # or a continuously productive claim loop are busy.
             if self._stop.wait(1.0):
@@ -2309,11 +2313,18 @@ class PoolAdmission:
         # rejection/no-final branch, a fallback, duplicate child, or malformed
         # chain never gets an older queue position.
         continuation_sequences = {}
+        advanced_blocked = set()
         children_by_parent = {}
         if not capacity_only:
             for (owner, request_id), r in text_receipts.items():
-                if r.get("_supersedes_request_id"):
-                    successors.setdefault((owner, r["_supersedes_request_id"]), []).append((request_id, r))
+                parent_id = r.get("_supersedes_request_id")
+                if parent_id:
+                    if not isinstance(parent_id, str) or (owner, parent_id) not in text_receipts:
+                        # A missing original cannot authorize a send or crash
+                        # admission for unrelated products.
+                        advanced_blocked.add((owner, request_id))
+                        continue
+                    successors.setdefault((owner, parent_id), []).append((request_id, r))
             for (owner, request_id), receipt in text_receipts.items():
                 parent_id = receipt.get("_supersedes_request_id") or receipt.get("_codex_fallback_of")
                 if isinstance(parent_id, str) and parent_id:
@@ -2387,7 +2398,6 @@ class PoolAdmission:
                             and TextTaskService._incomplete_compact_successor_source(previous, now)
                             and type(previous.get("_sequence")) is int):
                         continuation_sequences[(key[0], request_id)] = previous["_sequence"]
-        advanced_blocked = set()
         missing_node_image_links = {}
         if db is not None and not capacity_only:
             from services.text_task_service import TextTaskService
@@ -2438,41 +2448,45 @@ class PoolAdmission:
             session = product_work.advanced_session_required(item)
             if item.get("_completed_successor_evidence") or item.get("_supersedes_incomplete") or session:
                 advanced_products.add(product_key)
-            if dashboard and item.get("_supersedes_incomplete") is True and item.get("status") == "succeeded":
-                compact_proofs.add(product_key)
-            if dashboard and session:
-                session_proofs.add(product_key)
         if db is not None and advanced_products:
-            for product_key in advanced_products - {None}:
-                # The dashboard always has the complete receipt projection.
-                # A compact transfer requires a succeeded incomplete successor;
-                # a session transfer requires an explicit advanced-session child.
-                # Without that evidence no original can be released. Avoid
-                # rereading every member and its saved bodies just to learn this.
-                if not dashboard or product_key in compact_proofs:
-                    advanced_released.update(product_work.advanced_capacity_originals(
-                        self.store, db, product_key, now))
-                if not dashboard or product_key in session_proofs:
-                    advanced_released.update(product_work.advanced_session_capacity_originals(
-                        self.store, db, product_key, now,
-                        # A filtered final send guard must still read conflicts.
-                        all_receipts=None if capacity_only and not dashboard else receipts))
+            # A planner or dashboard has all terminal evidence. The final
+            # send guard has only occupancy; include successful and fresh-
+            # session children from the same SQLite snapshot before pruning.
+            filtered = capacity_only and not dashboard
+            candidates = self.store.capacity_transfer_candidates(db) if filtered else receipts
+            for _, _, _, item in candidates:
+                key = item.get("_product_work_key")
+                if key is None or key not in advanced_products:
+                    continue
+                if item.get("_supersedes_incomplete") is True and item.get("status") == "succeeded":
+                    compact_proofs.add(key)
+                if product_work.advanced_session_required(item):
+                    session_proofs.add(key)
+            compact = product_work.compact_capacity_evidence(self.store, db, compact_proofs)
+            for key, proof in compact.items():
+                advanced_released.update(product_work.advanced_capacity_originals(
+                    self.store, db, key, now, proof=proof))
+            for key in session_proofs:
+                advanced_released.update(product_work.advanced_session_capacity_originals(
+                    self.store, db, key, now, all_receipts=None if filtered else receipts))
             for kind, owner, request_id, candidate in receipts:
                 if (kind == "text" and candidate.get("_product_work_key") in advanced_products
                         and candidate.get("status") in {"queued", "running"}
                         and candidate.get("_submission_started") is False):
+                    proof = compact.get(candidate.get("_product_work_key"))
                     if product_work.advanced_session_required(candidate):
                         if not product_work.advanced_session_send_ready(self.store, db, candidate, now):
                             advanced_blocked.add((owner, request_id))
                     elif product_work.advanced_continuation_required(self.store, db, candidate):
-                        chain = product_work.advanced_continuation_chain(self.store, db, candidate, now)
+                        chain = proof and product_work.advanced_continuation_chain(
+                            self.store, db, candidate, now, proof=proof)
                         if chain:
                             advanced_released.add((owner, chain["original"]["request_id"]))
                         else:
                             advanced_blocked.add((owner, request_id))
                     elif product_work.advanced_derived_continuation_required(self.store, db, candidate):
-                        chain = product_work.advanced_derived_continuation_chain(
-                            self.store, db, candidate, now)
+                        chain = proof and product_work.advanced_derived_continuation_chain(
+                            self.store, db, candidate, now, proof=proof)
                         if chain:
                             advanced_released.add((owner, chain["original"]["request_id"]))
                         else:
@@ -2634,13 +2648,15 @@ class PoolAdmission:
             product_fair_source = None
             product_fair_root = None
             product_key = r.get("_product_work_key")
-            if "_product_work_key" in r:
-                parent = product_works.get(product_key)
+            if "_product_work_key" in r or r.get("_product_work") is not None:
+                parent = product_works.get(product_key) if isinstance(product_key, str) else None
                 source = r.get("_scheduling_owner") or r.get("_source") or "key:" + owner
                 valid_parent = (isinstance(product_key, str) and isinstance(parent, dict)
                                 and parent.get("key") == product_key
                                 and parent.get("owner") == owner
                                 and parent.get("source") == source
+                                and product_work.current_product_session(parent, r)
+                                and isinstance(r.get("_product_work") or {}, dict)
                                 and (r.get("_product_work") or {}).get("fairness") == parent.get("fairness"))
                 if valid_parent and parent.get("fairness") is not None:
                     try:
@@ -3359,10 +3375,17 @@ class PoolAdmission:
         # Keeping their order fence must not continually refresh model metadata
         # (including after a completion child has finished) and starve archive
         # reads on the same account's paced HTTP clock.
+        models, preparations = set(), []
+        observed = float(self.clock())
         with self.store.connect() as db:
-            models = {str(r.get("model") or "auto") for kind, _, _, r in self._metadata_receipts(db, ("queued", "running", "not_started"))
-                      if kind == "text" and unfinished(kind, r) and not unknown_text_result(r)
-                      and r.get("_route", "chat") == "chat"}
+            for kind, owner, rid, r in self._metadata_receipts(db, ("queued", "running", "not_started")):
+                if (kind == "text" and unfinished(kind, r) and not unknown_text_result(r)
+                        and r.get("_route", "chat") == "chat"):
+                    models.add(str(r.get("model") or "auto"))
+                    if refused_before_send(owner, rid, r, observed):
+                        preparations.append((owner, rid, r))
+        proofs, self._preparation_probe_index = inspect_preparations(
+            self.store, preparations, self._preparation_probe_index)
         types = {}
         for model in models:
             try:
@@ -3426,11 +3449,14 @@ class PoolAdmission:
                     self.store.write_receipt(db, kind, owner, request_id, r)
             workflow_scheduling.expire_unsent(self.store, db, receipts, now)
             self._recover_claims(db, receipts, now)
-            product_work.reconcile_paused_admission_slots(self.store, db, receipts, now=now)
+            # Both reconcilers mutate the same parent objects they persist.
+            # No out-of-transaction metadata is reused for this decision.
+            product_state = product_work.state_snapshot(self.store, db)
+            product_work.reconcile_paused_admission_slots(self.store, db, receipts, now=now, parents=product_state)
             bind_waiting_threads(self.store, db, receipts)
             from services.text_task_service import bind_waiting_public_sessions
             bind_waiting_public_sessions(self.store, db, receipts)
-            product_work.release_rejected_product_slots(self.store, db, receipts)
+            product_work.release_rejected_product_slots(self.store, db, receipts, parents=product_state)
             from services.confirmed_terminal_attempt import _saved_late_original
             def bounded_original_saved(kind, owner, receipt):
                 marker = receipt.get("_confirmed_terminal_successor") if kind == "image" else None
@@ -3461,7 +3487,16 @@ class PoolAdmission:
                 self._reconcile_queued_codex_bindings(planning_rows, planning_receipts)
             settings = self._settings()
             workflow_state = workflow_scheduling.state_snapshot(self.store, db)
-            product_state = product_work.state_snapshot(self.store, db)
+            provisional = provisional_allocations(
+                db, receipts, product_state, planning_rows, now, account_clock_key, proofs)
+            if provisional:
+                # Never clear a saved assignment just to look for capacity. Only the
+                # winning claim can atomically replace both local binding fields.
+                planning_receipts = [
+                    (kind, owner, rid, dict(r, provider_binding_id=None, provider_account_identity=None,
+                                            _account_resource=None))
+                    if kind == "text" and (owner, rid) in provisional else (kind, owner, rid, r)
+                    for kind, owner, rid, r in planning_receipts]
             snapshot = self._snapshot(planning_rows, planning_receipts, settings, types, now,
                                       self.store.runtime(db, "fairness", {}), workflow_state, product_state, db=db)
             selection = choose_next(snapshot, now)
@@ -3559,6 +3594,9 @@ class PoolAdmission:
             # After a known-unsent retry, preserve the child allocation already
             # returned to its caller. Only the first claim has no child binding.
             binding = r.get("provider_binding_id")
+            if (ref.kind == "text" and (ref.owner, ref.request_id) in provisional
+                    and pick.account != r.get("provider_account_identity")):
+                binding = None
             if not advanced_session and not binding:
                 binding = (self.accounts.admission_binding(pick.account)
                            if r.get("_route", "chat") == "chat" else None)
@@ -3668,7 +3706,7 @@ class PoolAdmission:
         self.wake()
 
     def renew_claim(self, context, *, busy_timeout_secs=None):
-        """Extend one live claim from the instant its SQLite writer is held."""
+        """Extend a live claim. Return False when its own result already committed."""
         timeout = (self.CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS
                    if busy_timeout_secs is None else busy_timeout_secs)
         requested_at = float(self.clock())
@@ -3676,6 +3714,18 @@ class PoolAdmission:
             r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
             if r is None or r.get("_claim_id") != context.claim:
                 raise AdmissionLost("original task claim changed")
+            # A heartbeat can arrive after the result transaction and before
+            # the sender exits. Never renew a terminal turn or mask a changed
+            # claim, an unresolved outcome, or a missing result.
+            if (r.get("_submission_started") is True and r.get("upstream_unfinished") is False
+                    and r.get("_turn_reserved") is False):
+                if (context.kind == "text" and r.get("status") == "succeeded"
+                        and r.get("upstream_outcome") == "completed" and r.get("_upstream_terminal") is True
+                        and isinstance(r.get("content"), str) and r["content"].strip()):
+                    return False
+                if (context.kind == "image" and r.get("status") == "success"
+                        and r.get("upstream_outcome") == "generated" and isinstance(r.get("data"), list) and r["data"]):
+                    return False
             if scheduling_time(r.get("_claim_until")) is None:
                 raise AdmissionLost("original task claim deadline is unconfirmed")
             if r.get("status") != "running" or not _live_claim_deadline(r, requested_at):
@@ -3685,10 +3735,13 @@ class PoolAdmission:
             r["_claim_until"] = float(self.clock()) + self.CLAIM_SECONDS
             self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
         self.wake()
+        return True
 
     @staticmethod
     def _sqlite_lock_contention(exc):
-        """Only retry a SQLite BUSY/LOCKED error; schema/I/O faults must surface."""
+        """Only retry writer contention. Surface schema and I/O faults."""
+        if isinstance(exc, LocalWriterBusy):
+            return True
         if not isinstance(exc, sqlite3.OperationalError):
             return False
         code = getattr(exc, "sqlite_errorcode", None)
@@ -4197,13 +4250,10 @@ class PoolAdmission:
                 # still join it when they can transfer an original turn.
                 assert capacity_receipts is not None
                 seen = {(kind, owner, request_id) for kind, owner, request_id, _ in capacity_receipts}
-                for owner, request_id, raw in db.execute(
-                        "SELECT owner,id,receipt FROM requests WHERE json_extract(receipt,'$.status')='succeeded' "
-                        "AND (json_type(receipt,'$._same_session_retry_of') IS NOT NULL "
-                        "OR json_type(receipt,'$._terminal_empty_correction_of') IS NOT NULL)"):
-                    key = ("text", owner, request_id)
+                for kind, owner, request_id, row in self.store.completed_turn_corrections(db):
+                    key = (kind, owner, request_id)
                     if key not in seen:
-                        capacity_receipts.append(("text", owner, request_id, json.loads(raw)))
+                        capacity_receipts.append((kind, owner, request_id, row))
                         seen.add(key)
                 snapshot = self._snapshot(
                     self._rows(), capacity_receipts, self._settings(), {}, now,
@@ -4331,7 +4381,8 @@ class PoolAdmission:
                 warned = False
                 while not done.is_set():
                     try:
-                        self.renew_claim(context)
+                        if self.renew_claim(context) is False:
+                            return
                         break
                     except Exception as exc:
                         # No exception message, input, credential or raw identity.
@@ -4340,7 +4391,7 @@ class PoolAdmission:
                                    "at": float(self.clock()), "request_ref": request_ref,
                                    "error_type": ("AdmissionLost" if isinstance(exc, AdmissionLost)
                                                   else type(exc).__name__ if type(exc).__name__ in
-                                                  {"OperationalError", "DatabaseError", "TimeoutError", "OSError"}
+                                                  {"LocalWriterBusy", "OperationalError", "DatabaseError", "TimeoutError", "OSError"}
                                                   else "ClaimRefreshError")}
                         if isinstance(exc, sqlite3.Error) and type(getattr(exc, "sqlite_errorcode", None)) is int:
                             failure["sqlite_errorcode"] = exc.sqlite_errorcode
