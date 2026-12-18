@@ -21,13 +21,14 @@ import threading
 import time
 import uuid
 
+from services.account_state_lock import BackgroundReadStopped, background_read
 from services.admission_planner import (Need, Resource, Offer, OfferDiagnostic,
                                         RequestRef, WaitingRequest, Snapshot,
                                         choose_next, fairness_lane, fairness_subgroup_key)
 from services.first_turn_allocation import inspect_preparations, provisional_allocations, refused_before_send
 from services.request_context import AdmissionLost, executing, safe_account_ref, reserving_original_read
-from services.task_store import (EXECUTION_TIMELINE_LIMIT, LocalWriterBusy, TaskStore, original_lookup_gap, original_send_uncertain,
-                                 pending_image_result_ids, sqlite_diagnostics,
+from services.task_store import (EXECUTION_TIMELINE_LIMIT, TaskStore, original_lookup_gap, original_send_uncertain,
+                                 pending_image_result_ids, sqlite_diagnostics, sqlite_writer_busy,
                                  recovery_lease_available, retire_unsent_image_failure, scheduling_time)
 from services import durable_image_forward, workflow_scheduling, product_work
 from utils.log import logger
@@ -625,7 +626,8 @@ def record_unsent_failure(context, receipt, at, error_type=None, reason=None):
         entry["error_type"] = error_type
     if reason in {"claim_expired", "image_capacity_changed", "chat_capacity_changed", "scheduling_changed",
                   "work_not_active", "send_guard_rejected", "conversation_occupied", "account_unavailable", "account_authority_busy",
-                  "image_capability_unavailable", "image_binding_changed"}:
+                  "image_capability_unavailable", "image_binding_changed", "invalid_send_count",
+                  "provider_stopping"}:
         entry["reason"] = reason
     code = receipt.get("error_code")
     if code in {"CONVERSATION_OUTCOME_UNKNOWN", "CONVERSATION_BINDING_UNAVAILABLE", "IMAGE_RESOURCE_UNAVAILABLE"}:
@@ -898,6 +900,23 @@ def image_original_recovery_pending(receipt):
                 and receipt.get("conversation_id") and receipt.get("request_message_id"))
 
 
+def expected_send_count(receipt):
+    """Older single sends omit the count. Never infer one from an invalid value."""
+    count = receipt.get("_expected_sends", 1)
+    if type(count) is int:
+        return count if count > 0 else None
+    if isinstance(count, str):
+        try:
+            count = int(count)
+        except ValueError:
+            return None
+    elif type(count) is float and count.is_integer():
+        count = int(count)
+    else:
+        return None
+    return count if count > 0 else None
+
+
 def image_result_stage(receipt, *, exists=None):
     """Safe progress derived from the receipt, never from a new upstream read.
 
@@ -907,13 +926,14 @@ def image_result_stage(receipt, *, exists=None):
     status = receipt.get("status")
     if status == "success":
         return "result_ready" if saved_images_available(receipt, exists=exists) else "needs_attention"
+    count = expected_send_count(receipt)
     if (receipt.get("_recovery_paused") is True or recovery_suppressed(receipt)
             or status not in {"queued", "running"} and not image_original_recovery_pending(receipt)):
         return "needs_attention"
     cached = receipt.get("_pending_image_output")
     if isinstance(cached, dict) and cached.get("output_ref") and isinstance(cached.get("coverage"), dict):
         return "downloaded_waiting_original_confirmation"
-    if (int(receipt.get("_expected_sends") or 1) == 1
+    if (count == 1
             and int(receipt.get("_send_sequence") or 1) == 1
             and any(isinstance(e, dict) and e.get("stage") == "upstream_terminal" and e.get("known") is True
                     for e in receipt.get("_execution_timeline", []))):
@@ -923,6 +943,8 @@ def image_result_stage(receipt, *, exists=None):
     if (receipt.get("result_file_ids") or receipt.get("result_sediment_ids")
             or pending_image_result_ids(receipt)):
         return "assets_discovered"
+    if count is None:
+        return "needs_attention"
     if receipt.get("upstream_submission_started") is True:
         return "submitted"
     if status == "queued":
@@ -1062,7 +1084,7 @@ def image_generation_active(kind, receipt, active):
         return False
     if _preparing_chat(receipt):
         return False
-    single = int(receipt.get("_expected_sends") or 1) <= 1
+    single = expected_send_count(receipt) == 1
     generated = (single and kind == "image" and receipt.get("upstream_unfinished") is False
                  and bool(receipt.get("result_file_ids") or receipt.get("result_sediment_ids"))
                  and bool(receipt.get("request_message_id")))
@@ -1088,6 +1110,27 @@ class ExecutionContext:
         self.request_id, self.claim = request_id, claim
         self.claimed_at = claimed_at
         self._attempt_timing = {}
+        self._send_committed = False
+
+    def is_preparing(self):
+        # The readback path also uses an ExecutionContext, without claimed_at.
+        return self.claimed_at is not None and not self._send_committed
+
+    def begin_transport(self):
+        # Serialize the launch decision with stop(), in the actual I/O
+        # thread. Neither network I/O nor receipt writes hold this lock.
+        with self.admission._worker_lock:
+            if not self.admission._stop.is_set():
+                return
+        if self._send_committed:
+            # The durable intent is not proof of a safe retry.
+            raise AdmissionLost("PROVIDER_STOPPING")
+        self.reject_stopped_preparation()
+
+    def reject_stopped_preparation(self):
+        exc = AdmissionLost("PROVIDER_STOPPING")
+        self.admission._reject_before_send(self, exc)
+        raise exc
 
     def record_attempt_timing(self, **timing):
         """Keep local timing on this execution only; receipt writes stay unchanged."""
@@ -1103,12 +1146,14 @@ class ExecutionContext:
 
     def before_send(self):
         self.admission.before_send(self)
+        self._send_committed = True
 
     def before_send_with_marker(self, *, defer_prepared_capacity=False, prepared_message_id=None):
         """Commit the final send fence and its pre-transport intent together."""
         entry = self.admission.before_send(self, send_call_started=True,
                                            defer_prepared_capacity=defer_prepared_capacity,
                                            prepared_message_id=prepared_message_id)
+        self._send_committed = True
         if entry is not None:
             logger.info({"event": "pool_execution_stage", **entry})
         return entry
@@ -1120,19 +1165,25 @@ class ExecutionContext:
         return self.admission.image_capability_refresh(self)
 
     def release_turn(self):
-        if int(self.receipt().get("_expected_sends") or 1) > 1:
-            return  # Bounded legacy multi-image request runs its slots serially.
+        if expected_send_count(self.receipt()) != 1:
+            return  # A multi-image or unverified original may still need its turn.
         self.admission.update_claim(self, _turn_reserved=False)
 
     def image_slot(self, index):
         r = self.receipt()
-        if index >= int(r.get("_expected_sends") or 1) or (index and r.get("_completed_slot") != index - 1):
+        count = expected_send_count(r)
+        if count is None or index >= count or (index and r.get("_completed_slot") != index - 1):
             raise AdmissionLost("original image sequence is not complete")
         self.admission.update_claim(self, _send_sequence=index)
         # A legacy n>1 request already owns an executing original. Delay its
         # next slot in the existing worker; never release/replay a partial send.
         if index:
+            # Only the upcoming slot is preparing. The persisted prefix
+            # remains submitted and must never go through a fresh claim.
+            self._send_committed = False
             while True:
+                if self.admission._stop.is_set():
+                    self.reject_stopped_preparation()
                 receipt = self.receipt()
                 interval = (receipt.get("_scheduling") or {}).get("min_send_interval_seconds", 0)
                 with self.admission.store.connect() as db:
@@ -1140,7 +1191,7 @@ class ExecutionContext:
                 delay = float(last) + interval - float(self.admission.clock())
                 if delay <= 0 or not interval:
                     break
-                time.sleep(min(1.0, delay))
+                self.admission._stop.wait(min(1.0, delay))
 
     def image_slot_complete(self, index):
         self.admission.update_claim(self, _completed_slot=index)
@@ -1295,6 +1346,13 @@ class PoolAdmission:
         self._capacity_condition = threading.Condition()
         self._capacity_generation = 0
         self._stop = threading.Event()
+        # Serialize the last launch with shutdown. The process must not
+        # finish while an admitted request is still saving its receipt.
+        self._worker_lock = threading.RLock()
+        self._workers = set()
+        # Local hint for speculative preparation only. SQLite and the
+        # account guard still decide every actual capacity reservation.
+        self._checking_send = set()
         self._thread = None
         self._next_codex_probe = 0.0
         self._next_image_probe = 0.0
@@ -1322,16 +1380,48 @@ class PoolAdmission:
             self._capacity_condition.wait_for(
                 lambda: self._capacity_generation != generation or self._stop.is_set(), timeout)
 
-    def start(self):
-        if self._thread is None:
-            self._thread = threading.Thread(target=self._loop, name="original-task-admission", daemon=True)
-            self._thread.start()
+    def _start_worker(self, name, function, *args):
+        def run():
+            try:
+                function(*args)
+            finally:
+                with self._worker_lock:
+                    self._workers.discard(worker)
 
-    def stop(self):
-        self._stop.set()
+        with self._worker_lock:
+            if self._stop.is_set():
+                return None
+            worker = threading.Thread(target=run, name=name, daemon=True)
+            self._workers.add(worker)
+            try:
+                worker.start()
+            except BaseException:
+                self._workers.discard(worker)
+                raise
+            return worker
+
+    def start(self):
+        with self._worker_lock:
+            if self._thread is None:
+                self._thread = self._start_worker("original-task-admission", self._loop)
+
+    def stop(self, *, timeout=2.0):
+        with self._worker_lock:
+            self._stop.set()
+            workers = tuple(self._workers)
         self.wake()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
+        # Use one budget across all writers. A timed-out caller can join the
+        # same workers later. Never detach their store or replace their claims.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        for worker in workers:
+            # A bounded stop must not spend its whole budget on an
+            # observational refresh. The lifespan drain also joins that
+            # producer, after asking its account clocks to wake.
+            if worker is self._image_refresh_thread and deadline is not None:
+                continue
+            if worker is not threading.current_thread():
+                worker.join(None if deadline is None else max(0, deadline - time.monotonic()))
+        return not any(worker.is_alive() for worker in workers)
 
     def _loop(self):
         while not self._stop.is_set():
@@ -1344,15 +1434,24 @@ class PoolAdmission:
                 # independent read dispatcher its turn before entering the
                 # allocation loop.
                 if self._recovery_thread is None or not self._recovery_thread.is_alive():
-                    self._recovery_thread = threading.Thread(target=self._recovery_loop,
-                                                             name="original-result-read", daemon=True)
-                    self._recovery_thread.start()
+                    self._recovery_thread = self._start_worker("original-result-read", self._recovery_loop)
                 while not self._stop.is_set():
-                    claim = self.claim_next()
+                    claim = background_read(self.claim_next, self._stop)()
                     if claim is None:
                         break
-                    threading.Thread(target=self.execute, args=(claim,), name="original-task-execute", daemon=True).start()
+                    # A late claim or a failed launch is still unsent. Release
+                    # its exact lease instead of waiting for crash recovery.
+                    try:
+                        worker = self._start_worker("original-task-execute", self.execute, claim)
+                    except Exception:
+                        self._reject_before_send(claim, AdmissionLost("EXECUTION_START_FAILED"))
+                        raise
+                    if worker is None:
+                        self._reject_before_send(claim, AdmissionLost("PROVIDER_STOPPING"))
+                        break
             except Exception as exc:
+                if self._stop.is_set() and isinstance(exc, BackgroundReadStopped):
+                    return
                 # Invalid snapshots/storage are not permission to bypass
                 # admission. The existing receipt remains queryable.
                 from utils.log import logger
@@ -1624,10 +1723,13 @@ class PoolAdmission:
             except Exception:
                 pass  # The original handler persists the bounded failure.
         try:
-            threading.Thread(target=run, name="original-result-io", daemon=True).start()
+            worker = self._start_worker("original-result-io", run)
         except Exception:
             permit[1]()
             raise
+        if worker is None:
+            permit[1]()
+            return False
         return True
 
     def recover_one(self, *, background=False):
@@ -1887,12 +1989,13 @@ class PoolAdmission:
 
     def run_recovery(self, context, function, args):
         done = threading.Event()
-        self._start_claim_heartbeat(context, done, name="original-read-heartbeat")
+        heart = self._start_claim_heartbeat(context, done, name="original-read-heartbeat")
         try:
             with executing(context):
                 function(*args)
         finally:
             done.set()
+            heart.join()
             try:
                 context.record_outcome()
             except Exception:
@@ -2063,17 +2166,17 @@ class PoolAdmission:
             writer_acquired_at = None
             record = getattr(context, "record_attempt_timing", None)
             try:
-                with self.store.transaction() as db:
+                with ExitStack() as final_guard, self.store.transaction() as db:
                     writer_acquired_at = time.monotonic()
                     if callable(record):
                         try:
                             record(final_guard_writer_wait_secs=max(0.0, writer_acquired_at - writer_requested_at))
                         except Exception:
                             pass  # Optional diagnostics never affect the send guard.
-                    with self._bounded_account_guard(loaded=True):
-                        if not self._same_account_authority(accounts, self._rows()):
-                            raise AccountAuthorityBusy("account authority busy")
-                        yield db
+                    # Like claim_next, scan history without blocking unrelated
+                    # accounts. Recheck all authority before the send marker,
+                    # retaining its lock through the SQLite commit.
+                    yield db, accounts, final_guard
             finally:
                 # This runs after Transaction.__exit__, so it includes the
                 # receipt commit/fsync but cannot replace a storage exception.
@@ -2500,6 +2603,8 @@ class PoolAdmission:
         occupied = {}
         preparing = {}
         slow_setup = set()
+        with self._worker_lock:
+            checking_send = self._checking_send.copy()
         setup_overlap = set()
         unknown_unbound = False
         active_bytes = 0
@@ -2523,11 +2628,19 @@ class PoolAdmission:
             active_work_counts = workflow_scheduling.active_work_counts(ordered_receipts)
         for kind, owner, request_id, r in receipts:
             status = r.get("status")
-            pending = unfinished(kind, r)
             unknown = unresolved_result(kind, r)
+            active = status == "running" or unknown and not r.get("_attempt_finished_at")
+            # All receipts above still participate in lineage, conflict and
+            # transfer checks. A finished row cannot reserve a turn or be
+            # dispatched. Keep legacy unfinished image reservations regardless
+            # of their terminal-looking status, as well as UNKNOWN order heads
+            # and not_started originals with no proof of a safe first send.
+            state = ("unknown" if unknown else "queued" if status == "queued"
+                     else "active" if status == "not_started" or active else "succeeded")
+            if state == "succeeded" and r.get("upstream_unfinished") != 1:
+                continue
             account = by_identity.get(str(r.get("provider_account_identity") or ""))
             resource = account_clock_key(account) if account else r.get("_account_resource")
-            active = status == "running" or unknown and not r.get("_attempt_finished_at")
             # Keep an unresolved result as its conversation's order head even
             # after the existing qualified-read policy ends local waiting.
             # This is not proof that the upstream turn ended or permission to
@@ -2569,7 +2682,7 @@ class PoolAdmission:
             if resource and (not capacity_only or dashboard) and _preparing_chat(r):
                 family = "image" if kind == "image" or r.get("_operation") == "image" else "text"
                 preparing[family, resource] = preparing.get((family, resource), 0) + 1
-                if live_claim:
+                if live_claim and r.get("_claim_id") not in checking_send:
                     # Only the current claim counts. A fresh wave, or a stale
                     # attempt for this same request, must not grow the budget.
                     claimed = next((e.get("at") for e in reversed(r.get("_execution_timeline") or [])
@@ -2597,22 +2710,7 @@ class PoolAdmission:
             if resource and image_generation_active(kind, r, active):
                 key = "image:" + resource
                 occupied[key] = occupied.get(key, 0) + 1
-            if capacity_only:
-                continue
-            # A durable not_started original has no proof that its first send
-            # may be resumed. Keep it as a non-terminal conversation barrier,
-            # but do not place it in the planner's claimable queued set.
-            state = ("unknown" if unknown else "queued" if status == "queued"
-                     else "active" if status == "not_started" or active else "succeeded")
-            # Keep every receipt above through the authoritative lineage,
-            # physical-conversation, UNKNOWN, product-member and resource
-            # projections.  Once those projections are complete, a terminal
-            # record cannot be selected or become an order head in
-            # ``choose_next``.  Do not construct scheduler constraints and a
-            # WaitingRequest for it while the admission writer is held.
-            # In particular, FAILED-with-unknown and paused UNKNOWN both have
-            # ``state == 'unknown'`` and stay in the planner.
-            if state == "succeeded":
+            if capacity_only or state == "succeeded":
                 continue
             thread_needs = ()
             if (owner, request_id) in advanced_blocked:
@@ -2741,7 +2839,7 @@ class PoolAdmission:
                 continuation_sequences.get((owner, request_id), int(r.get("_sequence") or 0)),
                 route, str(r.get("model") or "auto"),
                 operation,
-                bool(r.get("_input_ref")), state=state,
+                bool(r.get("_input_ref")), state=state, send_count_valid=expected_send_count(r) is not None,
                 bound_account=str(r.get("_requested_account_identity") or r.get("provider_account_identity") or "") or None,
                 order_group=(None if (owner, request_id) in released_order_heads
                              or (owner, request_id) in missing_node_image_links
@@ -3220,7 +3318,9 @@ class PoolAdmission:
 
             def run():
                 try:
-                    refreshed = self._refresh_waiting_image_capabilities()
+                    refreshed = background_read(self._refresh_waiting_image_capabilities, self._stop)()
+                except BackgroundReadStopped:
+                    return
                 except Exception:
                     from utils.log import logger
                     logger.warning({"event": "image_capability_refresh_unavailable", "layer": "provider"})
@@ -3229,9 +3329,7 @@ class PoolAdmission:
                     if refreshed and not self._stop.is_set():
                         self.wake()
 
-            self._image_refresh_thread = threading.Thread(
-                target=run, name="image-capability-refresh", daemon=True)
-            self._image_refresh_thread.start()
+            self._image_refresh_thread = self._start_worker("image-capability-refresh", run)
 
     def _refresh_waiting_image_capabilities(self):
         refresh = getattr(self.accounts, "refresh_image_capability", None)
@@ -3359,6 +3457,8 @@ class PoolAdmission:
         return targeted + [account for account in rows if account not in targeted]
 
     def claim_next(self):
+        if self._stop.is_set():
+            return None
         try:
             return self._claim_next()
         except AccountAuthorityBusy:
@@ -3527,10 +3627,11 @@ class PoolAdmission:
                             reason = "model_not_supported"
                         reasons.append("image_" + reason)
                 waiting = {"reasons": reasons, "next_check_at": deferred.next_at}
-                if "invalid_scheduling_time" in deferred.reasons:
-                    if "invalid_scheduling_time" not in reasons:
-                        reasons.append("invalid_scheduling_time")
-                    waiting["action"] = "check_original_receipt"
+                for invalid in ("invalid_scheduling_time", "invalid_send_count"):
+                    if invalid in deferred.reasons:
+                        if invalid not in reasons:
+                            reasons.append(invalid)
+                        waiting["action"] = "check_original_receipt"
                 diagnostics = waiting_admission_diagnostics(snapshot.observed_at, snapshot.revision,
                                                             deferred.offer_diagnostics)
                 if diagnostics is not None:
@@ -3560,7 +3661,8 @@ class PoolAdmission:
             pick = selection.dispatch
             ref = pick.ref
             r = self.store.read_receipt(db, ref.kind, ref.owner, ref.request_id)
-            if r.get("status") != "queued" or not r.get("_input_ref"):
+            count = expected_send_count(r)
+            if r.get("status") != "queued" or not r.get("_input_ref") or count is None:
                 return None
             if bounded_original_saved(ref.kind, ref.owner, r):
                 # The root may have succeeded after planning. Leave its child
@@ -3625,7 +3727,7 @@ class PoolAdmission:
                 firstsend_trial_marker = {**firstsend_target, "expires_at": firstsend_trial["expires_at"],
                                           "revision": settings.get("revision", 0)}
             r.update(status="running", _claim_id=claim, _claim_until=now + self.CLAIM_SECONDS,
-                     _turn_reserved=(r.get("_route", "chat") != "chat" or int(r.get("_expected_sends") or 1) > 1),
+                     _turn_reserved=(r.get("_route", "chat") != "chat" or count > 1),
                      _submission_started=False, _executing=True,
                      _account_resource=account_clock_key(rows[pick.account]),
                      _temporary_chat_second_slot=trial_marker,
@@ -3737,15 +3839,7 @@ class PoolAdmission:
         self.wake()
         return True
 
-    @staticmethod
-    def _sqlite_lock_contention(exc):
-        """Only retry writer contention. Surface schema and I/O faults."""
-        if isinstance(exc, LocalWriterBusy):
-            return True
-        if not isinstance(exc, sqlite3.OperationalError):
-            return False
-        code = getattr(exc, "sqlite_errorcode", None)
-        return (type(code) is int and (code & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
+    _sqlite_lock_contention = staticmethod(sqlite_writer_busy)
 
     def image_capability_refresh(self, context):
         """Return one exact-account metadata read, never while send locks are held."""
@@ -3809,9 +3903,20 @@ class PoolAdmission:
                     prepared_message_id=None, force_prepared_timeout=False):
         while True:
             try:
+                if self._stop.is_set():
+                    raise AdmissionLost("PROVIDER_STOPPING")
                 if force_prepared_timeout:
                     raise PreparedCapacityBusy("original Chat account capacity changed before send")
-                guarded = self._before_send_guard(context, send_call_started=send_call_started)
+                # A prepared turn waiting for the receipt writer is not a
+                # stalled bootstrap. Do not spend a second local worker on
+                # that same slot while its first send is being validated.
+                with self._worker_lock:
+                    self._checking_send.add(context.claim)
+                try:
+                    guarded = self._before_send_guard(context, send_call_started=send_call_started)
+                finally:
+                    with self._worker_lock:
+                        self._checking_send.discard(context.claim)
                 if guarded is _EXPIRED_UNSENT_BEFORE_SEND:
                     raise AdmissionLost("WAIT_DEADLINE_EXCEEDED")
                 return guarded
@@ -3822,7 +3927,7 @@ class PoolAdmission:
                         if (r.get("_claim_id") == context.claim and r.get("status") == "running"
                                 and not r.get("_submission_started")
                                 and prepared_message_id and r.get("request_message_id") == prepared_message_id
-                                and int(r.get("_expected_sends") or 1) == 1
+                                and expected_send_count(r) == 1
                                 and r.get("_route", "chat") == "chat"):
                             raise PreparedCapacityDeferred(str(exc)) from None
                 # A different account in this workflow may have sent after a
@@ -3837,60 +3942,72 @@ class PoolAdmission:
                         partial = (r.get("_claim_id") == context.claim and r.get("status") == "running"
                                    and _live_claim_deadline(r, now)
                                    and (context.kind == "image" or r.get("_operation") == "image")
-                                   and int(r.get("_expected_sends") or 1) > 1 and r.get("_submission_started")
+                                   and (expected_send_count(r) or 0) > 1 and r.get("_submission_started")
                                    and sequence > 0 and r.get("_completed_slot") == sequence - 1
                                    and r.get("_last_sent_sequence") == sequence - 1)
                         delay = workflow_scheduling.send_delay(self.store, db, r, now) if partial else 0
                     if partial:
                         if delay:
-                            time.sleep(min(1.0, delay))
+                            self._stop.wait(min(1.0, delay))
                         continue  # All identity, claim and send checks run again.
-                with self.store.transaction() as db:
-                    r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
-                    # A deadline can elapse during capacity checks or the
-                    # receipt write. The failed intent transaction rolled
-                    # back. Close only this still-owned, known-unsent request.
-                    if (r and r.get("_claim_id") == context.claim and r.get("status") == "running"
-                            and scheduling_time(r.get("_claim_until")) is not None):
-                        workflow_scheduling.expire_unsent_receipt(
-                            self.store, db, context.kind, context.owner, context.request_id, r, float(self.clock()))
-                    if (r and r.get("_claim_id") == context.claim and r.get("status") == "running"
-                            and not r.get("_submission_started") and original_send_uncertain(context.kind, r)):
-                        _retain_uncertain_original(context.kind, context.owner, context.request_id, r)
-                        self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
-                    # An unconfirmed lease is not a normal expired, retryable claim.
-                    elif (r and r.get("_claim_id") == context.claim and not r.get("_submission_started")
-                            and r.get("status") == "running" and scheduling_time(r.get("_claim_until")) is not None):
-                        now = float(self.clock())
-                        reasons = {"SCHEDULING_NOT_BEFORE": "not_before", "SCHEDULING_SEND_INTERVAL": "send_interval",
-                                   "WORK_NOT_ACTIVE": "work_not_active",
-                                   "account authority busy": "account_authority_busy",
-                                   "original Chat account capacity changed before send": "chat_capacity_changed"}
-                        reason = reasons.get(str(exc), "send_constraints_changed")
-                        from services.generation_completion import replacement_send_allowed
-                        cancelled = not replacement_send_allowed(self.store, db, context.kind, context.owner, context.request_id, r)
-                        diagnostic = {"original task claim expired": "claim_expired",
-                                      "account authority busy": "account_authority_busy",
-                                      "original physical conversation is occupied before send": "conversation_occupied",
-                                      "original image capacity decreased before send": "image_capacity_changed",
-                                      "original Chat account capacity changed before send": "chat_capacity_changed",
-                                      "original account is unavailable before send": "account_unavailable",
-                                      "original image capability is unavailable before send": "image_capability_unavailable",
-                                      "original image binding changed before send": "image_binding_changed",
-                                      "SCHEDULING_NOT_BEFORE": "scheduling_changed",
-                                      "SCHEDULING_SEND_INTERVAL": "scheduling_changed",
-                                      "WORK_NOT_ACTIVE": "work_not_active"}.get(str(exc), "send_guard_rejected")
-                        record_unsent_failure(context, r, now, "AdmissionLost", reason=diagnostic)
-                        r.update(status="queued", upstream_outcome="not_sent", upstream_unfinished=False,
-                                 _claim_id=None, _claim_until=0, _turn_reserved=False, _executing=False,
-                                 _ready_at=now + 1, waiting={"reasons": [reason], "next_check_at": now + 1})
-                        reset_unsent_image_attempt(context.kind, r)
-                        if cancelled:
-                            r.update(status="failed" if context.kind == "text" else "error",
-                                     error_code="COMPLETION_ORIGINAL_RECOVERED", waiting=None)
-                        self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
-                        workflow_scheduling.release_provisional_slot(self.store, db, r)
+                self._reject_before_send(context, exc)
                 raise
+
+    def _reject_before_send(self, context, exc):
+        """Release only a known-unsent, still-owned claim. Preserve uncertain results."""
+        with self.store.transaction() as db:
+            r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
+            # A deadline can elapse during capacity checks or the
+            # receipt write. The failed intent transaction rolled
+            # back. Close only this still-owned, known-unsent request.
+            if (r and r.get("_claim_id") == context.claim and r.get("status") == "running"
+                    and scheduling_time(r.get("_claim_until")) is not None):
+                workflow_scheduling.expire_unsent_receipt(
+                    self.store, db, context.kind, context.owner, context.request_id, r, float(self.clock()))
+            if (r and r.get("_claim_id") == context.claim and r.get("status") == "running"
+                    and not r.get("_submission_started") and original_send_uncertain(context.kind, r)):
+                _retain_uncertain_original(context.kind, context.owner, context.request_id, r)
+                self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
+            # An unconfirmed lease is not a normal expired, retryable claim.
+            elif (r and r.get("_claim_id") == context.claim and not r.get("_submission_started")
+                    and r.get("status") == "running" and scheduling_time(r.get("_claim_until")) is not None):
+                now = float(self.clock())
+                reasons = {"PROVIDER_STOPPING": "provider_stopping",
+                           "EXECUTION_START_FAILED": "execution_start_failed",
+                           "SCHEDULING_NOT_BEFORE": "not_before", "SCHEDULING_SEND_INTERVAL": "send_interval",
+                           "WORK_NOT_ACTIVE": "work_not_active",
+                           "account authority busy": "account_authority_busy",
+                           "original send count is invalid": "invalid_send_count",
+                           "original Chat account capacity changed before send": "chat_capacity_changed"}
+                reason = reasons.get(str(exc), "send_constraints_changed")
+                from services.generation_completion import replacement_send_allowed
+                cancelled = not replacement_send_allowed(self.store, db, context.kind, context.owner, context.request_id, r)
+                diagnostic = {"PROVIDER_STOPPING": "provider_stopping",
+                              "EXECUTION_START_FAILED": "execution_start_failed",
+                              "original task claim expired": "claim_expired",
+                              "original send count is invalid": "invalid_send_count",
+                              "account authority busy": "account_authority_busy",
+                              "original physical conversation is occupied before send": "conversation_occupied",
+                              "original image capacity decreased before send": "image_capacity_changed",
+                              "original Chat account capacity changed before send": "chat_capacity_changed",
+                              "original account is unavailable before send": "account_unavailable",
+                              "original image capability is unavailable before send": "image_capability_unavailable",
+                              "original image binding changed before send": "image_binding_changed",
+                              "SCHEDULING_NOT_BEFORE": "scheduling_changed",
+                              "SCHEDULING_SEND_INTERVAL": "scheduling_changed",
+                              "WORK_NOT_ACTIVE": "work_not_active"}.get(str(exc), "send_guard_rejected")
+                record_unsent_failure(context, r, now, "AdmissionLost", reason=diagnostic)
+                r.update(status="queued", upstream_outcome="not_sent", upstream_unfinished=False,
+                         _claim_id=None, _claim_until=0, _turn_reserved=False, _executing=False,
+                         _ready_at=now + 1, waiting={"reasons": [reason], "next_check_at": now + 1})
+                if reason == "invalid_send_count":
+                    r["waiting"].update(next_check_at=None, action="check_original_receipt")
+                reset_unsent_image_attempt(context.kind, r)
+                if cancelled:
+                    r.update(status="failed" if context.kind == "text" else "error",
+                             error_code="COMPLETION_ORIGINAL_RECOVERED", waiting=None)
+                self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
+                workflow_scheduling.release_provisional_slot(self.store, db, r)
 
     def _before_send_guard(self, context, *, send_call_started=False):
         # Resolve capability outside account/store locks, then recheck the exact
@@ -3925,7 +4042,7 @@ class PoolAdmission:
         # Match `record_stage`'s existing settings read, but do it before this
         # transaction obtains SQLite's writer lock.
         marker_settings = self._settings() if send_call_started else None
-        with self._final_guard_transaction(context) as db:
+        with self._final_guard_transaction(context) as (db, accounts, final_guard):
             now = float(self.clock())
             r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
             # Preserve the former whole-queue expiry ordering for this exact
@@ -3938,6 +4055,8 @@ class PoolAdmission:
             if (r is None or r.get("_claim_id") != context.claim or r.get("status") != "running"
                     or not _live_claim_deadline(r, now)):
                 raise AdmissionLost("original task claim expired")
+            if expected_send_count(r) is None:
+                raise AdmissionLost("original send count is invalid")
             continuing_slots = False
             if r.get("_submission_started") is not True and original_send_uncertain(context.kind, r):
                 continuing_slots = durable_image_forward.can_resume_unsent_slot(
@@ -4140,10 +4259,9 @@ class PoolAdmission:
             # completions.  Reuse that strict superset for the earlier
             # physical/image checks, but retain their narrower predicate so a
             # terminal pending completion never becomes a conversation fence.
-            capacity_receipts = (self.store.claim_receipts(
-                db, statuses=active_statuses, include_pending_completion=True,
-                include_upstream_unfinished=True,
-            ) if r.get("_route", "chat") == "chat" else None)
+            capacity_receipts = None
+            if r.get("_route", "chat") == "chat":
+                capacity_receipts, corrections = self.store.send_guard_receipts(db, active_statuses)
             if capacity_receipts is not None and r.get("_submission_started") is False:
                 # Count this candidate in both capacity checks under the same
                 # writer transaction as the send marker. Other preparations
@@ -4192,7 +4310,15 @@ class PoolAdmission:
             sequence = int(r.get("_send_sequence") or 0)
             if r.get("_submission_started") and sequence <= int(r.get("_last_sent_sequence") or 0):
                 raise AdmissionLost("original model request was already submitted")
-            selected_rows = [a for a in self._rows() if a.get("provider_account_identity") == r.get("provider_account_identity")]
+            if capacity_receipts is not None:
+                capacity_receipts.extend(corrections)
+                snapshot = self._snapshot(accounts, capacity_receipts, self._settings(), {}, now, {},
+                                          db=db, capacity_only=True)
+            final_guard.enter_context(self._bounded_account_guard(loaded=True))
+            current_rows = self._rows()
+            if not self._same_account_authority(accounts, current_rows):
+                raise AccountAuthorityBusy("account authority busy")
+            selected_rows = [a for a in current_rows if a.get("provider_account_identity") == r.get("provider_account_identity")]
             selected = selected_rows[0] if len(selected_rows) == 1 else None
             if requested and selected is not None and context.kind == "text" and r.get("_operation", "text") != "image" and r.get("_route", "chat") == "chat":
                 if (selected_route is None
@@ -4249,16 +4375,6 @@ class PoolAdmission:
                 # existing active-occupancy set; completed text continuations
                 # still join it when they can transfer an original turn.
                 assert capacity_receipts is not None
-                seen = {(kind, owner, request_id) for kind, owner, request_id, _ in capacity_receipts}
-                for kind, owner, request_id, row in self.store.completed_turn_corrections(db):
-                    key = (kind, owner, request_id)
-                    if key not in seen:
-                        capacity_receipts.append((kind, owner, request_id, row))
-                        seen.add(key)
-                snapshot = self._snapshot(
-                    self._rows(), capacity_receipts, self._settings(), {}, now,
-                    {}, db=db, capacity_only=True,
-                )
                 resources = {resource.key: resource for resource in snapshot.resources}
                 turn = resources.get("chat_turn:" + account_clock_key(selected))
                 capacity = turn.capacity if turn is not None else 0
@@ -4354,6 +4470,8 @@ class PoolAdmission:
             # Check the old deadline even though the uncommitted marker has
             # already extended it. Roll back the marker and pacing together.
             def assert_send_current():
+                if self._stop.is_set():
+                    raise AdmissionLost("PROVIDER_STOPPING")
                 checked_at = float(self.clock())
                 workflow_scheduling.check_send_window(r.get("_scheduling") or {}, already_started, checked_at)
                 if not checked_at < original_until or not _live_claim_deadline(r, checked_at):
@@ -4412,8 +4530,11 @@ class PoolAdmission:
         return heart
 
     def execute(self, context):
+        if self._stop.is_set():
+            self._reject_before_send(context, AdmissionLost("PROVIDER_STOPPING"))
+            return
         done = threading.Event()
-        self._start_claim_heartbeat(context, done, name="original-task-heartbeat")
+        heart = self._start_claim_heartbeat(context, done, name="original-task-heartbeat")
         try:
             with self.store.connect() as db:
                 r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
@@ -4538,6 +4659,9 @@ class PoolAdmission:
                 payload["parent_message_id"] = missing_node_retry_parent
             payload["_admission_claim"] = context.claim
             payload["_request_message_id"] = r.get("request_message_id")
+            if self._stop.is_set():
+                self._reject_before_send(context, AdmissionLost("PROVIDER_STOPPING"))
+                return
             with executing(context):
                 self.handlers[context.kind](context, body)
         except Exception as exc:
@@ -4555,6 +4679,7 @@ class PoolAdmission:
                     self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
         finally:
             done.set()
+            heart.join()
             with self.store.transaction() as db:
                 r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
                 if r and r.get("_claim_id") == context.claim:

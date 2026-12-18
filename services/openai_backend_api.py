@@ -1146,11 +1146,12 @@ class OpenAIBackendAPI:
         """获取当前 token 的账号信息。"""
         if not self.access_token:
             raise RuntimeError("access_token is required")
+        from services.account_state_lock import background_read
         executor = ThreadPoolExecutor(max_workers=3)
         try:
-            me_future = executor.submit(self._get_me)
-            init_future = executor.submit(self._get_conversation_init)
-            account_future = executor.submit(self._get_default_account)
+            me_future = executor.submit(background_read(self._get_me))
+            init_future = executor.submit(background_read(self._get_conversation_init))
+            account_future = executor.submit(background_read(self._get_default_account))
             me_payload, init_payload, default_account = me_future.result(), init_future.result(), account_future.result()
         except (KeyboardInterrupt, SystemExit):
             executor.shutdown(wait=False, cancel_futures=True)

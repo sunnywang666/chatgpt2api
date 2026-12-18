@@ -332,6 +332,10 @@ class WorkLifecycleService:
         # archive must not occupy the original-result recovery worker or block
         # another account. One in-flight archive per account also prevents a
         # single read clock from occupying all four local workers.
+        admission = getattr(self.text, "admission", None)
+        launch = getattr(admission, "_start_worker", None) if background else None
+        if launch is not None and admission._stop.is_set():
+            return False
         if not self._operation_slots.acquire(blocking=False):
             return False
         if not self._operation_lock.acquire(blocking=False):
@@ -344,12 +348,23 @@ class WorkLifecycleService:
             # Read account identities before the receipt transaction, following
             # admission's account -> store lock order. Never hold the recovery
             # worker waiting on a known account cooldown or HTTP pacing slot.
-            accounts = getattr(getattr(self.text, "admission", None), "accounts", None)
+            accounts = getattr(admission, "accounts", None)
             account_rows = {}
             if accounts is not None:
-                with getattr(accounts, "admission_transaction", nullcontext)():
-                    read = getattr(accounts, "admission_accounts", None) or accounts.list_accounts
-                    account_rows = {a["provider_account_identity"]: a for a in read() if a.get("provider_account_identity")}
+                if background and hasattr(admission, "_read_account_authority"):
+                    # Contention is local. Yield before touching the archive
+                    # intent so the same loop can still check original results.
+                    from services.pool_admission import AccountAuthorityBusy
+                    try:
+                        rows = admission._read_account_authority()
+                    except AccountAuthorityBusy:
+                        self._operation_slots.release()
+                        return False
+                else:
+                    with getattr(accounts, "admission_transaction", nullcontext)():
+                        read = getattr(accounts, "admission_accounts", None) or accounts.list_accounts
+                        rows = read()
+                account_rows = {a["provider_account_identity"]: a for a in rows if a.get("provider_account_identity")}
             with self.store.transaction() as db:
                 work = None
                 reservations = {}
@@ -433,8 +448,12 @@ class WorkLifecycleService:
         # strand that original intent for the full 300-second lease.
         if background:
             try:
-                threading.Thread(target=self._run_claim, args=(work, claim, account_key, reservations),
-                                 name="original-work-archive", daemon=True).start()
+                args = (work, claim, account_key, reservations)
+                if launch is None:
+                    threading.Thread(target=self._run_claim, args=args, name="original-work-archive", daemon=True).start()
+                elif launch("original-work-archive", self._run_claim, *args) is None:
+                    # Use the same fenced release as a failed thread start.
+                    raise WorkLifecycleError("WORK_ARCHIVE_DISPATCH_STOPPED")
             except Exception:
                 try:
                     with self.store.transaction() as db:

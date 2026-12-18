@@ -259,6 +259,13 @@ def test_real_paced_send_checks_after_cooldown_and_saves_only_own_result(task, b
     fake_time = SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0],
                                sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
     monkeypatch.setattr(pacing, "time", fake_time)
+    # Pre-send waits can now be interrupted by stop. Advance the same clock
+    # used to assert the real cooldown and the separate preflight interval.
+    def wait(seconds):
+        assert not h.admission._stop.is_set()
+        fake_time.sleep(seconds)
+        return False
+    monkeypatch.setattr(h.admission._stop, "wait", wait)
     monkeypatch.setattr(type(config), "account_request_interval_secs", property(lambda _: 2))
     monkeypatch.setattr(type(config), "account_message_interval_secs", property(lambda _: 60))
     pace = pacing.AccountRequestClock("fixture", h.root / "clock.json")

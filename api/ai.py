@@ -30,6 +30,7 @@ from services.conversation_binding_service import (
     conversation_binding_service,
 )
 from services.editable_file_task_service import editable_file_task_service
+from services.task_store import sqlite_writer_busy
 from services.text_task_service import OrdinaryInputReadUnavailable, TextRecoveryLeaseBusy, TextTaskService, text_task_service
 from services.log_service import LoggedCall
 from services.public_chat_service import PublicChatContractError, project_public_models
@@ -1124,8 +1125,7 @@ def create_router() -> APIRouter:
                 accepted_request_id=body.accepted_request_id, accepted_content_sha256=body.accepted_content_sha256,
             )
         except sqlite3.OperationalError as exc:
-            if (not body.accepted_request_id
-                    or getattr(exc, "sqlite_errorcode", 0) & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+            if not body.accepted_request_id or not sqlite_writer_busy(exc):
                 raise
             raise HTTPException(503, detail={"code": "CHAT_SUPERSEDE_READ_UNAVAILABLE"}) from None
         except ConversationBindingError as exc:

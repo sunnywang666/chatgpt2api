@@ -13,6 +13,7 @@ on:
       - tools/ci/provider-company-queue-fallback.sh
       - api/product_works.py
       - api/ai.py
+      - api/app.py
       - api/chat_requests.py
       - api/company_requests.py
       - api/external_images.py
@@ -104,6 +105,11 @@ on:
       - test/test_workflow_scheduling.py
       - test/test_background_original_reads.py
       - test/test_pool_admission.py
+      - test/test_text_task_service.py
+      - test/test_adopted_gallery.py
+      - test/test_raw_image_original_recovery.py
+      - test/test_public_durable_http_recovery.py
+      - test/test_image_thread_continuity.py
       - test/test_stalled_text_diagnostics.py
       - test/test_sent_outcome_consistency.py
       - test/test_recovery_control.py
@@ -190,14 +196,30 @@ jobs:
           mkdir -p "$PROVIDER_DATA_DIR" "$TIKTOKEN_CACHE_DIR"
       - name: Test account admission and bounded recovery
         run: |
+          set -euo pipefail
           .venv/bin/python -m compileall -q api services utils test
           .venv/bin/python -c "import sqlite3, sys; print('Python:', sys.version); print('SQLite:', sqlite3.sqlite_version)"
-          .venv/bin/python -m pytest -q \
+          # One runner, two independent sets of the original tests. A cold
+          # tokenizer download in the image suite should not block recovery.
+          run_suite() {
+            local suite="$1" room
+            shift
+            room="$(mktemp -d "$RUNNER_TEMP/pool02-$suite.XXXXXXXX")"
+            mkdir -p "$room/data" "$room/tmp"
+            TMPDIR="$room/tmp" PROVIDER_DATA_DIR="$room/data" PYTHONDONTWRITEBYTECODE=1 \
+              .venv/bin/python -m pytest -p no:cacheprovider -q --durations=10 "$@" \
+              | sed -u "s/^/[$suite] /"
+          }
+          run_suite admission \
             test/test_account_maintenance.py \
             test/test_codex_dual_authorization.py \
             test/test_proxy_runtime_api.py \
             test/test_text_eligibility_watch.py \
             test/test_pool_admission.py \
+            test/test_adopted_gallery.py \
+            test/test_raw_image_original_recovery.py \
+            test/test_public_durable_http_recovery.py::test_server_sigterm_during_metadata_wait_drains_submitted_original_and_restarts \
+            test/test_public_durable_http_recovery.py::test_server_sigterm_waits_for_account_observation_commit_without_active_tasks \
             test/test_auth_tls_verification.py \
             test/test_stalled_text_diagnostics.py \
             test/test_sent_outcome_consistency.py \
@@ -208,7 +230,9 @@ jobs:
             test/test_key_policy_http.py \
             test/test_original_operation_budget.py \
             test/test_product_compact_successor.py \
-            test/test_completed_image_continuation.py \
+            test/test_completed_image_continuation.py &
+          admission_pid=$!
+          run_suite recovery \
             test/test_product_fairness.py \
             test/test_product_work_api.py \
             test/test_product_work_admission.py \
@@ -274,4 +298,11 @@ jobs:
             test/test_image_continuation_cursor.py \
             test/test_text_account_handoff.py \
             test/test_task_results.py \
-            test/test_task_events.py
+            test/test_task_events.py &
+          recovery_pid=$!
+          admission_status=0
+          recovery_status=0
+          wait "$admission_pid" || admission_status=$?
+          wait "$recovery_pid" || recovery_status=$?
+          echo "admission=$admission_status recovery=$recovery_status"
+          (( admission_status == 0 && recovery_status == 0 ))

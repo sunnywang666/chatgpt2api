@@ -101,6 +101,267 @@ class AdmissionTests(unittest.TestCase):
         return self.images.submit_generation({"id": owner, "role": "user", "external_image_client": True},
                                              client_task_id=name, prompt="private image input", model="gpt-image-2", size=None)
 
+    def test_drain_late_claim_is_not_handed_to_a_handler_and_restarts_on_the_same_id(self):
+        self.submit("stopped-during-claim")
+        claimed, called = [], threading.Event()
+        claim_next = self.admission.claim_next
+
+        def late_claim():
+            context = claim_next()
+            claimed.append(context)
+            self.admission._stop.set()
+            return context
+
+        def unexpected(_context, _body):
+            called.set()
+
+        self.admission.register("text", unexpected)
+        with patch.object(self.admission, "claim_next", late_claim):
+            self.admission._loop()
+        self.assertEqual(len(claimed), 1)
+        self.assertIsNotNone(claimed[0])
+        self.assertFalse(called.wait(.2))
+        self.assertIsNone(self.admission.claim_next())
+        self._assert_drained_original(claimed[0])
+
+    def _assert_drained_original(self, context):
+        with self.store.connect() as db:
+            row = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
+        self.assertEqual(row["status"], "queued")
+        self.assertFalse(row["_executing"] or row["_submission_started"] or row["_turn_reserved"])
+        self.assertIsNone(row.get("_claim_id"))
+        self.assertEqual(row["waiting"]["reasons"], ["provider_stopping"])
+        self.assertEqual(row["_execution_timeline"][-1]["reason"], "provider_stopping")
+        self.assertNotIn("send_guard_passed", [e["stage"] for e in row["_execution_timeline"]])
+        self.clock.now += 2
+        _, _, after = build(self.root, self.clock)
+        resumed = after.claim_next()
+        self.assertEqual((resumed.owner, resumed.request_id), (context.owner, context.request_id))
+        self.assertNotEqual(resumed.claim, context.claim)
+        self.assertEqual(resumed.receipt()["_input_ref"], row["_input_ref"])
+
+    def test_drain_before_intent_uses_original_before_send_rejection(self):
+        self.submit("drain-intent")
+        context = self.admission.claim_next()
+        self.admission.stop()
+        with self.assertRaises(AdmissionLost):
+            context.before_send_with_marker()
+        self._assert_drained_original(context)
+
+    def test_drain_during_uncommitted_send_marker_rolls_it_back(self):
+        self.submit("drain-marker")
+        context = self.admission.claim_next()
+        write = self.store.write_receipt
+
+        def stop_in_writer(db, kind, owner, rid, record, *args, **kwargs):
+            value = write(db, kind, owner, rid, record, *args, **kwargs)
+            if record.get("_submission_started"):
+                self.admission._stop.set()
+            return value
+
+        with patch.object(self.store, "write_receipt", stop_in_writer):
+            with self.assertRaises(AdmissionLost):
+                context.before_send_with_marker()
+        self._assert_drained_original(context)
+
+    def test_drain_waits_for_actual_sender_to_store_receipt_before_returning(self):
+        sent, respond, stopped = threading.Event(), threading.Event(), threading.Event()
+        self.submit("in-flight-at-stop")
+
+        def send(body, on_cursor):
+            current_request.get().before_send_with_marker()
+            sent.set()
+            if not respond.wait(4):
+                raise TimeoutError("test response withheld")
+            return {"content": "saved at shutdown"}
+
+        def stop():
+            self.admission.stop()
+            stopped.set()
+
+        self.text.runner = send
+        self.admission.start()
+        try:
+            self.assertTrue(sent.wait(3))
+            stopper = threading.Thread(target=stop)
+            stopper.start()
+            self.assertTrue(self.admission._stop.wait(1))
+            self.assertFalse(stopped.wait(.15), "shutdown completed with an unsaved response")
+        finally:
+            respond.set()
+            self.admission.stop()
+            if sent.is_set():
+                stopper.join(2)
+        self.assertTrue(stopped.is_set())
+        row = self.read("text", "happy", "in-flight-at-stop")
+        self.assertEqual((row["status"], row["content"]), ("succeeded", "saved at shutdown"))
+        self.assertFalse(row["_executing"])
+        self.assertEqual(sum(e["stage"] == "send_call_started" for e in row["_execution_timeline"]), 1)
+        self.assertIsNone(build(self.root, self.clock)[2].claim_next())
+
+    def test_drain_waits_for_original_read_and_releases_unlaunched_permit(self):
+        opened, answer, stopped = threading.Event(), threading.Event(), threading.Event()
+        releases, calls = [], []
+
+        def read(owner, request_id):
+            calls.append((owner, request_id))
+            opened.set()
+            answer.wait(4)
+
+        def stop():
+            self.admission.stop()
+            stopped.set()
+
+        with patch.object(self.admission, "_acquire_original_read", return_value=(None, lambda: releases.append(1))):
+            self.assertTrue(self.admission._dispatch_original_read("text", "owner", "existing", read, {}))
+            self.assertTrue(opened.wait(2))
+            stopper = threading.Thread(target=stop)
+            stopper.start()
+            try:
+                self.assertTrue(self.admission._stop.wait(1))
+                self.assertFalse(stopped.wait(.15), "old result read is still in flight")
+                self.assertFalse(self.admission._dispatch_original_read("text", "owner", "late", read, {}))
+            finally:
+                answer.set()
+                stopper.join(2)
+        self.assertTrue(stopped.is_set())
+        self.assertEqual(calls, [("owner", "existing")])
+        self.assertEqual(len(releases), 2)
+
+    def test_drain_interrupts_unsent_file_backoff_and_requeues_only_the_original(self):
+        from services.account_request_pacing import AccountRequestClock
+        self.submit("preparing-at-stop")
+        waiting, finished = threading.Event(), threading.Event()
+        clock = AccountRequestClock("fixture")
+        clock.cooldown_until = time.monotonic() + 120
+        contexts, attempted = [], []
+        original_wait = self.admission._stop.wait
+
+        def observe(timeout=None):
+            if timeout and timeout > 60:
+                waiting.set()
+            return original_wait(timeout)
+
+        def prepare(body, on_cursor):
+            contexts.append(current_request.get())
+            try:
+                clock.request(lambda *a, **kw: attempted.append("file"), "POST", "https://provider/backend-api/files")
+            finally:
+                finished.set()
+
+        self.text.runner = prepare
+        with patch.object(self.admission._stop, "wait", side_effect=observe):
+            self.admission.start()
+            try:
+                self.assertTrue(waiting.wait(3))
+            finally:
+                self.admission.stop()
+        self.assertTrue(finished.wait(1))
+        self.assertEqual(attempted, [])
+        self.assertFalse(clock.lock.locked())
+        self._assert_drained_original(contexts[0])
+
+    def _image_for_drain(self):
+        self.image("image-original")
+        with self.store.transaction() as db:
+            row = self.store.read_receipt(db, "image", "happy", "image-original")
+            row.update(status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN", error="unknown",
+                       upstream_outcome="unknown", _submission_started=True, _turn_reserved=True,
+                       conversation_id="old-conversation", request_message_id="old-send")
+            self.store.write_receipt(db, "image", "happy", "image-original", row)
+        return row
+
+    def test_drain_waits_for_image_poll_and_persistence(self):
+        self._image_for_drain()
+        entered, respond, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def poll(key, *_):
+            entered.set()
+            try:
+                self.assertTrue(respond.wait(4))
+                self.images._update_task(key, status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                                         recovery_next_at=5400)
+            finally:
+                finished.set()
+
+        with patch.object(self.images, "_run_resume_poll", poll):
+            self.images.resume_poll({"id": "happy"}, "image-original")
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(self.admission.stop(timeout=.05))
+            finally:
+                respond.set()
+                self.assertTrue(finished.wait(2))
+                self.assertTrue(self.admission.stop(timeout=2))
+        row = self.read("image", "happy", "image-original")
+        self.assertFalse(row["_executing"])
+        self.assertTrue(row["_submission_started"])
+        self.assertEqual((row["request_message_id"], row["recovery_next_at"]), ("old-send", 5400))
+
+    def test_drain_refuses_late_image_resume_without_changing_receipt(self):
+        self._image_for_drain()
+        before = self.read("image", "happy", "image-original")
+        self.admission.stop()
+        with patch.object(self.images, "_run_resume_poll") as poll:
+            self.images.resume_poll({"id": "happy"}, "image-original")
+            self.assertEqual(before, self.read("image", "happy", "image-original"))
+            poll.assert_not_called()
+
+    def test_drain_failed_image_launch_leaves_the_unchanged_original(self):
+        self._image_for_drain()
+        before = self.read("image", "happy", "image-original")
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("launch failed")):
+            with self.assertRaisesRegex(RuntimeError, "launch failed"):
+                self.images.resume_poll({"id": "happy"}, "image-original")
+        self.assertEqual(before, self.read("image", "happy", "image-original"))
+        self.assertTrue(self.admission.stop(timeout=0))
+
+    def test_drain_rolled_back_image_claim_never_polls(self):
+        self._image_for_drain()
+        before = self.read("image", "happy", "image-original")
+        with patch.object(self.images, "_run_resume_poll") as poll:
+            with patch.object(self.images, "_save_locked", side_effect=RuntimeError("commit failed")):
+                with self.assertRaisesRegex(RuntimeError, "commit failed"):
+                    self.images.resume_poll({"id": "happy"}, "image-original")
+            self.assertTrue(self.admission.stop(timeout=2))
+            self.assertEqual(before, self.read("image", "happy", "image-original"))
+            poll.assert_not_called()
+
+    def test_drain_between_image_slots_preserves_the_sent_prefix(self):
+        self.image("partial-drain")
+        context = self.admission.claim_next()
+        self.admission.update_claim(context, _expected_sends=2)
+        context.image_slot(0)
+        context.before_send_with_marker()
+        context.image_slot_complete(0)
+        self.admission.update_claim(context, _scheduling={"min_send_interval_seconds": 120})
+        self.admission.stop()
+        with patch("services.pool_admission.time.sleep", side_effect=AssertionError("sleep after stop")):
+            with self.assertRaisesRegex(AdmissionLost, "PROVIDER_STOPPING"):
+                context.image_slot(1)
+        row = context.receipt()
+        self.assertEqual((row["_completed_slot"], row["_last_sent_sequence"]), (0, 0))
+        self.assertTrue(row["_submission_started"])
+        self.assertNotEqual(row["status"], "queued")
+        self.assertEqual(sum(e["stage"] == "send_call_started" for e in row["_execution_timeline"]), 1)
+
+    def test_drain_keeps_submitted_original_and_finishes_its_response(self):
+        self.submit("drain-after-send")
+        context = self.admission.claim_next()
+
+        def in_flight(_body, on_cursor):
+            context.before_send_with_marker()
+            self.admission.stop()
+            return {"content": "saved-after-stop"}
+
+        self.text.runner = in_flight
+        self.admission.execute(context)
+        with self.store.connect() as db:
+            row = self.store.read_receipt(db, "text", "happy", context.request_id)
+        self.assertEqual((row["status"], row.get("content")), ("succeeded", "saved-after-stop"))
+        self.assertEqual(sum(e["stage"] == "send_call_started" for e in row["_execution_timeline"]), 1)
+        self.assertIsNone(build(self.root, self.clock)[2].claim_next())
+
     def test_free_chat_summary_claim_and_send_use_observed_model(self):
         self.accounts.update_account("fixture-token-0", {"type": "Free"})
         self.admission.model_types = lambda _: ModelRoute(
@@ -928,6 +1189,72 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertTrue(self.read("text", "happy", "single-snapshot")["_submission_started"])
 
+    def test_send_marker_reads_occupancy_and_finished_evidence_in_one_pass(self):
+        self.submit("one-pass")
+        context = self.admission.claim_next()
+        queries = []
+        connect = self.store._connect
+
+        def traced(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(queries.append)
+            return db
+
+        with patch.object(self.store, "_connect", side_effect=traced):
+            context.before_send_with_marker()
+        scans = [sql.split(" FROM ", 1)[1].split()[0] for sql in queries
+                 if sql.startswith("SELECT rowid,") and "_claim_receipt_projection" in sql]
+        self.assertEqual(scans, ["requests", "image_requests"])
+        self.assertTrue(self.read("text", "happy", "one-pass")["_submission_started"])
+
+    def test_unused_legacy_image_evidence_cannot_block_independent_text(self):
+        self.submit("own-text")
+        context = self.admission.claim_next()
+        with self.store.transaction() as db:
+            for key, field in (("old-retry", {"_same_session_retry_of": "unrelated"}),
+                               ("old-transfer", {"_advanced_session": {}})):
+                # These malformed terminal images have no owner or task ID.
+                # They are neither active nor part of a text-only correction.
+                db.execute("INSERT INTO image_requests VALUES(?,?)",
+                           (key, json.dumps({"status": "succeeded", **field})))
+        context.before_send_with_marker()
+        self.assertTrue(self.read("text", "happy", "own-text")["_submission_started"])
+
+    def test_guard_includes_overlapping_legacy_rows_in_the_right_sets(self):
+        statuses = ("queued", "not_started", "running", "unknown", "failed", "error")
+        variants = [
+            {"status": "running"}, {"status": "unknown", "_advanced_session": {}},
+            {"status": "succeeded", "_completion": {"state": "pending"}, "_same_session_retry_of": "a",
+             "_supersedes_incomplete": True},
+            {"status": "succeeded", "_terminal_empty_correction_of": None},
+            {"status": "succeeded", "_supersedes_incomplete": 1, "upstream_unfinished": "1"},
+            {"status": "success", "_completion": {}, "_advanced_session": []},
+            {"status": None, "upstream_unfinished": 1}, {"_completion": {"state": None}},
+            {"status": "succeeded", "_completion": {"state": "result_ready"}, "_advanced_session": {}},
+            {"status": "succeeded", "_same_session_retry_of": None, "upstream_unfinished": True},
+            {"status": "succeeded", "_completion": {"state": "completed"}, "_supersedes_incomplete": True},
+            {"status": "success", "_completion": "pending"}, {"_advanced_session": {}},
+            {"status": "failed", "_terminal_empty_correction_of": "a"}, {"status": "not_started"},
+        ]
+        def keys(rows):
+            return [(k, owner, rid) for k, owner, rid, _ in rows]
+
+        with self.store.transaction() as db:
+            for owner in ("second", "first"):
+                for i, variant in enumerate(variants):
+                    raw = json.dumps({**variant, "request_id": str(i), "id": str(i), "owner_id": owner,
+                                      "content": "saved text", "data": [{"b64_json": "saved image"}]})
+                    db.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, str(i), "hash", raw))
+                    db.execute("INSERT INTO image_requests VALUES(?,?)", (owner + ":" + str(i), raw))
+            actual = self.store.send_guard_receipts(db, statuses)
+            occupancy = self.store.receipts(db, statuses=statuses, include_pending_completion=True,
+                                            include_upstream_unfinished=True)
+            self.assertEqual(keys(actual[0]), keys(occupancy))
+            self.assertEqual(keys(actual[1]), [("text", "second", "3"), ("text", "first", "3")])
+            self.assertTrue(all(isinstance(row, ReceiptProjection) for group in actual for *_, row in group))
+            self.assertEqual(actual[1][0][3]["content"], "saved text")
+            self.assertEqual(actual[0][-1][3]["data"], [{"b64_json": "saved image"}])
+
     def test_final_guard_does_not_decode_unrelated_active_result_payloads(self):
         self.submit("ready-to-send")
         context = self.admission.claim_next()
@@ -977,6 +1304,10 @@ class AdmissionTests(unittest.TestCase):
                         queries = []
                         db.set_trace_callback(queries.append)
                         actual = self.store.claim_receipts(db, **kwargs)
+                        if statuses and completion and unfinished:
+                            guard, _ = self.store.send_guard_receipts(db, statuses)
+                            self.assertEqual([(k, o, i) for k, o, i, _ in guard],
+                                             [(k, o, i) for k, o, i, _ in expected])
                         db.set_trace_callback(None)
                         self.assertEqual({(k, o, i): dict(r) for k, o, i, r in actual},
                                          {(k, o, i): r for k, o, i, r in expected})
@@ -1043,6 +1374,87 @@ class AdmissionTests(unittest.TestCase):
         with patch("services.pool_admission.physical_conversation_key", side_effect=tracked):
             context.before_send()
         self.assertNotIn("succeeded-transfer-peer", checked)
+
+    def test_invalid_send_count_blocks_only_the_original_group_until_repaired(self):
+        self.submit("bad", client_conversation_id="reserved")
+        self.submit("later", client_conversation_id="reserved")
+        self.submit("other")
+        with self.store.transaction() as db:
+            first = self.store.read_receipt(db, "text", "happy", "bad")
+            first["_expected_sends"] = "unreadable"
+            self.store.write_receipt(db, "text", "happy", "bad", first)
+        independent = self.admission.claim_next()
+        self.assertEqual(independent.request_id, "other")
+        self.admission.execute(independent)
+        self.assertIsNone(self.admission.claim_next())
+        rejected = self.read("text", "happy", "bad")
+        self.assertIn("invalid_send_count", rejected["waiting"]["reasons"])
+        self.assertEqual(rejected["waiting"]["action"], "check_original_receipt")
+        self.assertEqual(rejected["_input_ref"], first["_input_ref"])
+        self.assertFalse(rejected.get("_submission_started"))
+        self.assertIn("earlier_group_request_unfinished", self.read("text", "happy", "later")["waiting"]["reasons"])
+        with self.store.transaction() as db:
+            rejected["_expected_sends"] = "1"
+            self.store.write_receipt(db, "text", "happy", "bad", rejected)
+        self.assertEqual(self.admission.claim_next().request_id, "bad")
+
+    def test_invalid_count_after_claim_cannot_release_or_send_a_turn(self):
+        self.image("in-flight")
+        claim = self.admission.claim_next()
+        self.admission.update_claim(claim, _expected_sends={"old": 2}, _turn_reserved=True)
+        claim.release_turn()
+        self.assertTrue(self.read("image", "happy", "in-flight")["_turn_reserved"])
+        with self.assertRaisesRegex(AdmissionLost, "send count"):
+            claim.before_send_with_marker()
+        saved = self.read("image", "happy", "in-flight")
+        # A failed final guard proves this preparation never sent. Release
+        # its local claim and retain the same blocked original, not a new job.
+        self.assertFalse(saved["_turn_reserved"])
+        self.assertEqual(saved["status"], "queued")
+        self.assertEqual(saved["waiting"]["reasons"], ["invalid_send_count"])
+        self.assertEqual(saved["waiting"]["action"], "check_original_receipt")
+        self.assertFalse(saved.get("_submission_started"))
+        self.assertFalse(any(e.get("stage") == "send_call_started" for e in saved.get("_execution_timeline", [])))
+
+    def test_legacy_send_count_keeps_absent_single_and_explicit_multi_slot(self):
+        from services.pool_admission import expected_send_count
+        self.assertEqual(expected_send_count({}), 1)
+        for value, count in (("01", 1), ("2", 2), (2.0, 2), (4, 4)):
+            self.assertEqual(expected_send_count({"_expected_sends": value}), count)
+
+    def test_unreadable_count_never_releases_a_possible_image_slot(self):
+        from services.pool_admission import image_generation_active, image_result_stage
+        for value in ("broken", 0, False, {}, [2], 1.5, "-3"):
+            with self.subTest(value=value):
+                row = {"status": "error", "_expected_sends": value, "upstream_unfinished": True,
+                       "_upstream_terminal": True, "request_message_id": "original"}
+                self.assertTrue(image_generation_active("image", row, False))
+                self.assertEqual(image_result_stage(dict(row, status="running")), "needs_attention")
+                self.assertEqual(image_result_stage(dict(row, status="running", result_file_ids=["saved"])),
+                                 "assets_discovered")
+                downloaded = dict(row, status="running", _pending_image_output={"output_ref": "saved", "coverage": {}})
+                self.assertEqual(image_result_stage(downloaded), "downloaded_waiting_original_confirmation")
+
+    def test_terminal_history_does_not_parse_old_dispatch_fields_or_hide_unfinished_images(self):
+        self.submit("independent")
+        old = {"id": "archived", "owner_id": "other", "status": "success",
+               "_account_resource": "legacy", "_expected_sends": "legacy-unknown",
+               "upstream_unfinished": False, "data": [{"b64_json": "saved"}]}
+        occupied = {"id": "awaiting", "owner_id": "other", "status": "success",
+                    "provider_account_identity": "account-0", "upstream_unfinished": True}
+        with self.store.transaction() as db:
+            for row in (old, occupied):
+                self.store.write_receipt(db, "image", "other", row["id"], row)
+        claim = self.admission.claim_next()
+        self.assertEqual(claim.request_id, "independent")
+        with self.store.connect() as db:
+            view = self.admission._snapshot(self.admission._rows(), self.store.claim_receipts(db),
+                                            self.admission.settings(), {}, self.clock(), {}, db=db,
+                                            capacity_only=True)
+            self.assertEqual(sum(r.occupied for r in view.resources if r.key.startswith("image:")), 1)
+        claim.before_send_with_marker()
+        self.assertEqual(self.read("image", "other", "archived"), old)
+        self.assertEqual(self.read("image", "other", "awaiting"), occupied)
 
     def test_send_guard_preserves_legacy_unfinished_image_capacity(self):
         self.image("new-image")
@@ -2939,6 +3351,63 @@ class AdmissionTests(unittest.TestCase):
         self.assertTrue(guard_done.is_set())
         self.assertEqual(errors, [])
         self.assertEqual(result["context"].request_id, "second")
+
+    def test_final_occupancy_scan_yields_account_lock_and_rechecks_edits_before_intent(self):
+        self.submit("slow-send-scan")
+        claim = self.admission.claim_next()
+        scanned, resume = threading.Event(), threading.Event()
+        original = self.admission._snapshot
+
+        def hold(*args, **kwargs):
+            view = original(*args, **kwargs)
+            if kwargs.get("capacity_only"):
+                scanned.set()
+                if not resume.wait(4):
+                    raise TimeoutError("test did not release occupancy scan")
+            return view
+
+        with patch.object(self.admission, "_snapshot", side_effect=hold), ThreadPoolExecutor(2) as executor:
+            sending = executor.submit(claim.before_send_with_marker)
+            try:
+                self.assertTrue(scanned.wait(2))
+                edit = executor.submit(self.accounts.update_account, "fixture-token-0", {"status": "禁用"})
+                edit.result(timeout=1)
+            finally:
+                resume.set()
+            with self.assertRaises(AdmissionLost):
+                sending.result(timeout=2)
+        row = claim.receipt()
+        self.assertFalse(row.get("_submission_started"))
+        self.assertFalse(row.get("_turn_reserved"))
+        self.assertFalse(any(e["stage"] == "send_call_started" for e in row["_execution_timeline"]))
+        self.assertEqual(row["waiting"]["reasons"], ["account_authority_busy"])
+
+    def test_final_guard_is_not_mistaken_for_slow_preparation(self):
+        self.submit("already-prepared")
+        claim = self.admission.claim_next()
+        self.submit("not-yet-prepared")
+        reached, release = threading.Event(), threading.Event()
+        authority = self.admission._read_account_authority
+
+        def waiting():
+            if threading.current_thread().name.startswith("prepared-send"):
+                reached.set()
+                if not release.wait(4):
+                    raise TimeoutError("guard did not resume")
+            return authority()
+
+        with patch.object(self.admission, "_read_account_authority", waiting), ThreadPoolExecutor(
+                1, thread_name_prefix="prepared-send") as executor:
+            sending = executor.submit(claim.before_send_with_marker)
+            try:
+                self.assertTrue(reached.wait(2))
+                self.clock.now += 2
+                self.assertIsNone(self.admission.claim_next(), "same turn was already at the send guard")
+            finally:
+                release.set()
+            sending.result(timeout=2)
+        self.assertTrue(claim.receipt()["_submission_started"])
+        self.assertEqual(self.read("text", "happy", "not-yet-prepared")["status"], "queued")
 
     def test_slow_planning_snapshot_releases_account_lock_for_capacity_read(self):
         """The expensive planner must not serialize a read-only capacity view."""
@@ -5328,6 +5797,53 @@ class AdmissionTests(unittest.TestCase):
     def test_busy_account_reader_releases_writer_at_send_recheck(self):
         self._exercise_busy_account_writer("send-commit")
 
+    def test_text_progress_and_image_writers_keep_their_place_against_later_claims(self):
+        # Text, image and admission can hold separate handles to one store.
+        # Stall just before SQLite acquires its native lock to make the race
+        # deterministic. Readers and an unrelated store must remain free.
+        self.submit("progress")
+        self.image("progress-image")
+        self.store.initialize()
+        for service, persist in (
+            (self.text, lambda: self.text._update("happy", "progress", conversation_id="read-original")),
+            (self.images, lambda: self.images._update_task("happy:progress-image", conversation_id="image-original")),
+        ):
+            with self.subTest(writer=type(service).__name__):
+                reached, release = threading.Event(), threading.Event()
+                original = service.store._connect
+                def held(**kwargs):
+                    db = original(**kwargs)
+                    if threading.current_thread().name.startswith("pending-result"):
+                        def trace(sql):
+                            if sql == "BEGIN IMMEDIATE":
+                                reached.set()
+                                release.wait(4)
+                        db.set_trace_callback(trace)
+                    return db
+
+                peer = TaskStore(self.store.path)
+                peer.initialize()
+                with patch.object(service.store, "_connect", side_effect=held), ThreadPoolExecutor(
+                        1, thread_name_prefix="pending-result") as workers:
+                    future = workers.submit(persist)
+                    try:
+                        self.assertTrue(reached.wait(2))
+                        with self.store.connect() as db:
+                            self.assertEqual(db.execute("SELECT 1").fetchone()[0], 1)
+                        with TaskStore(self.root / "other.sqlite3").transaction(busy_timeout_secs=.2) as other:
+                            self.assertEqual(other.execute("SELECT 1").fetchone()[0], 1)
+                        from services.task_store import LocalWriterBusy
+                        with self.assertRaises(LocalWriterBusy):
+                            with peer.transaction(busy_timeout_secs=.05):
+                                self.fail("a different handle overtook an earlier writer")
+                    finally:
+                        release.set()
+                    future.result(timeout=2)
+                with peer.transaction(busy_timeout_secs=.3) as db:
+                    self.assertEqual(db.execute("SELECT 1").fetchone()[0], 1)
+        self.assertEqual(self.read("text", "happy", "progress")["conversation_id"], "read-original")
+        self.assertEqual(self.read("image", "happy", "progress-image")["conversation_id"], "image-original")
+
     def test_pending_receipt_writer_precedes_later_admission_without_blocking_reads(self):
         # SQLite's busy handler sleeps between polls. A later admission can
         # otherwise repeatedly win the gap before a waiting receipt retries.
@@ -5396,19 +5912,30 @@ class AdmissionTests(unittest.TestCase):
                 self.assertIsNone(self.store.runtime(db, "test-writer"))
 
     def test_persistent_sqlite_contention_stops_heartbeat_and_fences_old_executor(self):
-        self._check_persistent_writer_contention(TaskStore(self.store.path))
+        # Bypass the process-wide turn queue as a separate SQLite writer would.
+        @contextmanager
+        def external_writer():
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                yield
+
+        self._check_persistent_writer_contention(external_writer(), local=False)
 
     def test_local_queue_timeout_also_stops_heartbeat_and_fences_old_executor(self):
-        self._check_persistent_writer_contention(self.store)
+        for holder in (self.store, TaskStore(self.store.path)):
+            with self.subTest(same_instance=holder is self.store):
+                self._check_persistent_writer_contention(holder.transaction(), local=True,
+                                                         name=f"local-{len(self.calls)}")
 
-    def _check_persistent_writer_contention(self, holder):
-        self.submit("one-original")
+    def _check_persistent_writer_contention(self, holder, *, local, name="one-original"):
+        sent_before = len(self.calls)
+        self.submit(name)
         claim = self.admission.claim_next()
         done = threading.Event()
         with patch.object(self.admission, "CLAIM_SECONDS", .18), \
                 patch.object(self.admission, "CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS", .01), \
                 patch.object(self.admission, "CLAIM_HEARTBEAT_RETRY_SECS", .01), \
-                patch("services.pool_admission.logger.warning") as logged, holder.transaction():
+                patch("services.pool_admission.logger.warning") as logged, holder:
             heart = self.admission._start_claim_heartbeat(claim, done, name="held-writer")
             try:
                 heart.join(1)
@@ -5416,12 +5943,12 @@ class AdmissionTests(unittest.TestCase):
                 events = [entry.args[0] for entry in logged.call_args_list]
                 self.assertEqual([e["stage"] for e in events],
                                  ["claim_heartbeat_failed", "claim_heartbeat_exhausted"])
-                if holder is self.store:
+                if local:
                     self.assertTrue(all(e["error_type"] == "LocalWriterBusy" and "sqlite_errorcode" not in e
                                         for e in events))
                 else:
                     self.assertTrue(all(e["sqlite_errorcode"] == 5 for e in events))
-                self.assertNotIn("one-original", str(events))
+                self.assertNotIn(name, str(events))
             finally:
                 done.set()
                 heart.join(1)
@@ -5432,7 +5959,7 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaises(AdmissionLost):
             claim.before_send()
         self.admission.execute(recovered)
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), sent_before + 1)
 
     def test_claim_renewal_uses_writer_acquisition_time_after_sqlite_contention(self):
         self.submit("heartbeat-contention")
@@ -5958,6 +6485,41 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(len(response), 1)
         self.assertEqual(sum(event["stage"] == "send_call_started"
                              for event in self.read("text", "happy", "marker-contention")["_execution_timeline"]), 1)
+
+    def test_drain_during_clock_persistence_fences_direct_transport(self):
+        self._check_drain_after_intent(stream=False)
+
+    def test_drain_during_clock_persistence_fences_threaded_transport(self):
+        self._check_drain_after_intent(stream=True)
+
+    def _check_drain_after_intent(self, *, stream):
+        self.submit("stop-at-transport")
+        context = self.admission.claim_next()
+        clock = AccountRequestClock("stop-at-transport", self.root / "floor.json")
+        save, sent, committed = clock._save, [], []
+
+        def persist():
+            save()
+            if context._send_committed and not committed:
+                committed.append(True)
+                self.admission.stop(timeout=0)
+
+        def would_send(_context, _body):
+            url = ("https://chatgpt.com" if stream else "https://provider") + "/backend-api/conversation"
+            clock.request(lambda *_a, **_kw: sent.append(True), "POST", url,
+                          json={"model": "fixture-text"}, stream=stream,
+                          _account_request_model="fixture-text")
+
+        self.admission.register("text", would_send)
+        with patch.object(clock, "_save", side_effect=persist):
+            self.admission.execute(context)
+        receipt = self.read("text", "happy", "stop-at-transport")
+        self.assertEqual(committed, [True])
+        self.assertEqual(sent, [])
+        self.assertEqual((receipt["status"], receipt["error_code"]), ("unknown", "CONVERSATION_OUTCOME_UNKNOWN"))
+        self.assertTrue(receipt["_submission_started"])
+        self.assertEqual(sum(e["stage"] == "send_call_started" for e in receipt["_execution_timeline"]), 1)
+        self.assertIsNone(build(self.root, self.clock)[2].claim_next())
 
     def test_clock_floor_persistence_failure_keeps_committed_marker_unknown_and_unsent(self):
         self.submit("marker-floor-failure")

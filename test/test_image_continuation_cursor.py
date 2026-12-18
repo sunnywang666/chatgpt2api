@@ -211,15 +211,28 @@ def test_completed_past_tool_recap_is_context_only(harness, case):
 @pytest.mark.parametrize("changes", [dict(status="success"), dict(error_code="RESULT_UNRECOVERABLE"),
     dict(upstream_unfinished=True), dict(data=[{"url": "old"}]), dict(_pending_image_result_ids=["old"]),
     dict(_recovery_paused=True), dict(_recovery_suppressed=True), dict(_executing=True), dict(_turn_reserved=True),
-    dict(_claim_id="active", _claim_until=time.time()+1000), dict(recovery_claim_id="active"),
+    dict(_claim_id="active"), dict(recovery_claim_id="active"),
     dict(_claim_id="unknown", _claim_until="bad"), dict(_claim_id="unknown", _claim_until=None),
     dict(_claim_id="unknown", _claim_until="NaN"), dict(_recovery_claim_until="unconfirmed"),
     dict(_completion={"replacement_id": "child", "state": "retry_queued"})])
 def test_ineligible_receipt_never_contacts_upstream(harness, changes):
     service, backend, _ = harness
+    if changes.get("_claim_id") == "active":
+        # Collection may precede this test by more than the lease lifetime.
+        changes = {**changes, "_claim_until": time.time() + 1000}
     update_receipt(service, **changes)
     with pytest.raises(ImageThreadError): service.continuation_cursor(OWNER, "policy-task", ANCHORS)
     assert backend.reads == 0
+
+
+def test_expired_read_claim_allows_proof_without_rewriting_the_original(harness):
+    service, backend, _ = harness
+    update_receipt(service, _claim_id="expired", _claim_until=time.time() - 1)
+    before = read_receipt(service)
+    proof = service.continuation_cursor(OWNER, "policy-task", ANCHORS)
+    assert proof["source_task_id"] == "policy-task"
+    assert backend.reads == 1
+    assert read_receipt(service) == before
 
 
 @pytest.mark.parametrize("field", list(ANCHORS))

@@ -67,6 +67,19 @@ class PlannerTests(unittest.TestCase):
     def test_ready_item_is_selected(self):
         self.assertEqual(choose_next(fixture(),100).dispatch.account, 'account-0')
 
+    def test_invalid_send_count_keeps_order_barrier_without_consuming_capacity(self):
+        first = replace(request(1, group="one"), send_count_valid=False)
+        following = request(2, group="one")
+        independent = request(3, group="two")
+        result = choose_next(fixture(requests=[first, following, independent]), 100)
+        self.assertEqual(result.dispatch.ref, independent.ref)
+        blocked = {r.ref: r for r in result.deferred}
+        self.assertEqual(blocked[first.ref].reasons, ("invalid_send_count",))
+        self.assertIsNone(blocked[first.ref].next_at)
+        self.assertIn("earlier_group_request_unfinished", blocked[following.ref].reasons)
+        with self.assertRaises(InvalidSnapshot):
+            replace(first, send_count_valid=1)
+
     def test_trusted_product_lane_keeps_fresh_products_in_the_last_phase(self):
         image = request(1, source='listing', fair_group='product-continuation:image', product_lane='continuation')
         fresh = request(2, source='listing', fair_group='product-new', product_lane='new')

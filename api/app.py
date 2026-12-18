@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import os
 from threading import Event
@@ -32,16 +33,21 @@ def create_app() -> FastAPI:
         try:
             yield
         finally:
-            admission.stop()
+            stop_event.set()
+            # Stop admission before detaching the services that persist results.
+            # Keep the event loop free while already-sent calls finish.
+            await asyncio.to_thread(admission.stop, timeout=None)
+            # The watcher can still be committing a leased observation or
+            # account update even with an empty task queue. Keep its services
+            # attached until the watcher and its refresh executor have exited.
+            await asyncio.to_thread(thread.join)
             from services.text_task_service import text_task_service
             from services.image_task_service import image_task_service
             if text_task_service.admission is admission:
                 text_task_service.admission = None
             if image_task_service.admission is admission:
                 image_task_service.admission = None
-            stop_event.set()
-            thread.join(timeout=1)
-            cleanup_thread.join(timeout=1)
+            await asyncio.to_thread(cleanup_thread.join)
             backup_service.stop()
 
     app = FastAPI(title="chatgpt2api", version=app_version, lifespan=lifespan)

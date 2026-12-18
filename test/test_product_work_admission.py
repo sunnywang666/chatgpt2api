@@ -1696,6 +1696,30 @@ def test_unbound_work_uses_eligible_sibling_account(runtime, blocker):
     assert claimed.selected_account()["provider_account_identity"] == "account-1"
 
 
+def test_invalid_count_is_not_a_capacity_refusal_after_repair(runtime, tmp_path):
+    from services.first_turn_allocation import refused_before_send
+    from services.pool_admission import AdmissionLost
+
+    clock, accounts, _, admission, _, _ = runtime
+    accounts.update_account("fixture-token-1", {"managed_disabled": True}, quiet=True)
+    text_submit(runtime, "original")
+    original = admission.claim_next()
+    assert original and original.receipt()["provider_account_identity"] == "account-0"
+    admission.update_claim(original, _expected_sends="unreadable")
+    with pytest.raises(AdmissionLost, match="send count"):
+        original.before_send_with_marker()
+    update_receipt(runtime, "text", "owner-a", "original", _expected_sends=1)
+    clock.now += 2
+    repaired = receipt(runtime, "text", "owner-a", "original")
+    assert not refused_before_send("owner-a", "original", repaired, clock())
+    assert repaired["_execution_timeline"][-1]["reason"] == "invalid_send_count"
+    accounts.update_account("fixture-token-0", {"managed_disabled": True}, quiet=True)
+    accounts.update_account("fixture-token-1", {"managed_disabled": False, "status": "正常"}, quiet=True)
+    _, _, restored = build(tmp_path, clock)
+    assert restored.claim_next() is None
+    assert receipt(runtime, "text", "owner-a", "original")["provider_account_identity"] == "account-0"
+
+
 def _capacity_refused_first_turn(runtime, *, native=False, bound=False):
     from services.pool_admission import PreparedCapacityBusy
 

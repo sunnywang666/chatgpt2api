@@ -839,6 +839,54 @@ class ProductionOrdinaryReadEdgeTests(unittest.TestCase):
         self.assertEqual(self.sent, [("POST", "conversation", 10000), ("GET", "original", 10010),
                                     ("POST", "files", 10020), ("POST", "conversation", 10060)])
 
+    def test_file_wait_releases_shared_clock_and_honors_a_later_cooldown(self):
+        # A file operation used to sleep through a provider backoff while
+        # holding the cross-process clock needed to read or extend that floor.
+        with self.clock.lock:
+            self.clock.limited(120, retry_after_present=True)
+        peer = AccountRequestClock("account", self.clock.state_path)
+        delays = []
+
+        def progress(delay):
+            self.assertLess(len(delays), 2)
+            self.assertTrue(peer.lock.acquire(blocking=False))
+            try:
+                self.assertEqual(peer.cooldown_until, self.now[0] + delay)
+                if not delays:
+                    peer.limited(180, retry_after_present=True)
+            finally:
+                peer.lock.release()
+            delays.append(delay)
+            self.advance(delay)
+
+        with patch("services.account_request_pacing.time.sleep", side_effect=progress):
+            self.clock.request(self.send, "POST", "https://provider/backend-api/files")
+        self.assertEqual(delays, [120, 60])
+        self.assertEqual(self.sent, [("POST", "files", 10180)])
+        self.assertFalse(self.clock.lock.locked())
+
+    def test_file_wait_uses_original_deadline_when_another_process_extends_backoff(self):
+        from services.account_request_pacing import AccountRequestDeadlineExceeded
+        with self.clock.lock:
+            self.clock.limited(120, retry_after_present=True)
+
+        def extend(delay):
+            peer = AccountRequestClock("account", self.clock.state_path)
+            self.assertTrue(peer.lock.acquire(blocking=False))
+            try:
+                peer.limited(300, retry_after_present=True)
+            finally:
+                peer.lock.release()
+            self.advance(delay)
+
+        with patch("services.account_request_pacing.time.sleep", side_effect=extend):
+            with self.assertRaises(AccountRequestDeadlineExceeded):
+                self.clock.request(self.send, "POST", "https://provider/backend-api/files",
+                                   _account_request_deadline_monotonic=self.now[0] + 150)
+        self.assertEqual(self.sent, [])
+        self.assertFalse(self.clock.lock.locked())
+        self.assertEqual(AccountRequestClock("account", self.clock.state_path).cooldown_until, 10300)
+
     def test_429_after_original_preserves_global_cooldown_on_restart(self):
         self.book()
         def limited(method, url, **kwargs):

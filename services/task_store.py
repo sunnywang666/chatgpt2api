@@ -17,10 +17,20 @@ import stat
 import threading
 import time
 import uuid
+import weakref
 
 
 class LocalWriterBusy(sqlite3.OperationalError):
     """A same-process receipt writer did not get its turn within the SQLite wait budget."""
+
+
+def sqlite_writer_busy(error):
+    """Recognize only actual local or SQLite contention, never an I/O error."""
+    if isinstance(error, LocalWriterBusy):
+        return True
+    code = getattr(error, "sqlite_errorcode", None)
+    return (isinstance(error, sqlite3.OperationalError) and type(code) is int
+            and (code & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
 
 
 def sqlite_diagnostics(error):
@@ -583,8 +593,15 @@ def _unpack(value):
     raise ValueError("invalid durable input")
 
 
+class _LocalWriteOrder:
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.turns = []
+
+
 class TaskStore:
     _creation_lock = threading.Lock()
+    _write_orders = weakref.WeakValueDictionary()
 
     def set_recovery_paused(self, kind, owner, request_id, paused, expected_version=None):
         # Serialize with both original-result claim paths. Never touch leases,
@@ -646,8 +663,15 @@ class TaskStore:
         self.path = Path(path)
         self.input_dir = self.path.parent / (self.path.stem + "_inputs")
         self._schema_lock = threading.Lock()
-        self._write_order = threading.Condition()
-        self._writers = []
+        # Text, image and admission services may open distinct handles to
+        # the same database. Share only their local writer order, never a
+        # SQLite connection or the lifetime of an unrelated store.
+        key = (os.getpid(), self.path.resolve())
+        with self._creation_lock:
+            order = self._write_orders.get(key)
+            if order is None:
+                self._write_orders[key] = order = _LocalWriteOrder()
+        self._local_order = order
         self._ready = False
 
     def _connect(self, *, busy_timeout_secs=30.0):
@@ -740,19 +764,20 @@ class TaskStore:
     def transaction(self, *, busy_timeout_secs=30.0):
         # SQLite retries a busy writer at increasing intervals. Repeated
         # planning can otherwise overtake an earlier heartbeat or result
-        # between polls. Order only this store's local writers; readers and
+        # between polls. Order only this database's local writers. Readers and
         # other processes still use SQLite directly. Never hold the condition
         # across a database call, and charge queue time to the original wait.
+        order = self._local_order
         turn = None
         try:
             with self.connect(busy_timeout_secs=busy_timeout_secs) as db:
                 remaining = None
-                with self._write_order:
+                with order.condition:
                     turn = object()
-                    self._writers.append(turn)
-                    if self._writers[0] is not turn:
+                    order.turns.append(turn)
+                    if order.turns[0] is not turn:
                         deadline = time.monotonic() + busy_timeout_secs
-                        if not self._write_order.wait_for(lambda: self._writers[0] is turn, timeout=busy_timeout_secs):
+                        if not order.condition.wait_for(lambda: order.turns[0] is turn, timeout=busy_timeout_secs):
                             raise LocalWriterBusy("local task writer wait expired")
                         remaining = max(0, int((deadline - time.monotonic()) * 1000))
                 if remaining is not None:
@@ -761,9 +786,9 @@ class TaskStore:
                 yield db
         finally:
             if turn is not None:
-                with self._write_order:
-                    self._writers.remove(turn)
-                    self._write_order.notify_all()
+                with order.condition:
+                    order.turns.remove(turn)
+                    order.condition.notify_all()
 
     @contextmanager
     def final_receipt_write(self):
@@ -921,7 +946,7 @@ class TaskStore:
             yield "image", row["owner_id"], row["id"], row
 
     def claim_receipts(self, db, *, statuses=None, include_pending_completion=False,
-                       include_upstream_unfinished=False, dashboard=False):
+                       include_upstream_unfinished=False, dashboard=False, include_turn_corrections=False):
         """Return every receipt from its covering scheduling projection.
 
         ``content`` and ``data`` retain their ordinary mapping behavior, but
@@ -937,7 +962,8 @@ class TaskStore:
             # path, extract status from the indexed TEXT projection instead.
             # Keep the direct status index seek for status-only selection.
             status = (f"json_extract({_CLAIM_METADATA},'$.status')"
-                      if include_pending_completion or include_upstream_unfinished else _CLAIM_STATUS)
+                      if include_pending_completion or include_upstream_unfinished or include_turn_corrections
+                      else _CLAIM_STATUS)
             conditions.append(status + " IN (" + ",".join("?" for _ in values) + ")")
         # Read exceptional occupancy from the existing covering projection too.
         # Referring to canonical receipt here would parse every saved result
@@ -950,7 +976,14 @@ class TaskStore:
             conditions.append(f"json_extract({_CLAIM_METADATA},'$.upstream_unfinished')=1")
         where = (" WHERE (" + " OR ".join(conditions) + ")" if conditions
                  else " WHERE 0" if statuses is not None else "")
-        return self._projected_receipts(db, where, values, dashboard=dashboard)
+        # The send guard also needs a few successful text corrections. Never
+        # apply this text-only predicate to historical image metadata.
+        text_where = where
+        if include_turn_corrections and where:
+            text_where += (f" OR (json_extract({_CLAIM_METADATA},'$.status')='succeeded' AND "
+                           f"(json_type({_CLAIM_METADATA},'$._same_session_retry_of') IS NOT NULL OR "
+                           f"json_type({_CLAIM_METADATA},'$._terminal_empty_correction_of') IS NOT NULL))")
+        return self._projected_receipts(db, where, values, dashboard=dashboard, text_where=text_where)
 
     @staticmethod
     def _dashboard_rows(db, sql, values, columns):
@@ -1033,7 +1066,7 @@ class TaskStore:
                 (json.dumps(list(parents)),))}
         return rows, hashes
 
-    def _projected_receipts(self, db, where, values, *, dashboard=False, text_only=False):
+    def _projected_receipts(self, db, where, values, *, dashboard=False, text_only=False, text_where=None):
         rows = []
 
         def load_canonical(kind, owner, request_id):
@@ -1063,7 +1096,8 @@ class TaskStore:
         # JSON values.  Read rowid from the covering index and restore the same
         # order in Python using only small scalar references.
         text_sql = (f"SELECT rowid,owner,id,{_CLAIM_METADATA},{_CONTENT_TYPE},{_DATA_TYPE}" +
-                    " FROM requests INDEXED BY requests_claim_receipt_projection" + where.format(owner="owner"))
+                    " FROM requests INDEXED BY requests_claim_receipt_projection" +
+                    (text_where if text_where is not None else where).format(owner="owner"))
         text_rows = list(self._dashboard_rows(db, text_sql, values, "rid,owner,id,meta,ct,dt")
                          if dashboard else db.execute(text_sql, values))
         text_rows.sort(key=lambda row: row[0])
@@ -1083,13 +1117,22 @@ class TaskStore:
             rows.append(projected("image", compact_receipt["owner_id"], compact_receipt["id"], compact_receipt, content, data))
         return rows
 
-    def completed_turn_corrections(self, db):
-        # Only these successful text continuations participate in empty-turn
-        # transfer. They are not active physical/image occupancy candidates.
-        where = (f" WHERE json_extract({_CLAIM_METADATA},'$.status')='succeeded' AND "
-                 f"(json_type({_CLAIM_METADATA},'$._same_session_retry_of') IS NOT NULL OR "
-                 f"json_type({_CLAIM_METADATA},'$._terminal_empty_correction_of') IS NOT NULL)")
-        return self._projected_receipts(db, where, (), text_only=True)
+    def send_guard_receipts(self, db, statuses):
+        """Keep the old active order, then append corrections absent from it."""
+        rows = self.claim_receipts(db, statuses=statuses, include_pending_completion=True,
+                                   include_upstream_unfinished=True, include_turn_corrections=True)
+        active, corrections = [], []
+        for record in rows:
+            kind, _, _, row = record
+            if kind == "text" and row.get("status") == "succeeded" and "succeeded" not in statuses:
+                completion = row.get("_completion")
+                pending = (isinstance(completion, dict)
+                           and completion.get("state") not in ("completed", "result_ready"))
+                if not pending and row.get("upstream_unfinished") != 1:
+                    corrections.append(record)
+                    continue
+            active.append(record)
+        return active, corrections
 
     def capacity_transfer_candidates(self, db):
         # The send guard's occupancy rows omit successful children. Find

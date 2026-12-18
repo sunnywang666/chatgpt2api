@@ -529,8 +529,8 @@ def test_gallery_retry_only_on_db_or_reader_contention(gallery, monkeypatch, cas
     before = row(h.service, h.g)
     with monkeypatch.context() as patch:
         if case == "locked":
-            connect = h.service.store.connect
-            patch.setattr(h.service, "_db", lambda: connect(busy_timeout_secs=0.01))
+            transaction = h.service.store.transaction
+            patch.setattr(h.service.store, "transaction", lambda: transaction(busy_timeout_secs=0.01))
         with h.service.store.transaction() if case == "locked" else nullcontext():
             for dry in ([False] if case == "locked" else [True, False]):
                 response = h.client.post(h.url, json={**h.envelope, "dry_run": dry})

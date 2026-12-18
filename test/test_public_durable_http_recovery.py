@@ -59,7 +59,8 @@ def _server(root, mode):
                 return None
             port = json.loads(ready.read_text())["port"]
             try:
-                return port if _http(port, "", "GET", "/fixture-ready")[0] == 200 else None
+                path = "/health?format=json" if mode == "draining" else "/fixture-ready"
+                return port if _http(port, "", "GET", path)[0] == 200 else None
             except (OSError, http.client.HTTPException):
                 return None
         port = _wait(started)
@@ -943,6 +944,128 @@ def test_http_image_download_failure_restart_recovers_original_without_regenerat
     assert [download["ready"] for download in downloads] == [False, True]
 
 
+def test_server_sigterm_during_metadata_wait_drains_submitted_original_and_restarts(tmp_path):
+    from services.task_store import TaskStore
+    with _server(tmp_path, "draining") as (_, _, process):
+        _wait(lambda: (tmp_path / "sent").exists() and (tmp_path / "observing").exists())
+        process.terminate()
+        _wait(lambda: (tmp_path / "draining").exists(), timeout=5)
+        # A pending original must keep the writer attached until its receipt
+        # is saved. The account probe has no such right to wait out a cooldown.
+        _wait(lambda: (tmp_path / "probe-ended").exists(), timeout=3)
+        assert process.poll() is None
+        (tmp_path / "reply").touch()
+        assert process.wait(timeout=6) in (0, -signal.SIGTERM)
+    store = TaskStore(tmp_path / "text_tasks.sqlite3")
+    with store.connect() as db:
+        saved = store.read_receipt(db, "text", "happy", "drain-original")
+        assert (saved["status"], saved["content"]) == ("succeeded", "late result")
+        assert not saved.get("_executing")
+        assert sum(e["stage"] == "send_call_started" for e in saved["_execution_timeline"]) == 1
+    with _server(tmp_path, "draining") as (_, _, restarted):
+        _wait(lambda: (tmp_path / "rechecked").exists())
+        restarted.terminate()
+        assert restarted.wait(timeout=6) in (0, -signal.SIGTERM)
+    assert (tmp_path / "sent").read_text().splitlines() == ["drain-original"]
+    assert not (tmp_path / "probe-sent").exists()
+
+
+def test_server_sigterm_waits_for_account_observation_commit_without_active_tasks(tmp_path):
+    (tmp_path / "reply").touch()  # empty admission queue
+    (tmp_path / "hold-observation").touch()
+    with _server(tmp_path, "draining") as (_, _, process):
+        _wait(lambda: (tmp_path / "observing-original").exists())
+        process.terminate()
+        _wait(lambda: (tmp_path / "saving-observation").exists(), timeout=5)
+        try:
+            with pytest.raises(subprocess.TimeoutExpired):
+                process.wait(timeout=1.5)
+        finally:
+            (tmp_path / "save-observation").touch()
+        assert process.wait(timeout=6) in (0, -signal.SIGTERM)
+    assert (tmp_path / "observation-saved").is_file()
+    assert not (tmp_path / "sent").exists()
+
+
+def _serve_draining(root):
+    import uvicorn
+    from api import support
+    from api.app import create_app
+    from services import pool_admission
+    from services.account_request_pacing import AccountRequestClock
+    from services.request_context import current_request
+    from services.text_task_service import text_task_service
+    from test.test_pool_admission import build
+
+    (root / "fixture-key").write_text("drain-fixture")
+    fixture = root / "original"
+    fixture.mkdir(exist_ok=True)
+    (fixture / "accounts.json").write_text(json.dumps([{
+        "access_token": "fixture-token", "account_id": "fixture-account", "type": "Plus",
+        "provider_account_identity": "fixture-account", "quota": 999, "source_type": "web",
+        "status": "正常", "conversation_binding_ids": ["binding"], "limits_progress": [],
+    }]))
+    accounts, _, model = build(fixture, time.time)
+    clock = AccountRequestClock("watcher")
+    clock.cooldown_until = time.monotonic() + 180
+
+    def observe(_tokens):
+        (root / "observing").touch()
+        try:
+            clock.request(lambda *_a, **_kw: (root / "probe-sent").touch(),
+                          "GET", "https://local.invalid/backend-api/me")
+        finally:
+            (root / "probe-ended").touch()
+
+    support.account_service.list_normal_tokens = lambda: ["fixture-token"]
+    support.account_service.refresh_accounts = observe
+    if (root / "hold-observation").exists():
+        def observe_original(*, max_groups, stop_event):
+            (root / "observing-original").touch()
+            assert stop_event.wait(10)
+            (root / "saving-observation").touch()
+            _wait(lambda: (root / "save-observation").exists())
+            assert text_task_service.admission is not None
+            (root / "observation-saved").touch()
+
+        text_task_service.eligibility_watch.observe_due = observe_original
+    configure = pool_admission.configure_original_task_admission
+
+    def configure_fixture():
+        admission = configure()
+        admission.accounts = accounts
+        admission.settings, admission.model_types, admission.pacing = model.settings, model.model_types, model.pacing
+        admission.codex = None
+
+        def runner(_body, on_cursor):
+            context = current_request.get()
+            context.before_send_with_marker()
+            with (root / "sent").open("a") as f:
+                f.write(context.request_id + "\n")
+            assert admission._stop.wait(15)
+            (root / "draining").touch()
+            _wait(lambda: (root / "reply").exists())
+            return {"content": "late result"}
+
+        text_task_service.runner = runner
+        if (root / "reply").exists():
+            assert admission.claim_next() is None
+            (root / "rechecked").touch()
+        else:
+            text_task_service.submit("happy", {"client_request_id": "drain-original",
+                "client_conversation_id": "drain-session", "model": "fixture-text",
+                "messages": [{"role": "user", "content": "synthetic"}]})
+        return admission
+
+    pool_admission.configure_original_task_admission = configure_fixture
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(64)
+        listener.setblocking(False)
+        (root / "ready.json").write_text(json.dumps({"port": listener.getsockname()[1]}))
+        uvicorn.Server(uvicorn.Config(create_app(), log_level="error", access_log=False)).run(sockets=[listener])
+
+
 def _serve(root, mode):
     # Independent of the caller's optional sitecustomize offline guard: this
     # process must never initiate any outbound socket, including model probes.
@@ -955,6 +1078,8 @@ def _serve(root, mode):
     import requests.sessions
     curl_cffi.requests.Session.request = forbidden
     requests.sessions.Session.request = forbidden
+    if mode == "draining":
+        return _serve_draining(root)
     if mode in {"image-recovery", "image-completion", "image-fair-recovery", "image-download-recovery"}:
         return _serve_images(root, completion=mode == "image-completion", fair_recovery=mode == "image-fair-recovery",
                              download_recovery=mode == "image-download-recovery")

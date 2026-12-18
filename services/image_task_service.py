@@ -2555,10 +2555,18 @@ class ImageTaskService:
                 return _public_task(task)
             mode = task.get("mode", "generate")
             model = task.get("model", "gpt-image-2")
+            arguments = (key, conversation_id, extra_timeout_secs, base_url, dict(identity), mode, model,
+                         bool(allow_unrecoverable_retry), bool(deadline_expired), recovery_deadline)
+            name = f"image-resume-{_clean(task_id)[:16]}"
             recovery_context = None
             if self.admission is not None:
                 from services.pool_admission import ExecutionContext, unresolved_result
                 claim = uuid.uuid4().hex
+                recovery_context = ExecutionContext(self.admission, "image", owner, _clean(task_id), claim)
+                # Reserve the actual poll worker before changing the saved
+                # receipt. A late or failed launch leaves the original alone.
+                if self.admission._start_worker(name, self._run_claimed_resume, recovery_context, arguments) is None:
+                    return _public_task(task)
                 # The exact-ID read changes "error" to "running". Preserve
                 # the unknown turn already counted by the scheduler until
                 # the read produces evidence, without reserving a new turn.
@@ -2566,7 +2574,6 @@ class ImageTaskService:
                         and not task.get("_upstream_terminal") and unresolved_result("image", task))
                 task.update(_claim_id=claim, _claim_until=self.admission.clock() + self.admission.CLAIM_SECONDS,
                             _submission_started=True, _executing=True, _turn_reserved=held)
-                recovery_context = ExecutionContext(self.admission, "image", owner, _clean(task_id), claim)
             # 将任务状态重置为 running
             self._update_task(
                 key,
@@ -2575,17 +2582,18 @@ class ImageTaskService:
                 **({"deadline_recovery_started": True} if deadline_recovery_start else {}),
             )
 
-        # 启动新线程继续轮询
-        arguments = (key, conversation_id, extra_timeout_secs, base_url, dict(identity), mode, model,
-                     bool(allow_unrecoverable_retry), bool(deadline_expired), recovery_deadline)
-        thread = threading.Thread(
-            target=self.admission.run_recovery if recovery_context is not None else self._run_resume_poll,
-            args=(recovery_context, self._run_resume_poll, arguments) if recovery_context is not None else arguments,
-            name=f"image-resume-{_clean(task_id)[:16]}",
-            daemon=True,
-        )
-        thread.start()
+        if recovery_context is None:
+            threading.Thread(target=self._run_resume_poll, args=arguments, name=name, daemon=True).start()
         return _public_task(task)
+
+    def _run_claimed_resume(self, context, arguments):
+        # _transaction releases this lock only after commit or rollback.
+        # Re-read the durable claim before making any external request.
+        with self._lock, self.store.connect() as db:
+            row = self.store.read_receipt(db, "image", context.owner, context.request_id)
+            if not row or row.get("_claim_id") != context.claim or row.get("status") != TASK_STATUS_RUNNING:
+                return
+        context.admission.run_recovery(context, self._run_resume_poll, arguments)
 
     def recover_manual(
         self,

@@ -14,6 +14,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+from services.account_state_lock import BackgroundReadStopped, background_read
 from services.conversation_binding_service import ConversationBindingError
 from services.product_work import admission_control
 from services.task_store import TaskStore
@@ -235,13 +236,17 @@ class TextEligibilityWatch:
                 self.store.set_runtime(db, name, marker)
         return None
 
-    def _observe(self, marker):
+    def _observe(self, marker, stop_event=None):
         from services.account_service import account_service
         from services.model_service import model_catalog_service
         snapshot = account_service.inspect_bound_chat_for_watch(
             marker["binding_id"], marker["account_identity"], marker["model"])
         reason = snapshot["reason"]
         if reason == "account_refresh_required":
+            if stop_event is not None and stop_event.is_set():
+                raise BackgroundReadStopped("watch stopped")
+            # Once started, the account update must settle. Only the later
+            # read-only catalog probe may be interrupted in its clock wait.
             refresh = account_service.refresh_bound_chat_for_watch(
                 marker["binding_id"], marker["account_identity"], snapshot["revision"])
             if refresh["state"] != "observed":
@@ -276,7 +281,7 @@ class TextEligibilityWatch:
         if not token:
             return {"state": "unknown", "reason": "account_identity_changed",
                     "credential_revision": snapshot["revision"], "account_reason": reason}
-        result = model_catalog_service.observe_bound_model_for_watch(
+        result = background_read(model_catalog_service.observe_bound_model_for_watch, stop_event)(
             token, marker["account_identity"], marker["model"])
         return {**result, "credential_revision": snapshot["revision"],
                 "account_type": snapshot.get("account_type"),
@@ -470,10 +475,12 @@ class TextEligibilityWatch:
                 self.store.set_runtime(db, group_key, group)
         return processed
 
-    def observe_due(self, *, max_groups: int = 2) -> int:
+    def observe_due(self, *, max_groups: int = 2, stop_event=None) -> int:
         """Called from the existing watcher tick; no new timer or queue."""
         processed = 0
         for _ in range(max(0, min(int(max_groups), 4))):
+            if stop_event is not None and stop_event.is_set():
+                break
             pending = self._resume_pending()
             if pending is not None:
                 processed += self._drain(*pending)
@@ -482,7 +489,16 @@ class TextEligibilityWatch:
             if marker is None:
                 break
             try:
-                observation = self._observe(marker)
+                observation = self._observe(marker, stop_event)
+            except BackgroundReadStopped:
+                # No observation occurred. Release only this lease, without
+                # recording a provider error or delaying the next startup.
+                with self.store.transaction() as db:
+                    group = self.store.runtime(db, marker["group_key"], {})
+                    if group.get("lease_nonce") == marker["lease_nonce"]:
+                        group["seed_key"] = _key(marker["owner"], marker["request_id"])
+                        self._end_proof(db, marker["group_key"], group, retry_seed=True)
+                break
             except Exception:
                 observation = {"state": "unknown", "reason": "observation_failed"}
             processed += self._finish(marker, observation)
