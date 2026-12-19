@@ -3659,6 +3659,10 @@ class PoolAdmission:
                     self._codex_probe_index = (start + scanned) % len(candidates)
         planning_rows = self._read_account_authority()
         with self._settings_guard(), ExitStack() as final_account_guard, self.store.transaction() as db:
+            # Discovery and the writer wait may outlive stop(). Don't replan
+            # a claim returned by the drain or overwrite its original reason.
+            if self._stop.is_set():
+                return ()
             now = float(self.clock())
             # Keep completed result bodies out of the writer-held claim path.
             # claim_receipts rehydrates only active/linked dependencies; public

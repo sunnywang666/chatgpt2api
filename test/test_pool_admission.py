@@ -279,6 +279,25 @@ class AdmissionTests(unittest.TestCase):
         self.assertNotEqual(resumed.claim, context.claim)
         self.assertEqual(resumed.receipt()["_input_ref"], row["_input_ref"])
 
+    def test_drain_during_account_discovery_preserves_original_stop_receipt(self):
+        self.submit("drained-during-discovery")
+        claim = self.admission.claim_next()
+        read_accounts = self.admission._read_account_authority
+
+        def drain_before_writer():
+            accounts = read_accounts()
+            # A background scan began while the original still held its lease.
+            # The preflight worker gives it back before that scan gets SQLite.
+            self.admission.stop()
+            with self.assertRaises(AdmissionLost):
+                claim.before_send_with_marker()
+            return accounts
+
+        with patch.object(self.admission, "_read_account_authority", side_effect=drain_before_writer):
+            self.assertEqual(self.admission.claim_ready(), ())
+        self.assertFalse(self.calls)
+        self._assert_drained_original(claim)
+
     def test_drain_before_intent_uses_original_before_send_rejection(self):
         self.submit("drain-intent")
         context = self.admission.claim_next()
