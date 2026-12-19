@@ -1381,10 +1381,11 @@ def test_restart_closes_only_proven_waits_and_refills_without_original_replay(ru
                        + ([{"stage": "send_guard_passed", "at": 3.0}] if sent else []),
                        error_code="CONVERSATION_OUTCOME_UNKNOWN", recovery_next_at=101.0)
     before = {rid: receipt(runtime, "text", "owner-a", rid) for rid in originals}
-    # Simulate time passage, never call a recovery tick or trigger a new client request.
-    start = time.monotonic()
-    def clock():
-        return 2000.0 + 90 * (time.monotonic() - start)
+    # Jump only between idle recovery windows. Accelerating wall time 90x
+    # also expired healthy 30s send leases in 333ms, while their heartbeat
+    # still used a real 10s interval.
+    clock = Clock()
+    clock.now = 2000.0
     _, _, worker = build(store.path.parent, clock)
     worker.settings = lambda: {"chat_account_concurrency": 6, "image_account_concurrency": 1,
                                "codex_max_concurrency": 1}
@@ -1398,6 +1399,10 @@ def test_restart_closes_only_proven_waits_and_refills_without_original_replay(ru
         ctx = current_request.get()
         ctx.before_send()
         sends.append(ctx.request_id)
+        # Allow another dispatch cycle while a healthy, newly sent request
+        # is still running. Its real lease has not expired.
+        if ctx.request_id == "new-3":
+            time.sleep(2.5)
         return {"content": "completed " + ctx.request_id}
     text = TextTaskService(store.path, admission=worker, clock=clock, recovery_reader=read_original, runner=upstream)
     worker.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
@@ -1407,10 +1412,20 @@ def test_restart_closes_only_proven_waits_and_refills_without_original_replay(ru
     try:
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
-            if (all(receipt(runtime, "text", "owner-a", rid).get("_execution_wait_ended_at") for rid in missing)
-                    and all(receipt(runtime, "text", "owner-a", rid)["status"] == "succeeded" for rid in queued)
-                    and receipt(runtime, "text", "owner-a", "late")["status"] == "succeeded"):
-                break
+            # The same transaction lock serializes this clock change with
+            # new claims. Never drive the scheduler, touch a receipt or jump
+            # across an active read or send.
+            with store.transaction() as db:
+                rows = {rid: store.read_receipt(db, "text", "owner-a", rid) for rid in originals | queued}
+                if (all(rows[rid].get("_execution_wait_ended_at") for rid in missing)
+                        and all(rows[rid]["status"] == "succeeded" for rid in queued | {"late"})):
+                    break
+                if not any(r["status"] == "running" or (r.get("_claim_until") or 0) > clock.now
+                           or (r.get("recovery_lease_until") or 0) > clock.now for r in rows.values()):
+                    due = [rows[rid].get("recovery_next_at") or clock.now for rid in missing | {"late"}
+                           if rows[rid]["status"] == "unknown"]
+                    if due and min(due) > clock.now:
+                        clock.now = min(due)
             time.sleep(0.03)
         # The locator persists the first match and verifies it in a fresh read window.
         assert reads["late"] == 2 and set(reads) == missing | {"late"}

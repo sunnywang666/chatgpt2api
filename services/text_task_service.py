@@ -7029,7 +7029,40 @@ class TextTaskService:
             body = build_rejected_retry_body(self.store, db, owner, parent_id, client_request_id)
         return self._submit_prepared(owner, body, source=source)
 
-    def _submit_prepared(self, owner, body, *, source=None, _resume_absent_successor=False):
+    def read_original_procurement(self, owner, request_id):
+        from services.original_procurement import original_scope
+        with self._db() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN DEFERRED")
+            if self.store.read_receipt(db, "text", owner, request_id):
+                return None
+            permit = original_scope(self.store, db, owner, request_id)
+            if permit:
+                return {k: permit[k] for k in ("state", "request_id", "previous_id", "prepared_at_ms")}
+        return None
+
+    def admit_original_procurement(self, owner, body, *, source, previous_id, prepared_at_ms):
+        from services.product_work import locking_product_conversations
+        from services.original_procurement import IntakeSnapshotChanged, preparation, validate_original
+        validate_original(body, body["client_request_id"], previous_id, source)
+        for _ in range(3):
+            with self._db() as db:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN DEFERRED")
+                proof = preparation(self.store, db, owner, body, previous_id, prepared_at_ms)
+            # Another product may have entered the queue during the alias
+            # scan. Repeat only a local proof that failed before any insert.
+            try:
+                with locking_product_conversations([body]):
+                    return self._submit_prepared(owner, body, source=source,
+                                                 _original_procurement=(previous_id, prepared_at_ms, proof))
+            except IntakeSnapshotChanged:
+                continue
+        from services.work_lifecycle import WorkLifecycleError
+        raise WorkLifecycleError("PROCUREMENT_ORIGINAL_UNPROVEN")
+
+    def _submit_prepared(self, owner, body, *, source=None, _resume_absent_successor=False,
+                         _original_procurement=None):
         from services.durable_forward import dispatch_model
         from services.workflow_scheduling import normalize_scheduling
         if "_scheduling" in body:
@@ -7088,6 +7121,15 @@ class TextTaskService:
             previous = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             if previous and previous[0] != request_hash:
                 raise ConversationBindingError("request identity already has different input", code="CONVERSATION_REQUEST_CONFLICT")
+            if _original_procurement is not None:
+                if previous:
+                    stored = json.loads(previous[1])
+                    if (stored.get("_source") != source or stored.get("_product_work") != body["product_work"]
+                            or stored.get("request_id") != request_id):
+                        raise WorkLifecycleError("PROCUREMENT_ORIGINAL_UNPROVEN")
+                    return self._public(stored)
+                from services.original_procurement import verify_original
+                verify_original(self.store, db, owner, body, source, *_original_procurement)
             if previous and _resume_absent_successor:
                 # The dedicated missing-row recovery can accept exactly once.
                 # A concurrent insert or a lost reply is read back, never reset.
@@ -7248,6 +7290,9 @@ class TextTaskService:
                     ensure_work(self.store, db, "text", owner, request_id, receipt,
                                 source=receipt["_source"], scheduling=receipt.get("_scheduling"))
                 self.store.insert_text_request(db, owner, request_id, request_hash, receipt)
+                if _original_procurement is not None:
+                    from services.original_procurement import spend_scope
+                    spend_scope(self.store, db, _original_procurement[2][0])
         if schedule and self.admission is not None:
             self.admission.wake()
         elif schedule:
