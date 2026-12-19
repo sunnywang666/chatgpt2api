@@ -100,6 +100,113 @@ def test_refill_claims_independent_products_in_one_authority_read(runtime, monke
     assert [c.request_id for c in admission.claim_ready()] == ["second"]
 
 
+def _queued_product_continuation(runtime, name, account, *, product=None, client=None):
+    # An original from the same product has already acquired its lifecycle
+    # slot. The next saved turn must stay on its own physical Chat session.
+    _, _, store, _, text, _ = runtime
+    key = product or name
+    seed = name + "-seed"
+    text_submit(runtime, seed, product=key)
+    with store.transaction() as db:
+        prior = store.read_receipt(db, "text", "owner-a", seed)
+        record_slot(store, db, prior)
+    finish(runtime, "text", "owner-a", seed)
+    session = {"provider_binding_id": f"binding-{account}", "provider_account_identity": f"account-{account}",
+               "conversation_id": "conversation-" + name, "parent_message_id": "answer-" + seed}
+    update_receipt(runtime, "text", "owner-a", seed, **session, content="saved", _upstream_terminal=True)
+    body = {"client_request_id": name, "client_conversation_id": client or "client-" + name,
+            "model": "fixture-text", "messages": [{"role": "user", "content": "synthetic"}],
+            "product_work": {"product_ref": key, "step_ref": name}, **session}
+    assert text.submit("owner-a", body, source=SOURCE_A)["status"] == "queued"
+
+
+def test_refill_batches_only_independent_bound_continuations(runtime, monkeypatch):
+    _, _, _, admission, _, _ = runtime
+    for account in range(2):
+        _queued_product_continuation(runtime, f"next-{account}", account)
+    plans = []
+    scan = admission._snapshot
+
+    def count(*args, **kwargs):
+        plans.append(True)
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(admission, "_snapshot", count)
+    claims = admission.claim_ready()
+    assert len(plans) == 1
+    assert {c.request_id for c in claims} == {"next-0", "next-1"}
+    for claim in claims:
+        index = claim.request_id[-1]
+        row = receipt(runtime, "text", "owner-a", claim.request_id)
+        assert row["provider_account_identity"] == "account-" + index
+        assert row["provider_binding_id"] == "binding-" + index
+        assert row["conversation_id"] == "conversation-" + claim.request_id
+        assert row["_submission_started"] is False
+        assert row["status"] == "running" and row["_claim_id"] == claim.claim
+    assert not admission.claim_ready()
+    for claim in claims:
+        claim.before_send()
+        assert receipt(runtime, "text", "owner-a", claim.request_id)["_submission_started"] is True
+
+
+@pytest.mark.parametrize("boundary", ["account", "same_product", "bytes", "order", "limit"])
+def test_bound_continuation_refill_respects_existing_reservation_boundaries(runtime, monkeypatch, boundary):
+    _, _, _, admission, _, _ = runtime
+    admission.settings = lambda: {"image_account_concurrency": 2, "codex_max_concurrency": 2,
+                                  "chat_account_concurrency": 2}
+    _queued_product_continuation(runtime, "one", 0)
+    _queued_product_continuation(runtime, "two", 0 if boundary == "account" else 1,
+                                 product="one" if boundary == "same_product" else None,
+                                 client="client-one" if boundary == "order" else None)
+    if boundary == "bytes":
+        size = max(receipt(runtime, "text", "owner-a", key)["_input_bytes"] for key in ("one", "two"))
+        monkeypatch.setattr(admission, "MAX_ACTIVE_INPUT_BYTES", size)
+    claims = admission.claim_ready(limit=1 if boundary == "limit" else None)
+    assert len(claims) == 1
+    other = "one" if claims[0].request_id == "two" else "two"
+    waiting = receipt(runtime, "text", "owner-a", other)
+    assert waiting["status"] == "queued" and not waiting.get("_claim_id")
+    assert not waiting.get("_submission_started")
+
+
+def test_bound_refill_finishes_under_one_writer_and_rechecks_pause_before_send(runtime, tmp_path):
+    from services.request_context import AdmissionLost
+    from threading import Barrier
+    clock, _, _, first, text, images = runtime
+    for i in range(2):
+        _queued_product_continuation(runtime, f"owned-{i}", i)
+    _, _, second = build(tmp_path, clock)
+    ready = Barrier(2)
+
+    def reserve(scheduler):
+        ready.wait(timeout=10)
+        return scheduler.claim_ready()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        batches = list(workers.map(reserve, (first, second)))
+    assert sorted(map(len, batches)) == [0, 2]
+    by_id = {c.request_id: c for batch in batches for c in batch}
+    assert set(by_id) == {"owned-0", "owned-1"}
+    service = ProductWorkService(text, images, clock=clock)
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    service.admission_control(identity, "owned-1", True, 0)
+    with pytest.raises(AdmissionLost):
+        by_id["owned-1"].before_send()
+    assert not receipt(runtime, "text", "owner-a", "owned-1")["_submission_started"]
+    by_id["owned-0"].before_send()
+    assert receipt(runtime, "text", "owner-a", "owned-0")["_submission_started"] is True
+
+
+def test_bound_refill_does_not_preclaim_an_uncertain_sibling(runtime):
+    for i in range(2):
+        _queued_product_continuation(runtime, f"linked-{i}", i)
+    update_receipt(runtime, "text", "owner-a", "linked-1", _submission_started=True)
+    assert [c.request_id for c in runtime[3].claim_ready()] == ["linked-0"]
+    original = receipt(runtime, "text", "owner-a", "linked-1")
+    assert original["status"] == "unknown" and original.get("_submission_started") is True
+    assert not original.get("_claim_id")
+
+
 def test_refill_counts_aggregate_input_and_conversation_order(runtime, monkeypatch):
     _, _, _, admission, _, _ = runtime
     for name in ("1a", "1b", "2a"):
