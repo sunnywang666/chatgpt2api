@@ -1,6 +1,7 @@
 """A saved product turn can continue on a different physical account once."""
 import hashlib
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -3324,9 +3325,271 @@ def test_last_copy_redo_from_saved_or_stopped_session(h, monkeypatch, case):
     assert product.get(identity, "one-product")["state"] == outcome
 
 
-def _queued_bound(h):
+def test_queued_handoff_after_explicit_archived_exit_never_uses_the_old_login(h, monkeypatch):
+    service, store, target, _, _ = h
+    request = _queued_bound(h)
+    source = "internal:listing"
+    accounts = account_service.admission_accounts.__self__
+    original = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == "old-account")
+    # The default deletion path and an operator hold still provide no transfer authority.
+    accounts.update_account(original["access_token"], {"status": "禁用"})
+    assert not service.read_account_handoff("owner", "old", source=source)["targets"]
+    from services.account_exit import record_archived_work
+    disabled = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == "old-account")
+    with pytest.raises(ValueError):
+        record_archived_work(store, disabled, archived=set(), visible={"old-chat"})
+    with pytest.raises(ValueError):
+        record_archived_work(store, disabled, archived={"old-chat"}, visible={"old-chat"})
+    assert record_archived_work(store, disabled, archived={"old-chat"}, visible={"personal"}) == 1
+    assert not service.read_account_handoff("owner", "old", source=source)["targets"]
+    assert accounts.delete_accounts([original["access_token"]])["removed"] == 1
+    offer = service.read_account_handoff("owner", "old", source=source)
+    assert offer["original_bound_model_eligibility"]["reason"] == "account_retired"
+    assert [t["target_account_ref"] for t in offer["targets"]] == [target]
+    _, history = service.queued_handoff_messages("owner", "old", request, source=source)
+    assert [m["content"] for m in history] == ["source facts", "saved recognition", "write the listing"]
+    child = service.submit_account_handoff("owner", "old", request, source=source, filtered_messages=history)
+    assert child["request_id"] == "child"
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == "child"
+    service.admission.execute(claim)
+    assert service.admission.claim_next() is None
+    with store.connect() as db:
+        old = store.read_receipt(db, "text", "owner", "old")
+        assert old["status"] == "cancelled" and old["upstream_outcome"] == "not_sent"
+        assert store.read_receipt(db, "text", "owner", "first")["content"] == "saved recognition"
+        current = store.read_receipt(db, "text", "owner", "child")
+        assert current["status"] == "succeeded" and current["provider_account_identity"] == "new-account"
+        records = db.execute("SELECT value FROM task_runtime WHERE name LIKE 'archived-exit:%'").fetchall()
+        assert len(records) == 1
+        assert all(s not in json.dumps(records) for s in ("old-token", "new-token", "personal", "source facts"))
+    product = ProductWorkService(service, None, clock=service.clock)
+    user = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    view = product.get(user, "one-product")
+    assert product.close(user, "one-product", expected_version=view["version"])["archive"]["total"] == 1
+
+
+@pytest.mark.parametrize("h", ["direct-listing.gallery.review:first"], indirect=True)
+@pytest.mark.parametrize("damage", ["none", "other_step", "not_archived", "changed_input", "broken_chain",
+                                     "duplicate_cursor", "unfinished", "sibling", "third_party"])
+def test_explicit_archived_exit_rebuilds_only_the_submitted_gallery_branch(h, damage):
     service, store, target, _, context = h
-    step = "direct-listing.content.copy:old"
+    source = "internal:listing"
+    turn = {"client_conversation_id": "old-client", "model": "fixture-model", "provider_binding_id": "old-binding",
+            "provider_account_identity": "old-account", "conversation_id": "old-chat"}
+    step = "direct-listing.generic.recovery"
+    cursor = "old-answer"
+    for i in range(1, 8):
+        rid = f"other-{i}"
+        kind = "direct-listing.content.copy" if damage == "other_step" and i == 3 else step
+        service.submit("owner", {**turn, "client_request_id": rid,
+            "parent_message_id": "different" if damage == "broken_chain" and i == 2 else cursor,
+            "messages": [{"role": "user", "content": "previous repair"}],
+            "product_work": {"product_ref": "one-product", "step_ref": f"{kind}:{rid}"}}, source=source)
+        cursor = f"reply-{i}"
+        with store.transaction() as db:
+            prior = store.read_receipt(db, "text", "owner", rid)
+            prior.update(status="succeeded", upstream_outcome="completed", content="previous reply",
+                         parent_message_id=cursor, _submission_started=True, _upstream_terminal=True,
+                         _executing=False, _turn_reserved=False)
+            store.write_receipt(db, "text", "owner", rid, prior)
+    request = _queued_bound(h, step=step + ":old")
+    if damage != "not_archived":
+        _retire_archived(h)
+    if damage in ("unfinished", "duplicate_cursor", "sibling", "third_party", "changed_input"):
+        with store.transaction() as db:
+            prior = store.read_receipt(db, "text", "owner", "other-4")
+            prior.update({"unfinished": {"status": "unknown"},
+                          "duplicate_cursor": {"parent_message_id": "old-answer"},
+                          "sibling": {"conversation_id":"other-physical-chat"},
+                          "third_party": {"_source": "internal:someone-else"},
+                          "changed_input": {"_input_ref": "missing"}}[damage])
+            store.write_receipt(db, "text", "owner", "other-4", prior)
+    if damage != "none":
+        with pytest.raises(ConversationBindingError):
+            service.read_account_handoff("owner", "old", source=source)
+        return
+    _, messages = service.queued_handoff_messages("owner", "old", request, source=source)
+    assert [m["content"] for m in messages] == ["source facts", "saved recognition", "write the listing"]
+    child = service.submit_account_handoff("owner", "old", request, source=source, filtered_messages=messages)
+    assert child["request_id"] == "child"
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == "child"
+    service.admission.execute(claim)
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "child")["status"] == "succeeded"
+        for i in range(1, 8):
+            assert store.read_receipt(db, "text", "owner", f"other-{i}")["content"] == "previous reply"
+
+
+@pytest.mark.parametrize("damage", ["same", "bound_elsewhere", "same_account", "stale_selector",
+                                    "recovery_active", "gone", "changed", "reappeared"])
+def test_explicit_archived_exit_is_local_and_exact(h, monkeypatch, damage):
+    from services.account_exit import archived_exit, record_archived_work
+    service, store, _, _, _ = h
+    _queued_bound(h)
+    accounts, disabled = _retire_archived(h, remove=False)
+    if damage in {"bound_elsewhere", "same_account", "stale_selector"}:
+        rows = accounts.admission_accounts()
+        destination = next(a for a in rows if a["provider_account_identity"] == "new-account")
+        if damage == "bound_elsewhere":
+            destination["conversation_binding_ids"] = ["old-binding", "new-binding"]
+        if damage == "same_account":
+            destination["account_id"] = disabled["account_id"]
+        if damage == "stale_selector":
+            disabled = dict(disabled, access_token="retired-token")
+        monkeypatch.setattr(account_service, "admission_accounts", lambda: rows)
+    if damage == "recovery_active":
+        with store.transaction() as db:
+            prior = store.read_receipt(db, "text", "owner", "first")
+            prior["recovery_lease_until"] = time.time() + 60
+            store.write_receipt(db, "text", "owner", "first", prior)
+    if damage == "gone":
+        accounts.delete_accounts([disabled["access_token"]])
+    def confirm():
+        return record_archived_work(store, disabled, archived={"old-chat"}, visible=set())
+    if damage in ("bound_elsewhere", "same_account", "stale_selector", "recovery_active", "gone"):
+        with pytest.raises(ValueError):
+            confirm()
+        return
+    assert confirm() == 1
+    assert confirm() == 1
+    if damage == "changed":
+        with store.transaction() as db:
+            prior = store.read_receipt(db, "text", "owner", "old")
+            prior["_sequence"] += 1
+            store.write_receipt(db, "text", "owner", "old", prior)
+        with pytest.raises(ValueError):
+            confirm()
+        return
+    accounts.delete_accounts([disabled["access_token"]])
+    if damage == "reappeared":
+        monkeypatch.setattr(account_service, "admission_accounts", lambda: [disabled])
+    with store.connect() as db:
+        prior = store.read_receipt(db, "text", "owner", "old")
+        assert archived_exit(store, db, prior) is (damage == "same")
+        for key in ("_source", "_product_work_key", "conversation_id", "provider_account_identity", "provider_binding_id"):
+            assert not archived_exit(store, db, {**prior, key: "wrong"})
+
+
+def _retire_archived(h, *, remove=True):
+    from services.account_exit import record_archived_work
+    accounts = account_service.admission_accounts.__self__
+    original = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == "old-account")
+    accounts.update_account(original["access_token"], {"status": "禁用"})
+    disabled = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == "old-account")
+    if remove:
+        assert record_archived_work(h[1], disabled, archived={"old-chat"}, visible={"personal"}) == 1
+        assert accounts.delete_accounts([original["access_token"]])["removed"] == 1
+    return accounts, disabled
+
+
+@pytest.mark.parametrize("name,refused", [
+    ("procurement.source-facts", False), ("procurement.source-facts", True),
+    ("content.attributes", False), ("gallery.review", False),
+    ("content.copy", False), ("generic.recovery", False),
+])
+def test_explicit_archived_exit_continues_proven_steps_once(h, name, refused):
+    service, store, target, _, _ = h
+    request = _queued_bound(h, step=f"direct-listing.{name}:old")
+    if refused:
+        _refusal(store)
+    _retire_archived(h)
+    source = "internal:listing"
+    offer = service.read_account_handoff("owner", "old", source=source)
+    assert offer["mode"] == "queued_unsent" and offer["original_bound_model_eligibility"]["reason"] == "account_retired"
+    assert [t["target_account_ref"] for t in offer["targets"]] == [target]
+    _, history = service.queued_handoff_messages("owner", "old", request, source=source)
+    for _ in range(2):
+        child = service.submit_account_handoff("owner", "old", request, source=source, filtered_messages=history)
+        assert child["request_id"] == "child"
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == "child"
+    service.admission.execute(claim)
+    assert service.admission.claim_next() is None
+    with store.connect() as db:
+        original = store.read_receipt(db, "text", "owner", "old")
+        assert original["status"] == "cancelled" and original["upstream_outcome"] == "not_sent"
+        assert not original["_submission_started"]
+        assert store.read_receipt(db, "text", "owner", "child")["status"] == "succeeded"
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
+    product = ProductWorkService(service, None, clock=service.clock)
+    user = {"id": "owner", "role": "admin", "_trusted_source": source}
+    view = product.get(user, "one-product")
+    assert product.close(user, "one-product", expected_version=view["version"])["archive"]["total"] == 1
+
+
+def _refusal(store, **changes):
+    with store.transaction() as db:
+        old = store.read_receipt(db, "text", "owner", "old")
+        ref = hashlib.sha256(b"owner:old").hexdigest()[:24]
+        old.update(_executing=False, _claim_until=0, upstream_outcome="not_sent",
+                   upstream_unfinished=False, _submission_parent_message_id="old-answer")
+        old["_execution_timeline"].extend([{"stage": "execution_claimed"},
+            {**{"stage": "pre_submit_failure", "phase": "before_submit", "request_ref": ref,
+                "error_type": "AdmissionLost", "reason": "account_unavailable"}, **changes}])
+        store.write_receipt(db, "text", "owner", "old", old)
+
+
+@pytest.mark.parametrize("case", ["just_deleted", "disabled", "in_flight", "wrong_identity", "after_inventory",
+                                   "unknown", "user_pause", "sent", "sibling", "invalid_proof",
+                                   "failed_during_send", "another_request", "unrelated_step"])
+def test_explicit_archived_exit_cannot_invent_a_transfer(h, case):
+    from services.account_exit import record_archived_work
+    service, store, _, _, _ = h
+    req = _queued_bound(h, step="direct-listing.unrelated:old" if case == "unrelated_step" else "direct-listing.content.copy:old")
+    accounts, disabled = _retire_archived(h, remove=False)
+    if case == "failed_during_send":
+        _refusal(store, phase="after_submit")
+    if case == "another_request":
+        _refusal(store, request_ref="not-this-request")
+    if case in ("in_flight", "wrong_identity"):
+        with store.transaction() as db:
+            r = store.read_receipt(db, "text", "owner", "old")
+            if case == "in_flight":
+                r.update(status="running")
+            else:
+                r["provider_binding_id"] = "unrelated-binding"
+            store.write_receipt(db, "text", "owner", "old", r)
+        with pytest.raises(ValueError):
+            record_archived_work(store, disabled, archived={"old-chat"}, visible=set())
+        with store.connect() as db:
+            assert not db.execute("SELECT 1 FROM task_runtime WHERE name LIKE 'archived-exit:%'").fetchone()
+        return
+    if case != "just_deleted":
+        record_archived_work(store, disabled, archived={"old-chat"}, visible=set())
+    if case != "disabled":
+        accounts.delete_accounts([disabled["access_token"]])
+    with store.transaction() as db:
+        r = store.read_receipt(db, "text", "owner", "old")
+        if case == "after_inventory":
+            r["_sequence"] += 1
+        if case == "unknown":
+            r.update(status="unknown", upstream_outcome="unknown")
+        if case == "user_pause":
+            r.update(_send_hold=True)
+        if case == "sent":
+            r["_execution_timeline"].append({"stage":"send_call_started"})
+        if case == "sibling":
+            r["conversation_id"] = "other-chat"
+        if case == "invalid_proof":
+            db.execute("UPDATE task_runtime SET value='{}' WHERE name LIKE 'archived-exit:%'")
+        # Neither a stale receipt field nor a client-supplied proof grants permission.
+        r.update(_archived_account_exit=True, _queued_transfer={"archived_exit": True})
+        store.write_receipt(db, "text", "owner", "old", r)
+    try:
+        assert not service.read_account_handoff("owner", "old", source="internal:listing")["targets"]
+    except ConversationBindingError:
+        pass
+    with pytest.raises(ConversationBindingError):
+        service.submit_account_handoff("owner", "old", req, source="internal:listing", filtered_messages=[])
+    with store.connect() as db:
+        assert not store.read_receipt(db, "text", "owner", "child")
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+
+
+def _queued_bound(h, *, step="direct-listing.content.copy:old"):
+    service, store, target, _, context = h
     messages = [{"role": "user", "content": "write the listing"}]
     service.submit("owner", {"client_request_id": "old", "client_conversation_id": "old-client",
         "model": "fixture-model", "provider_binding_id": "old-binding",

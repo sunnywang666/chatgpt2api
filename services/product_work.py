@@ -115,7 +115,7 @@ def _source(receipt):
 _CANCELLED_UNSENT_STEP = "_product_unsent_cancelled"
 
 
-def _cancel_unsent_eligible(receipt):
+def _cancel_unsent_eligible(receipt, *, archived_owner=None):
     """Keep this narrow: it is a local withdrawal before any model turn."""
     if not _unsent(receipt) or "_gallery_recognition" in receipt:
         return False
@@ -131,7 +131,18 @@ def _cancel_unsent_eligible(receipt):
     timeline = receipt.get("_execution_timeline")
     if timeline is not None and (not isinstance(timeline, list)
                                  or any(not isinstance(item, dict) or item.get("stage") != "accepted" for item in timeline)):
-        return False
+        # Only an explicitly withdrawn, archived account can transfer a
+        # bound turn whose every claim was refused before the send.
+        from services.first_turn_allocation import refused_claim_history
+        from services.task_store import _send_hold_eligible
+        if (not archived_owner or not receipt.get("request_id")
+                or receipt.get("_expected_sends") != 1 or receipt.get("_executing") is not False
+                or receipt.get("upstream_outcome") != "not_sent" or receipt.get("upstream_unfinished") is not False
+                or not receipt.get("request_parent_message_id")
+                or receipt["request_parent_message_id"] != receipt.get("_submission_parent_message_id")
+                or not _send_hold_eligible(receipt)
+                or not refused_claim_history(archived_owner, receipt["request_id"], receipt)):
+            return False
     if any(key in receipt for key in ("content", "result", "data", "result_file_ids", "result_sediment_ids",
                                       "response_id", "original_upstream_response_ids", "original_upstream_error",
                                       "original_http_status", "original_exception_category", "original_failure_phase",
@@ -253,7 +264,11 @@ def _cancelled_unsent_step(store, db, parent, member, receipt, *, allow_historic
     original.pop(_CANCELLED_UNSENT_STEP, None)
     original.pop("error_code", None)
     original["status"] = "queued"
-    return _cancel_unsent_eligible(original)
+    if _cancel_unsent_eligible(original):
+        return True
+    from services.account_exit import covered_by_archive
+    return (covered_by_archive(store, db, original)
+            and _cancel_unsent_eligible(original, archived_owner=member["owner"]))
 
 
 def cancelled_unsent_public(store, db, owner, request_hash, receipt):
@@ -4589,6 +4604,11 @@ class ProductWorkService:
                     account = receipt.get("provider_account_identity") or receipt.get("provider_binding_id")
                     if not account or not receipt.get("provider_binding_id"):
                         raise WorkLifecycleError("PRODUCT_WORK_ARCHIVE_BINDING_REQUIRED")
+                    from services.account_exit import archived_exit
+                    if archived_exit(self.store, db, receipt):
+                        # This exact product session was archived and reread
+                        # before removal. Never reacquire a deleted login.
+                        continue
                     canonical = next((key for key, (_, other) in targets.items() if _same_conversation(receipt, other)),
                                      (account, conversation))
                     if canonical in special_targets and (member["kind"], member["request_id"]) != special_targets[canonical]:

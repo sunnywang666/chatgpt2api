@@ -64,6 +64,7 @@ on:
       - services/image_storage_service.py
       - services/image_thread.py
       - services/text_account_handoff.py
+      - services/account_exit.py
       - services/image_account_handoff.py
       - services/request_context.py
       - services/work_lifecycle.py
