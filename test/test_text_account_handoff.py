@@ -3392,6 +3392,68 @@ def test_handoff_read_refreshes_retired_authority_after_another_instance_removed
     assert len(offer["targets"]) == 1
 
 
+def test_archived_exit_releases_authority_only_after_registration_commit(h, monkeypatch):
+    from contextlib import contextmanager
+    service, _, _, _, _ = h
+    request = _queued_bound(h)
+    accounts, _ = _retire_archived(h)
+    peer = AccountService(accounts.storage)
+    source = "internal:listing"
+    _, history = service.queued_handoff_messages("owner", "old", request, source=source)
+    transaction = service.store.transaction
+    checks = []
+    @contextmanager
+    def inspect_commit(*args, **kwargs):
+        with transaction(*args, **kwargs) as db:
+            yield db
+            if service.store.read_receipt(db, "text", "owner", "child"):
+                guard = peer.admission_transaction()
+                acquired = guard.acquire(blocking=False)
+                if acquired:
+                    guard.release()
+                checks.append(acquired)
+    monkeypatch.setattr(service.store, "transaction", inspect_commit)
+    service.submit_account_handoff("owner", "old", request, source=source, filtered_messages=history)
+    assert checks and checks[0] is False
+    guard = peer.admission_transaction()
+    assert guard.acquire(blocking=False)
+    guard.release()
+
+
+@pytest.mark.parametrize("change", ["identity", "alias"])
+def test_archived_exit_is_current_through_child_registration(h, monkeypatch, change):
+    """A different admin process restores the original login before commit."""
+    service, store, _, _, _ = h
+    request = _queued_bound(h, step="direct-listing.procurement.source-facts:old")
+    accounts, disabled = _retire_archived(h)
+    peer = AccountService(accounts.storage)
+    source = "internal:listing"
+    _, history = service.queued_handoff_messages("owner", "old", request, source=source)
+    with store.connect() as db:
+        before = store.read_receipt(db, "text", "owner", "old")
+    prepare = service._prepare_supersede
+    changed = False
+    def restore_after_validation(*args, **kwargs):
+        nonlocal changed
+        result = prepare(*args, **kwargs)
+        if args[3].get("request_id") == "child" and not args[0].execute("PRAGMA query_only").fetchone()[0]:
+            with peer.admission_transaction():
+                if change == "identity":
+                    peer._accounts[disabled["access_token"]] = {**disabled, "status": "正常"}
+                else:
+                    peer._accounts["new-token"]["conversation_binding_ids"] = ["old-binding", "new-binding"]
+                peer._save_accounts()
+            changed = True
+        return result
+    monkeypatch.setattr(service, "_prepare_supersede", restore_after_validation)
+    with pytest.raises(ConversationBindingError) as exc:
+        service.submit_account_handoff("owner", "old", request, source=source, filtered_messages=history)
+    assert changed and exc.value.code == "CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT"
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "old") == before
+        assert store.read_receipt(db, "text", "owner", "child") is None
+
+
 def test_queued_handoff_after_explicit_archived_exit_never_uses_the_old_login(h, monkeypatch):
     service, store, target, _, _ = h
     request = _queued_bound(h)
