@@ -8,6 +8,7 @@ only per-request permissions, never a receipt, a task, a claim or a signal.
 """
 import argparse
 from contextlib import ExitStack, closing
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ import sqlite3
 import sys
 
 from services.original_procurement import _ID, _SOURCE, _STEP, _require, arm_scope, review_scope
-from services.task_store import TaskStore
+from services.task_store import TaskStore, _CLAIM_METADATA
 from services.work_lifecycle import WorkLifecycleError
 
 
@@ -47,6 +48,32 @@ def _validate(items):
     _require(not {r["request_id"] for r in items}.intersection(r["previous_id"] for r in items))
 
 
+def _predates_sequence(kind, created, first_ms):
+    if type(created) in (float, int):
+        return 0 < created * 1000 < first_ms
+    # The old image writer stored local wall time to the second, without
+    # its UTC offset. Even the latest possible instant must predate the
+    # selection. Never use this imprecise time as either sequence anchor.
+    if (kind != "image" or not isinstance(created, str)
+            or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}", created)):
+        return False
+    try:
+        wall = datetime.fromisoformat(created).replace(tzinfo=timezone.utc).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return False
+    # Valid UTC offsets are strictly less than a day in either direction.
+    return 0 < wall and (wall + 86400 + 1) * 1000 < first_ms
+
+
+def _legacy_images(db):
+    # A legacy import can change these rows without advancing acceptance_sequence.
+    # Bind their identities, clocks, aliases and send state, without reading image data.
+    return db.execute(
+        f"SELECT task_key,{_CLAIM_METADATA} FROM image_requests INDEXED BY image_requests_claim_receipt_projection "
+        f"WHERE json_type({_CLAIM_METADATA},'$._sequence') IS NOT 'integer' ORDER BY task_key"
+    ).fetchall()
+
+
 def _ledger(store, db, owner, items, review):
     # Check the authoritative posting order across both media types. A new
     # unrelated receipt after a restore cannot re-create the reviewed range.
@@ -72,7 +99,7 @@ def _ledger(store, db, owner, items, review):
             _require(key not in canonical)
             canonical.add(key)
         if type(seq) is not int:
-            _require(isinstance(when, (int, float)) and when * 1000 < first)
+            _require(seq is None and _predates_sequence(kind, when, first))
             continue
         _require(0 < seq <= active and seq not in order)
         order[seq] = [seq, kind, principal, rid, key]
@@ -103,11 +130,13 @@ def _ledger(store, db, owner, items, review):
                  and work.get("product_ref") not in refs and work.get("step_ref") not in steps)
     anchor_seq, anchor = max(anchors)
     _require(anchor_seq > start)
-    evidence = {"first": start, "through": through, "ledger": _hash([order[i] for i in range(start, through+1)]),
+    images = _legacy_images(db)
+    evidence = {"first": start, "through": through,
+                "ledger": _hash([[order[i] for i in range(start, through+1)], images]),
                 "selection": _hash([owner, items])}
     if review is not None:
         _require(review == evidence)
-    return evidence, anchor, active
+    return evidence, anchor, active, images
 
 
 def review_intake(path, envelope, *, apply=False):
@@ -122,13 +151,13 @@ def review_intake(path, envelope, *, apply=False):
     with closing(sqlite3.connect(uri+"?mode=ro", uri=True, timeout=5)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        evidence, anchor, active = _ledger(store, db, owner, items, seen)
+        evidence, anchor, active, images = _ledger(store, db, owner, items, seen)
         proposed = [review_scope(store, db, owner, item, anchor) for item in items]
     if not apply:
         return {"state": "inspected", "count": len(items), "review": evidence}
     with ExitStack() as rollback, closing(sqlite3.connect(uri+"?mode=rw", uri=True, timeout=5)) as db:
         db.execute("BEGIN IMMEDIATE")
-        _require(store.runtime(db, "acceptance_sequence", 0) == active)
+        _require(store.runtime(db, "acceptance_sequence", 0) == active and _legacy_images(db) == images)
         for item, permit in zip(items, proposed):
             _require(review_scope(store, db, owner, item, anchor) == permit)
             _require(not db.execute("SELECT 1 FROM requests WHERE id=? LIMIT 1", (item["request_id"],)).fetchone())
