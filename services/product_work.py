@@ -376,6 +376,49 @@ def legacy_live_admission(parent, receipts, now):
             and any(_live_product_claim(receipt, now) for receipt in receipts))
 
 
+def release_quota_waits(store, db, parents, receipts, waiting):
+    """Keep the current product step, return only its execution slot.
+
+    A zero balance on one member never frees a sibling that is executing,
+    waiting for a remote result, or independently ready to start.
+    """
+    if not waiting:
+        return
+    depleted = {(ref.kind, ref.owner, ref.request_id) for ref in waiting}
+    by_key = {}
+    for kind, owner, rid, row in receipts:
+        key = row.get("_product_work_key")
+        if isinstance(key, str) and (kind, owner, rid) in depleted:
+            by_key[key] = {}
+    if not by_key:
+        return
+    for kind, owner, rid, row in receipts:
+        key = row.get("_product_work_key")
+        if isinstance(key, str) and key in by_key:
+            by_key[key][(kind, owner, rid)] = row
+    for key, rows in by_key.items():
+        parent = parents.get(key)
+        if not parent or parent.get("state") != "active" or not admission_slot_held(parent):
+            continue
+        control = admission_control(parent)
+        if control["state"] != "active":
+            continue
+        members = parent.get("members")
+        if (not isinstance(members, list) or len(rows) != len(members)
+                or any(not isinstance(m, dict) or m.get("owner") != parent.get("owner")
+                       or any(not isinstance(m.get(field), str) for field in ("kind", "owner", "request_id"))
+                       for m in members)
+                or {(m["kind"], m["owner"], m["request_id"]) for m in members} != set(rows)):
+            continue
+        if any(_claims(row) or row.get("upstream_unfinished") or row.get("upstream_outcome") == "unknown"
+               or (ref not in depleted and row.get("status") not in
+                   {"succeeded", "success", "failed", "error", "cancelled"})
+               for ref, row in rows.items()):
+            continue
+        parent["admission_control"] = {**control, "slot_held": False}
+        _save(store, db, parent)
+
+
 def reconcile_paused_admission_slots(store, db, receipts=None, *, now=None, parents=None):
     """Finish an explicit pause once its already-live lease has ended.
 
@@ -430,9 +473,36 @@ def _attached(store, db, receipt):
 
 
 def current_product_session(parent, receipt):
+    if parent.get("_quota_pending") and receipt.get("id") == parent["_quota_pending"]:
+        return bool(receipt.get("_quota_exhausted"))
     active = parent.get("active_session")
     return not isinstance(active, dict) or all(receipt.get(key) == active.get(key) for key in (
         "client_conversation_id", "provider_binding_id", "provider_account_identity"))
+
+
+def quota_switch_ready(store, db, parent, receipt):
+    """A new session may not retire a sibling that still owns the old one."""
+    if not (parent.get("_quota_pending") and parent["_quota_pending"] == receipt.get("id")):
+        return True
+    return session_can_retire(store, db, parent, receipt["id"])
+
+
+def session_can_retire(store, db, parent, replacing_id):
+    """Both a forward switch and a late result must wait for sibling turns."""
+    if db is None or not isinstance(parent.get("active_session"), dict):
+        return False
+    for member in parent["members"]:
+        if member["kind"] == "image" and member["request_id"] == replacing_id:
+            continue
+        row = store.read_receipt(db, member["kind"], parent["owner"], member["request_id"])
+        if (not row or member["owner"] != parent["owner"] or row.get("_product_work_key") != parent["key"]):
+            return False
+        if (current_product_session(parent, row)
+                and (_claims(row) or row.get("status") in {"queued", "running", "not_started"}
+                     or row.get("upstream_unfinished") or row.get("upstream_outcome") == "unknown"
+                     and not row.get("_attempt_finished_at"))):
+            return False
+    return True
 
 
 def before_send(store, db, receipt):
@@ -467,6 +537,19 @@ def before_send(store, db, receipt):
             if not _advanced_session_child(store, db, parent, receipt, members, time.time(), after_send=False,
                                            require_binding=True, require_conversation=False):
                 raise WorkLifecycleError("PRODUCT_WORK_ADVANCED_SESSION_INVALID")
+        if parent.get("_quota_pending") and receipt.get("id") == parent["_quota_pending"]:
+            if not quota_switch_ready(store, db, parent, receipt):
+                raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
+            # The old session is still authoritative while the new account
+            # is queued or only preparing. Commit the move with before_send.
+            old = parent["active_session"]
+            parent["active_session"] = {
+                "request_id": receipt["id"], "product_version": parent.get("version", 1),
+                "session_epoch": old.get("session_epoch", 0) + 1,
+                **{k: receipt[k] for k in ("client_conversation_id", "provider_binding_id",
+                                           "provider_account_identity")}}
+            del parent["_quota_pending"]
+            _save(store, db, parent)
     return parent
 
 
@@ -482,6 +565,8 @@ def record_slot(store, db, receipt, held=True):
             raise WorkLifecycleError("PRODUCT_WORK_ADMISSION_PAUSED")
         _check_physical(store, db, receipt, parent["key"])
     if parent and held:
+        if not quota_switch_ready(store, db, parent, receipt):
+            raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
         parent.update(state="active", slot_held=True,
                       admission_control={**control, "slot_held": True})
         _save(store, db, parent)
@@ -816,8 +901,37 @@ def _quota_failover_chain(store, db, parent, root, child, members):
     """Recognize one saved, successful fresh-account image replacement."""
     if root.get("mode") not in {"generate", "edit"} or child.get("mode") != root.get("mode"):
         return None
+    state = root.get("_completion") or {}
+    if "quota_history" in state:
+        from services.image_quota_successor import quota_result, unsent_attempt
+        if parent.get("key") != root.get("_product_work_key") or _claims(child):
+            return None
+        if state.get("replacement_id") != child.get("id"):
+            # A reservation may never have reached registration when a
+            # previous image arrived. No synthetic member is needed to close.
+            history = state["quota_history"]
+            if (state.get("registered_id") or not state.get("selected_id")
+                    or not isinstance(history, list) or not history or not isinstance(history[-1], dict)
+                    or history[-1].get("attempt_id") != child.get("id")
+                    or store.read_receipt(db, "image", parent["owner"], state.get("replacement_id"))):
+                return None
+            child = None
+        resolved = quota_result(store, db, root, child)
+        if not resolved:
+            return None
+        history, selected = resolved
+        if selected is not child and (
+                state.get("selected_id") != selected["id"] or child and unsent_attempt(child) and (
+                    child.get("upstream_outcome") != "not_sent"
+                    or child.get("error_code") != "COMPLETION_ORIGINAL_RECOVERED")):
+            return None
+        return {"original": root, "successor": selected, "history": history,
+                "exhausted": [r for r in (*history, child) if r and r["id"] != selected["id"]]}
     try:
-        from services.image_quota_successor import is_successor, prepared_payload
+        from services.image_quota_successor import is_successor, prepared_payload, confirmed_history
+        history = confirmed_history(store, db, root, current=child)
+        if history is None:
+            return None
         root_body = store.load_input(root["_input_ref"])
         child_body = store.load_input(child["_input_ref"])
         expected = prepared_payload(root_body["payload"], root, child.get("request_id") or child.get("id"))
@@ -838,7 +952,7 @@ def _quota_failover_chain(store, db, parent, root, child, members):
             or root.get("_product_work") != _metadata(parent, root_member["step_ref"])
             or child.get("_product_work") != _metadata(parent, child_member["step_ref"])):
         return None
-    return {"original": root, "successor": child}
+    return {"original": root, "successor": child, "exhausted": history or [root]}
 
 
 def _advanced_session_child(store, db, parent, receipt, members, now, *, after_send=False,
@@ -980,7 +1094,10 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                         and image_marker.get("conversation_mode") == "new_session")
         new_session = (isinstance(handoff, dict) and handoff.get("mode") == "unavailable_new_session") or image_switch
         session_switch = new_session or bool(active and isinstance(handoff, dict))
-        if active and not session_switch and any(receipt.get(field) != active.get(field) for field in (
+        rotating = kind == "image" and bool(receipt.get("_quota_exhausted"))
+        if parent.get("_quota_pending") and (rotating or session_switch):
+            raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
+        if active and not session_switch and not rotating and any(receipt.get(field) != active.get(field) for field in (
                 "client_conversation_id", "provider_binding_id", "provider_account_identity")):
             raise WorkLifecycleError("PRODUCT_WORK_SESSION_RETIRED")
         if session_switch:
@@ -1081,10 +1198,21 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                 exhausted = exhausted_prior_child(store, db, owner, handoff.get("original_request_id"), time.time())
                 exhausted_handoff = bool(exhausted and exhausted["request_id"] == old["request_id"]
                     and previous.get("_supersedes_request_id") == handoff.get("original_request_id"))
-            if (old["kind"] != kind or not previous
+            if rotating:
+                from services.image_quota_successor import confirmed_history
+                root = store.read_receipt(db, "image", owner, receipt["_completion_of"])
+                chain = confirmed_history(store, db, root, registering=True, current=receipt) if root else None
+                if (not chain or metadata != root.get("_product_work") or previous != chain[-1]
+                        or (active and not current_product_session(parent, previous))):
+                    raise WorkLifecycleError("PRODUCT_WORK_STEP_CONFLICT")
+                if active:
+                    parent["_quota_pending"] = request_id
+            elif (old["kind"] != kind or not previous
                     or not advanced_registration and not exhausted_handoff
                     and not _successor(store, db, owner, previous, receipt)):
                 raise WorkLifecycleError("PRODUCT_WORK_STEP_CONFLICT")
+        elif rotating:
+            raise WorkLifecycleError("PRODUCT_WORK_STEP_CONFLICT")
     else:
         parent = {"key": key, "owner": owner, "source": source, "product_ref": metadata["product_ref"],
                   "state": "queued", "slot_held": False, "members": [], "archive_keys": [],
@@ -2497,17 +2625,45 @@ def _advanced_image_tail_rows(store, db, parent, later, previous, used_steps, no
 def _completed_quota_image_tail(store, db, parent, member, root, previous, used_steps, proof, members):
     """Bridge an observed quota terminal to its one saved fresh-account result."""
     from services.image_task_service import _request_hash
+    completion = root.get("_completion") or {}
+    if completion.get("state") not in {"result_ready", "completed"}:
+        return None
+    original_won = completion.get("selected_id") == root.get("id")
     if not _image_product_tail(store, parent, member, root, previous, used_steps, proof,
-                               quota_terminal=True):
+                               quota_terminal=not original_won, selected_completion=original_won):
         return None
     children = [(m, r) for m, r in members if r.get("_completion_of") == root.get("id")]
-    if len(children) != 1:
+    if not children:
+        # A persisted reservation can be interrupted before even its first
+        # replacement is registered. Only a verified original may close it.
+        from services.image_quota_successor import quota_result
+        if (original_won and not completion.get("registered_id") and completion.get("replacement_id")
+                and not store.read_receipt(db, "image", parent["owner"], completion["replacement_id"])
+                and quota_result(store, db, root, None)):
+            return [(member, root)]
         return None
-    child_member, child = children[0]
-    completion = root.get("_completion") or {}
-    if (completion.get("state") not in {"result_ready", "completed"}
-            or completion.get("selected_id") != child.get("id")
-            or not _quota_failover_chain(store, db, parent, root, child, members)):
+    _, child = children[-1]
+    chain = _quota_failover_chain(store, db, parent, root, child, members)
+    if not chain or completion.get("selected_id") != chain["successor"].get("id"):
+        return None
+    expected = list(chain.get("history", chain["exhausted"])[1:])
+    if child.get("id") == completion.get("replacement_id"):
+        expected.append(child)
+    if [row for _, row in children] != expected:
+        return None
+    previous_sequence = root["_sequence"]
+    for child_member, row in children:
+        if (type(row.get("_sequence")) is not int or row["_sequence"] <= previous_sequence
+                or child_member.get("kind") != "image" or child_member.get("owner") != parent["owner"]
+                or child_member.get("request_id") != row.get("id")
+                or child_member.get("step_ref") != member.get("step_ref")):
+            return None
+        previous_sequence = row["_sequence"]
+    if original_won:
+        return [*children, (member, root)]
+    selected = chain["successor"]
+    child = next((r for m, r in children if r.get("id") == selected.get("id")), None)
+    if not child:
         return None
     try:
         stored = store.load_input(child["_input_ref"])
@@ -2525,7 +2681,8 @@ def _completed_quota_image_tail(store, db, parent, member, root, previous, used_
             or any(child.get(key) for key in ("_send_hold", "_recovery_paused", "_recovery_suppressed",
                                                "_completion", "recovery_claim_id", "_recovery_claim_id"))):
         return None
-    return child_member, child
+    return ([(member, root)] + [(m, r) for m, r in children if r is not child]
+            + [(m, r) for m, r in children if r is child])
 
 
 def advanced_continuation_required(store, db, receipt):
@@ -3264,12 +3421,9 @@ def _no_final_successor_chain(store, db, parent, receipt, members, now, *, pendi
                 tail_rows.extend(retired_before_saved)
                 retired_image_rows.extend(row for _, row in retired_before_saved)
                 used_steps.update(member["step_ref"] for member, _ in retired_before_saved)
-            tail_rows.append((member, tail))
+            tail_rows.extend(quota_tail or [(member, tail)])
             used_steps.add(member["step_ref"])
-            previous = tail
-            if quota_tail:
-                tail_rows.append(quota_tail)
-                previous = quota_tail[1]
+            previous = tail_rows[-1][1]
         archive_member, archive = tail_rows[-1]
     if tail_rows and archive_member["kind"] == "image":
         # A saved review is authoritative without another read of the old
@@ -3827,8 +3981,8 @@ class ProductWorkService:
         for _member, child in members:
             original_id = child.get("_completion_of")
             root = by_id.get(original_id)
-            if root and _quota_failover_chain(self.store, db, parent, root, child, members):
-                waived.add(original_id)
+            if root and (quota := _quota_failover_chain(self.store, db, parent, root, child, members)):
+                waived.update(item["id"] for item in quota["exhausted"])
         for member, old in members:
             if member["kind"] == "image" and any(_completed_image_replaces_unsent(
                     self.store, parent, member, old, cm, child) for cm, child in members if cm["kind"] == "image"):

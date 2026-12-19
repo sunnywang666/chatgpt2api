@@ -19,6 +19,7 @@ class CompletionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["recover", "retry", "complete", "rework", "quota_failover", "confirmed_terminal", "bounded_no_image", "bounded_no_image_retire"] = "recover"
     allow_unconfirmed_retry: bool = Field(default=False, strict=True)
+    continue_on_quota: bool = Field(default=False, strict=True)
     retry_not_sent_failure_at: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
     selected_id: str | None = Field(default=None, min_length=1, max_length=200)
     results_saved: bool = Field(default=False, strict=True)
@@ -30,6 +31,8 @@ class CompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_action(self):
+        if "continue_on_quota" in self.model_fields_set and self.action != "quota_failover":
+            raise ValueError("only an explicit image quota action can continue on quota")
         confirmed_fields = {"original_request_id", "expected_original_request_hash",
                             "max_extra_requests", "ordinal"}
         if self.action in {"confirmed_terminal", "bounded_no_image", "bounded_no_image_retire"}:
@@ -92,7 +95,8 @@ def create_router(kind):
 
     @router.get(path)
     async def read_completion(request_id: str, request: Request, authorization: str | None = Header(default=None),
-                              action: Literal["retry", "quota_failover", "confirmed_terminal", "bounded_no_image"] | None = Query(default=None)):
+                              action: Literal["retry", "quota_failover", "confirmed_terminal", "bounded_no_image"] | None = Query(default=None),
+                              continue_on_quota: bool = Query(default=False)):
         internal_retry = action == "retry"
         quota_failover = action == "quota_failover"
         confirmed_terminal = action == "confirmed_terminal"
@@ -147,7 +151,8 @@ def create_router(kind):
             if kind != "image" or identity.get("role") != "admin":
                 raise HTTPException(403, detail={"code": "ORDINARY_KEY_REQUIRED"})
             try:
-                result = await run_in_threadpool(service.read_quota_attempt, identity, request_id)
+                result = await run_in_threadpool(service.read_quota_attempt, identity, request_id,
+                                                  include_history=continue_on_quota)
                 return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
             except WorkLifecycleError as exc:
                 raise HTTPException(exc.status, detail={"code": exc.code}) from None
@@ -182,7 +187,7 @@ def create_router(kind):
             raise HTTPException(403, detail={"code": "ORDINARY_KEY_REQUIRED"})
         if admin_original_only:
             allowed = {"recover": {"action", "allow_unconfirmed_retry"}, "retry": {"action"},
-                       "quota_failover": {"action"},
+                       "quota_failover": {"action", "continue_on_quota"},
                        "confirmed_terminal": {"action", "original_request_id",
                                               "expected_original_request_hash", "max_extra_requests", "ordinal"},
                        "bounded_no_image": {"action", "original_request_id",
@@ -231,7 +236,8 @@ def create_router(kind):
                     max_extra_requests=body.max_extra_requests, ordinal=body.ordinal)
                 return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
             if body.action == "quota_failover":
-                result = await run_in_threadpool(service.quota_failover, identity, request_id)
+                result = await run_in_threadpool(service.quota_failover, identity, request_id,
+                                                  continue_on_quota=body.continue_on_quota)
                 return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
             if body.action == "complete":
                 return await run_in_threadpool(service.complete, kind, identity, request_id, body.selected_id)

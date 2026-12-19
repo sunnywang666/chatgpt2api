@@ -7,6 +7,7 @@ Expired claims are fenced at the model-send edge, never inferred to be unsent.
 from __future__ import annotations
 
 from services.image_thread import bind_waiting_threads, predecessor_state
+from services.image_quota_successor import quota_refusals as image_quota_refusals
 from services.image_result import saved_images_available
 
 from collections import deque
@@ -2669,6 +2670,7 @@ class PoolAdmission:
         # existing pure planner select any other fresh-capacity account without
         # weakening its generic per-request matching or adding a second queue.
         quota_failover_exclusions = {}
+        quota_refusals = {}
         thread_resources = []
         image_receipts = {}
         if not capacity_only:
@@ -2810,6 +2812,7 @@ class PoolAdmission:
                                 and parent.get("owner") == owner
                                 and parent.get("source") == source
                                 and product_work.current_product_session(parent, r)
+                                and product_work.quota_switch_ready(self.store, db, parent, r)
                                 and isinstance(r.get("_product_work") or {}, dict)
                                 and (r.get("_product_work") or {}).get("fairness") == parent.get("fairness"))
                 if valid_parent and parent.get("fairness") is not None:
@@ -2886,7 +2889,16 @@ class PoolAdmission:
             if operation == "image":
                 from services.image_quota_successor import excluded_account
                 excluded = excluded_account(r)
-                if excluded:
+                refused = image_quota_refusals(r)
+                if refused is None:
+                    blocked = "image_quota_history_invalid"
+                    thread_resources.append(Resource(blocked, 0, 0, now))
+                    physical_needs += (Need(blocked),)
+                elif refused:
+                    operation = "image-quota-failover:" + hashlib.sha256(json.dumps(
+                        refused, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                    quota_refusals[operation] = refused
+                elif excluded:
                     operation = "image-quota-failover:" + hashlib.sha256(excluded.encode()).hexdigest()
                     quota_failover_exclusions[operation] = excluded
             ready_at = 0 if r.get("_ready_at") is None else scheduling_time(r["_ready_at"])
@@ -3008,6 +3020,7 @@ class PoolAdmission:
                                         (Need(codex_key), Need("codex_server")), enabled=bool(eligible),
                                         preference=0 if decision.get("quota_bucket") == "gpt-reserve" else 1))
                     continue
+                refused_at = quota_refusals.get(operation, {}).get(identity)
                 ineligible = []
                 if disabled:
                     ineligible.append("account_disabled")
@@ -3024,6 +3037,12 @@ class PoolAdmission:
                     model_account_allowed = not is_codex_image_model(model)
                     enabled = (enabled and image_capacity(account, settings, model) > 0
                                and not is_codex_image_model(model) and excluded != identity)
+                    if refused_at is not None:
+                        from services.image_quota_successor import restored_at
+                        if restored_at(account, refused_at, now) is not None:
+                            refused_at = None
+                        else:
+                            enabled = False
                     if required_plan:
                         enabled = enabled and model_plan_allowed
                     if not model_plan_allowed:
@@ -3054,7 +3073,8 @@ class PoolAdmission:
                         enabled = False
                         ineligible.append("model_limit_zero")
                 offers.append(Offer(identity, "chat", model, operation, needs, enabled=bool(enabled),
-                                    ineligible_reasons=tuple(dict.fromkeys(ineligible)), fresh_after=fresh_after))
+                                    ineligible_reasons=tuple(dict.fromkeys(ineligible)), fresh_after=fresh_after,
+                                    quota_refused_at=refused_at))
         if capacity_only and not dashboard:
             return Snapshot(uuid.uuid4().hex, now, now + 1, tuple(resources.values()), (), ())
         if self.text_workers is None:
@@ -3437,7 +3457,9 @@ class PoolAdmission:
                 # Text may be depleted while an unrelated image balance is
                 # still unknown. Keep its normal metadata discovery active.
                 from services.quota_wait import _zero
-                if not matching or _zero(account, "image_gen"):
+                if (not matching or _zero(account, "image_gen")
+                        or all(account.get("provider_account_identity") in (image_quota_refusals(r) or {})
+                               for r in matching)):
                     continue
                 due = None
             if not matching and due is None:
@@ -3688,6 +3710,7 @@ class PoolAdmission:
             selection = choose_next(snapshot, now)
             from services.quota_wait import depleted_checks
             quota_checks, quota_waits, quota_exclusive = depleted_checks(snapshot, planning_rows, now)
+            product_work.release_quota_waits(self.store, db, product_state, receipts, quota_waits)
             waiting_active_work_counts = workflow_scheduling.active_work_counts(planning_receipts)
             for deferred in selection.deferred:
                 r = self.store.read_receipt(db, deferred.ref.kind, deferred.ref.owner, deferred.ref.request_id)
@@ -3881,6 +3904,18 @@ class PoolAdmission:
                                             {"state": "bound", "bound_at": now}, required=True)
         r.pop("waiting", None)
         if ref.kind == "image":
+            blocked = image_quota_refusals(r)
+            if blocked is None:
+                raise AdmissionLost("invalid image quota refusal")
+            refused_at = blocked.get(pick.account)
+            if refused_at is not None:
+                from services.image_quota_successor import restored_at
+                refreshed = restored_at(rows[pick.account], refused_at, now)
+                if refreshed is None:
+                    raise AdmissionLost("no verified image quota recovery")
+                r["_quota_restored_at"] = refreshed
+            else:
+                r.pop("_quota_restored_at", None)
             r["upstream_unfinished"] = True
             r["client_conversation_id"] = r.get("client_conversation_id") or "image-task-" + uuid.uuid4().hex
             r["binding_status"] = "bound"
@@ -4496,6 +4531,14 @@ class PoolAdmission:
             if context.kind == "image" or r.get("_operation") == "image":
                 if image_capacity(selected, self._settings(), r.get("model", "gpt-image-2")) <= 0:
                     raise AdmissionLost("original image capability is unavailable before send")
+                blocked = image_quota_refusals(r)
+                if blocked is None:
+                    raise AdmissionLost("invalid image quota refusal before send")
+                refused_at = blocked.get(r.get("provider_account_identity"))
+                if refused_at is not None:
+                    from services.image_quota_successor import restored_at
+                    if restored_at(selected, refused_at, now) is None:
+                        raise AdmissionLost("image quota recovery changed before send")
                 if r.get("provider_binding_id"):
                     try:
                         bound_identity = self.accounts.get_bound_account_identity(r["provider_binding_id"])
