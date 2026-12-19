@@ -1175,7 +1175,11 @@ class TaskStore:
         where = (" WHERE (" + " OR ".join(conditions) + ")" if conditions
                  else " WHERE 0" if statuses is not None else "")
         if turn_only:
-            where += (" AND " if where else " WHERE ") + f"{_TURN_EVIDENCE}=1"
+            # A bound program can own the interval between materializing its
+            # successor and claiming it. Keep those queued rows in the narrow
+            # send guard too, using the existing covering projection.
+            where += ((" AND " if where else " WHERE ") + f"({_TURN_EVIDENCE}=1 OR "
+                      f"({_CLAIM_STATUS}='queued' AND instr({_CLAIM_METADATA}, '\"_listing_program\"')>0))")
         # The send guard also needs a few successful text corrections. Never
         # apply this text-only predicate to historical image metadata.
         text_where = where

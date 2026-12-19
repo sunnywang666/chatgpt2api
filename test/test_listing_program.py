@@ -109,6 +109,9 @@ def test_single_activation_drives_all_ai_steps_without_a_workbench_observer(runt
     assert not program.ready_keys(runtime[2])
     final = program.certificate(runtime[2], OWNER, PRODUCT)
     assert final["state"] == "completed"
+    assert final["model_settings"] == {key: PLAN[key] for key in (
+        "text_model", "copy_model", "copy_effort", "image_model", "image_conversation_model", "image_size")}
+    assert "model_settings" not in final["evidence"]
     assert program.asset_bytes(runtime[2], OWNER, PRODUCT, requests[-2]) == b"output"
     assert [s["request_id"] for s in final["steps"]] == requests
     assert final["steps"][-2]["original_sha256"] == SHA
@@ -1402,11 +1405,10 @@ def test_program_place_is_respected_by_non_program_work_and_release(runtime, dur
         assert pool.claim_next().request_id == "independent"
 
 
-
-@pytest.mark.parametrize("stage", ["text", "image", "calculation"])
+@pytest.mark.parametrize("stage", ["text", "image", "calculation", "queued"])
 def test_prepared_competitor_rechecks_reserved_product_place_before_send(runtime, stage):
     from services.pool_admission import PreparedCapacityBusy
-    if stage == "calculation":
+    if stage in ("calculation", "queued"):
         pool = one_slot(runtime)
         begin(runtime)
         series_answer(runtime, next_turn(runtime))
@@ -1419,6 +1421,9 @@ def test_prepared_competitor_rechecks_reserved_product_place_before_send(runtime
     other = pool.claim_next()
     assert other and other.request_id == "spare"
     pool.settings = lambda: settings
+    if stage == "queued":
+        key, = program.ready_keys(runtime[2])
+        assert program.advance_one(runtime[4], runtime[5], key, rules)
     with pytest.raises(PreparedCapacityBusy):
         pool.before_send(other, defer_prepared_capacity=True)
     assert other.receipt()["_submission_started"] is False
@@ -1461,3 +1466,41 @@ def test_ready_next_turn_cannot_lose_its_account_to_an_older_independent_chat(ru
     claim = next_turn(runtime)
     assert claim and claim.request_id == PRIOR
     claim.before_send()
+
+
+@pytest.mark.parametrize("after", [1, 5, 6], ids=["text", "image", "review"])
+@pytest.mark.parametrize("condition", ["bound", "paused", "capacity"])
+def test_successor_queue_competes_with_prepared_work_until_claim(runtime, after, condition):
+    from services.pool_admission import PreparedCapacityBusy
+    from test.test_original_procurement_intake import _series_controls
+    pool = one_slot(runtime)
+    begin(runtime)
+    for stage in STEPS[:after]:
+        claim = next_turn(runtime)
+        assert claim
+        (image_answer if stage == "image" else series_answer)(runtime, claim)
+        runtime[0].now += 70
+    settings = pool.settings()
+    pool.settings = lambda: {**settings, "chat_account_concurrency": 2}
+    text_submit(runtime, "spare-chat", product=None)
+    spare = pool.claim_next()
+    assert spare and spare.request_id == "spare-chat"
+    if condition != "capacity":
+        pool.settings = lambda: settings
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    assert not program.ready_keys(runtime[2])
+    if condition == "paused":
+        svc, caller = _series_controls(runtime)
+        assert svc.admission_control(caller, PRODUCT, True, 0)["admission_control"]["state"] == "paused"
+    if condition == "bound":
+        with pytest.raises(PreparedCapacityBusy):
+            pool.before_send(spare, defer_prepared_capacity=True)
+        assert spare.receipt()["_submission_started"] is False
+        successor = pool.claim_next()
+        assert successor and successor.kind == ("image" if after == 5 else "text")
+        successor.before_send()
+        assert successor.receipt()["_submission_started"] is True
+    else:
+        spare.before_send()
+        assert spare.receipt()["_submission_started"] is True

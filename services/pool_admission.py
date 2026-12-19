@@ -2739,10 +2739,18 @@ class PoolAdmission:
             # Program setup, the committed model turn and a live local save
             # share one place across text and image. The final send guard
             # counts its own reservation as a turn, never also as setup.
-            program_local = (live_claim and r.get("_listing_program") and self.listing_executor is not None
+            # A ready successor already competes in the program lane in a
+            # normal claim. A send-only snapshot does not run that choice.
+            # Keep its place until a claim takes over or the planner records
+            # an actual wait. Paused or released parents cannot hold a turn.
+            queued_successor = (capacity_only and not dashboard and status == "queued"
+                                and r.get("_submission_started") is False and not r.get("waiting")
+                                and not r.get("_claim_id"))
+            program_local = (r.get("_listing_program") and self.listing_executor is not None
                              and db is not None and r.get("provider_account_identity")
-                             and (_preparing_chat(r) or (r.get("_claim_id") and r.get("_executing") is True
-                                and r.get("_submission_started") is True and r.get("_upstream_terminal") is True))
+                             and (queued_successor or (live_claim and (_preparing_chat(r)
+                                  or (r.get("_claim_id") and r.get("_executing") is True
+                                      and r.get("_submission_started") is True and r.get("_upstream_terminal") is True))))
                              and owns_program_place(self.store, db, product_state, kind, owner, request_id, r))
             if program_local:
                 program_places[r["_product_work_key"]] = r["provider_account_identity"]

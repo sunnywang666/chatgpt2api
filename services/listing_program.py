@@ -586,7 +586,12 @@ def certificate(store, owner, ref):
                 proof["previous_request_id"] = previous
             step.update(resolved_request_id=actual, client_conversation_id=row["client_conversation_id"],
                         replacement_proof=proof)
-    return {**view, "result": result, "evidence": _evidence(store, state, envelope, receipts, state["evaluated_at"])}
+    # Caller replays the rule evidence separately. Keep the transport's
+    # immutable model choices out of the calculator's input schema.
+    settings = {name: envelope[name] for name in (
+        "text_model", "copy_model", "copy_effort", "image_model", "image_conversation_model", "image_size")}
+    return {**view, "result": result, "model_settings": settings,
+            "evidence": _evidence(store, state, envelope, receipts, state["evaluated_at"])}
 
 
 def _calculated_image(store, key, state, position, row, descriptor, rules):
