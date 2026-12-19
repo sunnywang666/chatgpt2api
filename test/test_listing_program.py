@@ -123,7 +123,7 @@ def test_single_activation_drives_all_ai_steps_without_a_workbench_observer(runt
     assert runtime[3].claim_next() is None
 
 
-@pytest.mark.parametrize("after_image", ["same_account", "review_handoff", "second_handoff", "third_handoff", "tampered_intermediate", "tampered_image", "paused_after", "tampered_handoff", "original_recovers", "target_unknown", "stale_target", "all_exhausted", "all_exhausted_periodic", "unresolved", "paused"])
+@pytest.mark.parametrize("after_image", ["same_account", "image_quota", "image_quota_review_handoff", "image_quota_wait", "image_quota_twice", "image_quota_late_before", "image_quota_late_after_send", "image_quota_late_after_selection", "review_handoff", "second_handoff", "third_handoff", "tampered_intermediate", "tampered_image", "paused_after", "tampered_handoff", "original_recovers", "target_unknown", "stale_target", "all_exhausted", "all_exhausted_periodic", "unresolved", "paused"])
 def test_retired_account_image_continues_in_program_without_quota_fiction(runtime, monkeypatch, after_image):
     import json
     import time
@@ -177,26 +177,111 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
         assert child and child["_listing_program"] == original["_listing_program"]
     claim = pool.claim_next()
     assert claim and claim.request_id == child["id"]
-    image_answer(runtime, claim)
-    update_receipt(runtime, "image", OWNER, child["id"], conversation_id="retired-child-chat",
-                   request_message_id="retired-child-request", upstream_submission_started=True)
+    if after_image.startswith("image_quota"):
+        with accounts.admission_transaction():
+            accounts._accounts["fixture-token-2"] = {"access_token": "fixture-token-2", "account_id": "upstream-2",
+                "provider_account_identity": "account-2", "type": "Plus", "status": "正常", "quota": 99,
+                "source_type": "web", "conversation_binding_ids": ["binding-2"],
+                "limits_progress": [{"feature_name": "image_gen", "remaining": 99}],
+                "capacity_observed_at": datetime.now(timezone.utc).isoformat()}
+            if after_image == "image_quota_twice":
+                accounts._accounts["fixture-token-3"] = {**accounts._accounts["fixture-token-2"],
+                    "access_token": "fixture-token-3", "account_id": "upstream-3",
+                    "provider_account_identity": "account-3", "conversation_binding_ids": ["binding-3"]}
+            accounts._save_accounts()
+        def refuse(context, body):
+            context.before_send()
+            context.release_turn()
+            pool.update_claim(context, status="error", error_code="NO_IMAGE_GENERATED", upstream_outcome="failed",
+                upstream_unfinished=False, upstream_submission_started=True, _authoritative_failure_reason="image_generation_quota_exhausted",
+                conversation_id="retired-child-chat" if context.request_id == state["attempt_id"] else "quota-refused-" + context.request_id,
+                parent_message_id="quota-parent", request_message_id="quota-request-" + context.request_id)
+        pool.register("image", refuse)
+        pool.execute(claim)
+        for _ in range(3): completion.process_one()
+        child_state = row(runtime, "image", OWNER, child["id"])
+        next_id = (child_state.get("_completion") or {}).get("replacement_id")
+        assert next_id and row(runtime, "image", OWNER, next_id), json.dumps(child_state.get("_completion"), sort_keys=True)
+        if after_image == "image_quota_wait":
+            for account in accounts.admission_accounts():
+                accounts.update_account(account["access_token"], {"limits_progress": [{"feature_name": "image_gen", "remaining": 0}],
+                    "capacity_observed_at": datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+                    "capacity_used_since_observation": False}, quiet=True)
+            assert pool.claim_next() is None
+            with store.connect() as db:
+                waiting = store.read_receipt(db, "image", OWNER, next_id)
+                assert waiting["waiting"]["next_check_at"] == clock.now + 1800
+                assert store.runtime(db, key)["admission_control"]["slot_held"] is False
+            clock.now += 60
+            accounts.update_account("fixture-token-2", {"limits_progress": [{"feature_name": "image_gen", "remaining": 2}],
+                "capacity_observed_at": datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+                "capacity_used_since_observation": False}, quiet=True)
+        def late_first():
+            update_receipt(runtime, "image", OWNER, state["attempt_id"], status="success", data=[{"b64_json":base64.b64encode(IMAGE).decode()}],
+                upstream_outcome="generated", upstream_unfinished=False, upstream_submission_started=True, binding_status="bound",
+                result_file_ids=["late-result"], _executing=False, _turn_reserved=False)
+        if after_image == "image_quota_late_before":
+            late_first()
+            for _ in range(3): completion.process_one()
+            child = row(runtime, "image", OWNER, state["attempt_id"])
+        else:
+            claim = pool.claim_next()
+            assert claim and claim.request_id == next_id
+            if after_image == "image_quota_twice":
+                pool.execute(claim)
+                for _ in range(3): completion.process_one()
+                later_id = (row(runtime, "image", OWNER, state["attempt_id"]).get("_completion") or {}).get("replacement_id")
+                assert later_id and later_id != next_id and row(runtime, "image", OWNER, later_id)
+                next_id = later_id
+                claim = pool.claim_next()
+                assert claim and claim.request_id == next_id
+            if after_image == "image_quota_late_after_send":
+                claim.before_send()
+                late_first()
+                completion.process_one()
+                assert not program.ready_keys(store)
+                update_receipt(runtime, "image", OWNER, next_id, status="success", data=[{"b64_json":base64.b64encode(IMAGE).decode()}],
+                    upstream_outcome="generated", upstream_unfinished=False, upstream_submission_started=True,
+                    binding_status="bound", conversation_id="quota-child-chat", parent_message_id="quota-child-answer",
+                    request_message_id="quota-child-request", result_file_ids=["child-result"], _executing=False, _turn_reserved=False)
+            else:
+                image_answer(runtime, claim)
+                update_receipt(runtime, "image", OWNER, next_id, conversation_id="quota-child-chat",
+                               request_message_id="retired-child-request", upstream_submission_started=True)
+            for _ in range(3): completion.process_one()
+            if after_image == "image_quota_late_after_selection":
+                late_first()
+                completion.process_one()
+                assert row(runtime, "image", OWNER, state["attempt_id"])["_completion"]["selected_id"] == next_id
+            child = row(runtime, "image", OWNER, next_id)
+    else:
+        image_answer(runtime, claim)
+    update_receipt(runtime, "image", OWNER, child["id"], conversation_id="quota-child-chat" if after_image.startswith("image_quota") and child["id"] != state["attempt_id"] else "retired-child-chat",
+                   request_message_id="quota-request-" + state["attempt_id"] if after_image == "image_quota_late_before" else "retired-child-request", upstream_submission_started=True)
     from services.retired_image_handoff import switch_ready, resolved_originals
     from services.image_quota_successor import saved_quota_result
     with store.connect() as db:
         updated = store.read_receipt(db, "image", OWNER, child["id"])
         parent = store.runtime(db, key)
         assert saved_quota_result(updated), {k: updated.get(k) for k in ("status", "_executing", "_turn_reserved", "_claim_id", "request_message_id", "parent_message_id", "_submission_started")}
-        assert switch_ready(store, db, parent, updated, clock.now)
-        assert original_id in resolved_originals(store, db, parent, updated, clock.now)
+        if after_image.startswith("image_quota"):
+            from services.image_quota_successor import quota_result
+            first = store.read_receipt(db, "image", OWNER, state["attempt_id"])
+            current = store.read_receipt(db, "image", OWNER, next_id)
+            assert quota_result(store, db, first, current)
+        else:
+            assert switch_ready(store, db, parent, updated, clock.now)
+            assert original_id in resolved_originals(store, db, parent, updated, clock.now)
     completion.process_one()
     assert program.ready_keys(store) == [key]
-    if after_image != "same_account":
+    if after_image == "image_quota_review_handoff" or after_image != "same_account" and not after_image.startswith("image_quota"):
         from services.account_service import account_service, AccountService
         from services.model_service import model_catalog_service
+        target_suffix = "3" if after_image == "image_quota_review_handoff" else "2"
         with accounts.admission_transaction():
-            accounts._accounts["fixture-token-2"] = {"access_token": "fixture-token-2", "account_id": "upstream-2",
-                "provider_account_identity": "account-2", "type": "Plus", "status": "正常", "quota": 99,
-                "source_type": "web", "conversation_binding_ids": ["binding-2"],
+            accounts._accounts["fixture-token-" + target_suffix] = {"access_token": "fixture-token-" + target_suffix, "account_id": "upstream-" + target_suffix,
+                "provider_account_identity": "account-" + target_suffix, "type": "Plus", "status": "正常", "quota": 99,
+                "source_type": "web", "conversation_binding_ids": ["binding-" + target_suffix],
                 "limits_progress": [{"feature_name": "fixture-text", "remaining": 99},
                                     {"feature_name": "image_gen", "remaining": 99}],
                 "capacity_observed_at": datetime.now(timezone.utc).isoformat()}
@@ -218,7 +303,7 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
             original_review = store.read_receipt(db, "text", OWNER, listing["turns"][-1]["rid"])
         bound = original_review["provider_account_identity"]
         target = AccountService.pool_account_ref(next(a for a in accounts.admission_accounts()
-                                                     if a["provider_account_identity"] == "account-2"))
+                                                     if a["provider_account_identity"] == "account-" + target_suffix))
         monkeypatch.setattr(account_service, "text_successor_targets", lambda model, excluded:
                             [] if after_image in {"target_unknown", "all_exhausted", "all_exhausted_periodic"} else [{"target_account_ref": target}])
         monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
@@ -226,7 +311,7 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
         monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda binding, identity, model:
                             ("ready" if restored[0] else "model_quota_exhausted") if identity == bound else
                             "capability_unknown" if after_image == "stale_target" else "ready")
-        next_binding = [("binding-2", "account-2")]
+        next_binding = [("binding-" + target_suffix, "account-" + target_suffix)]
         monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw: next_binding[0])
         monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", clock.now, None))
         if after_image == "unresolved":
@@ -262,7 +347,7 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
             assert pool.claim_next() is None
             assert set(pool._quota_checks) == {a["provider_account_identity"] for a in accounts.admission_accounts()}
             assert all(due == clock.now + 1800 for due in pool._quota_checks.values())
-        if after_image in {"review_handoff", "second_handoff", "third_handoff", "tampered_intermediate", "tampered_image", "paused_after", "tampered_handoff"}:
+        if after_image in {"image_quota_review_handoff", "review_handoff", "second_handoff", "third_handoff", "tampered_intermediate", "tampered_image", "paused_after", "tampered_handoff"}:
             assert program.recover_waiting_text(text, key)
             if after_image in {"second_handoff", "third_handoff", "tampered_intermediate"}:
                 with store.connect() as db:
@@ -327,21 +412,23 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
     review.before_send()
     review_row = row(runtime, "text", OWNER, review.request_id)
     update_receipt(runtime, "text", OWNER, review.request_id, content='{"received":true}', _upstream_terminal=True,
-                   conversation_id="review-child-chat" if after_image in {"review_handoff", "second_handoff", "third_handoff", "tampered_handoff"} else "retired-child-chat",
+                   conversation_id="review-child-chat" if after_image in {"image_quota_review_handoff", "review_handoff", "second_handoff", "third_handoff", "tampered_handoff"} else "quota-child-chat" if after_image.startswith("image_quota") and child["id"] != state["attempt_id"] else "retired-child-chat",
                    parent_message_id="response-" + review.request_id,
                    provider_account_identity=review_row["provider_account_identity"],
                    provider_binding_id=review_row["provider_binding_id"])
     finish(runtime, "text", OWNER, review.request_id)
     clock.now += 5
-    if after_image in {"review_handoff", "second_handoff", "third_handoff", "tampered_handoff"}:
+    if after_image in {"image_quota_review_handoff", "review_handoff", "second_handoff", "third_handoff", "tampered_handoff"}:
         assert program.recover_waiting_text(text, key) is False
     assert next_turn(runtime, engine) is None
     certificate = program.certificate(store, OWNER, PRODUCT)
     image_step = certificate["steps"][-2]
     assert image_step["request_id"] == original_id and image_step["resolved_request_id"] == child["id"]
-    assert image_step["replacement_proof"] == {"kind": "retired_account_unsent_image", "original_unsent": True}
+    assert image_step["replacement_proof"] == {"kind": "retired_account_unsent_image", "original_unsent": True,
+        **({"quota_original_id": state["attempt_id"], "quota_winner_id": child["id"]} if after_image.startswith("image_quota") and child["id"] != state["attempt_id"] else {})}
     from services.retired_image_handoff import read_projection
-    assert read_projection(store, OWNER, row(runtime, "image", OWNER, original_id))["result_ready"] is True
+    projection = read_projection(store, OWNER, row(runtime, "image", OWNER, original_id))
+    assert projection and projection["result_ready"] is (not after_image.startswith("image_quota") or after_image == "image_quota_late_before")
     with store.connect() as db:
         assert store.runtime(db, key)["state"] == "closing"
     archived = []
@@ -359,8 +446,9 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
         if parent["state"] == "completed":
             break
     assert parent["state"] == "completed"
-    assert read_projection(store, OWNER, row(runtime, "image", OWNER, original_id))["result_ready"] is True
-    assert (review.request_id, "review-child-chat" if after_image in {"review_handoff", "second_handoff", "third_handoff", "tampered_handoff"} else "retired-child-chat") in archived
+    projection = read_projection(store, OWNER, row(runtime, "image", OWNER, original_id))
+    assert projection and projection["result_ready"] is (not after_image.startswith("image_quota") or after_image == "image_quota_late_before")
+    assert (review.request_id, "review-child-chat" if after_image in {"image_quota_review_handoff", "review_handoff", "second_handoff", "third_handoff", "tampered_handoff"} else "quota-child-chat" if after_image.startswith("image_quota") and child["id"] != state["attempt_id"] else "retired-child-chat") in archived
     if after_image in {"review_handoff", "second_handoff", "third_handoff", "tampered_handoff"}:
         assert any(chat == "retired-child-chat" for _, chat in archived)
 

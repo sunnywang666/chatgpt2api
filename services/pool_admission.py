@@ -4338,6 +4338,14 @@ class PoolAdmission:
             if not replacement_send_allowed(self.store, db, context.kind, context.owner, context.request_id, r):
                 raise AdmissionLost("completion original changed before send")
             if context.kind == "image":
+                if r.get("_image_quota_failover") and r.get("_completion_of"):
+                    from services.account_exit import archived_exit
+                    quota_root = self.store.read_receipt(db, "image", context.owner, r["_completion_of"])
+                    retired = (quota_root or {}).get("_retired_image_handoff")
+                    if retired is not None:
+                        origin = self.store.read_receipt(db, "image", context.owner, retired.get("original_id")) if isinstance(retired, dict) else None
+                        if not origin or not archived_exit(self.store, db, origin, commit=final_guard, queued_owner=context.owner):
+                            raise AdmissionLost("retired quota origin returned before send")
                 if r.get("_retired_image_handoff") is not None:
                     from services.account_exit import archived_exit
                     from services.retired_image_handoff import switch_ready
@@ -4986,6 +4994,20 @@ class PoolAdmission:
                             or not switch_ready(self.store, db, parent, current, now)
                             or not archived_exit(self.store, db, original, commit=final_guard, queued_owner=context.owner)):
                         raise AdmissionLost("retired image authority changed before preparation")
+            if context.kind == "image" and r.get("_image_quota_failover") and r.get("_completion_of"):
+                from services.account_exit import archived_exit
+                from services.generation_completion import replacement_send_allowed
+                with self._final_guard_transaction(context) as (db, _accounts, final_guard):
+                    current = self.store.read_receipt(db, "image", context.owner, context.request_id)
+                    root = self.store.read_receipt(db, "image", context.owner, r["_completion_of"])
+                    retired = (root or {}).get("_retired_image_handoff")
+                    if retired is not None:
+                        origin = self.store.read_receipt(db, "image", context.owner, retired.get("original_id")) if isinstance(retired, dict) else None
+                        if (not current or current.get("_claim_id") != context.claim or current.get("status") != "running"
+                                or not _live_claim_deadline(current, float(self.clock()))
+                                or not replacement_send_allowed(self.store, db, "image", context.owner, context.request_id, current)
+                                or not origin or not archived_exit(self.store, db, origin, commit=final_guard, queued_owner=context.owner)):
+                            raise AdmissionLost("retired quota origin changed before preparation")
             with executing(context):
                 self.handlers[context.kind](context, body)
                 if context.preparation_lost:

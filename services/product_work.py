@@ -442,10 +442,14 @@ def release_quota_waits(store, db, parents, receipts, waiting, *, now=None):
                 or {(m["kind"], m["owner"], m["request_id"]) for m in members} != set(rows)):
             continue
         retired_originals = set()
-        from services.retired_image_handoff import pending_original
+        from services.retired_image_handoff import pending_original, pending_quota_original
         for ref, child in rows.items():
             if ref in depleted and child.get("_retired_image_handoff"):
                 original_id = pending_original(store, db, parent, child, time.time() if now is None else now)
+                if original_id:
+                    retired_originals.add(("image", parent["owner"], original_id))
+            elif ref in depleted and child.get("_image_quota_failover"):
+                original_id = pending_quota_original(store, db, parent, child)
                 if original_id:
                     retired_originals.add(("image", parent["owner"], original_id))
         if any(_claims(row) or row.get("upstream_unfinished") or row.get("upstream_outcome") == "unknown"

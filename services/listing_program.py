@@ -60,7 +60,7 @@ def _hash(data):
 
 def _turn_ids(entry):
     if entry.get("retired_image_id"):
-        return [entry["rid"], entry["retired_image_id"]]
+        return [entry["rid"], *(entry.get("quota_ids") or [entry["retired_image_id"]])]
     return entry.get("quota_ids") or [entry["rid"]]
 
 
@@ -241,7 +241,8 @@ def register_member(store, db, key, parent, member, row):
     if token is None and member.get("kind") == "image" and row.get("_image_quota_failover"):
         from services.image_quota_successor import confirmed_history, registration_successor
         tail = state["turns"][-1] if state.get("turns") else None
-        root = store.read_receipt(db, "image", state["owner"], tail["rid"]) if tail else None
+        physical_root = tail.get("retired_image_id") or tail["rid"] if tail else None
+        root = store.read_receipt(db, "image", state["owner"], physical_root) if physical_root else None
         _require(state.get("status") == "waiting" and tail and tail["kind"] == "image"
                  and parent.get("_listing_program") == state["id"] and parent.get("state") == "active"
                  and admission_control(parent)["state"] == "active"
@@ -250,7 +251,7 @@ def register_member(store, db, key, parent, member, row):
                  and confirmed_history(store, db, root, current=row, registering=True),
                  "LISTING_PROGRAM_CONFLICT")
         row["_listing_program"] = state["id"]
-        tail.setdefault("quota_ids", [tail["rid"]]).append(member["request_id"])
+        tail.setdefault("quota_ids", [physical_root]).append(member["request_id"])
         store.set_runtime(db, _PROGRAM + key, state)
         return
     _require(token is not None and token["key"] == key and state == token["state"])
@@ -286,6 +287,18 @@ def _turn_result(store, db, key, state, entry):
         from services.retired_image_handoff import resolved_originals
         child = store.read_receipt(db, "image", state["owner"], entry["retired_image_id"])
         parent = store.runtime(db, key)
+        if entry.get("quota_ids"):
+            from services.image_quota_successor import quota_result
+            ids = entry["quota_ids"]
+            if (not root or not child or not parent or not isinstance(ids, list) or len(ids) < 2
+                    or ids[0] != child["id"] or len(ids) != len(set(ids))):
+                return None
+            current = store.read_receipt(db, "image", state["owner"], ids[-1])
+            result = quota_result(store, db, child, current)
+            if not result or [row["id"] for row in result[0]] + [ids[-1]] != ids:
+                return None
+            entry["winner_id"] = result[1]["id"]
+            return result[1]
         if not root or not child or not parent or root["id"] not in resolved_originals(store, db, parent, child, time.time()):
             return None
         entry["winner_id"] = child["id"]
@@ -350,8 +363,9 @@ def retired_image_review_origin(store, db, parent, old, now):
             or review.get("kind") != "text" or not isinstance(ids, list) or not ids
             or ids[-1] != old.get("request_id")):
         return False
-    child = store.read_receipt(db, "image", parent["owner"], image["retired_image_id"])
-    if not child or image["rid"] not in resolved_originals(store, db, parent, child, now):
+    child = _turn_result(store, db, parent["key"], state, image) if image.get("quota_ids") else store.read_receipt(db, "image", parent["owner"], image["retired_image_id"])
+    if (not child or not image.get("quota_ids")
+            and image["rid"] not in resolved_originals(store, db, parent, child, now)):
         return False
     if len(ids) == 1:
         if (active.get("request_id") != child.get("id")
@@ -645,11 +659,15 @@ def certificate(store, owner, ref):
         if actual != entry["rid"]:
             _require(entry.get("winner_id") == actual and actual in _turn_ids(entry)
                      and row.get("client_conversation_id"))
-            retired = entry["kind"] == "image" and entry.get("retired_image_id") == actual
+            retired = entry["kind"] == "image" and bool(entry.get("retired_image_id"))
             _require(retired or entry.get("quota_ids"))
             proof = {"kind": "retired_account_unsent_image" if retired else
                      "queued_unsent_handoff" if entry["kind"] == "text" else "confirmed_image_quota",
                      "original_unsent": bool(retired or entry["kind"] == "text")}
+            if retired and actual != entry["retired_image_id"]:
+                _require(entry.get("quota_ids") and entry["quota_ids"][0] == entry["retired_image_id"]
+                         and actual in entry["quota_ids"])
+                proof.update(quota_original_id=entry["retired_image_id"], quota_winner_id=actual)
             if entry["kind"] == "text":
                 previous = entry["quota_ids"][-2]
                 _require(actual == entry["quota_ids"][-1]

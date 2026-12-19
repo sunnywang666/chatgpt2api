@@ -190,7 +190,12 @@ def _legacy_review_handoff_preserves_image(store, db, parent, image_id):
     active, members, retired = parent.get("active_session"), parent.get("members"), parent.get("retired_sessions")
     if not isinstance(active, dict) or not isinstance(members, list) or not isinstance(retired, list):
         return False
-    indices = [i for i, m in enumerate(members) if isinstance(m, dict) and m.get("kind") == "image" and m.get("request_id") == image_id]
+    image = store.read_receipt(db, "image", parent["owner"], image_id)
+    quota_state = (image or {}).get("_completion") or {}
+    winner_id = quota_state.get("selected_id") if quota_state.get("quota_history") else image_id
+    if not isinstance(winner_id, str) or not winner_id:
+        return False
+    indices = [i for i, m in enumerate(members) if isinstance(m, dict) and m.get("kind") == "image" and m.get("request_id") == winner_id]
     if len(indices) != 1 or indices[0] + 2 >= len(members):
         return False
     old_member, new_member = members[indices[0] + 1:indices[0] + 3]
@@ -198,7 +203,7 @@ def _legacy_review_handoff_preserves_image(store, db, parent, image_id):
             or old_member.get("kind") != "text" or new_member != {**old_member, "request_id": active.get("request_id")}
             or old_member.get("owner") != parent.get("owner")):
         return False
-    image = store.read_receipt(db, "image", parent["owner"], image_id)
+    image = store.read_receipt(db, "image", parent["owner"], winner_id)
     old = store.read_receipt(db, "text", parent["owner"], old_member.get("request_id"))
     child = store.read_receipt(db, "text", parent["owner"], new_member.get("request_id"))
     marker = (child or {}).get(TEXT_FIELD)
@@ -207,7 +212,7 @@ def _legacy_review_handoff_preserves_image(store, db, parent, image_id):
         and type(child.get("_sequence")) is int and image["_sequence"] < old["_sequence"] < child["_sequence"]
         and _cancelled_unsent_step(store, db, parent, old_member, old)
         and isinstance(marker, dict) and marker.get("mode") == QUEUED_MODE
-        and marker.get("image_task_ids") == [image_id] and order_link(old, child)
+        and marker.get("image_task_ids") == [winner_id] and order_link(old, child)
         and marker.get("expected_product_work_version") == parent.get("version", 1)
         and db.execute("SELECT id FROM requests WHERE owner=? AND json_extract(receipt,'$._supersedes_request_id')=?",
                        (parent["owner"], old["request_id"])).fetchall() == [(child["request_id"],)]
@@ -246,6 +251,15 @@ def _review_handoff_preserves_image(store, db, parent, image_id):
             or len(set(ids)) != len(ids) or active.get("request_id") != ids[-1]):
         return False
     image = store.read_receipt(db, "image", parent["owner"], image_id)
+    proof_image_id = image_id
+    if image and image_turn.get("quota_ids"):
+        quota_ids = image_turn["quota_ids"]
+        selected = (image.get("_completion") or {}).get("selected_id")
+        if (not isinstance(quota_ids, list) or not quota_ids or quota_ids[0] != image_id
+                or selected not in quota_ids or image_turn.get("winner_id") != selected):
+            return False
+        proof_image_id = selected
+        image = store.read_receipt(db, "image", parent["owner"], selected)
     old = store.read_receipt(db, "text", parent["owner"], ids[0])
     member = {"kind": "text", "owner": parent["owner"], "request_id": ids[0], "step_ref": review_turn.get("step_ref")}
     retired = parent.get("retired_sessions")
@@ -268,7 +282,7 @@ def _review_handoff_preserves_image(store, db, parent, image_id):
             if (not child or child.get("_listing_program") != state.get("id")
                     or not isinstance(marker, dict) or marker.get("mode") != QUEUED_MODE
                     or marker.get("original_request_id") != ids[index - 1] or marker.get("child_request_id") != request_id
-                    or not isinstance(marker.get("image_task_ids"), list) or marker["image_task_ids"].count(image_id) != 1
+                    or not isinstance(marker.get("image_task_ids"), list) or marker["image_task_ids"].count(proof_image_id) != 1
                     or marker.get("expected_product_work_version") != parent.get("version", 1)
                     or db.execute("SELECT id FROM requests WHERE owner=? AND json_extract(receipt,'$._supersedes_request_id')=?",
                                   (parent["owner"], ids[index - 1])).fetchall() != [(request_id,)]
@@ -311,7 +325,7 @@ def _review_handoff_preserves_image(store, db, parent, image_id):
         return False
 
 
-def queued_source(store, db, owner, original, now, *, attempt_id=None, switched=False, read_only=False):
+def queued_source(store, db, owner, original, now, *, attempt_id=None, switched=False, read_only=False, quota_chain=False):
     """Read and validate a queued original and its same-chat saved context.
 
     This proof alone never grants withdrawal, registers an attempt, or sends.
@@ -376,8 +390,17 @@ def queued_source(store, db, owner, original, now, *, attempt_id=None, switched=
         if switched:
             active = parent.get("active_session")
             retired = parent.get("retired_sessions")
+            quota_active = False
+            if quota_chain and isinstance(active, dict) and attempt_id:
+                first = store.read_receipt(db, "image", owner, attempt_id)
+                completion = (first or {}).get("_completion") or {}
+                history = completion.get("quota_history")
+                quota_active = bool(isinstance(history, list) and history and all(isinstance(x, dict) for x in history)
+                    and history[0].get("attempt_id") == attempt_id and completion.get("quota_failover") is True
+                    and active.get("request_id") in {x.get("attempt_id") for x in history} | {completion.get("replacement_id")})
             if (not attempt_id or not isinstance(active, dict)
-                    or active.get("request_id") != attempt_id and not _review_handoff_preserves_image(store, db, parent, attempt_id)
+                    or active.get("request_id") != attempt_id and not quota_active
+                       and not _review_handoff_preserves_image(store, db, parent, attempt_id)
                     or not isinstance(retired, list) or sum(isinstance(row, dict)
                         and row.get("request_id") == rid and row.get("archive_status") == "confirmed"
                         and row.get("client_conversation_id") == original.get("client_conversation_id")
@@ -397,8 +420,8 @@ def queued_source(store, db, owner, original, now, *, attempt_id=None, switched=
             if (index + 1 >= len(members) or members[index + 1] != child_member
                     or members.count(child_member) != 1
                     or not switched and index + 2 != len(members)
-                    or any(isinstance(m, dict) and m.get("step_ref") == member["step_ref"]
-                           for m in members[index + 2:])):
+                    or not quota_chain and any(isinstance(m, dict) and m.get("step_ref") == member["step_ref"]
+                                               for m in members[index + 2:])):
                 return None
             history_members = members[:index]
         body = store.load_input(original["_input_ref"])
@@ -493,10 +516,18 @@ def legacy_review_context(store, db, owner, old, parent, now, *, child_id=None):
         if image_member.get("kind") != "image" or image_member.get("owner") != owner:
             return None
         image = store.read_receipt(db, "image", owner, image_member.get("request_id"))
-        marker = (image or {}).get(FIELD)
+        quota_root_id = (image or {}).get("_completion_of")
+        quota_root = store.read_receipt(db, "image", owner, quota_root_id) if isinstance(quota_root_id, str) else None
+        if quota_root:
+            from services.image_quota_successor import quota_result
+            quota = quota_result(store, db, quota_root, image)
+            if not quota or quota[1].get("id") != image.get("id"):
+                return None
+        retired_child = quota_root or image
+        marker = (retired_child or {}).get(FIELD)
         root = store.read_receipt(db, "image", owner, marker.get("original_id")) if isinstance(marker, dict) else None
-        if (not image or not root or members[index - 2] != {**image_member, "request_id": root.get("id")}
-                or root.get("id") not in resolved_originals(store, db, parent, image, now)
+        if (not image or not root or not quota_root and members[index - 2] != {**image_member, "request_id": root.get("id")}
+                or root.get("id") not in resolved_originals(store, db, parent, retired_child, now)
                 or type(image.get("_sequence")) is not int or type(old.get("_sequence")) is not int
                 or old["_sequence"] <= image["_sequence"]
                 or any(old.get(k) != image.get(k) for k in ("provider_binding_id", "provider_account_identity",
@@ -516,9 +547,13 @@ def legacy_review_context(store, db, owner, old, parent, now, *, child_id=None):
                 or body.get("parent_message_id") != image.get("parent_message_id")
                 or not isinstance(body.get("messages"), list) or not body["messages"]):
             return None
-        source = queued_source(store, db, owner, root, now, attempt_id=image["id"], switched=True, read_only=bool(child_id))
+        source = queued_source(store, db, owner, root, now, attempt_id=retired_child["id"], switched=True,
+                               read_only=bool(child_id), quota_chain=bool(quota_root))
         refs = (source or {}).get("context_refs")
-        prior = members[:index - 2]
+        origins = [i for i, m in enumerate(members) if isinstance(m, dict) and m.get("kind") == "image" and m.get("request_id") == root["id"]]
+        if len(origins) != 1:
+            return None
+        prior = members[:origins[0]]
         texts = [m for m in prior if isinstance(m, dict) and m.get("kind") == "text"]
         if (not source or not isinstance(refs, list) or not 1 <= len(refs) <= 8 or not texts
                 or not str(texts[-1].get("step_ref", "")).startswith("direct-listing.content.copy:")):
@@ -634,7 +669,7 @@ def _child_identity(original, child, prepared):
     return True
 
 
-def switch_ready(store, db, parent, child, now):
+def switch_ready(store, db, parent, child, now, *, quota_chain=False):
     from services.image_task_service import _request_hash
     from services.product_work import _claims
     marker = child.get(FIELD) if isinstance(child, dict) else None
@@ -642,7 +677,8 @@ def switch_ready(store, db, parent, child, now):
     switched = parent.get("_retired_image_pending") is None
     if (not registration_successor(original, child)
             or not switched and parent.get("_retired_image_pending") != child.get("id")
-            or not queued_source(store, db, parent["owner"], original, now, attempt_id=child["id"], switched=switched)):
+            or not queued_source(store, db, parent["owner"], original, now, attempt_id=child["id"], switched=switched,
+                                 quota_chain=quota_chain)):
         return False
     original_index = next((i for i, m in enumerate(parent["members"])
                            if m.get("kind") == "image" and m.get("request_id") == original["id"]), None)
@@ -671,10 +707,19 @@ def resolved_originals(store, db, parent, child, now):
 
     marker = child.get(FIELD) if isinstance(child, dict) else None
     original = store.read_receipt(db, "image", parent.get("owner"), marker.get("original_id")) if isinstance(marker, dict) else None
-    if (not original or not saved_quota_result(child) or child.get("upstream_submission_started") is not True
-            or not saved_images_available(child, exists=image_storage_service.has_local)
-            or not covered_by_archive(store, db, original, queued_owner=parent["owner"])
-            or not switch_ready(store, db, parent, child, now)):
+    if not original or not covered_by_archive(store, db, original, queued_owner=parent["owner"]):
+        return set()
+    quota = (child.get("_completion") or {}).get("quota_history")
+    if quota:
+        from services.image_quota_successor import quota_result
+        current_id = child["_completion"].get("replacement_id")
+        current = store.read_receipt(db, "image", parent["owner"], current_id) if isinstance(current_id, str) else None
+        result = quota_result(store, db, child, current)
+        winner = result[1] if result else None
+    else:
+        winner = child if switch_ready(store, db, parent, child, now) else None
+    if (not saved_quota_result(winner) or winner.get("upstream_submission_started") is not True
+            or not saved_images_available(winner, exists=image_storage_service.has_local)):
         return set()
     members = parent["members"]
     index = next((i for i, member in enumerate(members)
@@ -694,6 +739,23 @@ def pending_original(store, db, parent, child, now):
             or _claims(child) or child.get("upstream_unfinished") or child.get("upstream_outcome") == "unknown"
             or not covered_by_archive(store, db, original, queued_owner=parent["owner"])
             or not switch_ready(store, db, parent, child, now)):
+        return None
+    return original["id"]
+
+
+def pending_quota_original(store, db, parent, child):
+    """Release only a depleted unsent quota child of this proved image."""
+    from services.account_exit import covered_by_archive
+    from services.image_quota_successor import confirmed_history, unsent_attempt
+    if (not isinstance(child, dict) or child.get("status") != "queued" or not unsent_attempt(child)
+            or not child.get("_image_quota_failover")):
+        return None
+    root_id = child.get("_completion_of")
+    root = store.read_receipt(db, "image", parent["owner"], root_id) if isinstance(root_id, str) else None
+    marker = (root or {}).get(FIELD)
+    original = store.read_receipt(db, "image", parent["owner"], marker.get("original_id")) if isinstance(marker, dict) else None
+    if (not root or not original or not covered_by_archive(store, db, original, queued_owner=parent["owner"])
+            or not confirmed_history(store, db, root, current=child)):
         return None
     return original["id"]
 
@@ -757,9 +819,20 @@ def read_projection(store, owner, observed):
                     or not registration_successor(original, child)):
                 return None
             switched = parent.get("_retired_image_pending") is None
+            quota_verified = False
+            quota_state = child.get("_completion") or {}
+            if quota_state.get("quota_history"):
+                from services.image_quota_successor import confirmed_history
+                quota_id = quota_state.get("replacement_id")
+                quota_child = store.read_receipt(db, "image", owner, quota_id) if isinstance(quota_id, str) else None
+                quota_verified = bool(confirmed_history(store, db, child, current=quota_child,
+                    registering=quota_child is None and not quota_state.get("registered_id"), for_result=True))
+                if not quota_verified:
+                    return None
             if (not switched and parent.get("_retired_image_pending") != child["id"]
                     or not queued_source(store, db, owner, original, time.time(),
-                                         attempt_id=child["id"], switched=switched, read_only=True)):
+                                         attempt_id=child["id"], switched=switched, read_only=True,
+                                         quota_chain=quota_verified)):
                 return None
             body = store.load_input(original["_input_ref"])
             prepared = store.load_input(state["prepared_input"])
@@ -782,6 +855,7 @@ def read_projection(store, owner, observed):
         if not all(authority.get(k) for k in ("provider_binding_id", "provider_account_identity", "client_conversation_id")):
             authority = {key: None for key in authority}
         ready = bool(status == "succeeded" and saved_quota_result(child)
+                     and (not quota_state.get("quota_history") or quota_state.get("selected_id") == child["id"])
                      and saved_images_available(child, exists=image_storage_service.has_local))
         return {"protocol": PROTOCOL, "original_id": rid, "attempt_id": child["id"],
                 "original_authority": attempt_authority(original), "attempt_authority": authority,

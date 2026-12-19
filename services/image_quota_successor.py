@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import math
+import time
 
 
 FAILURE_REASON = "image_generation_quota_exhausted"
@@ -188,7 +189,8 @@ def quota_result(store, db, root, current):
                        and selected in (None, _id(r))), None)
     else:
         return None
-    if not winner or selected not in (None, _id(winner)):
+    if (not winner or selected not in (None, _id(winner))
+            or root.get("_retired_image_handoff") and winner.get("upstream_submission_started") is not True):
         return None
     return rows, winner
 
@@ -228,6 +230,17 @@ def confirmed_history(store, db, root, *, current=None, registering=False, for_r
                 or (not registering and state.get("registered_id") != full[-1])):
             return None
         members = [m for m in work["members"] if m["step_ref"] == metadata["step_ref"]]
+        if root.get("_retired_image_handoff"):
+            from services.retired_image_handoff import registration_successor as retired_successor, switch_ready
+            from services.account_exit import covered_by_archive
+            origin_id = root["_retired_image_handoff"].get("original_id")
+            origin = store.read_receipt(db, "image", owner, origin_id)
+            if (not origin or root.get("upstream_submission_started") is not True or not retired_successor(origin, root)
+                    or not covered_by_archive(store, db, origin, queued_owner=owner)
+                    or not switch_ready(store, db, work, root, time.time(), quota_chain=True)
+                    or not members or members[0].get("request_id") != origin_id):
+                return None
+            members = members[1:]
         if (any(m.get("kind") != "image" or m.get("owner") != owner for m in members)
                 or [m["request_id"] for m in members] != (ids if registering else full)):
             return None
@@ -300,7 +313,7 @@ def _payload(root_payload, root, replacement_id):
     payload = copy.deepcopy(root_payload)
     for key in (
         "provider_binding_id", "provider_account_identity", "client_conversation_id",
-        "conversation_id", "parent_message_id", "image_thread_id", "_requested_account_ref",
+        "conversation_id", "parent_message_id", "image_thread_id", "_requested_account_ref", "_retired_image_handoff",
     ):
         payload.pop(key, None)
     # ProductWork owns the new session until it is explicitly closed.  This is

@@ -154,7 +154,7 @@ def test_distinct_steps_only_match_when_frozen_image_inputs_and_identity_match(c
                                     "original_claim", "original_unknown", "original_pending", "original_hold",
                                     "original_binding", "original_requested_account", "duplicate_member", "context_changed",
                                     "foreign_endpoint", "unexpected_control", "unproved_message", "observed_asset"])
-@pytest.mark.parametrize("terminal", ["success", "unknown", "reserved-restart", "quota-resume", "expired-reserved", "missing-child", "stopped-resume", "refused-claim", "legacy-review-handoff", "legacy-review-fair", "legacy-review-fair-mismatch", "legacy-review-http", "legacy-review-race", "legacy-review-paused", "legacy-review-after-pause", "legacy-review-submitted", "legacy-review-unknown", "legacy-review-target", "legacy-review-identity", "legacy-review-image", "legacy-review-lineage", "legacy-review-cursor", "legacy-review-copy", "legacy-review-copy-pre", "legacy-review-empty-ref", "legacy-review-injected", "legacy-review-root", "legacy-review-recover", "legacy-review-replay"])
+@pytest.mark.parametrize("terminal", ["success", "unknown", "reserved-restart", "quota-resume", "expired-reserved", "missing-child", "stopped-resume", "refused-claim", "legacy-image-quota", "legacy-image-quota-review", "legacy-image-restart", "legacy-image-wait", "legacy-image-child-unknown", "legacy-image-tamper", "legacy-image-reappear", "legacy-image-notsent", "legacy-image-notquota", "legacy-image-unknown", "legacy-image-paused", "legacy-image-stopped", "legacy-review-handoff", "legacy-review-format", "legacy-review-fair", "legacy-review-fair-mismatch", "legacy-review-http", "legacy-review-race", "legacy-review-paused", "legacy-review-after-pause", "legacy-review-submitted", "legacy-review-unknown", "legacy-review-target", "legacy-review-identity", "legacy-review-image", "legacy-review-lineage", "legacy-review-cursor", "legacy-review-copy", "legacy-review-copy-pre", "legacy-review-empty-ref", "legacy-review-injected", "legacy-review-root", "legacy-review-recover", "legacy-review-replay"])
 def test_retired_image_source_requires_exact_original_and_proved_history(damage, terminal, monkeypatch, tmp_path):
     from contextlib import contextmanager
     import sqlite3
@@ -173,7 +173,7 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
     authority = {"provider_binding_id": "binding", "provider_account_identity": "account",
                  "client_conversation_id": "client", "conversation_id": "chat"}
     for index in range(2):
-        rid, step = f"text-{index}", ("direct-listing.content.copy:synthetic" if terminal.startswith("legacy-review-") and index == 1 else f"text-step-{index}")
+        rid, step = f"text-{index}", ("direct-listing.content.copy:synthetic" if (terminal.startswith("legacy-review-") or terminal == "legacy-image-quota-review") and index == 1 else f"text-step-{index}")
         work = {"product_ref": "product", "step_ref": step, **({"fairness": fairness} if fairness else {})}
         parent_cursor = None if index == 0 else "answer-0"
         body = {"client_request_id": rid, "client_conversation_id": "client", "product_work": work,
@@ -568,6 +568,242 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
             assert unknown_child["status"] == "unknown" and not unknown_child["result_ready"]
             assert sends == []
             return
+        if terminal.startswith("legacy-image-"):
+            with _accounts.admission_transaction():
+                _accounts._accounts["quota-token"] = {"access_token": "quota-token", "account_id": "quota-account",
+                    "provider_account_identity": "quota-identity", "conversation_binding_ids": ["quota-binding"],
+                    "type": "Plus", "status": "正常", "quota": 99, "source_type": "web",
+                    "limits_progress": [{"feature_name": "image_gen", "remaining": 9}],
+                    "capacity_observed_at": datetime.now(timezone.utc).isoformat()}
+                _accounts._save_accounts()
+            def quota_refusal(context, body):
+                context.before_send()
+                context.release_turn()
+                pool.update_claim(context, status="unknown" if terminal == "legacy-image-unknown" else "error",
+                    error_code="NO_IMAGE_GENERATED", upstream_outcome="unknown" if terminal == "legacy-image-unknown" else "failed",
+                    upstream_unfinished=terminal == "legacy-image-unknown", upstream_submission_started=terminal != "legacy-image-notsent",
+                    _authoritative_failure_reason="other_failure" if terminal == "legacy-image-notquota" else "image_generation_quota_exhausted", conversation_id="quota-refused-chat",
+                    parent_message_id="quota-refused-parent", request_message_id="quota-refused-request")
+            pool.register("image", quota_refusal)
+            pool.execute(claim)
+            if terminal == "legacy-image-paused":
+                with actual.transaction() as tx:
+                    controlled = actual.runtime(tx, key)
+                    controlled["admission_control"]["state"] = "paused"
+                    actual.set_runtime(tx, key, controlled)
+            if terminal == "legacy-image-stopped":
+                pool._stop.set()
+            if terminal == "legacy-image-quota":
+                from services.image_quota_successor import eligible_original
+                from services.retired_image_handoff import switch_ready
+                from services.account_exit import covered_by_archive
+                with actual.connect() as tx:
+                    initial = actual.read_receipt(tx, "image", owner, child["id"])
+                    original = actual.read_receipt(tx, "image", owner, "queued")
+                    p = actual.runtime(tx, key)
+                    assert eligible_original(initial), initial
+                    assert covered_by_archive(actual, tx, original, queued_owner=owner)
+                    assert switch_ready(actual, tx, p, initial, pool.clock.now, quota_chain=True)
+                    assert p["state"] == "active" and p["admission_control"]["state"] == "active" and not pool._stop.is_set()
+                    assert not initial.get("_listing_program") and not initial.get("_completion") and not initial.get("_completion_of")
+                    projected = [r for k, o, rid, r in actual.claim_receipts(tx, statuses=("unknown", "failed", "error"), include_pending_completion=True)
+                                 if k == "image" and o == owner and rid == child["id"]]
+                    assert len(projected) == 1 and eligible_original(projected[0]) and projected[0].get("_retired_image_handoff")
+                    completion._verified_quota_identity(tx, owner, child["id"], initial)
+            if terminal == "legacy-image-restart":
+                submit = images._submit
+                monkeypatch.setattr(images, "_submit", lambda *_a, **_k: (_ for _ in ()).throw(OSError("synthetic interruption")))
+                completion.process_one()
+                with actual.connect() as tx:
+                    reserved = actual.read_receipt(tx, "image", owner, child["id"])["_completion"]
+                    original_quota_id = reserved["replacement_id"]
+                    assert reserved["state"] == "replacement_pending" and not actual.read_receipt(tx, "image", owner, original_quota_id)
+                monkeypatch.setattr(images, "_submit", submit)
+                pool.clock.now += 31
+                pool._stop.set()
+                completion.process_one()
+                with actual.connect() as tx:
+                    assert actual.read_receipt(tx, "image", owner, child["id"])["_completion"] == reserved
+                    assert not actual.read_receipt(tx, "image", owner, original_quota_id)
+                pool._stop.clear()
+                completion = GenerationCompletionService(text_service, images, WorkLifecycleService(text_service, images, clock=pool.clock), clock=pool.clock)
+            for _ in range(3): completion.process_one()
+            with actual.connect() as tx:
+                quota_root = actual.read_receipt(tx, "image", owner, child["id"])
+                quota_state = quota_root.get("_completion") or {}
+                quota_id = quota_state.get("replacement_id")
+                if terminal not in {"legacy-image-quota", "legacy-image-quota-review", "legacy-image-restart", "legacy-image-wait", "legacy-image-child-unknown", "legacy-image-tamper", "legacy-image-reappear"}:
+                    assert not quota_id
+                    return
+                assert quota_id and actual.read_receipt(tx, "image", owner, quota_id), quota_state
+                if terminal == "legacy-image-restart":
+                    assert quota_id == original_quota_id
+            pending = completion.read_quota_attempt({"id": owner, "role": "admin", "_trusted_source": "internal:listing"}, child["id"], include_history=True)
+            assert pending["attempt_id"] == quota_id and pending["status"] == "queued" and not pending["result_ready"]
+            if terminal == "legacy-image-wait":
+                class WallClock(datetime):
+                    @classmethod
+                    def now(cls, tz=None): return cls.fromtimestamp(pool.clock.now, tz)
+                monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
+                for account in _accounts.admission_accounts():
+                    _accounts.update_account(account["access_token"], {"limits_progress": [{"feature_name": "image_gen", "remaining": 0}],
+                        "capacity_observed_at": datetime.fromtimestamp(pool.clock.now, timezone.utc).isoformat(),
+                        "capacity_used_since_observation": False}, quiet=True)
+                assert pool.claim_next() is None
+                with actual.connect() as tx:
+                    waiting = actual.read_receipt(tx, "image", owner, quota_id)
+                    assert waiting["waiting"]["next_check_at"] == pool.clock.now + 1800
+                    assert actual.runtime(tx, key)["admission_control"]["slot_held"] is False
+                pool.clock.now += 60
+                _accounts.update_account("quota-token", {"limits_progress": [{"feature_name": "image_gen", "remaining": 3}],
+                    "capacity_observed_at": datetime.fromtimestamp(pool.clock.now, timezone.utc).isoformat(),
+                    "capacity_used_since_observation": False}, quiet=True)
+            quota_claim = pool.claim_next()
+            assert quota_claim and quota_claim.request_id == quota_id
+            if terminal == "legacy-image-reappear":
+                reappear("returned-after-quota-claim", "account", "new-binding")
+                entered = []
+                pool.register("image", lambda _context, _body: entered.append(True))
+                pool.execute(quota_claim)
+                with actual.connect() as tx:
+                    assert actual.read_receipt(tx, "image", owner, quota_id)["_submission_started"] is False
+                assert not entered and not sends
+                return
+            if terminal == "legacy-image-child-unknown":
+                quota_claim.before_send()
+                pool.update_claim(quota_claim, status="unknown", upstream_outcome="unknown", upstream_unfinished=True,
+                                  _executing=False, _turn_reserved=False)
+                for _ in range(3): completion.process_one()
+                with actual.connect() as tx:
+                    current_root = actual.read_receipt(tx, "image", owner, child["id"])
+                    assert current_root["_completion"]["replacement_id"] == quota_id
+                    assert actual.read_receipt(tx, "image", owner, quota_id)["status"] == "unknown"
+                assert pool.claim_next() is None
+                return
+            if terminal == "legacy-image-tamper":
+                with actual.transaction() as tx:
+                    changed = actual.read_receipt(tx, "image", owner, "queued")
+                    changed["_submission_started"] = True
+                    actual.write_receipt(tx, "image", owner, "queued", changed)
+                pool.execute(quota_claim)
+                with actual.connect() as tx:
+                    assert actual.read_receipt(tx, "image", owner, quota_id)["_submission_started"] is False
+                assert sends == []
+                return
+            pool.register("image", lambda context, body: images._run_task(
+                owner + ":" + context.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+            pool.execute(quota_claim)
+            for _ in range(3): completion.process_one()
+            from services.retired_image_handoff import read_projection
+            with actual.connect() as tx:
+                source = actual.read_receipt(tx, "image", owner, "queued")
+                quota_root = actual.read_receipt(tx, "image", owner, child["id"])
+                winner = actual.read_receipt(tx, "image", owner, quota_id)
+            view = read_projection(actual, owner, source)
+            assert view and view["attempt_id"] == child["id"] and view["status"] == "failed" and not view["result_ready"]
+            assert source["status"] == "queued" and source["_submission_started"] is False
+            quota_view = completion.read_quota_attempt({"id": owner, "role": "admin", "_trusted_source": "internal:listing"}, child["id"], include_history=True)
+            assert quota_view["original_id"] == child["id"] and quota_view["attempt_id"] == quota_id
+            assert quota_view["quota_continuation"]["exhausted"][0]["attempt_id"] == child["id"]
+            assert quota_view["status"] == "succeeded" and quota_view["result_ready"] and winner["status"] == "success"
+            assert quota_view["quota_continuation"]["exhausted"][0]["attempt_authority"] == view["attempt_authority"]
+            if terminal == "legacy-image-quota":
+                from services.image_quota_successor import quota_result
+                with actual.transaction() as tx:
+                    inconsistent = actual.read_receipt(tx, "image", owner, quota_id)
+                    inconsistent["upstream_submission_started"] = False
+                    actual.write_receipt(tx, "image", owner, quota_id, inconsistent)
+                with actual.connect() as tx:
+                    assert quota_result(actual, tx, actual.read_receipt(tx, "image", owner, child["id"]),
+                                        actual.read_receipt(tx, "image", owner, quota_id)) is None
+                assert completion._quota_attempt_projection(child["id"], inconsistent, root=quota_root,
+                                                            include_history=True)["status"] == "unknown"
+                with actual.transaction() as tx:
+                    inconsistent["upstream_submission_started"] = True
+                    actual.write_receipt(tx, "image", owner, quota_id, inconsistent)
+            import api.generation_completion as completion_api
+            monkeypatch.setattr(completion_api, "get_generation_completion_service", lambda: completion)
+            monkeypatch.setattr(completion_api, "require_identity", lambda *_a, **_k: {"id": owner, "role": "admin", "_trusted_source": "internal:listing"})
+            monkeypatch.setattr(completion_api, "is_external", lambda *_a, **_k: False)
+            monkeypatch.setattr(completion_api, "require_image_policy", lambda *_a, **_k: None)
+            app3 = FastAPI()
+            app3.include_router(task_results.create_router())
+            app3.include_router(completion_api.create_router("image"))
+            with TestClient(app3) as http:
+                first = http.get("/api/task-results/image/queued")
+                quota = http.get("/api/image-tasks/" + child["id"] + "/completion?action=quota_failover&continue_on_quota=true")
+                final = http.get("/api/task-results/image/" + quota_id)
+                assert first.status_code == quota.status_code == final.status_code == 200
+                assert first.json()["status"] == "queued" and first.json()["retired_image_successor"] == view
+                assert quota.json() == quota_view and final.json()["status"] == "succeeded" and final.json()["result_ready"]
+                assert http.get("/api/task-results/image/queued").json() == first.json()
+            def review_quota(body, on_cursor):
+                from services.request_context import current_request
+                current_request.get().before_send()
+                return {"content": "synthetic approved review", "provider_binding_id": body["provider_binding_id"],
+                        "provider_account_identity": body["provider_account_identity"],
+                        "conversation_id": body.get("conversation_id") or "quota-review-new-chat", "parent_message_id": "quota-review-answer"}
+            text_service.runner = review_quota
+            pool.register("text", lambda context, body: text_service._run(context.owner, context.request_id, body))
+            text_service.submit(owner, {"client_request_id": "quota-review", "client_conversation_id": winner["client_conversation_id"],
+                "provider_binding_id": winner["provider_binding_id"], "provider_account_identity": winner["provider_account_identity"],
+                "conversation_id": winner["conversation_id"], "parent_message_id": winner["parent_message_id"], "model": "fixture-text",
+                "messages": [{"role": "user", "content": "Review only the saved winner."}],
+                "product_work": {"product_ref": "product", "step_ref": "direct-listing.content.main-image-review:quota-review"}},
+                source="internal:listing")
+            if terminal == "legacy-image-quota-review":
+                from services.account_service import account_service, AccountService
+                from services.model_service import model_catalog_service
+                with _accounts.admission_transaction():
+                    _accounts._accounts["review-target-token"] = {"access_token": "review-target-token", "account_id": "review-target",
+                        "provider_account_identity": "review-target-identity", "conversation_binding_ids": ["review-target-binding"],
+                        "type": "Plus", "status": "正常", "quota": 99, "source_type": "web",
+                        "limits_progress": [{"feature_name": "image_gen", "remaining": 9}],
+                        "capacity_observed_at": datetime.now(timezone.utc).isoformat()}
+                    _accounts._save_accounts()
+                target = AccountService.pool_account_ref(next(a for a in _accounts.admission_accounts()
+                    if a["provider_account_identity"] == "review-target-identity"))
+                monkeypatch.setattr(account_service, "text_successor_targets", lambda model, excluded: [{"target_account_ref": target}])
+                monkeypatch.setattr(account_service, "resolve_public_chat_account", _accounts.resolve_public_chat_account)
+                monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda binding, identity, model:
+                                    "model_quota_exhausted" if identity == winner["provider_account_identity"] else "ready")
+                monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw: ("review-target-binding", "review-target-identity"))
+                monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", pool.clock.now, None))
+                offer = text_service.read_account_handoff(owner, "quota-review", source="internal:listing", for_submission=True)
+                import hashlib
+                with actual.connect() as tx:
+                    copy_row = actual.read_receipt(tx, "text", owner, "text-1")
+                    copy_hash = tx.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, "text-1")).fetchone()[0]
+                wire = {"client_request_id": "quota-review-child", "original_input_hash": offer["original_input_hash"],
+                    "target_account_ref": target, "messages": [], "context_refs": [{"request_id": "text-1", "input_hash": copy_hash,
+                    "result_sha256": hashlib.sha256(copy_row["content"].encode()).hexdigest()}], "product_work": offer["product_work"],
+                    "mode": "queued_unsent", "expected_product_work_version": offer["expected_product_work_version"]}
+                _, frozen = text_service.queued_handoff_messages(owner, "quota-review", wire, source="internal:listing")
+                text_service.submit_account_handoff(owner, "quota-review", wire, source="internal:listing", filtered_messages=frozen)
+            review_claim = pool.claim_next()
+            assert review_claim and review_claim.request_id == ("quota-review-child" if terminal == "legacy-image-quota-review" else "quota-review")
+            pool.execute(review_claim)
+            from services.product_work import ProductWorkService
+            work_service = ProductWorkService(text_service, images, clock=pool.clock)
+            assert work_service.close({"id": owner, "role": "admin", "_trusted_source": "internal:listing"}, "product")["state"] == "closing"
+            archives = []
+            def archive(owner_id, rid, desired):
+                with actual.connect() as tx:
+                    record = actual.read_receipt(tx, "image", owner_id, rid) or actual.read_receipt(tx, "text", owner_id, rid)
+                archives.append((rid, record["conversation_id"]))
+                return {"request_id": rid, "conversation_id": record["conversation_id"], "archived": desired}
+            text_service.archive_product_work = images.archive_product_work = archive
+            worker = WorkLifecycleService(text_service, images, clock=pool.clock)
+            for _ in range(6):
+                worker.process_one()
+                with actual.connect() as tx:
+                    closed = actual.runtime(tx, key)
+                if closed["state"] == "completed": break
+            assert closed["state"] == "completed"
+            assert {conversation for _, conversation in archives} == ({"quota-refused-chat", "new-chat", "quota-review-new-chat"}
+                if terminal == "legacy-image-quota-review" else {"quota-refused-chat", "new-chat"})
+            assert read_projection(actual, owner, source)["attempt_id"] == child["id"]
+            return
         pool.execute(claim)
         with actual.connect() as tx:
             sent_root = actual.read_receipt(tx, "image", owner, "queued")
@@ -616,7 +852,8 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
             current_request.get().before_send()
             return {"content": "synthetic review passed", "provider_binding_id": body["provider_binding_id"],
                     "provider_account_identity": body["provider_account_identity"],
-                    "conversation_id": body.get("conversation_id") or "review-handoff-chat", "parent_message_id": "review-answer"}
+                    "conversation_id": body.get("conversation_id") or "review-handoff-chat",
+                    "parent_message_id": "review-answer-" + body["client_request_id"] if terminal == "legacy-review-format" else "review-answer"}
         text_service.runner = review_runner
         pool.register("text", lambda context, body: text_service._run(context.owner, context.request_id, body))
         review_content = [{"type": "text", "text": "Review generated main against source and fixed title"},
@@ -813,6 +1050,25 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
         with actual.connect() as tx:
             review = actual.read_receipt(tx, "text", owner, review_claim.request_id)
             assert review["status"] == "succeeded" and review["content"] == "synthetic review passed"
+        if terminal == "legacy-review-format":
+            before = read_projection(actual, owner, sent_root)
+            for rid in ("review-format-2", "review-format-3"):
+                text_service.submit(owner, {"client_request_id": rid,
+                    "client_conversation_id": review["client_conversation_id"],
+                    "provider_binding_id": review["provider_binding_id"],
+                    "provider_account_identity": review["provider_account_identity"],
+                    "conversation_id": review["conversation_id"], "parent_message_id": review["parent_message_id"],
+                    "model": "fixture-text", "messages": [{"role": "user", "content": "Correct only the result format."}],
+                    "product_work": {"product_ref": "product", "step_ref": "direct-listing.content.main-image-review:" + rid}},
+                    source="internal:listing")
+                continuation = pool.claim_next()
+                assert continuation and continuation.request_id == rid
+                pool.execute(continuation)
+                with actual.connect() as tx:
+                    review = actual.read_receipt(tx, "text", owner, rid)
+                    assert review["status"] == "succeeded"
+                    assert actual.runtime(tx, key)["active_session"]["request_id"] == "review-child"
+                assert read_projection(actual, owner, sent_root) == before
         from services.product_work import ProductWorkService
         lifecycle = ProductWorkService(text_service, images, clock=lambda: 1000.0)
         reappear("returned-after-success", "account", "different-binding")
@@ -841,7 +1097,7 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
             archive_rows = [json.loads(value) for value, in tx.execute("SELECT value FROM task_runtime WHERE name LIKE 'work:%'")]
         assert state["state"] == "completed", json.dumps([row["archive"] for row in archive_rows])
         if terminal.startswith("legacy-review-"):
-            assert {(entry[0], entry[2]) for entry in archived} == {(child["id"], "new-chat"), ("review-child", "review-handoff-chat")}
+            assert {(entry[0], entry[2]) for entry in archived} == {(child["id"], "new-chat"), ("review-format-3" if terminal == "legacy-review-format" else "review-child", "review-handoff-chat")}
         else:
             assert archived == [("review", True, "new-chat")]
         assert read_projection(actual, owner, sent_root) == final_projection
