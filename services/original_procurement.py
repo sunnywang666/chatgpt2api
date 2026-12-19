@@ -43,7 +43,8 @@ def _validate_turn(body, request_id, previous_id, source, *, planned_batch=None)
              and request_id == body.get("client_request_id")
              and re.fullmatch(r"product-work-v1:[a-f0-9]{64}", ref)
              and body.get("client_conversation_id") == "direct-listing-product:" + ref
-             and match and work.get("fairness") and body.get("thinking_effort") == "standard"
+             and match and (work.get("fairness") or planned_batch is not None and "fairness" not in work)
+             and body.get("thinking_effort") == "standard"
              and body.get("model", "").strip() and body.get("image_model", "gpt-image-2") == "gpt-image-2"
              and set(body) <= {"client_request_id", "client_conversation_id", "messages", "model",
                                 "image_model", "thinking_effort", "product_work", *_CURSOR})

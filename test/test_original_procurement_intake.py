@@ -520,12 +520,23 @@ def test_pool_runs_all_fine_screen_turns_after_client_disconnect(runtime):
 
 
 @pytest.mark.parametrize("content", ["", "I received it", '{"received":1}', '{"received":false}',
-                                     '{"received":true,"extra":1}', '{"received":false,"received":true}'])
+                                     '{"received":true,"extra":1}', '{"received":false,"received":true}',
+                                     '```json\n{"received":true,"received":true}\n```',
+                                     'start\n```json\n{"received":true}\n```', '<escape>{"received":true}</escape> extra',
+                                     '```json\n{"received":true}\n```\n```json\n{}\n```'])
 def test_pool_series_never_advances_a_malformed_receipt(runtime, content):
     runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
     series_answer(runtime, runtime[3].claim_next(), content)
     assert runtime[3].claim_next() is None
     assert read(runtime, "text", OWNER, PRIOR) is None
+
+
+@pytest.mark.parametrize("content", ['```json\n{"received":true}\n```', ' ```JSON \r\n{"received":true}\r\n ```  ',
+                                     '```\n{"received":true}\n```', '<escape>\n{"received":true}\n</escape>'])
+def test_pool_series_accepts_the_same_complete_ack_as_the_workbench(runtime, content):
+    runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    series_answer(runtime, runtime[3].claim_next(), content)
+    assert runtime[3].claim_next().request_id == PRIOR
 
 
 def test_pool_series_only_one_next_message_under_concurrent_dispatchers(runtime):
@@ -539,6 +550,34 @@ def test_pool_series_only_one_next_message_under_concurrent_dispatchers(runtime)
     assert len(parent(runtime, read(runtime, "text", OWNER, ORIGINAL))["members"]) == 2
 
 
+
+
+@pytest.mark.parametrize("change", ["absent", "mixed", "wrong-owner"])
+def test_series_keep_legacy_work_scope_without_borrowing_a_new_callers_fairness(runtime, http, change):
+    from services.work_lifecycle import WorkLifecycleError
+    from services.original_procurement import validate_original
+    turns = three_turns()
+    for t in turns:
+        t["product_work"].pop("fairness")
+    # Existing missing-original recovery is not an alternative legacy authorization.
+    with pytest.raises(WorkLifecycleError):
+        validate_original(turns[0], ORIGINAL, None, SOURCE)
+    if change == "mixed":
+        turns[1]["product_work"]["fairness"] = dict(FAIR)
+    if change == "wrong-owner":
+        turns[-1]["product_work"]["product_ref"] = "product-work-v1:" + "9"*64
+    result = http.series({"turns": turns})
+    if change != "absent":
+        assert result.status_code == 409
+        assert runtime[3].claim_next() is None
+        return
+    assert result.status_code == 200
+    for turn in turns:
+        claim = runtime[3].claim_next()
+        assert claim and claim.request_id == turn["client_request_id"]
+        assert "fairness" not in claim.receipt()["_product_work"]
+        series_answer(runtime, claim)
+    assert runtime[3].claim_next() is None
 
 
 def test_series_http_single_acceptance_persists_all_turns_and_never_echoes_private_inputs(runtime, http):
@@ -617,6 +656,43 @@ def test_series_admission_pause_retains_answer_then_reacquires_only_on_claim(run
     assert runtime[3].claim_next().request_id == PRIOR
 
 
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+def test_series_closed_between_turns_leaves_no_ready_work(runtime, outcome):
+    runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    series_answer(runtime, runtime[3].claim_next())
+    service, caller = _series_controls(runtime)
+    with runtime[2].connect() as db:
+        assert db.execute("SELECT count(*) FROM task_runtime WHERE name GLOB 'listing_series:*'").fetchone()[0] == 1
+    view = service.close(caller, PRODUCT, outcome=outcome)
+    assert view["outcome"] == outcome
+    with runtime[2].connect() as db:
+        assert not db.execute("SELECT 1 FROM task_runtime WHERE name GLOB 'listing_series:*'").fetchone()
+    assert not read(runtime, "text", OWNER, PRIOR)
+    # A duplicate delayed completion also cannot re-arm a closed sequence.
+    with runtime[2].transaction() as db:
+        row = runtime[2].read_receipt(db, "text", OWNER, ORIGINAL)
+        runtime[2].write_receipt(db, "text", OWNER, ORIGINAL, row)
+    with runtime[2].connect() as db:
+        assert not db.execute("SELECT 1 FROM task_runtime WHERE name GLOB 'listing_series:*'").fetchone()
+
+
+def test_series_sent_then_paused_before_ack_only_advances_after_resuming_same_product(runtime):
+    runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    claim = runtime[3].claim_next()
+    series_answer(runtime, claim, completed=False)
+    service, caller = _series_controls(runtime)
+    paused = service.admission_control(caller, PRODUCT, True, 0)["admission_control"]
+    assert paused["state"] == "pausing"
+    update_receipt(runtime, "text", OWNER, ORIGINAL, _upstream_terminal=True)
+    finish(runtime, "text", OWNER, ORIGINAL)
+    assert runtime[3].claim_next() is None
+    assert read(runtime, "text", OWNER, PRIOR) is None
+    current = service.get_admission(caller, PRODUCT)["admission_control"]
+    resumed = service.admission_control(caller, PRODUCT, False, current["version"])["admission_control"]
+    assert resumed["state"] == "active"
+    assert runtime[3].claim_next().request_id == PRIOR
+
+
 def test_series_delayed_original_notification_cannot_displace_next_receipt(runtime):
     runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
     series_answer(runtime, runtime[3].claim_next())
@@ -665,6 +741,81 @@ def test_series_one_owner_between_turns_no_early_close_or_manual_interleaving(ru
         runtime[4].submit(OWNER, {**make_turn(PRIOR, "source-facts-batch:2"), **cursor}, source=SOURCE)
     assert read(runtime, "text", OWNER, PRIOR) is None
     assert runtime[3].claim_next().request_id == PRIOR
+
+
+def _retired_series(runtime, monkeypatch):
+    from services.account_service import account_service
+    from services.account_exit import record_archived_work
+    from services.listing_sequence import advance
+    from services.model_service import model_catalog_service
+    clock, accounts, store, pool, text, _ = runtime
+    for key in ("text_successor_targets", "admission_accounts", "admission_transaction", "resolve_public_chat_account",
+                "inspect_bound_text_model_account"):
+        monkeypatch.setattr(account_service, key, getattr(accounts, key))
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", clock(), None))
+    turns = three_turns()
+    text.submit_procurement_series(OWNER, turns, source=SOURCE)
+    original = pool.claim_next()
+    cursor = series_answer(runtime, original)
+    advance(text)
+    receipt = read(runtime, "text", OWNER, PRIOR)
+    assert receipt["status"] == "queued" and receipt["parent_message_id"] == cursor["parent_message_id"]
+    old = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == cursor["provider_account_identity"])
+    accounts.update_account(old["access_token"], {"status": "禁用"})
+    disabled = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == old["provider_account_identity"])
+    assert record_archived_work(store, disabled, archived={"first-chat"}, visible=set()) == 1
+    assert accounts.delete_accounts([old["access_token"]])["removed"] == 1
+    with store.transaction() as db:
+        row = store.read_receipt(db, "text", OWNER, PRIOR)
+        row["waiting"] = {"reasons": ["bound_account_unavailable"]}
+        store.write_receipt(db, "text", OWNER, PRIOR, row)
+        digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (OWNER, PRIOR)).fetchone()[0]
+    offer = text.read_account_handoff(OWNER, PRIOR, source=SOURCE)
+    assert offer["original_bound_model_eligibility"]["reason"] == "account_retired"
+    assert len(offer["targets"]) == 1
+    request = dict(mode="queued_unsent", original_input_hash=digest, client_request_id="54d8008b-ada4-4be8-a97e-b9c5cb22a573",
+                   expected_product_work_version=1, target_account_ref=offer["targets"][0]["target_account_ref"],
+                   product_work=turns[1]["product_work"], messages=[], context_refs=[])
+    _, history = text.queued_handoff_messages(OWNER, PRIOR, request, source=SOURCE)
+    target = accounts.admission_accounts()[0]["provider_account_identity"]
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw:
+                        ("binding-" + target.split("-")[-1], target) if kw.get("requested_account_identity") == target else None)
+    return turns, request, history
+
+
+@pytest.mark.parametrize("damage", ["none", "original-sent", "old-key", "target", "wrong-series", "paused"])
+def test_series_archived_account_exit_before_middle_send_continues_frozen_tail(runtime, monkeypatch, damage):
+    turns, request, history = _retired_series(runtime, monkeypatch)
+    text = runtime[4]
+    for _ in range(2):
+        child = text.submit_account_handoff(OWNER, PRIOR, request, source=SOURCE, filtered_messages=history)
+        assert child["request_id"] == request["client_request_id"]
+    original = read(runtime, "text", OWNER, PRIOR)
+    assert original["status"] == "cancelled" and not original["_submission_started"]
+    job = runtime[3].claim_next()
+    assert job and job.request_id == request["client_request_id"]
+    cursor = series_answer(runtime, job)
+    child_id = request["client_request_id"]
+    if damage != "none":
+        if damage == "original-sent":
+            update_receipt(runtime, "text", OWNER, PRIOR, _submission_started=True)
+        elif damage == "old-key":
+            update_receipt(runtime, "text", OWNER, PRIOR, _product_work_key="unrelated")
+        elif damage == "target":
+            update_receipt(runtime, "text", OWNER, child_id, provider_account_identity="unrelated")
+        elif damage == "wrong-series":
+            update_receipt(runtime, "text", OWNER, child_id, _listing_first="unrelated")
+        else:
+            update_receipt(runtime, "text", OWNER, child_id, _recovery_paused=True)
+        assert runtime[3].claim_next() is None
+        assert read(runtime, "text", OWNER, turns[-1]["client_request_id"]) is None
+        return
+    last = runtime[3].claim_next()
+    assert last and last.request_id == turns[-1]["client_request_id"]
+    result = read(runtime, "text", OWNER, last.request_id)
+    assert result["client_conversation_id"] == child["client_conversation_id"]
+    assert all(result.get(k) == value for k, value in cursor.items())
+    assert runtime[3].claim_next() is None
 
 
 def test_series_rolls_back_success_signal_with_the_original_answer(runtime):
@@ -800,11 +951,26 @@ def test_series_missing_frozen_input_releases_only_this_place_never_substitutes(
     text.submit_procurement_series(OWNER, three_turns(), source=SOURCE)
     series_answer(runtime, pool.claim_next())
     template = store.input_dir / read(runtime, "text", OWNER, ORIGINAL)["_listing_inputs"][0]
-    contents = template.read_bytes()
-    template.unlink()
+    # Move and restore the original private file. Recreating it with
+    # Path.write_bytes would depend on the runner's umask.
+    private = template.rename(template.with_suffix(".held"))
     text.submit(OWNER, make_turn("competing", ref="product-work-v1:" + "e"*64), source=SOURCE)
     assert pool.claim_next().request_id == "competing"
     assert read(runtime, "text", OWNER, PRIOR) is None
-    template.write_bytes(contents)
+    private.rename(template)
     finish(runtime, "text", OWNER, "competing")
+    assert pool.claim_next().request_id == PRIOR
+
+
+def test_series_rejects_restored_template_with_insecure_permissions(runtime):
+    _, _, store, pool, text, _ = runtime
+    text.submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    series_answer(runtime, pool.claim_next())
+    template = store.input_dir / read(runtime, "text", OWNER, ORIGINAL)["_listing_inputs"][0]
+    template.chmod(0o644)
+    try:
+        assert pool.claim_next() is None
+        assert read(runtime, "text", OWNER, PRIOR) is None
+    finally:
+        template.chmod(0o600)
     assert pool.claim_next().request_id == PRIOR

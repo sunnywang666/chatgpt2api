@@ -4652,6 +4652,8 @@ class ProductWorkService:
             # publication work.  The lifecycle slot stays intact until the
             # existing archive closeout decides otherwise.
             self.store.invalidate_product_tail(db, parent)
+            if parent.pop("_listing_series", None):
+                db.execute("DELETE FROM task_runtime WHERE name=?", ("listing_series:" + parent["key"],))
             parent.update(state="closing", outcome=outcome, results_saved=True, results_saved_at=now,
                           cleanup_pending=bool(targets), updated_at=now,
                           admission_control={**control, "slot_held": False})

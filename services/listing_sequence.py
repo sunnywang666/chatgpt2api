@@ -6,8 +6,9 @@ next frozen turn, never select an account, add a prompt or create a request.
 from __future__ import annotations
 
 import json
+import re
 
-from services.original_procurement import _CURSOR, _SOURCE, _STEP, _input_identity, _validate_turn, validate_original
+from services.original_procurement import _CURSOR, _SOURCE, _STEP, _input_identity, _validate_turn
 from services.product_work import _key, admission_control, locking_product_conversations
 from services.work_lifecycle import WorkLifecycleError
 
@@ -120,7 +121,15 @@ def _ready(current):
             or current.get("_submission_started") is not True or current.get("_recovery_claim_id")
             or current.get("recovery_claim_id") or current.get("_listing_more") is not True):
         return False
-    ack = _object(current.get("content"))
+    content = current.get("content")
+    if not isinstance(content, str):
+        return False
+    # Match procurementReply's whole-message envelopes. A partial snippet or
+    # prose containing an acknowledgement cannot authorize another message.
+    raw = content.strip()
+    wrapped = (re.fullmatch(r"```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```", raw, re.I | re.ASCII)
+               or re.fullmatch(r"<escape>([\s\S]*)</escape>", raw))
+    ack = _object(wrapped[1].strip() if wrapped else raw)
     return set(ack) == {"received"} and ack["received"] is True
 
 
@@ -131,7 +140,8 @@ def record_answer(db, owner, request_id, current):
         return
     from services.task_store import TaskStore
     parent = TaskStore.runtime(db, key)
-    if (not parent or admission_control(parent)["state"] != "active"
+    if (not parent or parent.get("state") != "active" or parent.get("results_saved")
+            or admission_control(parent)["state"] != "active"
             or parent.get("_listing_series") != current.get("_listing_first")
             or (parent.get("members") or [{}])[-1].get("request_id") != request_id):
         return
@@ -139,6 +149,60 @@ def record_answer(db, owner, request_id, current):
                 first=current["_listing_first"], current=request_id, account=current["provider_account_identity"])
     db.execute("INSERT OR IGNORE INTO task_runtime(name,value) VALUES(?,?)",
                (_PREFIX + key, json.dumps(plan)))
+
+
+def attach_archived_successor(store, db, owner, old, receipt, metadata):
+    """Only a validated, never-sent replacement can inherit a series.
+    The normal retirement and cancellation transaction remains authoritative.
+    """
+    if not old.get("_listing_first"):
+        return
+    handoff = receipt.get("_text_account_handoff") or {}
+    index = old.get("_listing_index")
+    first = old["_listing_first"]
+    head = store.read_receipt(db, "text", owner, first)
+    key = old.get("_product_work_key")
+    parent = store.runtime(db, key)
+    _require(head and parent and key and head.get("_product_work_key") == key
+             and parent.get("owner") == owner and parent.get("source") == _SOURCE
+             and parent.get("state") == "active" and admission_control(parent)["state"] == "active"
+             and (parent.get("members") or [{}])[-1].get("request_id") == old["request_id"]
+             and handoff.get("mode") == "queued_unsent" and old.get("_archived_account_exit") is True
+             and handoff.get("original_request_id") == old["request_id"]
+             and metadata == old.get("_product_work") == handoff.get("product_work")
+             and old.get("_submission_started") is False and old.get("_listing_replacement") is None
+             and type(index) is int and 0 < index < len(head["_listing_series"])
+             and head["_listing_series"][index][0] == old["request_id"]
+             and old.get("_listing_more") is (index + 1 < len(head["_listing_series"]))
+             and (not old["_listing_more"] or parent.get("_listing_series") == first))
+    receipt.update(_listing_first=first, _listing_index=index, _listing_more=old["_listing_more"],
+                   _listing_replacement=receipt["request_id"])
+
+
+def _current_session(store, db, plan, head, current):
+    """Re-validate the stored cancellation and replacement on later dispatch."""
+    from services.text_account_handoff import order_link
+    owner = plan["owner"]
+    entries = head["_listing_series"]
+    alias = current.get("_listing_replacement")
+    if not alias:
+        _require(current["request_id"] == entries[plan["index"]][0]
+                 and head["client_conversation_id"] == current["client_conversation_id"])
+        return current["client_conversation_id"]
+    child = store.read_receipt(db, "text", owner, alias)
+    index = (child or {}).get("_listing_index")
+    _require(type(index) is int and 0 < index <= plan["index"] and child["_listing_first"] == plan["first"])
+    old = store.read_receipt(db, "text", owner, entries[index][0])
+    _require(old and old.get("_listing_first") == plan["first"] and old["_listing_index"] == index
+             and old.get("status") == "cancelled" and old.get("error_code") == "PRODUCT_WORK_STEP_CANCELLED"
+             and old.get("upstream_outcome") == "not_sent" and old.get("_submission_started") is False
+             and (child.get("_text_account_handoff") or {}).get("mode") == "queued_unsent"
+             and order_link(old, child) and child.get("_product_work_key") == plan["key"]
+             and child.get("_listing_replacement") == alias and _ready(child)
+             and current["request_id"] == (alias if index == plan["index"] else entries[plan["index"]][0])
+             and all(current.get(k) == child.get(k) for k in (
+                 "client_conversation_id", "provider_binding_id", "provider_account_identity", "conversation_id")))
+    return child["client_conversation_id"]
 
 
 def _next(store, db, plan):
@@ -160,10 +224,11 @@ def _next(store, db, plan):
         return
     entries = head["_listing_series"]
     _require(head.get("_source") == _SOURCE and head.get("_product_work_key") == key
-             and entries[index][0] == plan["current"] and entries[0][0] == plan["first"]
-             and head["client_conversation_id"] == current["client_conversation_id"]
+             and entries[0][0] == plan["first"]
              and head["model"] == current["model"])
-    return entries[index+1], head["_listing_inputs"][index], cursor, len(entries)
+    client = _current_session(store, db, plan, head, current)
+    return (entries[index+1], head["_listing_inputs"][index], cursor, len(entries), client,
+            current.get("_listing_replacement"))
 
 
 def attach(service, db, owner, receipt, body, previous, series, continuation):
@@ -195,6 +260,9 @@ def attach(service, db, owner, receipt, body, previous, series, continuation):
                  and _next(store, db, plan) == evidence and rid == evidence[0][0])
         index = plan["index"] + 1
         receipt.update(_listing_first=plan["first"], _listing_index=index, _listing_more=index + 1 < evidence[3])
+        _require(body["client_conversation_id"] == evidence[4])
+        if evidence[5]:
+            receipt["_listing_replacement"] = evidence[5]
         db.execute("DELETE FROM task_runtime WHERE name=?", (slot,))
 
 
@@ -240,12 +308,14 @@ def advance(service):
                 evidence = _next(store, db, plan)
             if evidence is None:
                 continue
-            entry, filename, cursor, _ = evidence
+            entry, filename, cursor, _, client, _ = evidence
             template = store.load_input(filename)
             owner = plan["owner"]
             _require(list(service._submission_identity(owner, template)) == entry)
-            body = {**template, **cursor}
-            validate_original(body, entry[0], plan["current"], _SOURCE)
+            # The precommitted template may belong to a legacy work with no
+            # fairness metadata. Never reconstruct it from today's subscriber.
+            _validate_turn(template, entry[0], None, _SOURCE, planned_batch=plan["index"] + 2)
+            body = {**template, **cursor, "client_conversation_id": client}
             with locking_product_conversations([body], budget_seconds=0.2):
                 if service.admission._stop.is_set():
                     return
