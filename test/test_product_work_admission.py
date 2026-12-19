@@ -72,6 +72,158 @@ def parent(rt, row):
         return store.runtime(db, row["_product_work_key"])
 
 
+def test_refill_claims_independent_products_in_one_authority_read(runtime, monkeypatch):
+    _, _, store, admission, _, _ = runtime
+    for name, source in [("first", SOURCE_A), ("second", SOURCE_A), ("other", SOURCE_B)]:
+        text_submit(runtime, name, product=name, source=source)
+    plans = []
+    build_snapshot = admission._snapshot
+
+    def observe(*args, **kw):
+        plans.append(True)
+        return build_snapshot(*args, **kw)
+
+    monkeypatch.setattr(admission, "_snapshot", observe)
+    claims = admission.claim_ready()
+    assert len(plans) == 1
+    # Source rotation starts at internal:content, before internal:listing.
+    assert [c.request_id for c in claims] == ["other", "first"]
+    rows = [receipt(runtime, c.kind, c.owner, c.request_id) for c in claims]
+    assert len({r["provider_account_identity"] for r in rows}) == 2
+    assert all(parent(runtime, r)["slot_held"] for r in rows)
+    assert all(r["_submission_started"] is False for r in rows)
+    assert receipt(runtime, "text", "owner-a", "second")["status"] == "queued"
+    assert not admission.claim_ready()
+    with store.connect() as db:
+        assert store.runtime(db, "fairness")["source"] == SOURCE_A
+    finish(runtime, "text", "owner-a", "first")
+    assert [c.request_id for c in admission.claim_ready()] == ["second"]
+
+
+def test_refill_counts_aggregate_input_and_conversation_order(runtime, monkeypatch):
+    _, _, _, admission, _, _ = runtime
+    for name in ("1a", "1b", "2a"):
+        text_submit(runtime, name, product=name, conversation=name[0])
+    row = receipt(runtime, "text", "owner-a", "1a")
+    monkeypatch.setattr(admission, "MAX_ACTIVE_INPUT_BYTES", row["_input_bytes"])
+    assert [c.request_id for c in admission.claim_ready()] == ["1a"]
+    assert not admission.claim_ready()
+    monkeypatch.setattr(admission, "MAX_ACTIVE_INPUT_BYTES", 128 * 1024 * 1024)
+    assert [c.request_id for c in admission.claim_ready()] == ["2a"]
+
+
+def test_concurrent_product_dispatchers_never_charge_one_preparing_turn_twice(runtime, tmp_path):
+    clock, _, _, first, _, _ = runtime
+    _, _, other = build(tmp_path, clock)
+    for name in ("one", "two", "three", "four"):
+        text_submit(runtime, name, product=name)
+    from threading import Barrier
+    ready = Barrier(2)
+
+    def fill(scheduler):
+        ready.wait(timeout=10)
+        return scheduler.claim_ready()
+
+    with ThreadPoolExecutor(max_workers=2) as jobs:
+        groups = list(jobs.map(fill, [first, other]))
+    assert sorted(map(len, groups)) == [0, 2]
+    claimed = [claim for group in groups for claim in group]
+    assert [c.request_id for c in claimed] == ["one", "two"]
+    rows = [receipt(runtime, c.kind, c.owner, c.request_id) for c in claimed]
+    assert len({r["provider_account_identity"] for r in rows}) == 2
+    for claim in claimed:
+        claim.before_send()
+    assert other.claim_ready() == ()
+    finish(runtime, "text", "owner-a", "two")
+    assert [c.request_id for c in other.claim_ready()] == ["three"]
+
+
+def test_refill_empty_window_does_not_claim_a_product(runtime):
+    _, _, _, admission, _, _ = runtime
+    text_submit(runtime, "one")
+    assert admission.claim_ready(limit=0) == ()
+    assert receipt(runtime, "text", "owner-a", "one")["status"] == "queued"
+    assert admission.claim_next().request_id == "one"
+
+
+def test_refill_stop_between_launches_releases_every_unstarted_original(runtime, monkeypatch):
+    _, _, _, admission, _, _ = runtime
+    for name in ("one", "two", "three"):
+        text_submit(runtime, name, product=name)
+    claims = admission.claim_ready()
+    assert len(claims) == 2
+    started = []
+
+    def start(name, handler, claim):
+        if admission._stop.is_set():
+            return None
+        started.append(claim.request_id)
+        admission._stop.set()
+        return object()
+
+    monkeypatch.setattr(admission, "_start_worker", start)
+    admission._launch_claims(claims)
+    assert started == ["one"]
+    for name in ("two", "three"):
+        row = receipt(runtime, "text", "owner-a", name)
+        assert row["status"] == "queued" and not row.get("_claim_id") and not row.get("_submission_started")
+    assert receipt(runtime, "text", "owner-a", "one")["status"] == "running"
+
+
+def test_refill_releases_siblings_even_when_first_release_fails(runtime, monkeypatch):
+    _, _, _, admission, _, _ = runtime
+    for name in ("one", "two"):
+        text_submit(runtime, name, product=name)
+    claims = admission.claim_ready()
+    assert len(claims) == 2
+    release = admission._reject_before_send
+    visited = []
+
+    def fail_to_start(*args):
+        raise RuntimeError("no execution thread")
+
+    def release_one(claim, reason):
+        visited.append(claim.request_id)
+        if len(visited) == 1:
+            raise TimeoutError("first release busy")
+        return release(claim, reason)
+
+    monkeypatch.setattr(admission, "_start_worker", fail_to_start)
+    monkeypatch.setattr(admission, "_reject_before_send", release_one)
+    with pytest.raises(RuntimeError, match="no execution thread"):
+        admission._launch_claims(claims)
+    assert visited == ["one", "two"]
+    blocked = receipt(runtime, "text", "owner-a", "one")
+    assert blocked["status"] == "running" and not blocked.get("_submission_started")
+    released = receipt(runtime, "text", "owner-a", "two")
+    assert released["status"] == "queued" and not released.get("_claim_id")
+    assert not released.get("_submission_started")
+
+
+def test_two_old_children_cannot_break_an_independent_product_handoff(runtime):
+    # A legacy original with two conflicting children is not proof of a
+    # replacement. It must neither crash planning nor stop unrelated work.
+    for rid in ("retained", "retired-a", "retired-b"):
+        text_submit(runtime, rid, product=rid)
+        finish(runtime, "text", "owner-a", rid)
+    for rid in ("retired-a", "retired-b"):
+        update_receipt(runtime, "text", "owner-a", rid, _supersedes_request_id="retained")
+    text_submit(runtime, "new-sibling", product="unrelated")
+    assert runtime[3].claim_next().request_id == "new-sibling"
+
+
+@pytest.mark.parametrize("image_first", [False, True])
+def test_preparing_products_leave_only_actual_new_places(runtime, image_first):
+    _, _, _, admission, _, _ = runtime
+    for name in ("left", "right"):
+        (image_submit if image_first else text_submit)(runtime, name, product=name)
+        assert admission.claim_next().request_id == name
+    (text_submit if image_first else image_submit)(runtime, "third", product="third")
+    assert admission.claim_next() is None, "an in-progress product preparation already owns that account's place"
+    finish(runtime, "image" if image_first else "text", "owner-a", "left")
+    assert admission.claim_next().request_id == "third"
+
+
 def held_parent(rt, kind, owner, request_id):
     _, _, store, _, _, _ = rt
     with store.transaction() as db:

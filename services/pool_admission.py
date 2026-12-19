@@ -24,7 +24,7 @@ import uuid
 from services.account_state_lock import BackgroundReadStopped, background_read
 from services.admission_planner import (Need, Resource, Offer, OfferDiagnostic,
                                         RequestRef, WaitingRequest, Snapshot,
-                                        choose_next, fairness_lane, fairness_subgroup_key)
+                                        after_product_reservation, choose_next, fairness_lane, fairness_subgroup_key)
 from services.first_turn_allocation import inspect_preparations, provisional_allocations, refused_before_send
 from services.request_context import AdmissionLost, executing, safe_account_ref, reserving_original_read
 from services.task_store import (EXECUTION_TIMELINE_LIMIT, TaskStore, original_lookup_gap, original_send_uncertain,
@@ -1474,19 +1474,10 @@ class PoolAdmission:
                 if self._recovery_thread is None or not self._recovery_thread.is_alive():
                     self._recovery_thread = self._start_worker("original-result-read", self._recovery_loop)
                 while not self._stop.is_set():
-                    claim = background_read(self.claim_next, self._stop)()
-                    if claim is None:
+                    claims = background_read(self.claim_ready, self._stop)()
+                    if not claims:
                         break
-                    # A late claim or a failed launch is still unsent. Release
-                    # its exact lease instead of waiting for crash recovery.
-                    try:
-                        worker = self._start_worker("original-task-execute", self.execute, claim)
-                    except Exception:
-                        self._reject_before_send(claim, AdmissionLost("EXECUTION_START_FAILED"))
-                        raise
-                    if worker is None:
-                        self._reject_before_send(claim, AdmissionLost("PROVIDER_STOPPING"))
-                        break
+                    self._launch_claims(claims)
             except Exception as exc:
                 if self._stop.is_set() and isinstance(exc, BackgroundReadStopped):
                     return
@@ -1498,6 +1489,30 @@ class PoolAdmission:
             # Account/config changes in another worker are seen without a
             # client retry. Timed waits never occupy execution workers.
             self._event.wait(1.0)
+
+    def _launch_claims(self, claims):
+        """After commit, hand off every lease or return its unsent original."""
+        pending = deque(claims)
+        try:
+            while pending and not self._stop.is_set():
+                if self._start_worker("original-task-execute", self.execute, pending[0]) is None:
+                    break
+                pending.popleft()
+        finally:
+            reason = "PROVIDER_STOPPING" if self._stop.is_set() else "EXECUTION_START_FAILED"
+            failed = 0
+            for claim in pending:
+                try:
+                    self._reject_before_send(claim, AdmissionLost(reason))
+                except Exception as exc:
+                    # Do not undo the claim outside its own transaction. Its
+                    # lease remains recoverable, and siblings still get a turn.
+                    failed += 1
+                    if failed == 1:
+                        diagnostics = sqlite_diagnostics(exc)
+            if failed:
+                logger.warning({"event": "task_admission_unavailable", "layer": "provider",
+                                "phase": "release_unstarted", "count": failed, **diagnostics})
 
     def _recovery_loop(self):
         """Scan due original results independently of first-send admission."""
@@ -2413,7 +2428,7 @@ class PoolAdmission:
         from services.text_task_service import TextTaskService
         works, workflow_clocks = workflow_state or ({}, {})
         product_works = product_state or {}
-        handoffs = (self.store.product_handoffs(product_works, now)
+        product_handoffs = (self.store.product_handoffs(product_works, now)
                     if db is not None and not capacity_only and not dashboard else {})
         # Product parents are opt-in and intentionally separate from generic
         # work rows: one product may contain both text and image originals.
@@ -2642,6 +2657,7 @@ class PoolAdmission:
                 identity_counts[identity] = identity_counts.get(identity, 0) + 1
         occupied = {}
         preparing = {}
+        product_setup = {}
         slow_setup = set()
         with self._worker_lock:
             checking_send = self._checking_send.copy()
@@ -2722,6 +2738,11 @@ class PoolAdmission:
             if resource and (not capacity_only or dashboard) and _preparing_chat(r):
                 family = "image" if kind == "image" or r.get("_operation") == "image" else "text"
                 preparing[family, resource] = preparing.get((family, resource), 0) + 1
+                # Setup can legitimately overlap across transports, but both
+                # draw from one physical pool of new-product places. A live
+                # preparation holds one place, not a committed send or quota.
+                if live_claim and r.get("_product_work_key"):
+                    product_setup.setdefault(resource, []).append(deadline)
                 if live_claim and r.get("_claim_id") not in checking_send:
                     # Only the current claim counts. A fresh wave, or a stale
                     # attempt for this same request, must not grow the budget.
@@ -2975,7 +2996,7 @@ class PoolAdmission:
             # Hold only as many *fresh* product places as there are actual
             # handoffs on this account. Other accounts and existing steps
             # continue normally. Releasing one place admits one fresh product.
-            reserved = sorted(handoffs.get(identity, ()), reverse=True)
+            reserved = sorted((*product_handoffs.get(identity, ()), *product_setup.get(key, ())), reverse=True)
             fresh_after = reserved[available-1] if 0 < available <= len(reserved) else None
             for route, model, operation in offer_variants:
                 image_operation = operation == "image" or operation.startswith("image-quota-failover:")
@@ -3521,18 +3542,24 @@ class PoolAdmission:
         return targeted + [account for account in rows if account not in targeted]
 
     def claim_next(self):
-        if self._stop.is_set():
-            return None
+        """Single-reservation interface for callers that own just one worker."""
+        claims = self.claim_ready(limit=1)
+        return claims[0] if claims else None
+
+    def claim_ready(self, *, limit=None):
+        """Reserve independent first turns within this consumer's free places."""
+        if self._stop.is_set() or (limit is not None and (type(limit) is not int or limit < 1)):
+            return ()
         try:
-            return self._claim_next()
+            return self._claim_next(limit) or ()
         except AccountAuthorityBusy:
             # The writer is rolled back and released. The regular admission
             # loop polls again; no claim, cursor or allocation was committed.
             logger.warning({"event": "task_admission_unavailable", "layer": "provider",
                             "phase": "claim", "reason": "account_authority_busy"})
-            return None
+            return ()
 
-    def _claim_next(self):
+    def _claim_next(self, limit):
         # Catalog lookup may perform a metadata read; never do that under the
         # database/account transaction or occupy an execution worker waiting.
         # UNKNOWN originals only need result recovery, never a new allocation.
@@ -3729,147 +3756,191 @@ class PoolAdmission:
                 return None
             if self.codex is not None:
                 self._reconcile_queued_codex_bindings(final_rows, receipts, db=db)
-            if selection.dispatch is None:
+            # Reuse the expensive history only inside this writer/account
+            # transaction. Claims for bound sessions, workflow dependencies,
+            # images and retries continue to use a freshly built plan.
+            claims = []
+            used_turns = set()
+            while selection.dispatch and not self._stop.is_set():
+                pick = selection.dispatch
+                r = self.store.read_receipt(db, pick.ref.kind, pick.ref.owner, pick.ref.request_id)
+                turn = self._independent_first_turn(snapshot, pick, r, product_state)
+                if claims and (not turn or turn in used_turns):
+                    break
+                context = self._reserve_dispatch(db, snapshot, pick, r, settings, final_rows,
+                                                 receipts, provisional, bounded_original_saved)
+                if context is None:
+                    break
+                claims.append(context)
+                if (not turn or (limit is not None and len(claims) >= limit) or len(claims) >= len(final_rows)
+                        or self._stop.is_set()):
+                    break
+                used_turns.add(turn)
+                snapshot = after_product_reservation(snapshot, pick, self.store.runtime(db, "fairness"))
+                selection = choose_next(snapshot, float(self.clock()))
+            return tuple(claims)
+
+    @staticmethod
+    def _independent_first_turn(snapshot, pick, r, product_state):
+        # A claim can change the eligibility of other members of the same
+        # ProductWork. Only coalesce genuinely independent first messages.
+        if (pick.ref.kind != "text" or not r or r.get("_route", "chat") != "chat"
+                or r.get("_operation", "text") != "text" or expected_send_count(r) != 1
+                or r.get("_work_key") or r.get("_scheduling") or r.get("_forward_protocol")
+                or r.get("provider_account_identity") or r.get("provider_binding_id")
+                or r.get("conversation_id") or r.get("_previous_request_id")
+                or r.get("_submission_started") is not False or snapshot.scoped_extra_turn):
+            return None
+        parent = product_state.get(r.get("_product_work_key"))
+        if not parent or parent.get("state") != "queued" or len(parent.get("members", ())) != 1:
+            return None
+        turn = None
+        for need in pick.needs:
+            if need.resource.startswith("chat_turn:"):
+                turn = need.resource
+            elif need.resource not in {"execution_input_bytes", "chat_executor"} and not need.resource.startswith("text_setup:"):
                 return None
-            pick = selection.dispatch
-            ref = pick.ref
-            r = self.store.read_receipt(db, ref.kind, ref.owner, ref.request_id)
-            count = expected_send_count(r)
-            if r.get("status") != "queued" or not r.get("_input_ref") or count is None:
+        return turn
+
+    def _reserve_dispatch(self, db, snapshot, pick, r, settings, final_rows,
+                          receipts, provisional, bounded_original_saved):
+        ref = pick.ref
+        count = expected_send_count(r)
+        if r.get("status") != "queued" or not r.get("_input_ref") or count is None:
+            return None
+        if bounded_original_saved(ref.kind, ref.owner, r):
+            # The root may have succeeded after planning. Leave its child
+            # unclaimed for exact-root retirement, never send it.
+            return None
+        if _send_held(r):
+            return None
+        if ref.kind == "text":
+            from services.text_task_service import TextTaskService
+            missing_attempt = TextTaskService._missing_successor_attempt(r)
+            if ("_missing_successor_resume" in r and missing_attempt is None) or (
+                    missing_attempt and missing_attempt["state"] != "reserved"):
+                # A stale generic requeue must never turn the durable
+                # one-use resend into a second transport attempt.
+                r.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                         _claim_id=None, _claim_until=None, _executing=False, _turn_reserved=False)
+                self.store.write_receipt(db, ref.kind, ref.owner, ref.request_id, r)
                 return None
-            if bounded_original_saved(ref.kind, ref.owner, r):
-                # The root may have succeeded after planning. Leave its child
-                # unclaimed for exact-root retirement, never send it.
-                return None
-            if _send_held(r):
-                return None
-            if ref.kind == "text":
-                from services.text_task_service import TextTaskService
-                missing_attempt = TextTaskService._missing_successor_attempt(r)
-                if ("_missing_successor_resume" in r and missing_attempt is None) or (
-                        missing_attempt and missing_attempt["state"] != "reserved"):
-                    # A stale generic requeue must never turn the durable
-                    # one-use resend into a second transport attempt.
-                    r.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
-                             _claim_id=None, _claim_until=None, _executing=False, _turn_reserved=False)
-                    self.store.write_receipt(db, ref.kind, ref.owner, ref.request_id, r)
-                    return None
-            requested = r.get("_requested_account_identity")
-            if (r.get("_requested_account_ref") and not requested
-                    or requested and (pick.account != requested
-                                      or r.get("provider_account_identity") not in (None, "", requested))):
-                raise AdmissionLost("requested Chat account changed before claim")
-            # This only records a local account binding. It never probes or
-            # refreshes an upstream credential in the claiming transaction.
-            advanced_session = (ref.kind == "text" and product_work.advanced_session_required(r))
-            # A new-session successor is locked to the old account identity,
-            # not its old binding.  Reusing admission_binding here would turn
-            # the fresh-session request into the human-discussion conversation
-            # before ConversationBindingService can create its text binding.
-            # After a known-unsent retry, preserve the child allocation already
-            # returned to its caller. Only the first claim has no child binding.
-            binding = r.get("provider_binding_id")
-            if (ref.kind == "text" and (ref.owner, ref.request_id) in provisional
-                    and pick.account != r.get("provider_account_identity")):
-                binding = None
-            if not advanced_session and not binding:
-                binding = (self.accounts.admission_binding(pick.account)
-                           if r.get("_route", "chat") == "chat" else None)
-            rows = {a["provider_account_identity"]: a for a in final_rows}
-            # Planning and queue diagnostics can be slow. Start only this new
-            # claim's normal lease at allocation. The send guard still checks
-            # deadlines, current limits, controls and original identity.
-            now = float(self.clock())
-            claim = uuid.uuid4().hex
-            timeline = list(r.get("_execution_timeline") or [])
-            timeline.append({"stage": "execution_claimed", "at": now})
-            trial_marker = None
-            if snapshot.scoped_extra_turn and ref == snapshot.scoped_extra_turn[0]:
-                trial_marker = {**settings["temporary_chat_second_slot"],
-                                "revision": settings.get("revision", 0)}
-            firstsend_trial_marker = None
-            firstsend_trial = settings.get("temporary_firstsend_model_trial")
-            firstsend_target = _firstsend_model_trial_target(firstsend_trial, ref.request_id)
-            if (ref.kind == "text" and isinstance(firstsend_trial, dict)
-                    and type(firstsend_trial.get("expires_at")) is int and now < firstsend_trial["expires_at"]
-                    and isinstance(firstsend_target, dict)
-                    and firstsend_target.get("account_identity") == pick.account
-                    and r.get("provider_account_identity") in (None, "", pick.account)
-                    and r.get("_submission_started") in (None, False)
-                    and not _combined_copy_send_evidence(r)):
-                firstsend_trial_marker = {**firstsend_target, "expires_at": firstsend_trial["expires_at"],
-                                          "revision": settings.get("revision", 0)}
-            r.update(status="running", _claim_id=claim, _claim_until=now + self.CLAIM_SECONDS,
-                     _turn_reserved=(r.get("_route", "chat") != "chat" or count > 1),
-                     _submission_started=False, _executing=True,
-                     _account_resource=account_clock_key(rows[pick.account]),
-                     _temporary_chat_second_slot=trial_marker,
-                     _temporary_firstsend_model_trial=firstsend_trial_marker,
-                     _execution_timeline=timeline[-EXECUTION_TIMELINE_LIMIT:],
-                     provider_binding_id=binding, provider_account_identity=pick.account)
-            if r.get("_route") == "codex" and self.codex is not None and r.get("_forward_protocol") == "codex":
-                account = rows[pick.account]
-                affinity = r["client_conversation_id"]
-                if affinity not in (account.get("codex_affinities") or {}):
-                    self.codex._persist_mapping(account["access_token"], "codex_affinities", affinity,
-                                                {"state": "bound", "bound_at": now}, required=True)
-            r.pop("waiting", None)
-            if ref.kind == "image":
-                r["upstream_unfinished"] = True
-                r["client_conversation_id"] = r.get("client_conversation_id") or "image-task-" + uuid.uuid4().hex
-                r["binding_status"] = "bound"
-            from services.work_lifecycle import WorkLifecycleError, record_slot
-            record_slot(self.store, db, ref.kind, ref.owner, r, True)
-            try:
-                product_work.record_slot(self.store, db, r, True)
-            except WorkLifecycleError as exc:
-                raise AdmissionLost(exc.code) from None
-            self.store.write_receipt(db, ref.kind, ref.owner, ref.request_id, r)
-            owners = {source: owner for source, owner in snapshot.last_owner_by_source
-                      if any(request.source == source and request.state == "queued" for request in snapshot.requests)}
-            owners[pick.source] = ref.owner
-            groups = {source: group for source, group in snapshot.last_group_by_source
-                      if any(request.source == source and request.state == "queued" for request in snapshot.requests)}
-            selected_group = next((request.fair_group for request in snapshot.requests if request.ref == ref), None)
-            groups[pick.source] = fairness_lane(selected_group)
-            active_subgroups = {fairness_subgroup_key(request.source, request.fair_group)
-                                for request in snapshot.requests if request.state == "queued"
-                                and request.fair_subgroup is not None}
-            subgroups = {key: value for key, value in snapshot.last_subgroup_by_group if key in active_subgroups}
-            selected = next(request for request in snapshot.requests if request.ref == ref)
-            if selected.fair_subgroup is not None:
-                subgroups[fairness_subgroup_key(pick.source, selected_group)] = fairness_lane(selected.fair_subgroup)
-            self.store.set_runtime(db, "fairness", {"source": pick.source, "account": pick.account,
-                                                      "owners": owners, "groups": groups, "subgroups": subgroups})
-            context = ExecutionContext(self, ref.kind, ref.owner, ref.request_id, claim, claimed_at=now)
-            if ref.kind == "image" and physical_conversation_key(r):
-                # Keep the exact proof used for this claim. A late original
-                # success disappears from occupancy, so occupancy alone cannot
-                # detect that the proof changed before the transport send.
-                context.expected_rejected_listing_roots = tuple(
-                    (other_id, child["request_id"])
-                    for kind, owner, other_id, other in receipts
-                    if kind == "text" and owner == ref.owner
-                    and other.get("error_code") == "RESULT_UNRECOVERABLE"
-                    and physical_conversation_key(other) == physical_conversation_key(r)
-                    and other.get("_product_work_key") == r.get("_product_work_key")
-                    and (child := rejected_listing_root_released(
-                        self.store, db, ref.owner, other, now)) is not None
-                    and type(r.get("_sequence")) is int
-                    and r["_sequence"] > child.get("_sequence", 0))
-            context.native_text_turn = (ref.kind == "text" and r.get("_operation", "text") == "text"
-                                        and r.get("_route", "chat") == "chat" and not r.get("_forward_protocol"))
-            if ref.kind == "text" and r.get("_product_work_key"):
-                chain = (product_work.advanced_session_chain(self.store, db, r, now)
-                         if advanced_session else product_work.advanced_continuation_chain(self.store, db, r, now)
-                         or product_work.advanced_derived_continuation_chain(self.store, db, r, now))
-                if chain:
-                    # In-memory claim expectation, never a persisted waiver.
-                    # A late original success or proof removal must not make
-                    # the final guard silently switch to another eligibility.
-                    context.expected_advanced_original = chain["original"]["request_id"]
-                    context.expected_advanced_session = advanced_session
-            return context
+        requested = r.get("_requested_account_identity")
+        if (r.get("_requested_account_ref") and not requested
+                or requested and (pick.account != requested
+                                  or r.get("provider_account_identity") not in (None, "", requested))):
+            raise AdmissionLost("requested Chat account changed before claim")
+        # This only records a local account binding. It never probes or
+        # refreshes an upstream credential in the claiming transaction.
+        advanced_session = (ref.kind == "text" and product_work.advanced_session_required(r))
+        # A new-session successor is locked to the old account identity,
+        # not its old binding.  Reusing admission_binding here would turn
+        # the fresh-session request into the human-discussion conversation
+        # before ConversationBindingService can create its text binding.
+        # After a known-unsent retry, preserve the child allocation already
+        # returned to its caller. Only the first claim has no child binding.
+        binding = r.get("provider_binding_id")
+        if (ref.kind == "text" and (ref.owner, ref.request_id) in provisional
+                and pick.account != r.get("provider_account_identity")):
+            binding = None
+        if not advanced_session and not binding:
+            binding = (self.accounts.admission_binding(pick.account)
+                       if r.get("_route", "chat") == "chat" else None)
+        rows = {a["provider_account_identity"]: a for a in final_rows}
+        # Planning and queue diagnostics can be slow. Start only this new
+        # claim's normal lease at allocation. The send guard still checks
+        # deadlines, current limits, controls and original identity.
+        now = float(self.clock())
+        claim = uuid.uuid4().hex
+        timeline = list(r.get("_execution_timeline") or [])
+        timeline.append({"stage": "execution_claimed", "at": now})
+        trial_marker = None
+        if snapshot.scoped_extra_turn and ref == snapshot.scoped_extra_turn[0]:
+            trial_marker = {**settings["temporary_chat_second_slot"],
+                            "revision": settings.get("revision", 0)}
+        firstsend_trial_marker = None
+        firstsend_trial = settings.get("temporary_firstsend_model_trial")
+        firstsend_target = _firstsend_model_trial_target(firstsend_trial, ref.request_id)
+        if (ref.kind == "text" and isinstance(firstsend_trial, dict)
+                and type(firstsend_trial.get("expires_at")) is int and now < firstsend_trial["expires_at"]
+                and isinstance(firstsend_target, dict)
+                and firstsend_target.get("account_identity") == pick.account
+                and r.get("provider_account_identity") in (None, "", pick.account)
+                and r.get("_submission_started") in (None, False)
+                and not _combined_copy_send_evidence(r)):
+            firstsend_trial_marker = {**firstsend_target, "expires_at": firstsend_trial["expires_at"],
+                                      "revision": settings.get("revision", 0)}
+        r.update(status="running", _claim_id=claim, _claim_until=now + self.CLAIM_SECONDS,
+                 _turn_reserved=(r.get("_route", "chat") != "chat" or count > 1),
+                 _submission_started=False, _executing=True,
+                 _account_resource=account_clock_key(rows[pick.account]),
+                 _temporary_chat_second_slot=trial_marker,
+                 _temporary_firstsend_model_trial=firstsend_trial_marker,
+                 _execution_timeline=timeline[-EXECUTION_TIMELINE_LIMIT:],
+                 provider_binding_id=binding, provider_account_identity=pick.account)
+        if r.get("_route") == "codex" and self.codex is not None and r.get("_forward_protocol") == "codex":
+            account = rows[pick.account]
+            affinity = r["client_conversation_id"]
+            if affinity not in (account.get("codex_affinities") or {}):
+                self.codex._persist_mapping(account["access_token"], "codex_affinities", affinity,
+                                            {"state": "bound", "bound_at": now}, required=True)
+        r.pop("waiting", None)
+        if ref.kind == "image":
+            r["upstream_unfinished"] = True
+            r["client_conversation_id"] = r.get("client_conversation_id") or "image-task-" + uuid.uuid4().hex
+            r["binding_status"] = "bound"
+        from services.work_lifecycle import WorkLifecycleError, record_slot
+        record_slot(self.store, db, ref.kind, ref.owner, r, True)
+        try:
+            product_work.record_slot(self.store, db, r, True)
+        except WorkLifecycleError as exc:
+            raise AdmissionLost(exc.code) from None
+        self.store.write_receipt(db, ref.kind, ref.owner, ref.request_id, r)
+        owners = {source: owner for source, owner in snapshot.last_owner_by_source
+                  if any(request.source == source and request.state == "queued" for request in snapshot.requests)}
+        owners[pick.source] = ref.owner
+        groups = {source: group for source, group in snapshot.last_group_by_source
+                  if any(request.source == source and request.state == "queued" for request in snapshot.requests)}
+        selected_group = next((request.fair_group for request in snapshot.requests if request.ref == ref), None)
+        groups[pick.source] = fairness_lane(selected_group)
+        active_subgroups = {fairness_subgroup_key(request.source, request.fair_group)
+                            for request in snapshot.requests if request.state == "queued"
+                            and request.fair_subgroup is not None}
+        subgroups = {key: value for key, value in snapshot.last_subgroup_by_group if key in active_subgroups}
+        selected = next(request for request in snapshot.requests if request.ref == ref)
+        if selected.fair_subgroup is not None:
+            subgroups[fairness_subgroup_key(pick.source, selected_group)] = fairness_lane(selected.fair_subgroup)
+        self.store.set_runtime(db, "fairness", {"source": pick.source, "account": pick.account,
+                                                  "owners": owners, "groups": groups, "subgroups": subgroups})
+        context = ExecutionContext(self, ref.kind, ref.owner, ref.request_id, claim, claimed_at=now)
+        if ref.kind == "image" and physical_conversation_key(r):
+            # Keep the exact proof used for this claim. A late original
+            # success disappears from occupancy, so occupancy alone cannot
+            # detect that the proof changed before the transport send.
+            context.expected_rejected_listing_roots = tuple(
+                (other_id, child["request_id"])
+                for kind, owner, other_id, other in receipts
+                if kind == "text" and owner == ref.owner
+                and other.get("error_code") == "RESULT_UNRECOVERABLE"
+                and physical_conversation_key(other) == physical_conversation_key(r)
+                and other.get("_product_work_key") == r.get("_product_work_key")
+                and (child := rejected_listing_root_released(
+                    self.store, db, ref.owner, other, now)) is not None
+                and type(r.get("_sequence")) is int
+                and r["_sequence"] > child.get("_sequence", 0))
+        context.native_text_turn = (ref.kind == "text" and r.get("_operation", "text") == "text"
+                                    and r.get("_route", "chat") == "chat" and not r.get("_forward_protocol"))
+        if ref.kind == "text" and r.get("_product_work_key"):
+            chain = (product_work.advanced_session_chain(self.store, db, r, now)
+                     if advanced_session else product_work.advanced_continuation_chain(self.store, db, r, now)
+                     or product_work.advanced_derived_continuation_chain(self.store, db, r, now))
+            if chain:
+                # In-memory claim expectation, never a persisted waiver.
+                # A late original success or proof removal must not make
+                # the final guard silently switch to another eligibility.
+                context.expected_advanced_original = chain["original"]["request_id"]
+                context.expected_advanced_session = advanced_session
+        return context
 
     def update_claim(self, context, **changes):
         with self.store.transaction() as db:

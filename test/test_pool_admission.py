@@ -243,19 +243,19 @@ class AdmissionTests(unittest.TestCase):
     def test_drain_late_claim_is_not_handed_to_a_handler_and_restarts_on_the_same_id(self):
         self.submit("stopped-during-claim")
         claimed, called = [], threading.Event()
-        claim_next = self.admission.claim_next
+        claim_next = self.admission.claim_ready
 
         def late_claim():
-            context = claim_next()
-            claimed.append(context)
+            batch = claim_next()
+            claimed.extend(batch)
             self.admission._stop.set()
-            return context
+            return batch
 
         def unexpected(_context, _body):
             called.set()
 
         self.admission.register("text", unexpected)
-        with patch.object(self.admission, "claim_next", late_claim):
+        with patch.object(self.admission, "claim_ready", late_claim):
             self.admission._loop()
         self.assertEqual(len(claimed), 1)
         self.assertIsNotNone(claimed[0])
@@ -1116,7 +1116,7 @@ class AdmissionTests(unittest.TestCase):
                 if scan_count[0] == 1:
                     first_scan.set()
 
-        self.admission.claim_next = slow_claim
+        self.admission.claim_ready = slow_claim
         self.admission.recover_one = recover
         self.admission.recoveries["text"] = lambda _owner, request_id: (
             dispatched.set() if request_id == "later-original" else None)
@@ -1880,6 +1880,25 @@ class AdmissionTests(unittest.TestCase):
                            (key, json.dumps({"status": "succeeded", **field})))
         context.before_send_with_marker()
         self.assertTrue(self.read("text", "happy", "own-text")["_submission_started"])
+
+    def test_send_guard_projects_hot_occupancy_and_conflicts_without_reparsing_history(self):
+        # Every send shares this writer. Looking up two small transfer proofs
+        # must not run json_extract / json_type on every historical result.
+        with self.store.transaction() as db:
+            queries = []
+            db.set_trace_callback(queries.append)
+            self.store.send_guard_receipts(db, ("queued", "running", "not_started", "unknown", "failed", "error"))
+            self.store.capacity_transfer_candidates(db)
+            self.store.conversation_receipts(db, [{"conversation_id": "one"}])
+            self.store.text_successor_links(db)
+            db.set_trace_callback(None)
+            scans = [q for q in queries if "INDEXED BY " in q]
+            self.assertEqual(len(scans), 7)
+            for query in scans:
+                program = list(db.execute("EXPLAIN " + query))
+                parses = [op[5] for op in program if op[1] in {"Function", "PureFunc"}
+                          and str(op[5]).startswith(("json_extract(", "json_type(", "json_remove("))]
+                self.assertEqual(parses, [], query[:120])
 
     def test_guard_includes_overlapping_legacy_rows_in_the_right_sets(self):
         statuses = ("queued", "not_started", "running", "unknown", "failed", "error")
@@ -2665,7 +2684,7 @@ class AdmissionTests(unittest.TestCase):
     def observe_successor_scan_wait(self, request_id, predicate):
         """Expose the real loop's scan and subsequent Event.wait without waking it."""
         observed, waiting = threading.Event(), threading.Event()
-        real_event, real_claim = self.admission._event, self.admission.claim_next
+        real_event, real_claim = self.admission._event, self.admission.claim_ready
 
         class ObservedEvent:
             def set(_self):
@@ -2687,11 +2706,11 @@ class AdmissionTests(unittest.TestCase):
             return claim
 
         self.admission._event = ObservedEvent()
-        self.admission.claim_next = claim_next
+        self.admission.claim_ready = claim_next
 
         def restore():
             self.admission._event = real_event
-            self.admission.claim_next = real_claim
+            self.admission.claim_ready = real_claim
 
         return observed, waiting, restore
 

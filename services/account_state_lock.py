@@ -144,7 +144,7 @@ class AccountStateLock:
                 if frame is None:
                     break
                 name = frame.f_code.co_name
-                if name == "claim_next":
+                if name in {"claim_next", "claim_ready"}:
                     return "claim_next"
                 if name == "resource_snapshot":
                     return "resource_snapshot"
