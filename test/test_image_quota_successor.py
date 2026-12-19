@@ -154,7 +154,7 @@ def test_distinct_steps_only_match_when_frozen_image_inputs_and_identity_match(c
                                     "original_claim", "original_unknown", "original_pending", "original_hold",
                                     "original_binding", "original_requested_account", "duplicate_member", "context_changed",
                                     "foreign_endpoint", "unexpected_control", "unproved_message", "observed_asset"])
-@pytest.mark.parametrize("terminal", ["success", "unknown", "reserved-restart", "quota-resume", "expired-reserved", "missing-child", "stopped-resume", "refused-claim"])
+@pytest.mark.parametrize("terminal", ["success", "unknown", "reserved-restart", "quota-resume", "expired-reserved", "missing-child", "stopped-resume", "refused-claim", "legacy-review-handoff", "legacy-review-fair", "legacy-review-fair-mismatch", "legacy-review-http", "legacy-review-race", "legacy-review-paused", "legacy-review-after-pause", "legacy-review-submitted", "legacy-review-unknown", "legacy-review-target", "legacy-review-identity", "legacy-review-image", "legacy-review-lineage", "legacy-review-cursor", "legacy-review-copy", "legacy-review-copy-pre", "legacy-review-empty-ref", "legacy-review-injected", "legacy-review-root", "legacy-review-recover", "legacy-review-replay"])
 def test_retired_image_source_requires_exact_original_and_proved_history(damage, terminal, monkeypatch, tmp_path):
     from contextlib import contextmanager
     import sqlite3
@@ -165,6 +165,7 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
 
     owner = "owner"
     key = _key("internal:listing", owner, "product")
+    fairness = {"organization_id": "org", "subject_id": "subject", "root_workflow_id": "root"} if terminal.startswith("legacy-review-fair") else None
     db = sqlite3.connect(":memory:")
     db.execute("CREATE TABLE requests(owner TEXT, id TEXT, request_hash TEXT, receipt TEXT)")
     db.execute("CREATE TABLE image_requests(task_key TEXT PRIMARY KEY, receipt TEXT NOT NULL)")
@@ -172,8 +173,8 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
     authority = {"provider_binding_id": "binding", "provider_account_identity": "account",
                  "client_conversation_id": "client", "conversation_id": "chat"}
     for index in range(2):
-        rid, step = f"text-{index}", f"text-step-{index}"
-        work = {"product_ref": "product", "step_ref": step}
+        rid, step = f"text-{index}", ("direct-listing.content.copy:synthetic" if terminal.startswith("legacy-review-") and index == 1 else f"text-step-{index}")
+        work = {"product_ref": "product", "step_ref": step, **({"fairness": fairness} if fairness else {})}
         parent_cursor = None if index == 0 else "answer-0"
         body = {"client_request_id": rid, "client_conversation_id": "client", "product_work": work,
                 "parent_message_id": parent_cursor, "messages": [{"role": "user", "content": "prompt"}]}
@@ -195,7 +196,7 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
             "parent_message_id": "answer-1", "images": [(b"synthetic", "source.png", "image/png")], **authority}
     for index, rid in enumerate(("old", "queued")):
         step = "image-old" if index == 0 else "image-new"
-        work = {"product_ref": "product", "step_ref": step}
+        work = {"product_ref": "product", "step_ref": step, **({"fairness": fairness} if fairness else {})}
         payload = {**copy.deepcopy(base), "_product_work": work}
         row = {"id": rid, "owner_id": owner, "mode": "edit", "_source": "internal:listing",
                "model": "gpt-image-2", "upstream_model": "", "size": "", "quality": "auto",
@@ -221,7 +222,8 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
         db.execute("INSERT INTO image_requests VALUES(?,?)", (f"{owner}:{rid}", json.dumps(row)))
     parent = {"key": key, "owner": owner, "source": "internal:listing", "product_ref": "product",
               "state": "active", "members": members, "results_saved": False, "archive_keys": [],
-              "admission_control": {"state": "active", "version": 0, "slot_held": True}}
+              "admission_control": {"state": "active", "version": 0, "slot_held": True},
+              **({"fairness": fairness} if fairness else {})}
 
     if terminal == "expired-reserved": receipts[("image", "old")]["_turn_reserved"] = True
     if terminal == "refused-claim":
@@ -614,21 +616,202 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
             current_request.get().before_send()
             return {"content": "synthetic review passed", "provider_binding_id": body["provider_binding_id"],
                     "provider_account_identity": body["provider_account_identity"],
-                    "conversation_id": body["conversation_id"], "parent_message_id": "review-answer"}
+                    "conversation_id": body.get("conversation_id") or "review-handoff-chat", "parent_message_id": "review-answer"}
         text_service.runner = review_runner
         pool.register("text", lambda context, body: text_service._run(context.owner, context.request_id, body))
+        review_content = [{"type": "text", "text": "Review generated main against source and fixed title"},
+            {"type": "text", "text": '{"image_role":"generated_main"}'},
+            {"type": "image_url", "image_url": {"url": "https://assets.example.invalid/generated.png"}},
+            {"type": "text", "text": '{"image_role":"source_reference","source_image_ref":"one"}'},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,c3ludGhldGlj"}}]
         text_service.submit(owner, {"client_request_id": "review", "client_conversation_id": sent_child["client_conversation_id"],
             "provider_binding_id": sent_child["provider_binding_id"],
             "provider_account_identity": sent_child["provider_account_identity"], "conversation_id": "new-chat",
             "parent_message_id": "new-answer", "model": "fixture-text",
-            "messages": [{"role": "user", "content": "review this image"}],
-            "product_work": {"product_ref": "product", "step_ref": "direct-listing.content.main-image-review:synthetic"}},
+            "messages": [{"role": "user", "content": review_content if terminal.startswith("legacy-review-") else "review this image"}],
+            "product_work": {"product_ref": "product", "step_ref": "direct-listing.content.main-image-review:review",
+                             **({"fairness": fairness} if fairness else {})}},
             source="internal:listing")
+        if terminal.startswith("legacy-review-"):
+            from services.account_service import account_service, AccountService
+            from services.model_service import model_catalog_service
+            with _accounts.admission_transaction():
+                _accounts._accounts["review-token"] = {"access_token": "review-token", "account_id": "review-account",
+                    "provider_account_identity": "review-identity", "conversation_binding_ids": ["review-binding"],
+                    "type": "Plus", "status": "正常", "quota": 99, "source_type": "web",
+                    "limits_progress": [{"feature_name": "image_gen", "remaining": 9}],
+                    "capacity_observed_at": datetime.now(timezone.utc).isoformat()}
+                _accounts._save_accounts()
+            target = AccountService.pool_account_ref(next(a for a in _accounts.admission_accounts()
+                                                         if a["provider_account_identity"] == "review-identity"))
+            monkeypatch.setattr(account_service, "text_successor_targets", lambda model, excluded: [{"target_account_ref": target}])
+            monkeypatch.setattr(account_service, "resolve_public_chat_account", _accounts.resolve_public_chat_account)
+            monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda binding, identity, model:
+                                "model_quota_exhausted" if identity == "other-identity" and terminal != "legacy-review-recover" else "ready")
+            monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw:
+                                ("review-binding", "wrong-identity" if terminal == "legacy-review-identity" else "review-identity"))
+            monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", pool.clock.now, None))
+            retained = text_service.read_retained_input(owner, "review", source="internal:listing")
+            assert retained["request_id"] == "review" and retained["input"]["parent_message_id"] == "new-answer"
+            assert retained["input"]["messages"] == [{"role": "user", "content": review_content}]
+            if terminal in {"legacy-review-paused", "legacy-review-submitted", "legacy-review-unknown", "legacy-review-image", "legacy-review-lineage", "legacy-review-cursor", "legacy-review-root", "legacy-review-fair-mismatch"}:
+                from services.conversation_binding_service import ConversationBindingError
+                with actual.transaction() as tx:
+                    if terminal == "legacy-review-paused":
+                        control = actual.runtime(tx, key)
+                        control["admission_control"]["state"] = "paused"
+                        actual.set_runtime(tx, key, control)
+                    elif terminal in {"legacy-review-image", "legacy-review-lineage"}:
+                        altered = actual.read_receipt(tx, "image", owner, child["id"])
+                        if terminal == "legacy-review-image":
+                            altered["upstream_outcome"] = "unknown"
+                        else:
+                            altered["_retired_image_handoff"]["original_id"] = "foreign-original"
+                        actual.write_receipt(tx, "image", owner, child["id"], altered)
+                    elif terminal == "legacy-review-root":
+                        altered = actual.read_receipt(tx, "image", owner, "queued")
+                        altered["_submission_started"] = True
+                        actual.write_receipt(tx, "image", owner, "queued", altered)
+                    elif terminal == "legacy-review-fair-mismatch":
+                        altered = actual.read_receipt(tx, "text", owner, "review")
+                        altered["_product_work"]["fairness"]["subject_id"] = "other-subject"
+                        actual.write_receipt(tx, "text", owner, "review", altered)
+                    else:
+                        altered = actual.read_receipt(tx, "text", owner, "review")
+                        if terminal == "legacy-review-cursor":
+                            altered["request_parent_message_id"] = "other-cursor"
+                        else:
+                            altered["_submission_started"] = True
+                        if terminal == "legacy-review-unknown":
+                            altered.update(status="unknown", upstream_outcome="unknown", upstream_unfinished=True)
+                        actual.write_receipt(tx, "text", owner, "review", altered)
+                with pytest.raises(ConversationBindingError):
+                    text_service.read_account_handoff(owner, "review", source="internal:listing", for_submission=True)
+                with actual.connect() as tx:
+                    assert actual.read_receipt(tx, "text", owner, "review-child") is None
+                return
+            offer = text_service.read_account_handoff(owner, "review", source="internal:listing", for_submission=True)
+            assert offer["mode"] == "queued_unsent" and offer["original_status"] == "queued"
+            if terminal == "legacy-review-recover":
+                assert offer["original_bound_model_eligibility"]["state"] == "eligible" and offer["targets"] == []
+                same = pool.claim_next()
+                assert same and same.request_id == "review"
+                pool.execute(same)
+                with actual.connect() as tx:
+                    assert actual.read_receipt(tx, "text", owner, "review")["status"] == "succeeded"
+                    assert actual.read_receipt(tx, "text", owner, "review-child") is None
+                return
+            import hashlib
+            with actual.connect() as tx:
+                copy_row = actual.read_receipt(tx, "text", owner, "text-1")
+                copy_hash = tx.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, "text-1")).fetchone()[0]
+            copy_ref = {"request_id": "text-1", "input_hash": copy_hash,
+                        "result_sha256": hashlib.sha256(copy_row["content"].encode()).hexdigest()}
+            wire = {"client_request_id": "review-child", "original_input_hash": offer["original_input_hash"],
+                    "target_account_ref": target, "messages": [], "context_refs": [copy_ref],
+                    "product_work": offer["product_work"], "mode": "queued_unsent",
+                    "expected_product_work_version": offer["expected_product_work_version"]}
+            from api.ai import AccountHandoffRequest
+            assert AccountHandoffRequest.model_validate(wire).context_refs[0].request_id == "text-1"
+            with pytest.raises(ValueError):
+                AccountHandoffRequest.model_validate({**wire, "product_work": {**wire["product_work"], "step_ref": "direct-listing.content.copy:review"}})
+            _, frozen_messages = text_service.queued_handoff_messages(owner, "review", wire, source="internal:listing")
+            assert frozen_messages[-1] == {"role": "user", "content": review_content}
+            if terminal == "legacy-review-race":
+                from concurrent.futures import ThreadPoolExecutor
+                def register(rid):
+                    try:
+                        return text_service.submit_account_handoff(owner, "review", {**wire, "client_request_id": rid},
+                            source="internal:listing", filtered_messages=frozen_messages)["request_id"]
+                    except (ConversationBindingError, WorkLifecycleError):
+                        return None
+                from services.conversation_binding_service import ConversationBindingError
+                from services.work_lifecycle import WorkLifecycleError
+                with ThreadPoolExecutor(max_workers=2) as workers:
+                    results = list(workers.map(register, ["review-child", "review-other"]))
+                assert sum(result is not None for result in results) == 1
+                with actual.connect() as tx:
+                    rows = tx.execute("SELECT id FROM requests WHERE owner=? AND json_extract(receipt,'$._supersedes_request_id')=?",
+                                      (owner, "review")).fetchall()
+                assert len(rows) == 1 and rows[0][0] in results
+                return
+            if terminal in {"legacy-review-empty-ref", "legacy-review-injected"}:
+                from services.conversation_binding_service import ConversationBindingError
+                bad = {**wire, **({"context_refs": []} if terminal == "legacy-review-empty-ref" else
+                                  {"messages": [{"role": "user", "content": "injected"}]})}
+                with pytest.raises(ConversationBindingError):
+                    text_service.submit_account_handoff(owner, "review", bad, source="internal:listing", filtered_messages=frozen_messages)
+                return
+            if terminal == "legacy-review-copy-pre":
+                from services.conversation_binding_service import ConversationBindingError
+                with actual.transaction() as tx:
+                    altered = actual.read_receipt(tx, "text", owner, "text-1")
+                    altered["content"] = "changed after preview"
+                    actual.write_receipt(tx, "text", owner, "text-1", altered)
+                with pytest.raises(ConversationBindingError):
+                    text_service.submit_account_handoff(owner, "review", wire, source="internal:listing", filtered_messages=frozen_messages)
+                with actual.connect() as tx:
+                    assert actual.read_receipt(tx, "text", owner, "review")["status"] == "queued"
+                    assert actual.read_receipt(tx, "text", owner, "review-child") is None
+                return
+            if terminal in {"legacy-review-target", "legacy-review-identity"}:
+                from services.conversation_binding_service import ConversationBindingError
+                if terminal == "legacy-review-target":
+                    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda binding, identity, model:
+                                        "model_quota_exhausted" if identity == "other-identity" else "capability_unknown")
+                with pytest.raises(ConversationBindingError):
+                    text_service.submit_account_handoff(owner, "review", wire, source="internal:listing", filtered_messages=frozen_messages)
+                with actual.connect() as tx:
+                    assert actual.read_receipt(tx, "text", owner, "review")["status"] == "queued"
+                    assert actual.read_receipt(tx, "text", owner, "review-child") is None
+                return
+            if terminal == "legacy-review-http":
+                import api.ai as ai
+                async def allow_filter(*_args, **_kwargs): return None
+                monkeypatch.setattr(ai, "text_task_service", text_service)
+                monkeypatch.setattr(ai, "require_identity", lambda *_args, **_kwargs: {"id": owner, "role": "admin"})
+                monkeypatch.setattr(ai, "trusted_source", lambda *_args, **_kwargs: "internal:listing")
+                monkeypatch.setattr(ai, "require_chat_text_policy", lambda *_args, **_kwargs: None)
+                monkeypatch.setattr(ai, "is_external", lambda *_args, **_kwargs: False)
+                monkeypatch.setattr(ai, "filter_or_log", allow_filter)
+                app2 = FastAPI()
+                app2.include_router(ai.create_router())
+                with TestClient(app2) as api_client:
+                    prefix = "/api/conversation-bindings/text-requests/review"
+                    read = api_client.get(prefix + "/retained-input")
+                    assert read.status_code == 200 and read.json()["input"]["messages"] == retained["input"]["messages"]
+                    preview = api_client.get(prefix + "/account-handoff")
+                    assert preview.status_code == 200 and preview.json()["mode"] == "queued_unsent"
+                    submitted = api_client.post(prefix + "/account-handoff", json=wire)
+                    assert submitted.status_code == 200 and submitted.json()["request_id"] == "review-child", submitted.text
+            else:
+                text_service.submit_account_handoff(owner, "review", wire, source="internal:listing", filtered_messages=frozen_messages)
+            if terminal == "legacy-review-replay":
+                text_service.submit_account_handoff(owner, "review", wire, source="internal:listing", filtered_messages=frozen_messages)
+            with actual.connect() as tx:
+                successor = actual.read_receipt(tx, "text", owner, "review-child")
+                assert successor["_text_account_handoff"]["image_task_ids"] == [child["id"]]
+                assert successor["_text_account_handoff"]["context_refs"] == [copy_ref]
+                assert actual.read_receipt(tx, "text", owner, "review")["status"] == "cancelled"
         review_claim = pool.claim_next()
-        assert review_claim and review_claim.request_id == "review"
+        assert review_claim and review_claim.request_id == ("review-child" if terminal.startswith("legacy-review-") else "review")
+        if terminal in {"legacy-review-after-pause", "legacy-review-copy"}:
+            with actual.transaction() as tx:
+                if terminal == "legacy-review-after-pause":
+                    controlled = actual.runtime(tx, key)
+                    controlled["admission_control"]["state"] = "paused"
+                    actual.set_runtime(tx, key, controlled)
+                else:
+                    altered = actual.read_receipt(tx, "text", owner, "text-1")
+                    altered["content"] = "tampered copy"
+                    actual.write_receipt(tx, "text", owner, "text-1", altered)
+            pool.execute(review_claim)
+            with actual.connect() as tx:
+                assert actual.read_receipt(tx, "text", owner, "review-child")["_submission_started"] is False
+            return
         pool.execute(review_claim)
         with actual.connect() as tx:
-            review = actual.read_receipt(tx, "text", owner, "review")
+            review = actual.read_receipt(tx, "text", owner, review_claim.request_id)
             assert review["status"] == "succeeded" and review["content"] == "synthetic review passed"
         from services.product_work import ProductWorkService
         lifecycle = ProductWorkService(text_service, images, clock=lambda: 1000.0)
@@ -657,7 +840,10 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
         with actual.connect() as tx:
             archive_rows = [json.loads(value) for value, in tx.execute("SELECT value FROM task_runtime WHERE name LIKE 'work:%'")]
         assert state["state"] == "completed", json.dumps([row["archive"] for row in archive_rows])
-        assert archived == [("review", True, "new-chat")]
+        if terminal.startswith("legacy-review-"):
+            assert {(entry[0], entry[2]) for entry in archived} == {(child["id"], "new-chat"), ("review-child", "review-handoff-chat")}
+        else:
+            assert archived == [("review", True, "new-chat")]
         assert read_projection(actual, owner, sent_root) == final_projection
 
 

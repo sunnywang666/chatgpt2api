@@ -181,6 +181,44 @@ def independent_main_image(body):
     return True
 
 
+def _legacy_review_handoff_preserves_image(store, db, parent, image_id):
+    """Recognize only a committed same-step withdrawal after this image."""
+    from services.product_work import _cancelled_unsent_step
+    from services.text_account_handoff import FIELD as TEXT_FIELD, QUEUED_MODE, order_link, review_handoff
+    if parent.get("_listing_program"):
+        return False
+    active, members, retired = parent.get("active_session"), parent.get("members"), parent.get("retired_sessions")
+    if not isinstance(active, dict) or not isinstance(members, list) or not isinstance(retired, list):
+        return False
+    indices = [i for i, m in enumerate(members) if isinstance(m, dict) and m.get("kind") == "image" and m.get("request_id") == image_id]
+    if len(indices) != 1 or indices[0] + 2 >= len(members):
+        return False
+    old_member, new_member = members[indices[0] + 1:indices[0] + 3]
+    if (not isinstance(old_member, dict) or not isinstance(new_member, dict)
+            or old_member.get("kind") != "text" or new_member != {**old_member, "request_id": active.get("request_id")}
+            or old_member.get("owner") != parent.get("owner")):
+        return False
+    image = store.read_receipt(db, "image", parent["owner"], image_id)
+    old = store.read_receipt(db, "text", parent["owner"], old_member.get("request_id"))
+    child = store.read_receipt(db, "text", parent["owner"], new_member.get("request_id"))
+    marker = (child or {}).get(TEXT_FIELD)
+    return bool(image and old and child and review_handoff(old) and not old.get("_listing_program")
+        and type(image.get("_sequence")) is int and type(old.get("_sequence")) is int
+        and type(child.get("_sequence")) is int and image["_sequence"] < old["_sequence"] < child["_sequence"]
+        and _cancelled_unsent_step(store, db, parent, old_member, old)
+        and isinstance(marker, dict) and marker.get("mode") == QUEUED_MODE
+        and marker.get("image_task_ids") == [image_id] and order_link(old, child)
+        and marker.get("expected_product_work_version") == parent.get("version", 1)
+        and db.execute("SELECT id FROM requests WHERE owner=? AND json_extract(receipt,'$._supersedes_request_id')=?",
+                       (parent["owner"], old["request_id"])).fetchall() == [(child["request_id"],)]
+        and active.get("product_version") == parent.get("version", 1)
+        and all(active.get(k) == child.get(k) for k in ("client_conversation_id", "provider_binding_id", "provider_account_identity"))
+        and all(old.get(k) == image.get(k) for k in ("provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id", "parent_message_id"))
+        and sum(isinstance(r, dict) and r.get("request_id") == old["request_id"]
+                and r.get("client_conversation_id") == image.get("client_conversation_id")
+                and r.get("archive_status") in {"pending", "confirmed"} for r in retired) == 1)
+
+
 def _review_handoff_preserves_image(store, db, parent, image_id):
     """Accept only the registered unsent review successor of this saved image."""
     from services.product_work import (_cancelled_unsent_step, _cancel_unsent_eligible, _CANCELLED_UNSENT_STEP,
@@ -188,6 +226,8 @@ def _review_handoff_preserves_image(store, db, parent, image_id):
     from services.text_account_handoff import FIELD, QUEUED_MODE, order_link
     from services.listing_program import _PROGRAM, _program_members
     from services.text_task_service import TextTaskService
+    if not parent.get("_listing_program"):
+        return _legacy_review_handoff_preserves_image(store, db, parent, image_id)
     active = parent.get("active_session")
     state = store.runtime(db, _PROGRAM + parent["key"])
     turns = state.get("turns") if isinstance(state, dict) else None
@@ -420,6 +460,76 @@ def queued_source(store, db, owner, original, now, *, attempt_id=None, switched=
             cursor = prior["parent_message_id"]
         return {"parent": parent, "member": member, "input": body, "history": history, "context_refs": refs}
     except (ConversationBindingError, AttributeError, KeyError, TypeError, ValueError, OSError):
+        return None
+
+
+def legacy_review_context(store, db, owner, old, parent, now, *, child_id=None):
+    """Rebuild one frozen legacy review after its one proved retired image."""
+    from services.product_work import (_metadata, _cancel_unsent_eligible, _cancelled_unsent_step,
+                                       admission_control)
+    from services.task_store import _send_hold_eligible
+    from services.text_task_service import TextTaskService
+    from services.text_account_handoff import review_handoff
+    try:
+        members = parent.get("members")
+        metadata = old.get("_product_work")
+        if (parent.get("_listing_program") or old.get("_listing_program") or not review_handoff(old)
+                or old.get("_source") != "internal:listing"
+                or old.get("_product_work_key") != parent.get("key") or parent.get("owner") != owner
+                or parent.get("source") != "internal:listing" or not isinstance(metadata, dict)
+                or metadata != _metadata(parent, metadata.get("step_ref"))
+                or (not child_id and (parent.get("state") not in {"queued", "active"}
+                    or parent.get("results_saved") or parent.get("outcome") or parent.get("cleanup_pending")))
+                or (child_id and parent.get("state") not in {"active", "closing", "completed"})
+                or admission_control(parent)["state"] != "active" or not isinstance(members, list)):
+            return None
+        member = {"kind": "text", "owner": owner, "request_id": old["request_id"], "step_ref": metadata["step_ref"]}
+        if members.count(member) != 1:
+            return None
+        index = members.index(member)
+        if index < 2 or (not child_id and index != len(members) - 1):
+            return None
+        image_member = members[index - 1]
+        if image_member.get("kind") != "image" or image_member.get("owner") != owner:
+            return None
+        image = store.read_receipt(db, "image", owner, image_member.get("request_id"))
+        marker = (image or {}).get(FIELD)
+        root = store.read_receipt(db, "image", owner, marker.get("original_id")) if isinstance(marker, dict) else None
+        if (not image or not root or members[index - 2] != {**image_member, "request_id": root.get("id")}
+                or root.get("id") not in resolved_originals(store, db, parent, image, now)
+                or type(image.get("_sequence")) is not int or type(old.get("_sequence")) is not int
+                or old["_sequence"] <= image["_sequence"]
+                or any(old.get(k) != image.get(k) for k in ("provider_binding_id", "provider_account_identity",
+                    "client_conversation_id", "conversation_id", "parent_message_id"))):
+            return None
+        if child_id:
+            if (index + 1 >= len(members) or members[index + 1] != {**member, "request_id": child_id}
+                    or not _cancelled_unsent_step(store, db, parent, member, old)):
+                return None
+        elif (old.get("status") != "queued" or not _send_hold_eligible(old)
+              or not _cancel_unsent_eligible(old)):
+            return None
+        saved = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, old["request_id"])).fetchone()
+        body = store.load_input(old["_input_ref"])
+        if (not saved or not TextTaskService._bound_workbench_retained_input(owner, old["request_id"], saved[0], old, body)
+                or body.get("product_work") != metadata or body.get("model") != old.get("model")
+                or body.get("parent_message_id") != image.get("parent_message_id")
+                or not isinstance(body.get("messages"), list) or not body["messages"]):
+            return None
+        source = queued_source(store, db, owner, root, now, attempt_id=image["id"], switched=True, read_only=bool(child_id))
+        refs = (source or {}).get("context_refs")
+        prior = members[:index - 2]
+        texts = [m for m in prior if isinstance(m, dict) and m.get("kind") == "text"]
+        if (not source or not isinstance(refs, list) or not 1 <= len(refs) <= 8 or not texts
+                or not str(texts[-1].get("step_ref", "")).startswith("direct-listing.content.copy:")):
+            return None
+        copy = store.read_receipt(db, "text", owner, refs[-1]["request_id"])
+        copy_input = store.load_input(copy["_input_ref"])
+        if not isinstance(copy_input.get("messages"), list) or not copy_input["messages"]:
+            return None
+        return {"messages": copy_input["messages"] + [{"role": "assistant", "content": copy["content"]}] + body["messages"], "context_refs": refs[-1:],
+                "image_task_ids": [image["id"]], "thinking_effort": body.get("thinking_effort")}
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
         return None
 
 

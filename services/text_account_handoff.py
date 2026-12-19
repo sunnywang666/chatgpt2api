@@ -959,7 +959,7 @@ def _archived_gallery_branch(store, owner, original, previous):
         seen.add(cursor)
 
 
-def _queued_source(store, db, owner, rid, digest, old, child_id, *, completed_read=False):
+def _queued_source(store, db, owner, rid, digest, old, child_id, *, now, completed_read=False):
     """Only a never-claimed listing turn or its exact committed replacement."""
     from services.product_work import (_cancel_unsent_eligible, _cancelled_unsent_step,
         _key, _saved_current_session_result, admission_control)
@@ -985,6 +985,15 @@ def _queued_source(store, db, owner, rid, digest, old, child_id, *, completed_re
         old["_archived_account_exit"] = departed
         old["_queued_transfer"] = transfer
         return digest, old, parent
+    if not old.get("_listing_program") and review_handoff(old):
+        from services.retired_image_handoff import legacy_review_context
+        parent = store.runtime(db, old.get("_product_work_key", ""))
+        transfer = legacy_review_context(store, db, owner, old, parent or {}, now, child_id=child_id)
+        if transfer is not None:
+            old["_archived_account_exit"] = departed
+            old["_legacy_retired_review"] = True
+            old["_queued_transfer"] = transfer
+            return digest, old, parent
     steps = ("direct-listing.content.copy:", "direct-listing.generic.recovery:", "direct-listing.gallery.review:")
     # A re-added login must block fresh work, but cannot revoke the proof
     # behind an already saved replacement. Only a read-only GET can use it.
@@ -1096,12 +1105,13 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
     original.pop("_verified_gallery", None)
     original.pop("_gallery_continuation", None)
     original.pop("_queued_transfer", None)
+    original.pop("_legacy_retired_review", None)
     original.pop("_archived_account_exit", None)
     if allow_queued and original.get("status") in {"queued", "cancelled"}:
         if mode is not None or failed_copy_result is not None:
             reject()
         return _queued_source(store, db, owner, original_id, row[0], original, registered_child,
-                              completed_read=completed_read)
+                              now=now, completed_read=completed_read)
     non_text = _non_text_recognition(original)
     correction = (_missing_copy_correction(store, db, owner, original, now,
                                            historical=allow_late_original)

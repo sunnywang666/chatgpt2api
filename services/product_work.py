@@ -1178,10 +1178,14 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
             retired = parent.get("retired_sessions", [])
             retired_image_review = False
             if active and not new_session and isinstance(handoff, dict) and handoff.get("mode") == "queued_unsent" and old_receipt:
-                from services.listing_program import retired_image_review_origin
-                retired_image_review = retired_image_review_origin(store, db, parent, old_receipt, time.time())
+                if parent.get("_listing_program"):
+                    from services.listing_program import retired_image_review_origin
+                    retired_image_review = retired_image_review_origin(store, db, parent, old_receipt, time.time())
+                else:
+                    from services.retired_image_handoff import legacy_review_context
+                    retired_image_review = legacy_review_context(store, db, owner, old_receipt, parent, time.time()) is not None
             no_session_ids = set()
-            if retired_image_review:
+            if retired_image_review and parent.get("_listing_program"):
                 from services.listing_program import _PROGRAM
                 listing = store.runtime(db, _PROGRAM + key)
                 no_session_ids = set(listing["turns"][-1].get("quota_ids", [])[1:-1])
