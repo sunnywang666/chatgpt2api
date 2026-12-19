@@ -63,7 +63,7 @@ def original(runtime, previous=False):
     marker = make_turn("later", ref="product-work-v1:" + "a"*64)
     marker["product_work"]["step_ref"] = "other"
     service.submit(OWNER, marker, source=SOURCE)
-    return {"prepared_at_ms": 1_005_000, "previous_request_id": PRIOR if previous else None, "turn": turn}
+    return {"prepared_at_ms": int((clock.now - 5) * 1000), "previous_request_id": PRIOR if previous else None, "turn": turn}
 
 
 @pytest.fixture
@@ -372,3 +372,81 @@ def test_restored_review_cannot_admit_a_second_upstream_execution(runtime, monke
     assert http(body).status_code == 409
     assert read(runtime, "text", OWNER, ORIGINAL) is None
     assert wake.call_count == 1
+
+def put_legacy_image(runtime, created, **fields):
+    store = runtime[2]
+    receipt = {"owner_id": OWNER, "id": "old-photo", "created_at": created,
+               "status": "success", **fields}
+    with store.transaction() as db:
+        store.write_receipt(db, "image", OWNER, "old-photo", receipt)
+
+
+@pytest.mark.parametrize("previous", [False, True])
+@pytest.mark.parametrize("stamp", ["2026-09-21 02:19:49", "2026-09-21T02:19:49"])
+def test_pre_sequence_image_is_old_in_every_timezone_and_does_not_block_intake(runtime, http, previous, stamp):
+    from scripts.review_original_procurement import review_intake
+    runtime[0].now = 1_797_638_400.0  # 2026-12-19 UTC
+    put_legacy_image(runtime, stamp)
+    snapshot = read(runtime, "image", OWNER, "old-photo")
+    _, selection = reviewed_selection(runtime, previous=previous)
+    assert http.get().status_code == 404
+    assert read(runtime, "text", OWNER, ORIGINAL) is None
+    result = review_intake(runtime[2].path, selection, apply=True)
+    assert result == {"state": "reviewed", "reviewed": selection["candidates"]}
+    assert read(runtime, "image", OWNER, "old-photo") == snapshot
+    assert read(runtime, "text", OWNER, ORIGINAL) is None
+    assert http.get().status_code == 200
+
+
+@pytest.mark.parametrize(("stamp", "more"), [
+    ("2026-12-19 00:00:10", {}), ("2026-12-18 23:59:58", {}),
+    ("2026-12-18 00:00:04", {}), ("2026-09-21", {}), ("2026-09-31 00:00:00", {}),
+    ("2026-09-21 00:00:00 trailing", {}), ("2026-09-21 00:00:00", {"_sequence": "broken"}),
+    ("2026-09-21 00:00:00", {"_previous_request_id": ORIGINAL}),
+    ("2026-09-21 00:00:00", {"_product_work": {"step_ref": FIELD + "source-facts"}}),
+    (None, {}), (False, {}), (-1, {}),
+])
+def test_pre_sequence_image_is_not_evidence_when_time_or_identity_is_uncertain(runtime, stamp, more):
+    from scripts.review_original_procurement import review_intake
+    from services.work_lifecycle import WorkLifecycleError
+    runtime[0].now = 1_797_638_400.0
+    _, selection = reviewed_selection(runtime)
+    put_legacy_image(runtime, stamp, **more)
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review_intake(runtime[2].path, selection, apply=True)
+    assert not runtime[4].read_original_procurement(OWNER, ORIGINAL)
+    assert read(runtime, "text", OWNER, ORIGINAL) is None
+
+
+@pytest.mark.parametrize("change", ["new", "delete", "time", "send", "binding", "between_transactions"])
+def test_review_binds_nonsequenced_images_even_if_acceptance_sequence_is_unchanged(runtime, change, monkeypatch):
+    import scripts.review_original_procurement as review
+    from services.work_lifecycle import WorkLifecycleError
+    runtime[0].now = 1_797_638_400.0
+    stamp = "2026-09-21 02:19:49"
+    store = runtime[2]
+    if change != "new":
+        put_legacy_image(runtime, stamp)
+    _, selection = reviewed_selection(runtime)
+    if change == "delete":
+        with store.transaction() as db:
+            db.execute("DELETE FROM image_requests WHERE task_key=?", (OWNER + ":old-photo",))
+    elif change == "between_transactions":
+        # Simulate an independent writer just before BEGIN IMMEDIATE.
+        original_connect = review.sqlite3.connect
+        def connect(path, *args, **kwargs):
+            if isinstance(path, str) and path.endswith("?mode=rw"):
+                monkeypatch.setattr(review.sqlite3, "connect", original_connect)
+                put_legacy_image(runtime, stamp, upstream_submission_started=True)
+            return original_connect(path, *args, **kwargs)
+        monkeypatch.setattr(review.sqlite3, "connect", connect)
+    elif change == "send":
+        put_legacy_image(runtime, stamp, upstream_submission_started=True)
+    elif change == "binding":
+        put_legacy_image(runtime, stamp, provider_binding_id="changed")
+    else:
+        put_legacy_image(runtime, "2026-09-20 20:06:26")
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review.review_intake(store.path, selection, apply=True)
+    assert not runtime[4].read_original_procurement(OWNER, ORIGINAL)
+    assert read(runtime, "text", OWNER, ORIGINAL) is None
