@@ -274,6 +274,112 @@ class ModelCatalogServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "cannot serve text"):
                 self.accounts.get_bound_text_access_token(binding, model="auto")
 
+    def _pending_worker_renewal(self, *, fail=False):
+        from services.account_state_lock import background_read, background_read_stop
+
+        self.outcomes["free-bad"] = model_list("free")
+        self.catalog.list_models()
+        identity, = self.catalog.route_for_model("plus-only").account_identities
+        entered, release, stop = Event(), Event(), Event()
+        self.addCleanup(release.set)
+
+        def renew():
+            self.assertIs(background_read_stop.get(), stop)
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("renewal was not released")
+            if fail:
+                raise RuntimeError("renewal refused")
+            return model_list("replacement")
+
+        self.outcomes["plus"] = renew
+        worker = background_read(self.catalog.route_for_model, stop)
+        self.now += 239
+        self.assertIn(identity, worker("plus-only").account_identities)
+        self.now += 1
+        self.catalog.list_models()
+        self.catalog.route_for_model("plus-only")
+        worker("pro-not-listed")
+        self.assertNotIn(identity, self.catalog._inflight_accounts)
+        with mock.patch("services.model_service.wait", side_effect=AssertionError("renewal blocked admission")):
+            self.assertIn(identity, worker("plus-only").account_identities)
+        self.assertTrue(entered.wait(1), "active model renewal should start before its hard expiry")
+        self.assertEqual(self.calls.count("pro"), 1)
+        self.assertNotIn("team-disabled", self.calls)
+        return identity, worker, self.catalog._inflight_accounts[identity][0], release
+
+    def test_worker_renews_once_while_valid_and_consumes_a_late_directory(self):
+        identity, worker, future, release = self._pending_worker_renewal()
+        self.now += 31
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(worker, ["plus-only"] * 8))
+        self.assertTrue(all(identity in route.account_identities for route in results))
+        self.assertEqual(self.calls.count("plus"), 2)
+        self.assertIs(self.catalog._inflight_accounts[identity][0], future)
+        release.set()
+        future.result(timeout=1)
+        self.now += 2
+        self.assertIn(identity, worker("replacement").account_identities)
+        self.assertNotIn(identity, worker("plus-only").account_identities)
+        self.assertNotIn(identity, self.catalog._inflight_accounts)
+
+    def test_worker_renewal_cannot_extend_a_route_even_by_one_poll(self):
+        identity, worker, future, release = self._pending_worker_renewal()
+        self.now += 59.75
+        self.assertIn(identity, worker("plus-only").account_identities)
+        self.now += .25
+        self.assertNotIn(identity, worker("plus-only").account_identities)
+        self.assertEqual(self.calls.count("plus"), 2)
+        release.set()
+        future.result(timeout=1)
+        self.now += 2
+        self.assertIn(identity, worker("replacement").account_identities)
+
+    def test_worker_renewal_cannot_reenable_a_disabled_account(self):
+        identity, worker, future, release = self._pending_worker_renewal()
+        self.accounts.update_account("plus", {"managed_disabled": True})
+        release.set()
+        future.result(timeout=1)
+        self.now += 2
+        self.assertNotIn(identity, worker("replacement").account_identities)
+        self.assertNotIn(identity, worker("plus-only").account_identities)
+        self.assertEqual(self.calls.count("plus"), 2)
+
+    def test_worker_renewal_rejects_a_previous_credential(self):
+        identity, worker, future, release = self._pending_worker_renewal()
+        self.outcomes["plus-rotated"] = model_list("rotated-model")
+        self.accounts._apply_refreshed_tokens("plus", {"access_token": "plus-rotated"}, "test")
+        release.set()
+        future.result(timeout=1)
+        self.now += 2
+        self.assertNotIn(identity, worker("replacement").account_identities)
+        self.assertIn(identity, worker("rotated-model").account_identities)
+        self.assertEqual(self.calls.count("plus-rotated"), 1)
+
+    def test_worker_renewal_failure_blocks_only_the_failed_account_until_rechecked(self):
+        identity, worker, future, release = self._pending_worker_renewal(fail=True)
+        release.set()
+        with self.assertRaisesRegex(RuntimeError, "refused"):
+            future.result(timeout=1)
+        self.now += 2
+        self.assertNotIn(identity, worker("plus-only").account_identities)
+        self.assertTrue(self.catalog.route_for_model("pro-only").account_identities)
+        self.assertEqual(self.calls.count("plus"), 2)
+        self.outcomes["plus"] = model_list("recovered")
+        self.now += 2
+        self.assertIn(identity, worker("recovered").account_identities)
+        self.assertEqual(self.calls.count("plus"), 3)
+
+    def test_worker_renewal_cannot_override_newer_send_evidence(self):
+        identity, worker, future, release = self._pending_worker_renewal()
+        release.set()
+        future.result(timeout=1)
+        self.now += 2
+        self.outcomes["plus"] = model_list("verified")
+        self.assertTrue(self.catalog.observe_bound_model_at_send("plus", identity, "verified"))
+        self.assertIn(identity, worker("verified").account_identities)
+        self.assertNotIn(identity, worker("replacement").account_identities)
+
     def test_catalog_is_cached_until_ttl_expires(self) -> None:
         self.catalog.list_models()
         self.catalog.list_models()

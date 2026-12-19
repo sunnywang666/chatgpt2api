@@ -2,7 +2,8 @@
 import base64
 from datetime import datetime, timezone
 import json
-from unittest.mock import AsyncMock
+import time
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi import FastAPI
@@ -74,9 +75,18 @@ def image_row(fixture, task_id="image-child"):
 
 def test_registration_get_receipt_lost_ack_and_single_child(image_handoff):
     image, text, store, target, _digest, _context, sent = image_handoff
-    first = submit(image_handoff)
-    again = submit(image_handoff)
-    assert first == again
+    # A queued receipt reports live elapsed time, rounded to tenths. Compare
+    # complete replies at a fixed time, then check a later read independently.
+    with patch("services.image_task_service.time", wraps=time) as clock:
+        now = time.time()
+        clock.time.return_value = now
+        first = submit(image_handoff)
+        again = submit(image_handoff)
+        assert first == again
+        assert first["elapsed_secs"] == 0.0
+        assert image.list_tasks({"id": "owner"}, ["image-child"])["items"][0] == first
+        clock.time.return_value = now + 0.2
+        assert image.list_tasks({"id": "owner"}, ["image-child"])["items"][0] == {**first, "elapsed_secs": 0.2}
     assert first["status"] == "queued"
     assert first["account_ref"] == target
     assert first["provider_binding_id"] == "new-binding"
@@ -84,7 +94,6 @@ def test_registration_get_receipt_lost_ack_and_single_child(image_handoff):
     assert first["binding_status"] == "bound"
     assert first["client_conversation_id"].startswith("image-account-handoff:")
     assert first["image_account_handoff_v1"]["original_text_request_id"] == "first"
-    assert image.list_tasks({"id": "owner"}, ["image-child"])["items"][0] == first
     assert image.list_tasks({"id": "foreign"}, ["image-child"]) == {
         "items": [], "missing_ids": ["image-child"]}
     with pytest.raises(ImageThreadError):
