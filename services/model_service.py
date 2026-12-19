@@ -41,6 +41,7 @@ class ModelCatalogService:
     MAX_DISCOVERY_WORKERS = 8
     DISCOVERY_BUDGET_SECONDS = 10.0
     DISCOVERY_RETRY_SECONDS = 1.0
+    RENEWAL_LEAD_SECONDS = 60.0
 
     def __init__(
         self,
@@ -227,7 +228,10 @@ class ModelCatalogService:
             return None
         probe = self._inflight_accounts.get(identity)
         if probe is not None:
-            return now if probe[0].done() else now + self.DISCOVERY_RETRY_SECONDS
+            check_at = now if probe[0].done() else now + self.DISCOVERY_RETRY_SECONDS
+            if self._reusable_observation(observation, account_type, state, credential_fingerprint, now):
+                return min(check_at, self._at(observation.get("refresh_after")))
+            return check_at
         if self._reusable_observation(observation, account_type, state, credential_fingerprint, now):
             return self._at(observation.get("refresh_after"))
         retry_after = self._at((observation or {}).get("retry_after"))
@@ -382,14 +386,18 @@ class ModelCatalogService:
             future_info = account_futures.get(identity)
             if future_info is not None:
                 future, is_new = future_info
-                # A probe retained after timeout has no reusable observation
-                # unless an exact read has since supplied one for this credential.
-                # A pending/failed probe has no newer directory to publish.
-                if (not is_new and self._reusable_observation(observation, account_type, state, fingerprint, now)
-                        and (not future.done() or future.cancelled() or future.exception() is not None)):
-                    self._inflight_accounts.pop(identity, None)
-                    models_by_account[identity] = observation["models"]
-                    continue
+                if not is_new and self._reusable_observation(observation, account_type, state, fingerprint, now):
+                    # A renewal shares the existing route only until its original
+                    # expiry. A newer exact observation replaces the marker and
+                    # supersedes an older pending/failed discovery instead.
+                    if observation.get("renewing"):
+                        if not future.done():
+                            models_by_account[identity] = observation["models"]
+                            continue
+                    elif not future.done() or future.cancelled() or future.exception() is not None:
+                        self._inflight_accounts.pop(identity, None)
+                        models_by_account[identity] = observation["models"]
+                        continue
                 if future.done():
                     self._inflight_accounts.pop(identity, None)
                     try:
@@ -465,13 +473,31 @@ class ModelCatalogService:
         self._expires_at = min(next_refreshes, default=now + self._cache_ttl_seconds)
         self._account_signature = signature
 
-    def _ensure_catalog(self) -> None:
+    def _ensure_catalog(self, *, scheduled_model: str = "") -> None:
         accounts = self._active_accounts()
         signature = self._signature(accounts)
         with self._lock:
-            if signature == self._account_signature and self._clock() < self._expires_at:
+            if signature != self._account_signature or self._clock() >= self._expires_at:
+                self._refresh(accounts, signature)
+            # Only an admission read for an in-use model may renew its evidence.
+            # Allow time on the ordinary per-account clock, without holding up
+            # dispatch, extending the TTL, or starting a second discovery.
+            stop = background_read_stop.get()
+            if not scheduled_model or stop is None or stop.is_set() or signature != self._account_signature:
                 return
-            self._refresh(accounts, signature)
+            now = self._clock()
+            lead = min(self.RENEWAL_LEAD_SECONDS, self._cache_ttl_seconds / 5)
+            for identity, (token, account_type, state, fingerprint) in accounts.items():
+                observation = self._model_observations.get(identity)
+                if (identity in self._inflight_accounts
+                        or not self._reusable_observation(observation, account_type, state, fingerprint, now)
+                        or scheduled_model not in observation["models"]
+                        or observation["refresh_after"] - now > lead):
+                    continue
+                future = self._executor.submit(background_read(self._fetch_account_models), token)
+                self._inflight_accounts[identity] = (future, account_type, fingerprint)
+                observation["renewing"] = True
+                self._expires_at = min(self._expires_at, now + self.DISCOVERY_RETRY_SECONDS)
 
     def observe_bound_model_at_send(self, access_token: str, account_identity: str, model: str) -> bool:
         """Refresh one bound account's directory at a guarded model-send edge.
@@ -760,7 +786,7 @@ class ModelCatalogService:
 
     def route_for_model(self, model: str) -> ModelRoute:
         model = str(model or "").strip()
-        self._ensure_catalog()
+        self._ensure_catalog(scheduled_model=model)
         with self._lock:
             account_types = frozenset(
                 self._account_types[identity]
