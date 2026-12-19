@@ -123,7 +123,8 @@ def test_single_activation_drives_all_ai_steps_without_a_workbench_observer(runt
     assert runtime[3].claim_next() is None
 
 
-def test_retired_account_image_continues_in_program_without_quota_fiction(runtime, monkeypatch):
+@pytest.mark.parametrize("after_image", ["same_account", "review_handoff", "second_handoff", "third_handoff", "tampered_intermediate", "tampered_image", "paused_after", "tampered_handoff", "original_recovers", "target_unknown", "stale_target", "all_exhausted", "all_exhausted_periodic", "unresolved", "paused"])
+def test_retired_account_image_continues_in_program_without_quota_fiction(runtime, monkeypatch, after_image):
     import json
     import time
     import services.account_exit
@@ -132,6 +133,12 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
     from services.work_lifecycle import WorkLifecycleService
 
     clock, accounts, store, pool, text, images = runtime
+    from datetime import datetime, timezone
+    clock.now = int(time.time()) - 2
+    class WallClock(datetime):
+        @classmethod
+        def now(cls, tz=None): return cls.fromtimestamp(clock.now, tz)
+    monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
     def engine(name, body):
         result = rules(name, body)
         if name == "next" and result.get("state") == "next" and result["step"]["stage"] == "image":
@@ -183,14 +190,179 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
         assert original_id in resolved_originals(store, db, parent, updated, clock.now)
     completion.process_one()
     assert program.ready_keys(store) == [key]
-    review = next_turn(runtime, engine)
+    if after_image != "same_account":
+        from services.account_service import account_service, AccountService
+        from services.model_service import model_catalog_service
+        with accounts.admission_transaction():
+            accounts._accounts["fixture-token-2"] = {"access_token": "fixture-token-2", "account_id": "upstream-2",
+                "provider_account_identity": "account-2", "type": "Plus", "status": "正常", "quota": 99,
+                "source_type": "web", "conversation_binding_ids": ["binding-2"],
+                "limits_progress": [{"feature_name": "fixture-text", "remaining": 99},
+                                    {"feature_name": "image_gen", "remaining": 99}],
+                "capacity_observed_at": datetime.now(timezone.utc).isoformat()}
+            accounts._save_accounts()
+        if after_image in {"second_handoff", "third_handoff", "tampered_intermediate"}:
+            with accounts.admission_transaction():
+                accounts._accounts["fixture-token-3"] = {**accounts._accounts["fixture-token-2"],
+                    "access_token": "fixture-token-3", "account_id": "upstream-3",
+                    "provider_account_identity": "account-3", "conversation_binding_ids": ["binding-3"]}
+                accounts._accounts["fixture-token-3"].pop("managed_pool_account_ref", None)
+                if after_image == "third_handoff":
+                    accounts._accounts["fixture-token-4"] = {**accounts._accounts["fixture-token-3"],
+                        "access_token": "fixture-token-4", "account_id": "upstream-4",
+                        "provider_account_identity": "account-4", "conversation_binding_ids": ["binding-4"]}
+                accounts._save_accounts()
+        assert program.advance_one(text, images, key, engine)
+        with store.connect() as db:
+            listing = store.runtime(db, program._PROGRAM + key)
+            original_review = store.read_receipt(db, "text", OWNER, listing["turns"][-1]["rid"])
+        bound = original_review["provider_account_identity"]
+        target = AccountService.pool_account_ref(next(a for a in accounts.admission_accounts()
+                                                     if a["provider_account_identity"] == "account-2"))
+        monkeypatch.setattr(account_service, "text_successor_targets", lambda model, excluded:
+                            [] if after_image in {"target_unknown", "all_exhausted", "all_exhausted_periodic"} else [{"target_account_ref": target}])
+        monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
+        restored = [after_image == "original_recovers"]
+        monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda binding, identity, model:
+                            ("ready" if restored[0] else "model_quota_exhausted") if identity == bound else
+                            "capability_unknown" if after_image == "stale_target" else "ready")
+        next_binding = [("binding-2", "account-2")]
+        monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw: next_binding[0])
+        monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", clock.now, None))
+        if after_image == "unresolved":
+            update_receipt(runtime, "text", OWNER, original_review["request_id"], status="unknown",
+                           _submission_started=True, upstream_outcome="unknown", upstream_unfinished=True)
+            assert program.recover_waiting_text(text, key) is False
+            assert pool.claim_next() is None
+            return
+        if after_image == "paused":
+            from services.conversation_binding_service import ConversationBindingError
+            with store.transaction() as db:
+                parent = store.runtime(db, key)
+                parent["admission_control"]["state"] = "paused"
+                store.set_runtime(db, key, parent)
+            with pytest.raises((ConversationBindingError, WorkLifecycleError)):
+                program.recover_waiting_text(text, key)
+            assert pool.claim_next() is None
+            return
+        if after_image == "stale_target":
+            from services.conversation_binding_service import ConversationBindingError
+            with pytest.raises(ConversationBindingError):
+                program.recover_waiting_text(text, key)
+            with store.connect() as db:
+                assert store.read_receipt(db, "text", OWNER, original_review["request_id"])["status"] == "queued"
+                assert not store.runtime(db, program._PROGRAM + key)["turns"][-1].get("quota_ids")
+            return
+        if after_image in {"all_exhausted", "all_exhausted_periodic"}:
+            for account in accounts.admission_accounts():
+                accounts.update_account(account["access_token"], {"limits_progress": [
+                    {"feature_name": "fixture-text", "remaining": 0}, {"feature_name": "image_gen", "remaining": 99}],
+                    "capacity_observed_at": datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+                    "capacity_used_since_observation": False}, quiet=True)
+            assert pool.claim_next() is None
+            assert set(pool._quota_checks) == {a["provider_account_identity"] for a in accounts.admission_accounts()}
+            assert all(due == clock.now + 1800 for due in pool._quota_checks.values())
+        if after_image in {"review_handoff", "second_handoff", "third_handoff", "tampered_intermediate", "tampered_image", "paused_after", "tampered_handoff"}:
+            assert program.recover_waiting_text(text, key)
+            if after_image in {"second_handoff", "third_handoff", "tampered_intermediate"}:
+                with store.connect() as db:
+                    first_review_id = store.runtime(db, program._PROGRAM + key)["turns"][-1]["quota_ids"][-1]
+                bound = "account-2"
+                target = AccountService.pool_account_ref(next(a for a in accounts.admission_accounts()
+                                                             if a["provider_account_identity"] == "account-3"))
+                next_binding[0] = ("binding-3", "account-3")
+                assert program.recover_waiting_text(text, key)
+                if after_image == "third_handoff":
+                    bound = "account-3"
+                    target = AccountService.pool_account_ref(next(a for a in accounts.admission_accounts()
+                                                                 if a["provider_account_identity"] == "account-4"))
+                    next_binding[0] = ("binding-4", "account-4")
+                    assert program.recover_waiting_text(text, key)
+            review = pool.claim_next()
+            assert review and review.request_id != original_review["request_id"]
+            if after_image in {"tampered_handoff", "tampered_intermediate", "tampered_image", "paused_after"}:
+                from services.conversation_binding_service import ConversationBindingError
+                from services.request_context import AdmissionLost
+                with store.transaction() as db:
+                    if after_image == "paused_after":
+                        controlled = store.runtime(db, key)
+                        controlled["admission_control"]["state"] = "paused"
+                        store.set_runtime(db, key, controlled)
+                    elif after_image == "tampered_image":
+                        old_image = store.read_receipt(db, "image", OWNER, child["id"])
+                        old_image["data"] = [{"b64_json": "Y2hhbmdlZA=="}]
+                        store.write_receipt(db, "image", OWNER, child["id"], old_image)
+                    else:
+                        rid = first_review_id if after_image == "tampered_intermediate" else original_review["request_id"]
+                        old_review = store.read_receipt(db, "text", OWNER, rid)
+                        old_review["_submission_started"] = True
+                        store.write_receipt(db, "text", OWNER, rid, old_review)
+                with pytest.raises((ConversationBindingError, AdmissionLost)):
+                    review.before_send()
+                assert row(runtime, "text", OWNER, review.request_id)["_submission_started"] is False
+                return
+        else:
+            assert program.recover_waiting_text(text, key) is False
+            with store.connect() as db:
+                assert len(store.runtime(db, program._PROGRAM + key)["turns"][-1].get("quota_ids", [])) == 0
+            if after_image in {"all_exhausted", "all_exhausted_periodic"}:
+                clock.now += 1800 if after_image == "all_exhausted_periodic" else 60
+                if after_image == "all_exhausted_periodic":
+                    observed = []
+                    monkeypatch.setattr(accounts, "refresh_image_capability", lambda ref: observed.append(ref))
+                    assert pool._refresh_waiting_image_capabilities()
+                    assert set(observed) == {accounts.pool_account_ref(a) for a in accounts.admission_accounts()}
+                bound_account = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == bound)
+                accounts.update_account(bound_account["access_token"], {"limits_progress": [
+                    {"feature_name": "fixture-text", "remaining": 2}, {"feature_name": "image_gen", "remaining": 99}],
+                    "capacity_observed_at": datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+                    "capacity_used_since_observation": False}, quiet=True)
+            restored[0] = True
+            review = pool.claim_next()
+            assert review and review.request_id == original_review["request_id"]
+    else:
+        review = next_turn(runtime, engine)
     assert review and review.kind == "text"
-    series_answer(runtime, review)
+    from test.test_product_work_admission import finish
+    review.before_send()
+    review_row = row(runtime, "text", OWNER, review.request_id)
+    update_receipt(runtime, "text", OWNER, review.request_id, content='{"received":true}', _upstream_terminal=True,
+                   conversation_id="review-child-chat" if after_image in {"review_handoff", "second_handoff", "third_handoff", "tampered_handoff"} else "retired-child-chat",
+                   parent_message_id="response-" + review.request_id,
+                   provider_account_identity=review_row["provider_account_identity"],
+                   provider_binding_id=review_row["provider_binding_id"])
+    finish(runtime, "text", OWNER, review.request_id)
+    clock.now += 5
+    if after_image in {"review_handoff", "second_handoff", "third_handoff", "tampered_handoff"}:
+        assert program.recover_waiting_text(text, key) is False
     assert next_turn(runtime, engine) is None
     certificate = program.certificate(store, OWNER, PRODUCT)
     image_step = certificate["steps"][-2]
     assert image_step["request_id"] == original_id and image_step["resolved_request_id"] == child["id"]
     assert image_step["replacement_proof"] == {"kind": "retired_account_unsent_image", "original_unsent": True}
+    from services.retired_image_handoff import read_projection
+    assert read_projection(store, OWNER, row(runtime, "image", OWNER, original_id))["result_ready"] is True
+    with store.connect() as db:
+        assert store.runtime(db, key)["state"] == "closing"
+    archived = []
+    def archive_one(owner, rid, value):
+        with store.connect() as db:
+            result = store.read_receipt(db, "text", owner, rid) or store.read_receipt(db, "image", owner, rid)
+        archived.append((rid, result["conversation_id"]))
+        return {"request_id": rid, "conversation_id": result["conversation_id"], "archived": value}
+    text.archive_product_work = images.archive_product_work = archive_one
+    lifecycle = WorkLifecycleService(text, images, clock=clock)
+    for _ in range(10):
+        lifecycle.process_one()
+        with store.connect() as db:
+            parent = store.runtime(db, key)
+        if parent["state"] == "completed":
+            break
+    assert parent["state"] == "completed"
+    assert read_projection(store, OWNER, row(runtime, "image", OWNER, original_id))["result_ready"] is True
+    assert (review.request_id, "review-child-chat" if after_image in {"review_handoff", "second_handoff", "third_handoff", "tampered_handoff"} else "retired-child-chat") in archived
+    if after_image in {"review_handoff", "second_handoff", "third_handoff", "tampered_handoff"}:
+        assert any(chat == "retired-child-chat" for _, chat in archived)
 
 
 def test_ambiguous_read_does_not_let_another_product_take_or_fork_the_turn(runtime):

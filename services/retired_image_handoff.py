@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import time
 import uuid
 from contextlib import ExitStack
@@ -180,6 +181,96 @@ def independent_main_image(body):
     return True
 
 
+def _review_handoff_preserves_image(store, db, parent, image_id):
+    """Accept only the registered unsent review successor of this saved image."""
+    from services.product_work import (_cancelled_unsent_step, _cancel_unsent_eligible, _CANCELLED_UNSENT_STEP,
+                                       _input_matches_cancelled_member, _metadata)
+    from services.text_account_handoff import FIELD, QUEUED_MODE, order_link
+    from services.listing_program import _PROGRAM, _program_members
+    from services.text_task_service import TextTaskService
+    active = parent.get("active_session")
+    state = store.runtime(db, _PROGRAM + parent["key"])
+    turns = state.get("turns") if isinstance(state, dict) else None
+    if (not isinstance(active, dict) or not isinstance(turns, list) or len(turns) < 2
+            or any(not isinstance(turn, dict) for turn in turns)
+            or state.get("id") != parent.get("_listing_program") or state.get("owner") != parent.get("owner")
+            or parent.get("members") != _program_members(state)):
+        return False
+    indices = [i for i, turn in enumerate(turns) if turn.get("retired_image_id") == image_id]
+    if len(indices) != 1 or indices[0] + 1 >= len(turns):
+        return False
+    image_turn, review_turn = turns[indices[0]:indices[0] + 2]
+    ids = review_turn.get("quota_ids")
+    if (image_turn.get("kind") != "image" or review_turn.get("kind") != "text"
+            or not isinstance(ids, list) or len(ids) < 2 or ids[0] != review_turn.get("rid")
+            or len(set(ids)) != len(ids) or active.get("request_id") != ids[-1]):
+        return False
+    image = store.read_receipt(db, "image", parent["owner"], image_id)
+    old = store.read_receipt(db, "text", parent["owner"], ids[0])
+    member = {"kind": "text", "owner": parent["owner"], "request_id": ids[0], "step_ref": review_turn.get("step_ref")}
+    retired = parent.get("retired_sessions")
+    if (not image or not old or image.get("_listing_program") != state.get("id")
+            or old.get("_listing_program") != state.get("id")
+            or active.get("product_version") != parent.get("version", 1)
+            or not _cancelled_unsent_step(store, db, parent, member, old)
+            or not isinstance(retired, list) or sum(isinstance(row, dict) and row.get("request_id") == ids[0]
+                and row.get("client_conversation_id") == image.get("client_conversation_id")
+                and row.get("archive_status") in {"pending", "confirmed"} for row in retired) != 1
+            or any(old.get(k) != image.get(k) for k in ("provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id"))
+            or old.get("parent_message_id") != image.get("parent_message_id")):
+        return False
+    try:
+        from services.listing_program import _digest
+        previous = old
+        for index, request_id in enumerate(ids[1:], 1):
+            child = store.read_receipt(db, "text", parent["owner"], request_id)
+            marker = (child or {}).get(FIELD)
+            if (not child or child.get("_listing_program") != state.get("id")
+                    or not isinstance(marker, dict) or marker.get("mode") != QUEUED_MODE
+                    or marker.get("original_request_id") != ids[index - 1] or marker.get("child_request_id") != request_id
+                    or not isinstance(marker.get("image_task_ids"), list) or marker["image_task_ids"].count(image_id) != 1
+                    or marker.get("expected_product_work_version") != parent.get("version", 1)
+                    or db.execute("SELECT id FROM requests WHERE owner=? AND json_extract(receipt,'$._supersedes_request_id')=?",
+                                  (parent["owner"], ids[index - 1])).fetchall() != [(request_id,)]
+                    or not order_link(previous, child)):
+                return False
+            if index < len(ids) - 1:
+                # The ordinary cancellation validator would recurse through
+                # the complete program. Check its exact frozen local evidence
+                # here; the actual handoff validates the full source again.
+                proof = child.get(_CANCELLED_UNSENT_STEP)
+                if (not isinstance(proof, dict) or set(proof) != {"parent_key", "parent_version", "request_hash", "cancelled_at"}
+                        or type(proof.get("cancelled_at")) not in (int, float) or not math.isfinite(proof["cancelled_at"])):
+                    return False
+                digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (parent["owner"], request_id)).fetchone()
+                body = store.load_input(child["_input_ref"])
+                restored = dict(child)
+                restored.pop(_CANCELLED_UNSENT_STEP, None)
+                restored.pop("error_code", None)
+                restored["status"] = "queued"
+                child_member = {**member, "request_id": request_id}
+                if (child.get("status") != "cancelled" or child.get("error_code") != "PRODUCT_WORK_STEP_CANCELLED"
+                        or child.get("upstream_outcome") != "not_sent" or child.get("upstream_unfinished") is not False
+                        or child.get("conversation_id") or child.get("parent_message_id")
+                        or sum(isinstance(row, dict) and row.get("request_id") == request_id
+                               and row.get("client_conversation_id") == child.get("client_conversation_id")
+                               and row.get("archive_status") == "cursor_unavailable" for row in retired) != 1
+                        or child.get("_product_work") != _metadata(parent, review_turn.get("step_ref"))
+                        or proof.get("parent_key") != parent["key"] or proof.get("parent_version") != parent.get("version", 1)
+                        or not digest or proof.get("request_hash") != digest[0]
+                        or TextTaskService._submission_identity(parent["owner"], body) != (request_id, digest[0])
+                        or not _input_matches_cancelled_member(store, parent["owner"], child_member, child, digest[0], body=body)
+                        or not _cancel_unsent_eligible(restored, program_handoff=True)):
+                    return False
+            previous = child
+        if any(active.get(k) != previous.get(k) for k in ("client_conversation_id", "provider_binding_id", "provider_account_identity")):
+            return False
+        descriptor = store.load_input(review_turn["descriptor"])
+        return descriptor.get("stage") == "image_review" and _digest(descriptor) == review_turn["descriptor_digest"]
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        return False
+
+
 def queued_source(store, db, owner, original, now, *, attempt_id=None, switched=False, read_only=False):
     """Read and validate a queued original and its same-chat saved context.
 
@@ -245,7 +336,8 @@ def queued_source(store, db, owner, original, now, *, attempt_id=None, switched=
         if switched:
             active = parent.get("active_session")
             retired = parent.get("retired_sessions")
-            if (not attempt_id or not isinstance(active, dict) or active.get("request_id") != attempt_id
+            if (not attempt_id or not isinstance(active, dict)
+                    or active.get("request_id") != attempt_id and not _review_handoff_preserves_image(store, db, parent, attempt_id)
                     or not isinstance(retired, list) or sum(isinstance(row, dict)
                         and row.get("request_id") == rid and row.get("archive_status") == "confirmed"
                         and row.get("client_conversation_id") == original.get("client_conversation_id")
@@ -327,7 +419,7 @@ def queued_source(store, db, owner, original, now, *, attempt_id=None, switched=
             history.append({"role": "assistant", "content": prior["content"]})
             cursor = prior["parent_message_id"]
         return {"parent": parent, "member": member, "input": body, "history": history, "context_refs": refs}
-    except (ConversationBindingError, KeyError, TypeError, ValueError, OSError):
+    except (ConversationBindingError, AttributeError, KeyError, TypeError, ValueError, OSError):
         return None
 
 

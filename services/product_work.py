@@ -1176,15 +1176,26 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                       else handoff.get("original_request_id"))
             old_receipt = store.read_receipt(db, "image" if image_switch else "text", owner, old_id)
             retired = parent.get("retired_sessions", [])
+            retired_image_review = False
+            if active and not new_session and isinstance(handoff, dict) and handoff.get("mode") == "queued_unsent" and old_receipt:
+                from services.listing_program import retired_image_review_origin
+                retired_image_review = retired_image_review_origin(store, db, parent, old_receipt, time.time())
+            no_session_ids = set()
+            if retired_image_review:
+                from services.listing_program import _PROGRAM
+                listing = store.runtime(db, _PROGRAM + key)
+                no_session_ids = set(listing["turns"][-1].get("quota_ids", [])[1:-1])
             if (new_session and not image_switch and (type(handoff.get("expected_product_work_version")) is not int
                     or handoff["expected_product_work_version"] != parent.get("version", 1))
                     or not old_receipt or old_receipt.get("_product_work_key") != key
                     or old_receipt.get("client_conversation_id") == receipt.get("client_conversation_id")
                     or active and (any(active.get(field) != old_receipt.get(field) for field in (
                         "client_conversation_id", "provider_binding_id", "provider_account_identity"))
-                        if image_switch else active.get("request_id") != old_id)
+                        if image_switch else active.get("request_id") != old_id and not retired_image_review)
                     or not isinstance(retired, list)
-                    or sum(row.get("archive_status") != "confirmed" for row in retired
+                    or sum(row.get("archive_status") != "confirmed" and not (
+                               row.get("archive_status") == "cursor_unavailable" and row.get("request_id") in no_session_ids)
+                               for row in retired
                                if isinstance(row, dict)) >= 2
                     or any(not isinstance(row, dict) for row in retired)):
                 raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")

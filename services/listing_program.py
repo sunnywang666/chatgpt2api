@@ -333,6 +333,44 @@ def _verify_chain(store, db, key, state):
     return rows
 
 
+def retired_image_review_origin(store, db, parent, old, now):
+    """Prove this unsent review follows this program's saved retired-account image."""
+    from services.retired_image_handoff import resolved_originals
+    active = parent.get("active_session")
+    state = store.runtime(db, _PROGRAM + parent.get("key", ""))
+    turns = state.get("turns") if isinstance(state, dict) else None
+    if (not isinstance(active, dict) or not isinstance(turns, list) or len(turns) < 2
+            or not all(isinstance(turn, dict) for turn in turns[-2:])
+            or not state.get("id") or state.get("id") != parent.get("_listing_program")
+            or state.get("owner") != parent.get("owner") or state.get("status") != "waiting"):
+        return False
+    image, review = turns[-2:]
+    ids = review.get("quota_ids") or [review.get("rid")]
+    if (image.get("kind") != "image" or not image.get("retired_image_id")
+            or review.get("kind") != "text" or not isinstance(ids, list) or not ids
+            or ids[-1] != old.get("request_id")):
+        return False
+    child = store.read_receipt(db, "image", parent["owner"], image["retired_image_id"])
+    if not child or image["rid"] not in resolved_originals(store, db, parent, child, now):
+        return False
+    if len(ids) == 1:
+        if (active.get("request_id") != child.get("id")
+                or any(active.get(k) != child.get(k) or old.get(k) != child.get(k)
+                       for k in ("provider_binding_id", "provider_account_identity", "client_conversation_id"))
+                or old.get("conversation_id") != child.get("conversation_id")
+                or old.get("parent_message_id") != child.get("parent_message_id")):
+            return False
+    elif (active.get("request_id") != old.get("request_id")
+          or any(active.get(k) != old.get(k) for k in (
+              "provider_binding_id", "provider_account_identity", "client_conversation_id"))):
+        return False
+    try:
+        descriptor = store.load_input(review["descriptor"])
+        return _digest(descriptor) == review["descriptor_digest"] and descriptor.get("stage") == "image_review"
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        return False
+
+
 def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, departed=False):
     """Rebuild only this program's proved, completed steps as passive context."""
     from services.product_work import _cancel_unsent_eligible, _cancelled_unsent_step
@@ -348,7 +386,8 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
              and parent.get("product_ref") == state.get("ref")
              and old.get("_product_work", {}).get("product_ref") == state.get("ref")
              and parent.get("state") in ({"active", "closing", "completed"} if child_id else {"active"})
-             and (child_id or admission_control(parent)["state"] == "active" and not parent.get("active_session"))
+             and (child_id or admission_control(parent)["state"] == "active" and
+                  (not parent.get("active_session") or retired_image_review_origin(store, db, parent, old, time.time())))
              and len(indices) == 1 and (child_id or indices[0] == len(state["turns"]) - 1)
              and state["turns"][indices[0]]["kind"] == "text"
              and parent.get("members") == _program_members(state))
