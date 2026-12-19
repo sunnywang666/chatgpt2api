@@ -86,6 +86,26 @@ def test_invalid_completion_time_does_not_block_another_original(setup, stamp):
     assert service.text._public(original)["recovery_control"]["field"] == "completion.next_at"
 
 
+@pytest.mark.parametrize("broken", [
+    {"quota_history": [{}]}, {"quota_history": [{}], "replacement_id": ["invalid"]},
+    {"quota_history": [None], "replacement_id": "saved-id"},
+    {"quota_history": "invalid", "replacement_id": "saved-id"},
+    {"quota_history": [], "replacement_id": "saved-id"},
+])
+def test_invalid_quota_reservation_never_blocks_an_independent_original(setup, broken):
+    service, _, calls = setup
+    service.images.submit_generation(IDENTITY, client_task_id="broken-image", prompt="retained image",
+                                     model="gpt-image-2", size=None)
+    patch_row(service, "image", "broken-image", status="error", _source="internal:listing",
+              _completion={"state": "replacement_pending", "quota_failover": True, "next_at": 1, **broken})
+    before = row(service, "image", "broken-image")
+    patch_row(service, _completion={"state": "checking_original", "next_at": 1, "started_at": 1})
+    reads = []
+    service.process_one(dispatch=lambda kind, owner, rid, *args: reads.append((kind, owner, rid)))
+    assert reads == [("text", "owner", "old-0")]
+    assert row(service, "image", "broken-image") == before and not calls
+
+
 def start(service, kind="text", rid="old-0"):
     return service.start(kind, IDENTITY, rid, allow_unconfirmed_retry=True)
 

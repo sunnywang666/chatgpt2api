@@ -240,7 +240,13 @@ def attach_replacement(store, db, kind, owner, request_id, payload, receipt):
         raise CompletionError("COMPLETION_REPLACEMENT_INPUT_CHANGED")
     receipt["_completion_of"] = root_id
     if kind == "image" and payload.get("_image_quota_failover"):
-        from services.image_quota_successor import marker
+        from services.image_quota_successor import marker, confirmed_history, excluded_until_refresh
+        if "quota_history" in state:
+            if (state.get("registered_id") or not confirmed_history(store, db, root, registering=True)):
+                raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
+            receipt["_quota_exhausted"] = excluded_until_refresh(state["quota_history"])
+            state.update(registered_id=request_id, next_at=None)
+            state.pop("reason", None)
         # The task itself does not retain arbitrary input keys.  Persist this
         # small relationship marker only after the frozen prepared input was
         # checked above, so no caller can manufacture a cross-account child.
@@ -291,8 +297,12 @@ def replacement_send_allowed(store, db, kind, owner, request_id, receipt):
                        for key in ("owner_id", "_product_work_key", "_source"))
                 or receipt.get("_product_work") != (root or {}).get("_product_work")):
             return False
-        excluded = receipt["_image_quota_failover"]["excluded_account_identity"]
-        if receipt.get("provider_account_identity") == excluded:
+        from services.image_quota_successor import confirmed_history, eligible_binding
+        if "quota_history" in state or "_quota_exhausted" in receipt:
+            if (not confirmed_history(store, db, root, current=receipt)
+                    or not eligible_binding(receipt, receipt["_quota_exhausted"])):
+                return False
+        elif receipt.get("provider_account_identity") == receipt["_image_quota_failover"]["excluded_account_identity"]:
             return False
         return bool(root and root.get("_recovery_paused") is not True
                     and state.get("replacement_id") == request_id
@@ -1058,7 +1068,65 @@ class GenerationCompletionService:
             self.text.admission.wake()
         return self.read(kind, identity, request_id)
 
-    def quota_failover(self, identity, request_id):
+    def _verified_quota_identity(self, db, owner, request_id, root):
+        """Use the original internal caller, including during restart recovery."""
+        body = self._load_verified_input(db, "image", owner, request_id, root)
+        identity = body.get("identity")
+        if (not isinstance(identity, dict) or str(identity.get("id")) != owner
+                or identity.get("role") != "admin" or identity.get("_trusted_source") != "internal:listing"
+                or root.get("_source") != "internal:listing" or root.get("owner_id") != owner):
+            raise CompletionError("COMPLETION_QUOTA_FAILOVER_NOT_AUTHORIZED", 403)
+        return identity
+
+    def _reserve_quota_image(self, db, root, body, now, history=None):
+        from services.image_quota_successor import prepared_payload
+        replacement_id = "completion-" + uuid.uuid4().hex
+        prepared = {**body, "payload": prepared_payload(body["payload"], root, replacement_id)}
+        old = root.get("_completion") or {}
+        root["_completion"] = {
+            "state": "replacement_pending", "started_at": old.get("started_at", now),
+            "allow_unconfirmed_retry": False, "max_extra_requests": len(history) if history else 1,
+            "next_at": now, "replacement_id": replacement_id,
+            "prepared_input": self.store.save_input(prepared),
+            "conversation_mode": "new_account", "quota_failover": True,
+            "failure_reason": "image_generation_quota_exhausted",
+            **({"quota_history": history} if history else {}),
+        }
+        self.store.write_receipt(db, "image", root["owner_id"], root["id"], root)
+        return root["_completion"]
+
+    def _next_quota_image(self, db, root, child, now):
+        """Reserve just one next ID after a typed, terminal no-output refusal."""
+        from services.image_quota_successor import confirmed_history, exhaustion, is_successor, prepared_payload
+        from services.product_work import admission_control
+        state = root["_completion"]
+        owner, rid = root["owner_id"], root["id"]
+        work = self.store.runtime(db, root["_product_work_key"])
+        if (not work or work.get("state") not in {"active", "queued"}
+                or admission_control(work)["state"] != "active" or work.get("results_saved")
+                or work.get("outcome") or work.get("cleanup_pending") or state.get("selected_id")
+                or state.get("state") == "completed" or not is_successor(root, child, after_send=True)
+                or root.get("_source") != "internal:listing"
+                or confirmed_history(self.store, db, root, current=child) is None):
+            raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
+        body = self._load_verified_input(db, "image", owner, rid, root)
+        chosen = self._load_verified_input(db, "image", owner, child["id"], child)
+        if (body.get("mode") != chosen.get("mode") or str(chosen["identity"]["id"]) != owner
+                or chosen["payload"] != prepared_payload(body["payload"], root, child["id"])):
+            raise CompletionError("COMPLETION_REPLACEMENT_INPUT_CHANGED")
+        try:
+            history = state.get("quota_history") or [exhaustion(root, now)]
+            if now < history[-1]["exhausted_at"]:
+                raise ValueError()
+            following = [*history, exhaustion(child, now)]
+        except (ValueError, KeyError, IndexError):
+            raise CompletionError("COMPLETION_QUOTA_FAILOVER_NOT_ELIGIBLE") from None
+        state = self._reserve_quota_image(db, root, body, now, following)
+        if not confirmed_history(self.store, db, root, registering=True):
+            raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
+        return state
+
+    def quota_failover(self, identity, request_id, *, continue_on_quota=False, expected_attempt=None):
         """Create or resume the one durable alternate-account image attempt.
 
         This path is intentionally separate from generic completion recovery:
@@ -1074,10 +1142,20 @@ class GenerationCompletionService:
                               trusted_quota_failover=identity.get("role") == "admin")
             from services.product_work import require_product_source
             require_product_source({**identity, "_trusted_source": root.get("_source")})
-            from services.image_quota_successor import eligible_original, prepared_payload
+            from services.image_quota_successor import eligible_original, exhaustion
+            if continue_on_quota and (root.get("_source") != "internal:listing" or identity.get("role") != "admin"):
+                raise CompletionError("COMPLETION_QUOTA_FAILOVER_NOT_AUTHORIZED", 403)
+            state = root.get("_completion")
+            if continue_on_quota:
+                self._verified_quota_identity(db, owner, request_id, root)
+                if state and state.get("quota_history") and state.get("selected_id"):
+                    latest = self.store.read_receipt(db, "image", owner, state["replacement_id"])
+                    return self._saved_quota_attempt(db, root, latest)
             if not eligible_original(root):
                 raise CompletionError("COMPLETION_QUOTA_FAILOVER_NOT_ELIGIBLE")
-            state = root.get("_completion")
+            if expected_attempt is not None and (not state or not state.get("quota_history")
+                    or state.get("replacement_id") != expected_attempt):
+                raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
             # A completed/closing ProductWork must not make a previously
             # created attempt disappear from this idempotent command.  Only a
             # real persisted child is replay-safe outside the active parent;
@@ -1088,12 +1166,23 @@ class GenerationCompletionService:
                 if isinstance(replacement_id, str) and replacement_id:
                     existing = self.store.read_receipt(db, "image", owner, replacement_id)
                     if existing:
-                        from services.image_quota_successor import is_successor
+                        from services.image_quota_successor import is_successor, confirmed_history
                         if not is_successor(root, existing, after_send=False):
                             raise CompletionError("COMPLETION_QUOTA_FAILOVER_NOT_AUTHORIZED")
-                        return self._quota_attempt_projection(request_id, existing, created=False)
+                        if confirmed_history(self.store, db, root, current=existing) is None:
+                            raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
+                        if (continue_on_quota and eligible_original(existing)
+                                and not state.get("selected_id") and state.get("state") != "completed"):
+                            state = self._next_quota_image(db, root, existing, now)
+                        else:
+                            return self._quota_attempt_projection(request_id, existing, root=root,
+                                                                 include_history=continue_on_quota)
+                    elif state.get("registered_id"):
+                        raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
             work = self.store.runtime(db, root.get("_product_work_key", ""))
-            if (not work or work.get("state") != "active" or work.get("owner") != owner
+            from services.product_work import admission_control
+            if (not work or work.get("state") not in ({"active", "queued"} if continue_on_quota else {"active"})
+                    or work.get("owner") != owner or admission_control(work)["state"] != "active"
                     or work.get("source") != root.get("_source")
                     or not any(member.get("kind") == "image" and member.get("owner") == owner
                                and member.get("request_id") == request_id
@@ -1140,45 +1229,77 @@ class GenerationCompletionService:
                     # explicit typed-failure decision.
                     state = None
             if not state:
-                replacement_id = "completion-" + uuid.uuid4().hex
-                payload = prepared_payload(body["payload"], root, replacement_id)
-                prepared = {**body, "payload": payload}
-                root["_completion"] = {
-                    "state": "replacement_pending", "started_at": now,
-                    "allow_unconfirmed_retry": False, "max_extra_requests": 1,
-                    "next_at": now, "replacement_id": replacement_id,
-                    "prepared_input": self.store.save_input(prepared),
-                    "conversation_mode": "new_account", "quota_failover": True,
-                    "failure_reason": "image_generation_quota_exhausted",
-                }
-                state, existing, created = root["_completion"], None, True
-                self.store.write_receipt(db, "image", owner, request_id, root)
+                try:
+                    history = [exhaustion(root, now)] if continue_on_quota else None
+                except ValueError:
+                    raise CompletionError("COMPLETION_QUOTA_FAILOVER_NOT_ELIGIBLE") from None
+                state = self._reserve_quota_image(db, root, body, now, history)
+                replacement_id, existing, created = state["replacement_id"], None, True
             prepared_ref = state["prepared_input"]
         if existing is None:
-            prepared = self.store.load_input(prepared_ref)
-            self.images._submit(prepared["identity"], client_task_id=replacement_id,
-                                mode=prepared["mode"], payload=prepared["payload"])
+            try:
+                prepared = self.store.load_input(prepared_ref)
+                self.images._submit(prepared["identity"], client_task_id=replacement_id,
+                                    mode=prepared["mode"], payload=prepared["payload"])
+            except (OSError, ValueError) as exc:
+                if continue_on_quota:
+                    self._quota_registration_error(owner, request_id, replacement_id, exc)
+                raise
             self.text.admission.wake()
         with self.store.connect() as db:
             attempt = self.store.read_receipt(db, "image", owner, replacement_id) or {}
-        return self._quota_attempt_projection(request_id, attempt, created=created)
+        return self._quota_attempt_projection(request_id, attempt, created=created, root=root,
+                                              include_history=continue_on_quota)
 
     @staticmethod
-    def _quota_attempt_projection(request_id, child, *, created=False):
+    def _quota_attempt_projection(request_id, child, *, created=False, root=None, include_history=False):
         status = {"success": "succeeded", "error": "failed"}.get(child.get("status"), child.get("status", "unknown"))
         if child.get("upstream_outcome") == "unknown" and status == "failed":
             status = "unknown"
+        from services.image_quota_successor import attempt_authority, eligible_original, saved_quota_result
+        history = ((root or {}).get("_completion") or {}).get("quota_history")
+        extra = {}
+        if include_history and history:
+            if status == "succeeded" and not saved_quota_result(child):
+                status = "unknown"
+            extra["quota_continuation"] = {
+                "exhausted": [{k: v for k, v in row.items() if k != "request_hash"} for row in history],
+                "restored_at": child.get("_quota_restored_at"),
+            }
+        if include_history and eligible_original(child):
+            extra["failure_reason"] = "image_generation_quota_exhausted"
+        elif (include_history and status == "failed"
+              and child.get("_authoritative_failure_reason") == "image_generation_quota_exhausted"):
+            # An execution lease, pending asset or unresolved outcome is not
+            # a certified empty generation. Keep the client on the original.
+            status = "unknown"
         return {
-            "protocol": "task-attempt-v1", "kind": "image", "original_id": request_id,
+            **extra, "protocol": "task-attempt-v1", "kind": "image", "original_id": request_id,
             "attempt_id": child.get("id") or child.get("request_id"), "status": status,
-            "result_ready": successful("image", child), "existing": not created, "created": created,
+            "result_ready": status == "succeeded" and successful("image", child),
+            "existing": not created, "created": created,
             "product_work": {"protocol": "product-work-v1", **child["_product_work"]},
-            "attempt_authority": {key: child.get(key) or None for key in (
-                "provider_binding_id", "provider_account_identity", "client_conversation_id",
-                "conversation_id", "parent_message_id")},
+            "attempt_authority": attempt_authority(child),
         }
 
-    def read_quota_attempt(self, identity, request_id):
+    def _saved_quota_attempt(self, db, root, child):
+        from services.image_quota_successor import attempt_authority, quota_result, unsent_attempt
+        result = quota_result(self.store, db, root, child)
+        if not result:
+            raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
+        _, winner = result
+        view = self._quota_attempt_projection(root["id"], winner, root=root, include_history=True)
+        if winner is not child:
+            view["quota_continuation"]["retired"] = {
+                "attempt_id": root["_completion"]["replacement_id"],
+                "attempt_authority": (root["_completion"].get("retired_refusal") or {}).get(
+                    "attempt_authority", attempt_authority(child or {})),
+                "outcome": "not_sent" if unsent_attempt(child) else "image_generation_quota_exhausted",
+                "restored_at": (child or {}).get("_quota_restored_at"),
+            }
+        return view
+
+    def read_quota_attempt(self, identity, request_id, *, include_history=False):
         """Read the one proved quota child without advancing any completion."""
         owner = str(identity["id"])
         with self.store.connect() as db:
@@ -1193,6 +1314,31 @@ class GenerationCompletionService:
                 attempt_id = state.get("replacement_id")
                 child = self.store.read_receipt(db, "image", owner, attempt_id) if isinstance(attempt_id, str) else None
                 from services.image_quota_successor import is_successor
+                if include_history and (identity.get("role") != "admin" or root.get("_source") != "internal:listing"):
+                    raise CompletionError("COMPLETION_QUOTA_FAILOVER_NOT_AUTHORIZED", 403)
+                if include_history and state.get("quota_history") and state.get("selected_id"):
+                    return self._saved_quota_attempt(db, root, child)
+                if state.get("quota_history") and not child and state.get("registered_id"):
+                    raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
+                if (include_history and state.get("quota_history") and not child
+                        and state.get("quota_failover") is True and state.get("state") == "replacement_pending"
+                        and isinstance(attempt_id, str) and attempt_id):
+                    # process_one owns registration for this existing reservation.
+                    # NOT_AUTHORIZED would tell callers no successor was reserved.
+                    raise CompletionError("COMPLETION_QUOTA_FAILOVER_PENDING")
+                if include_history and state.get("quota_history") and child:
+                    from services.image_quota_successor import confirmed_history, saved_quota_result
+                    prior = confirmed_history(self.store, db, root, current=child, for_result=True)
+                    if not prior:
+                        raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
+                    view = self._quota_attempt_projection(request_id, child, root=root, include_history=True)
+                    if (any(saved_quota_result(row) for row in prior)
+                            and view["status"] not in {"running", "unknown", "succeeded"}):
+                        # A late result still awaits safe selection. A read must
+                        # neither rotate again nor claim a winner prematurely.
+                        view.pop("failure_reason", None)
+                        view.update(status="unknown", result_ready=False)
+                    return view
                 if (state.get("quota_failover") is not True or not child
                         or not is_successor(root, child, after_send=False)):
                     raise CompletionError("COMPLETION_QUOTA_FAILOVER_NOT_AUTHORIZED")
@@ -1210,7 +1356,10 @@ class GenerationCompletionService:
                         or root_member.get("step_ref") != child_member.get("step_ref")
                         or metadata != child.get("_product_work") or metadata.get("step_ref") != root_member.get("step_ref")):
                     raise CompletionError("COMPLETION_QUOTA_FAILOVER_NOT_AUTHORIZED")
-                return self._quota_attempt_projection(request_id, child)
+                from services.image_quota_successor import confirmed_history
+                if confirmed_history(self.store, db, root, current=child) is None:
+                    raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
+                return self._quota_attempt_projection(request_id, child, root=root, include_history=include_history)
             finally:
                 if db.in_transaction:
                     db.rollback()
@@ -1318,6 +1467,45 @@ class GenerationCompletionService:
         state = root["_completion"]
         child_id = state.get("replacement_id")
         child = self.store.read_receipt(db, kind, owner, child_id) if child_id else None
+        if kind == "image" and state.get("quota_history"):
+            if state.get("selected_id"):
+                return child
+            from services.image_quota_successor import quota_result, unsent_attempt
+            result = quota_result(self.store, db, root, child)
+            if not result:
+                return child
+            _, winner = result
+            if winner is not child:
+                parent = self.store.runtime(db, root["_product_work_key"])
+                if not parent or parent.get("state") not in {"queued", "active"}:
+                    return child
+                from services.product_work import admission_control
+                if admission_control(parent)["state"] != "active":
+                    return child
+                active = parent.get("active_session")
+                if active and active.get("request_id") != winner["id"]:
+                    from services.product_work import session_can_retire
+                    if not session_can_retire(self.store, db, parent, child_id):
+                        return child
+                if unsent_attempt(child):
+                    cancel_unsubmitted_replacement(self.store, db, kind, owner, request_id, root, child_id, child)
+                else:
+                    from services.image_quota_successor import exhaustion
+                    state["retired_refusal"] = exhaustion(child, float(self.clock()))
+                if parent.get("_quota_pending") == child_id:
+                    del parent["_quota_pending"]
+                if active and active.get("request_id") != winner["id"]:
+                    if active.get("request_id") not in {child_id, *(r["id"] for r in result[0])}:
+                        raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
+                    parent["active_session"] = {
+                        "request_id": winner["id"], "product_version": parent.get("version", 1),
+                        "session_epoch": active.get("session_epoch", 0) + 1,
+                        **{k: winner[k] for k in ("client_conversation_id", "provider_binding_id",
+                                                  "provider_account_identity")}}
+                self.store.set_runtime(db, parent["key"], parent)
+            state.update(selected_id=winner["id"], selected_at=float(self.clock()), state="result_ready", next_at=None)
+            state.pop("reason", None)
+            return child
         if not state.get("selected_id"):
             # Selection is write-once. A late original after this point stays
             # readable at its own ID and cannot cause another downstream save.
@@ -1402,6 +1590,9 @@ class GenerationCompletionService:
             child = self._select(db, kind, owner, request_id, root)
             if state.get("selected_id"):
                 self.store.write_receipt(db, kind, owner, request_id, root)
+                return
+            if kind == "image" and "quota_history" in state:
+                # The quota continuation is the sole owner of this reservation.
                 return
             # Lease the orchestration attempt; actual model admission still uses
             # the normal durable claim. Repeated API calls cannot bypass cooldown.
@@ -1574,7 +1765,54 @@ class GenerationCompletionService:
             else:
                 self.images._submit(body["identity"], client_task_id=replacement_id, mode=body["mode"], payload=body["payload"])
 
+    def _quota_registration_error(self, owner, rid, expected, error):
+        """Record only the reservation this caller actually tried to make."""
+        from services.product_work import admission_control
+        from services.image_quota_successor import eligible_original
+        with self.store.transaction() as db:
+            root = self.store.read_receipt(db, "image", owner, rid)
+            state = (root or {}).get("_completion") or {}
+            if (not state.get("quota_history") or state.get("selected_id")
+                    or state.get("state") != "replacement_pending" or state.get("replacement_id") != expected):
+                return
+            child = self.store.read_receipt(db, "image", owner, expected)
+            if child and not eligible_original(child):
+                return
+            work = self.store.runtime(db, root.get("_product_work_key", ""))
+            if work and admission_control(work)["state"] != "active":
+                return
+            transient = isinstance(error, OSError) or getattr(error, "status", 0) >= 500
+            reason = getattr(error, "code", "COMPLETION_REGISTRATION_UNAVAILABLE"
+                             if transient else "COMPLETION_QUOTA_FAILOVER_CONFLICT")
+            state.update(reason=reason, next_at=float(self.clock()) + self.RECHECK_SECONDS if transient else None)
+            if not transient:
+                state["state"] = "needs_attention"
+            self.store.write_receipt(db, "image", owner, rid, root)
+
+    def _resume_quota_image(self, owner, rid, expected):
+        """Recover the same local reservation, never authorize a generic retry."""
+        from services.product_work import admission_control
+        try:
+            with self.store.connect() as db:
+                root = self.store.read_receipt(db, "image", owner, rid)
+                state = (root or {}).get("_completion") or {}
+                if state.get("replacement_id") != expected or state.get("selected_id"):
+                    return
+                from services.image_quota_successor import quota_result
+                current = self.store.read_receipt(db, "image", owner, expected)
+                if quota_result(self.store, db, root, current):
+                    return  # A saved winner is only waiting for its sibling to finish.
+                work = self.store.runtime(db, root.get("_product_work_key", ""))
+                if work and admission_control(work)["state"] != "active":
+                    return
+                identity = self._verified_quota_identity(db, owner, rid, root)
+            self.quota_failover(identity, rid, continue_on_quota=True, expected_attempt=expected)
+        except (OSError, ValueError) as error:
+            self._quota_registration_error(owner, rid, expected, error)
+
     def process_one(self, *, dispatch=None):
+        from services.image_quota_successor import eligible_original, readable_reservation
+        continuations = []
         # Only newly accepted pure-generation requests opt into the automatic
         # policy. Upgrading never silently replays historical UNKNOWN receipts.
         with self.store.transaction() as db:
@@ -1589,20 +1827,35 @@ class GenerationCompletionService:
                         "max_extra_requests": 1, "next_at": float(self.clock())}
                     self.store.write_receipt(db, kind, owner, rid, row)
                 state = row.get("_completion") or {}
-                if (state.get("state") not in {None, "completed", "result_ready"}
+                if not isinstance(state, dict) or "quota_history" in state and not readable_reservation(state):
+                    continue
+                if (state.get("state") not in (None, "completed", "result_ready")
                         and not row.get("_recovery_paused") and not row.get("_recovery_suppressed")):
                     # Original-result recovery can finish after automatic
                     # investigation has ended or while its retry timer is still
                     # pending. Settle saved evidence locally without waiting;
                     # do not reopen reads/retries or starve due work with a late
                     # original whose already-sent replacement still owns it.
-                    self._select(db, kind, owner, rid, row)
+                    child = self._select(db, kind, owner, rid, row)
                     if state.get("selected_id"):
                         self.store.write_receipt(db, kind, owner, rid, row)
+                    elif (kind == "image" and state.get("quota_failover") is True
+                            and state.get("quota_history") and row.get("_source") == "internal:listing"
+                            and state.get("state") == "replacement_pending"
+                            and (due := scheduling_time(state.get("next_at"), missing=0.0)) is not None
+                            and due <= float(self.clock())
+                            and ((child is None and not state.get("registered_id")) or eligible_original(child))):
+                        continuations.append((owner, rid, state["replacement_id"]))
+        for owner, rid, expected in continuations:
+            # Local registration only. Account choice and the actual send go
+            # through normal admission. A crash resumes the same reserved ID.
+            self._resume_quota_image(owner, rid, expected)
         with self.store.connect() as db:
             candidates = [(kind, owner, rid, row) for kind, owner, rid, row in self.store.claim_receipts(
                               db, statuses=(), include_pending_completion=True)
-                          if row.get("_completion", {}).get("state") not in {None, "completed", "result_ready"}
+                          if isinstance(row.get("_completion"), dict)
+                          and row["_completion"].get("state") not in (None, "completed", "result_ready")
+                          and "quota_history" not in row["_completion"]
                           and not (read_only_original_state(row.get("_completion"))
                                    and row["_completion"].get("state") == "needs_attention")
                           and not row.get("_recovery_paused") and not row.get("_recovery_suppressed")
@@ -1619,6 +1872,9 @@ class GenerationCompletionService:
     def _selection_needs_write(self, db, kind, owner, request_id, root, child):
         """Check the local reconciliation performed by _select without writing."""
         state = root["_completion"]
+        if kind == "image" and state.get("quota_history"):
+            from services.image_quota_successor import quota_result
+            return not state.get("selected_id") and bool(quota_result(self.store, db, root, child))
         if not state.get("selected_id") and (
                 (not child or not child.get("_submission_started")) and successful(kind, root)
                 or successful(kind, child)):
@@ -1680,6 +1936,12 @@ class GenerationCompletionService:
     def _read_result(self, db, kind, owner, request_id, root, child):
         state = root["_completion"]
         selected = root if state.get("selected_id") == request_id else child if state.get("selected_id") else None
+        if kind == "image" and state.get("quota_history") and state.get("selected_id"):
+            from services.image_quota_successor import quota_result
+            resolution = quota_result(self.store, db, root, child)
+            if not resolution:
+                raise CompletionError("COMPLETION_QUOTA_FAILOVER_CONFLICT")
+            selected = resolution[1]
         ended = kind == "text" and bool(self.text._verified_terminal_empty(root))
         result = {"protocol": "generation-completion-v1", "kind": kind, "original_id": request_id,
                   **{k: state[k] for k in ("state", "reason", "started_at", "next_at", "replacement_id", "selected_id",

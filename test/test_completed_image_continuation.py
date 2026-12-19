@@ -47,6 +47,45 @@ def image_chain(h, monkeypatch, *, quota):
                 _completion_of='image-tail', _image_quota_failover=payload['_image_quota_failover'],
                 request_hash=_request_hash(saved['mode'], payload),
                 _input_ref=h.service.store.save_input({**saved, 'payload':payload}))
+            if quota == 'late-root':
+                from services.image_quota_successor import exhaustion, excluded_until_refresh
+                history = [exhaustion(root, 100.)]
+                root['_completion'].update(quota_history=history, allow_unconfirmed_retry=False,
+                                           selected_id='image-tail', registered_id='quota-child')
+                root.update(status='success',upstream_outcome='generated',data=image['data'],
+                            error_code=None,result_file_ids=image['result_file_ids'])
+                child.update(_quota_exhausted=excluded_until_refresh(history),_submission_started=False,
+                    upstream_submission_started=False,status='error',error_code='COMPLETION_ORIGINAL_RECOVERED',
+                    upstream_outcome='not_sent',data=[],result_file_ids=[],conversation_id=None,
+                    request_message_id=None,parent_message_id=None,_execution_timeline=[])
+            if quota in ('multiple','late-middle'):
+                from services.image_quota_successor import exhaustion, excluded_until_refresh
+                refused_payload = prepared_payload(saved['payload'], root, 'quota-middle')
+                refused = deepcopy(root)
+                refused.pop('_completion')
+                refused.update(id='quota-middle', _sequence=child['_sequence'],
+                    provider_binding_id='third-binding', provider_account_identity='third-account',
+                    client_conversation_id='third-client', conversation_id='third-chat',
+                    request_message_id='third-image-user', parent_message_id='third-image-final',
+                    _completion_of='image-tail', _image_quota_failover=refused_payload['_image_quota_failover'],
+                    request_hash=_request_hash(saved['mode'], refused_payload),
+                    _input_ref=h.service.store.save_input({**saved,'payload':refused_payload}))
+                history = [exhaustion(root, 100.), exhaustion(refused, 101.)]
+                root['_completion'].update(quota_history=history, allow_unconfirmed_retry=False,
+                                           max_extra_requests=2, registered_id='quota-child')
+                refused['_quota_exhausted'] = excluded_until_refresh(history[:1])
+                child.update(_sequence=h.service.store.next_sequence(db), _quota_exhausted=excluded_until_refresh(history))
+                if quota == 'late-middle':
+                    root['_completion']['selected_id'] = 'quota-middle'
+                    refused.update(status='success',upstream_outcome='generated',data=image['data'],
+                                   error_code=None,result_file_ids=image['result_file_ids'])
+                    child.update(_submission_started=False,upstream_submission_started=False,status='error',
+                        error_code='COMPLETION_ORIGINAL_RECOVERED',upstream_outcome='not_sent',data=[],
+                        result_file_ids=[],conversation_id=None,request_message_id=None,parent_message_id=None,
+                        _execution_timeline=[])
+                parent['members'].append({'kind':'image','owner':'owner','request_id':'quota-middle',
+                    'step_ref':image['_product_work']['step_ref']})
+                h.service.store.write_receipt(db,'image','owner','quota-middle',refused)
             parent['members'].append({'kind':'image','owner':'owner','request_id':'quota-child',
                 'step_ref':image['_product_work']['step_ref']})
             h.service.store.write_receipt(db,'image','owner','image-tail',root)
@@ -75,9 +114,14 @@ def image_chain(h, monkeypatch, *, quota):
         h.service.store.set_runtime(db,parent['key'],parent)
     if quota:
         accounts=json.loads((h.root/'accounts.json').read_text())
-        accounts.append({**accounts[0],'account_id':'second','provider_account_identity':'second-account',
+        if quota in ('multiple','late-middle'):
+            accounts.append({**accounts[0],'access_token':'third-fixture','account_id':'third','provider_account_identity':'third-account',
+                             'conversation_binding_ids':['third-binding']})
+        accounts.append({**accounts[0],'access_token':'second-fixture','account_id':'second','provider_account_identity':'second-account',
                          'conversation_binding_ids':['second-binding']})
         (h.root/'accounts.json').write_text(json.dumps(accounts))
+    if quota in ('late-root','late-middle'):
+        child = root if quota == 'late-root' else refused
     return original,child
 
 
@@ -223,7 +267,7 @@ def test_final_image_correction_keeps_unproved_image_history_blocked(product_no_
     assert image_row(h, 'final-image-correction')['_submission_started'] is False
 
 
-@pytest.mark.parametrize('quota',[False,True])
+@pytest.mark.parametrize('quota',[False,True,'multiple','late-root','late-middle'])
 def test_saved_image_continues_review_and_next_step_without_regenerating(product_no_final,monkeypatch,quota):
     h=product_no_final
     original,image=image_chain(h,monkeypatch,quota=quota)
@@ -242,12 +286,17 @@ def test_saved_image_continues_review_and_next_step_without_regenerating(product
     lifecycle.images.archive_product_work=archive_image
     assert product.close(identity,'fixture-product',results_saved=True)['state']=='closing'
     assert lifecycle.process_one()
-    if quota:
+    if quota and quota != 'late-root':
         assert lifecycle.process_one()
+    if quota == 'multiple':
+        assert lifecycle.process_one()
+        assert ('owner','quota-middle',True) in calls
     assert product.get(identity,'fixture-product')['state']=='completed'
     assert ('owner','next-step',True) in calls
-    if quota:
+    if quota and quota != 'late-root':
         assert ('owner','image-tail',True) in calls
+    if quota in ('late-root','late-middle'):
+        assert not any(rid == 'quota-child' for _,rid,_ in calls)
     assert image_row(h,image['id'])==before
     assert row(h.service)==original
     assert len([x for x in h.sent if x.get('client_request_id')=='review'])==1

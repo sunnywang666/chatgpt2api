@@ -103,6 +103,7 @@ class Offer:
     # publishing only its redacted projection on the original receipt.
     ineligible_reasons: tuple[str, ...] = ()
     fresh_after: float | None = None
+    quota_refused_at: float | None = None
 
     def __post_init__(self) -> None:
         for value in (self.account, self.route, self.model, self.operation):
@@ -113,6 +114,10 @@ class Offer:
         _integer(self.preference)
         if self.fresh_after is not None:
             _number(self.fresh_after)
+        if self.quota_refused_at is not None:
+            _number(self.quota_refused_at)
+            if self.enabled:
+                raise InvalidSnapshot("a refused image offer cannot be ready")
         if (not isinstance(self.ineligible_reasons, tuple)
                 or any(not isinstance(reason, str) or not reason for reason in self.ineligible_reasons)
                 or len(set(self.ineligible_reasons)) != len(self.ineligible_reasons)):

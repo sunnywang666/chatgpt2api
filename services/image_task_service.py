@@ -1588,7 +1588,9 @@ class ImageTaskService:
             if source_bytes is None or source_fingerprint(source) != source_fingerprint(source_snapshot):
                 raise ImageThreadError("IMAGE_THREAD_SOURCE_CHANGED")
             return source_bytes
-        with self._transaction():
+        # Thread validation reads its predecessors. A standalone registration
+        # only needs its own key; ProductWork reads linked rows in this transaction.
+        with self._transaction(task_key=None if thread_fields else key):
             task = self._tasks.get(key)
             if task is not None:
                 if (task.get("_product_work_key")
@@ -1685,10 +1687,6 @@ class ImageTaskService:
             accept_thread(task, self._tasks.values(), payload, mode, output_reader=read_source)
             from services.generation_completion import attach_replacement
             attach_replacement(self.store, self._transaction_local.db, "image", owner, task_id, payload, task)
-            if task.get("_same_session_retry_of"):
-                root_id = task["_same_session_retry_of"]
-                self._tasks[owner + ":" + root_id] = self.store.read_receipt(
-                    self._transaction_local.db, "image", owner, root_id)
             if (task.get("retain_receipt") and not task.get("_completion_of")
                     and not task.get("_confirmed_terminal_successor") and task.get("_route", "chat") == "chat"):
                 task["_automatic_generation_recovery"] = True
@@ -1699,6 +1697,8 @@ class ImageTaskService:
             product = payload.get("_product_work")
             previous_id = task.get("_same_session_retry_of") or task.get("_completion_of")
             original = self.store.read_receipt(self._transaction_local.db, "image", owner, previous_id) if previous_id else None
+            if original is not None:
+                self._tasks[_task_key(owner, previous_id)] = original
             if original and original.get("_product_work"):
                 from services.work_lifecycle import WorkLifecycleError
                 if product is not None and product != original["_product_work"]:
@@ -1715,7 +1715,9 @@ class ImageTaskService:
                             source=task["_source"], scheduling=task.get("_scheduling"))
             task["_input_ref"] = self.store.save_input({"payload": payload, "identity": {k: identity[k] for k in ("id", "name", "role", "external_image_client", "_trusted_source") if k in identity}, "mode": mode})
             self._tasks[key] = task
-            self._save_locked()
+            # attach_replacement may already have updated the original in
+            # SQLite. Never overwrite it with a pre-registration snapshot.
+            self._save_locked(task_key=key)
             should_start = True
 
         if should_start and self.admission is not None:

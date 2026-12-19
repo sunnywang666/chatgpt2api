@@ -57,12 +57,21 @@ def depleted_checks(snapshot, rows, now):
                     continue
                 feature = "image_gen" if image else request.model
                 stamp = _parse_observed_at(row.get("capacity_observed_at"))
+                if image and offer.quota_refused_at is not None:
+                    # A typed upstream refusal supersedes an older positive
+                    # balance. Count once per account, not once per product.
+                    base = offer.quota_refused_at
+                    if _zero(row, feature) and stamp and stamp.timestamp() <= now:
+                        base = max(base, stamp.timestamp())
+                    deadlines[offer.account] = base + RECHECK_SECONDS
+                    continue
                 if (offer.enabled or not _zero(row, feature) or stamp is None or stamp.timestamp() > now):
                     deadlines.clear()
                     break
                 deadlines[offer.account] = stamp.timestamp() + RECHECK_SECONDS
             groups[group] = deadlines
-            by_account.update(deadlines)
+            for account, due in deadlines.items():
+                by_account[account] = min(by_account.get(account, due), due)
         if groups[group]:
             by_request[request.ref] = min(groups[group].values())
     # A missing limit is not a zero. An account eligible for additional
