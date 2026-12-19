@@ -610,6 +610,26 @@ def test_prepared_series_cannot_be_overtaken_by_a_single_message_or_another_grou
     assert runtime[3].claim_next().request_id == ORIGINAL
 
 
+@pytest.mark.parametrize("source", [SOURCE, "internal:content", None])
+@pytest.mark.parametrize("step", ["first", "child", "active_child"])
+def test_unrelated_text_cannot_take_a_frozen_request_id(runtime, http, source, step):
+    from services.work_lifecycle import WorkLifecycleError
+
+    proof = http.series({"turns": three_turns(), "prepare_only": True}).json()
+    rid = ORIGINAL if step == "first" else PRIOR
+    if step == "active_child":
+        assert http.activate(proof).status_code == 200
+    plain = {"client_request_id": rid, "client_conversation_id": "an-unrelated-conversation",
+             "messages": [{"role": "user", "content": "separate"}], "model": "fixture-text"}
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_SERIES_CONFLICT"):
+        runtime[4].submit(OWNER, plain, source=source)
+    assert read(runtime, "text", OWNER, rid) is None
+    # Different users' request ids remain independent, including after prepare.
+    assert runtime[4].submit("other", plain, source=source)["status"] == "queued"
+    assert http.activate(proof).status_code == 200
+    assert read(runtime, "text", OWNER, ORIGINAL)["status"] == "queued"
+
+
 def test_staged_series_survives_lost_receipts_but_does_not_send_on_prepare(runtime, http):
     turns = three_turns()
     response = http.series({"turns": turns, "prepare_only": True})

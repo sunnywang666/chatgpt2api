@@ -7145,6 +7145,11 @@ class TextTaskService:
                 return self._public(json.loads(previous[1]))
             schedule = not previous
             previous_receipt = json.loads(previous[1]) if previous else None
+            if not previous and _activation is None and _series_next is None:
+                # All text routes share (owner, id). An unrelated plain request
+                # cannot take a frozen turn while its product is being admitted.
+                from services.listing_sequence import require_unreserved_text
+                require_unreserved_text(self.store, db, owner, request_id)
             if source == "internal:listing" and body.get("product_work"):
                 from services.listing_sequence import attach
                 attach(self, db, owner, receipt, body, previous_receipt, _series, _series_next, _activation)

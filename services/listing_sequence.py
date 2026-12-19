@@ -97,6 +97,19 @@ def _stage_view(permit):
             "request_ids": [entry[0] for entry in permit["entries"]], "product_ref": permit["product_ref"]}
 
 
+def _child(owner, first):
+    return {"state": "series_child", "owner": owner, "first": first}
+
+
+def require_unreserved_text(store, db, owner, rid):
+    """The requests primary key is independent of the route and product metadata."""
+    from services.original_procurement import _ID, _scope_key
+    if re.fullmatch(_ID, rid):
+        permit = store.runtime(db, _scope_key(rid))
+        if permit and permit.get("owner") == owner:
+            _require(permit.get("state") not in ("prepared_series", "activated_series", "series_child"))
+
+
 def _group_scope(owner, ref):
     # Reserve the product during the short inert phase without making it
     # visible to the scheduler. It is replaced atomically by the live parent.
@@ -110,7 +123,7 @@ def _pending(store, db, owner, rid):
              and permit.get("request_id") == rid and permit.get("source") == _SOURCE
              and not store.read_receipt(db, "text", owner, rid) and live_ticket(store, permit)
              and store.runtime(db, _group_scope(owner, permit["product_ref"])) == rid
-             and all(store.runtime(db, _scope_key(item)) == {"state": "series_child", "first": rid}
+             and all(store.runtime(db, _scope_key(item)) == _child(owner, rid)
                      for item, _ in permit["entries"][1:]))
     return permit
 
@@ -144,7 +157,7 @@ def prepare(service, owner, turns, source):
                 _require(store.runtime(db, _scope_key(item)) is None
                          and not db.execute("SELECT 1 FROM requests WHERE id=? LIMIT 1", (item,)).fetchone())
                 if item != rid:
-                    store.set_runtime(db, _scope_key(item), {"state": "series_child", "first": rid})
+                    store.set_runtime(db, _scope_key(item), _child(owner, rid))
             permit = {"state": "prepared_series", "owner": owner, "source": source,
                       "request_id": rid, "product_ref": ref, "entries": entries, "inputs": refs,
                       "activation_id": secrets.token_hex(16)}
@@ -338,7 +351,6 @@ def attach(service, db, owner, receipt, body, previous, series, continuation, ac
     """Check and advance the program cursor in the ordinary receipt transaction."""
     from services.original_procurement import _scope_key
     rid = receipt["request_id"]
-    permit = service.store.runtime(db, _scope_key(rid))
     if activation is not None:
         _require(series is not None and continuation is None)
         if previous:
@@ -348,11 +360,11 @@ def attach(service, db, owner, receipt, body, previous, series, continuation, ac
                      and activation["entries"] == series[0] and activation["inputs"][1:] == series[1])
             db.execute("DELETE FROM task_runtime WHERE name=?", (_group_scope(owner, activation["product_ref"]),))
             receipt["_listing_activation"] = _stage_view(activation)
-            service.store.set_runtime(db, _scope_key(rid), {"state": "activated_series", "request_id": rid})
-    elif permit and not previous:
-        _require(isinstance(permit, dict) and permit.get("state") not in ("prepared_series", "activated_series"))
-        if permit.get("state") == "series_child":
-            _require(continuation and permit["first"] == continuation[0]["first"])
+            service.store.set_runtime(db, _scope_key(rid), {"state": "activated_series", "owner": owner, "request_id": rid})
+    elif continuation is not None:
+        child = service.store.runtime(db, _scope_key(rid))
+        if child is not None:
+            _require(not previous and child == _child(owner, continuation[0]["first"]))
             db.execute("DELETE FROM task_runtime WHERE name=?", (_scope_key(rid),))
     work = body.get("product_work")
     if series is None and continuation is None:
@@ -371,7 +383,7 @@ def attach(service, db, owner, receipt, body, previous, series, continuation, ac
             return
         _require(existing is None and not store.runtime(db, key))
         for item, _ in entries[1:]:
-            expected = {"state": "series_child", "first": rid} if activation else None
+            expected = _child(owner, rid) if activation else None
             _require(store.runtime(db, _scope_key(item)) == expected
                      and not db.execute("SELECT 1 FROM requests WHERE owner=? AND id=?", (owner, item)).fetchone())
         receipt.update(_listing_first=rid, _listing_index=0, _listing_series=entries,
