@@ -407,7 +407,7 @@ def legacy_live_admission(parent, receipts, now):
             and any(_live_product_claim(receipt, now) for receipt in receipts))
 
 
-def release_quota_waits(store, db, parents, receipts, waiting):
+def release_quota_waits(store, db, parents, receipts, waiting, *, now=None):
     """Keep the current product step, return only its execution slot.
 
     A zero balance on one member never frees a sibling that is executing,
@@ -441,9 +441,16 @@ def release_quota_waits(store, db, parents, receipts, waiting):
                        for m in members)
                 or {(m["kind"], m["owner"], m["request_id"]) for m in members} != set(rows)):
             continue
+        retired_originals = set()
+        from services.retired_image_handoff import pending_original
+        for ref, child in rows.items():
+            if ref in depleted and child.get("_retired_image_handoff"):
+                original_id = pending_original(store, db, parent, child, time.time() if now is None else now)
+                if original_id:
+                    retired_originals.add(("image", parent["owner"], original_id))
         if any(_claims(row) or row.get("upstream_unfinished") or row.get("upstream_outcome") == "unknown"
                or (ref not in depleted and row.get("status") not in
-                   {"succeeded", "success", "failed", "error", "cancelled"})
+                   {"succeeded", "success", "failed", "error", "cancelled"} and ref not in retired_originals)
                for ref, row in rows.items()):
             continue
         parent["admission_control"] = {**control, "slot_held": False}
@@ -504,6 +511,8 @@ def _attached(store, db, receipt):
 
 
 def current_product_session(parent, receipt):
+    if parent.get("_retired_image_pending") and receipt.get("id") == parent["_retired_image_pending"]:
+        return bool(receipt.get("_retired_image_handoff"))
     if parent.get("_quota_pending") and receipt.get("id") == parent["_quota_pending"]:
         return bool(receipt.get("_quota_exhausted"))
     active = parent.get("active_session")
@@ -513,6 +522,9 @@ def current_product_session(parent, receipt):
 
 def quota_switch_ready(store, db, parent, receipt):
     """A new session may not retire a sibling that still owns the old one."""
+    if parent.get("_retired_image_pending") == receipt.get("id") and receipt.get("_retired_image_handoff"):
+        from services.retired_image_handoff import switch_ready
+        return bool(db is not None and switch_ready(store, db, parent, receipt, time.time()))
     if not (parent.get("_quota_pending") and parent["_quota_pending"] == receipt.get("id")):
         return True
     return session_can_retire(store, db, parent, receipt["id"])
@@ -580,6 +592,24 @@ def before_send(store, db, receipt):
                 **{k: receipt[k] for k in ("client_conversation_id", "provider_binding_id",
                                            "provider_account_identity")}}
             del parent["_quota_pending"]
+            _save(store, db, parent)
+        if parent.get("_retired_image_pending") and receipt.get("id") == parent["_retired_image_pending"]:
+            from services.retired_image_handoff import switch_ready
+            if not switch_ready(store, db, parent, receipt, time.time()):
+                raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
+            marker = receipt["_retired_image_handoff"]
+            old = store.read_receipt(db, "image", parent["owner"], marker["original_id"])
+            active = parent["active_session"]
+            retired = parent.setdefault("retired_sessions", [])
+            if (not old or not isinstance(retired, list) or any(not isinstance(row, dict) for row in retired)
+                    or any(row.get("request_id") == old["id"] for row in retired)):
+                raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
+            retired.append({"request_id": old["id"], "client_conversation_id": old["client_conversation_id"],
+                            "archive_status": "confirmed", "created_at": time.time()})
+            parent["active_session"] = {"request_id": receipt["id"], "product_version": parent.get("version", 1),
+                "session_epoch": active.get("session_epoch", 0) + 1, **{k: receipt[k] for k in (
+                    "client_conversation_id", "provider_binding_id", "provider_account_identity")}}
+            del parent["_retired_image_pending"]
             _save(store, db, parent)
     return parent
 
@@ -900,6 +930,9 @@ def _successor(store, db, owner, previous, receipt):
     from services.generation_completion import same_session_retry
     if same_session_retry(previous, receipt):
         return True
+    if receipt.get("_retired_image_handoff"):
+        from services.retired_image_handoff import registration_successor
+        return registration_successor(previous, receipt)
     if (receipt.get("_confirmed_terminal_successor") is not None
             and previous.get("mode") in {"generate", "edit"}):
         from services.confirmed_terminal_attempt import image_order_link
@@ -1125,6 +1158,7 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
             raise WorkLifecycleError("PROCUREMENT_SERIES_ACTIVE")
         active = parent.get("active_session")
         handoff = receipt.get("_text_account_handoff")
+        retired_image = receipt.get("_retired_image_handoff") if kind == "image" else None
         image_marker = receipt.get("_confirmed_terminal_successor") if kind == "image" else None
         image_switch = (isinstance(image_marker, dict)
                         and image_marker.get("proof_kind") == "bounded_no_image"
@@ -1132,9 +1166,9 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
         new_session = (isinstance(handoff, dict) and handoff.get("mode") == "unavailable_new_session") or image_switch
         session_switch = new_session or bool(active and isinstance(handoff, dict))
         rotating = kind == "image" and bool(receipt.get("_quota_exhausted"))
-        if parent.get("_quota_pending") and (rotating or session_switch):
+        if parent.get("_quota_pending") and (rotating or session_switch or retired_image):
             raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
-        if active and not session_switch and not rotating and any(receipt.get(field) != active.get(field) for field in (
+        if active and not session_switch and not rotating and not retired_image and any(receipt.get(field) != active.get(field) for field in (
                 "client_conversation_id", "provider_binding_id", "provider_account_identity")):
             raise WorkLifecycleError("PRODUCT_WORK_SESSION_RETIRED")
         if session_switch:
@@ -1248,6 +1282,16 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                     or not advanced_registration and not exhausted_handoff
                     and not _successor(store, db, owner, previous, receipt)):
                 raise WorkLifecycleError("PRODUCT_WORK_STEP_CONFLICT")
+            if retired_image:
+                if parent.get("_retired_image_pending") or (active and any(
+                        active.get(field) != previous.get(field) for field in (
+                            "client_conversation_id", "provider_binding_id", "provider_account_identity"))):
+                    raise WorkLifecycleError("PRODUCT_WORK_SESSION_CONFLICT")
+                if not active:
+                    parent["active_session"] = {"request_id": previous["id"], "product_version": parent.get("version", 1),
+                        "session_epoch": 0, **{field: previous[field] for field in (
+                            "client_conversation_id", "provider_binding_id", "provider_account_identity")}}
+                parent["_retired_image_pending"] = request_id
         elif rotating:
             raise WorkLifecycleError("PRODUCT_WORK_STEP_CONFLICT")
     else:
@@ -3968,6 +4012,10 @@ class ProductWorkService:
                 self.store, db, parent, owned, float(self.clock())))
         from services.confirmed_terminal_attempt import completed_chain_waivers
         waived.update(completed_chain_waivers(self.store, db, parent, owned, float(self.clock())))
+        from services.retired_image_handoff import resolved_originals
+        for _member, receipt in owned:
+            if receipt.get("_retired_image_handoff"):
+                waived.update(resolved_originals(self.store, db, parent, receipt, float(self.clock())))
         for member, receipt in owned:
             if receipt.get(_CANCELLED_UNSENT_STEP) and not _cancelled_unsent_step(
                     self.store, db, parent, member, receipt):
@@ -4027,6 +4075,10 @@ class ProductWorkService:
             root = by_id.get(original_id)
             if root and (quota := _quota_failover_chain(self.store, db, parent, root, child, members)):
                 waived.update(item["id"] for item in quota["exhausted"])
+        from services.retired_image_handoff import resolved_originals
+        for _member, child in members:
+            if child.get("_retired_image_handoff"):
+                waived.update(resolved_originals(self.store, db, parent, child, float(self.clock())))
         for member, old in members:
             if member["kind"] == "image" and any(_completed_image_replaces_unsent(
                     self.store, parent, member, old, cm, child) for cm, child in members if cm["kind"] == "image"):
@@ -4662,6 +4714,10 @@ class ProductWorkService:
                         # This exact product session was archived and reread
                         # before removal. Never reacquire a deleted login.
                         continue
+                    if receipt.get("_retired_image_reservation"):
+                        # A returned old identity cannot be silently used to
+                        # re-archive a session already retired for the child.
+                        raise WorkLifecycleError("PRODUCT_WORK_ARCHIVE_AUTHORITY_CHANGED")
                     canonical = next((key for key, (_, other) in targets.items() if _same_conversation(receipt, other)),
                                      (account, conversation))
                     if canonical in special_targets and (member["kind"], member["request_id"]) != special_targets[canonical]:

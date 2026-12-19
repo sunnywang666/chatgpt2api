@@ -123,6 +123,76 @@ def test_single_activation_drives_all_ai_steps_without_a_workbench_observer(runt
     assert runtime[3].claim_next() is None
 
 
+def test_retired_account_image_continues_in_program_without_quota_fiction(runtime, monkeypatch):
+    import json
+    import time
+    import services.account_exit
+    from services.generation_completion import GenerationCompletionService
+    from services.retired_image_handoff import _REQUIRED, queued_source
+    from services.work_lifecycle import WorkLifecycleService
+
+    clock, accounts, store, pool, text, images = runtime
+    def engine(name, body):
+        result = rules(name, body)
+        if name == "next" and result.get("state") == "next" and result["step"]["stage"] == "image":
+            result["step"]["prompt"] = json.dumps({"task": "ecommerce_main_image", "title": "fixture",
+                "facts": {}, "requirements": [*sorted(_REQUIRED), "Return one finished 1152x1536 main image.",
+                    "when facts explicitly contain set_count, render it as a separate designed sticker near the product, not joined to the title",
+                    "add smaller theme-adaptive foreground and midground accent elements for depth; they support rather than compete with the product"]})
+        return result
+
+    begin(runtime)
+    for _ in range(5):
+        claim = next_turn(runtime, engine)
+        assert claim and claim.kind == "text"
+        series_answer(runtime, claim)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, engine)
+    original_id = program.read(store, OWNER, PRODUCT)["steps"][-1]["request_id"]
+    with store.transaction() as db:
+        original = store.read_receipt(db, "image", OWNER, original_id)
+        original["waiting"] = {"reasons": ["bound_account_unavailable"]}
+        store.write_receipt(db, "image", OWNER, original_id, original)
+        store.set_runtime(db, services.account_exit._key(original),
+                          {"archived_at": time.time() - 1, "last_sequence": original["_sequence"]})
+        assert queued_source(store, db, OWNER, original, clock.now)
+    old_identity = original["provider_account_identity"]
+    old = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == old_identity)
+    assert accounts.delete_accounts([old["access_token"]])["removed"] == 1
+    monkeypatch.setattr(services.account_exit, "archived_exit", lambda _s, _db, r, **_kw:
+                        r.get("provider_account_identity") == old_identity)
+    completion = GenerationCompletionService(text, images, WorkLifecycleService(text, images, clock=clock), clock=clock)
+    completion.process_one()
+    with store.connect() as db:
+        original = store.read_receipt(db, "image", OWNER, original_id)
+        state = original["_retired_image_reservation"]
+        child = store.read_receipt(db, "image", OWNER, state["attempt_id"])
+        assert child and child["_listing_program"] == original["_listing_program"]
+    claim = pool.claim_next()
+    assert claim and claim.request_id == child["id"]
+    image_answer(runtime, claim)
+    update_receipt(runtime, "image", OWNER, child["id"], conversation_id="retired-child-chat",
+                   request_message_id="retired-child-request", upstream_submission_started=True)
+    from services.retired_image_handoff import switch_ready, resolved_originals
+    from services.image_quota_successor import saved_quota_result
+    with store.connect() as db:
+        updated = store.read_receipt(db, "image", OWNER, child["id"])
+        parent = store.runtime(db, key)
+        assert saved_quota_result(updated), {k: updated.get(k) for k in ("status", "_executing", "_turn_reserved", "_claim_id", "request_message_id", "parent_message_id", "_submission_started")}
+        assert switch_ready(store, db, parent, updated, clock.now)
+        assert original_id in resolved_originals(store, db, parent, updated, clock.now)
+    completion.process_one()
+    assert program.ready_keys(store) == [key]
+    review = next_turn(runtime, engine)
+    assert review and review.kind == "text"
+    series_answer(runtime, review)
+    assert next_turn(runtime, engine) is None
+    certificate = program.certificate(store, OWNER, PRODUCT)
+    image_step = certificate["steps"][-2]
+    assert image_step["request_id"] == original_id and image_step["resolved_request_id"] == child["id"]
+    assert image_step["replacement_proof"] == {"kind": "retired_account_unsent_image", "original_unsent": True}
+
+
 def test_ambiguous_read_does_not_let_another_product_take_or_fork_the_turn(runtime):
     begin(runtime)
     claim = next_turn(runtime)

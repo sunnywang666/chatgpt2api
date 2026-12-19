@@ -3725,6 +3725,12 @@ class PoolAdmission:
             late_saved_children = {(kind, owner, request_id)
                 for kind, owner, request_id, receipt in receipts
                 if receipt.get("status") == "queued" and bounded_original_saved(kind, owner, receipt)}
+            # The retired-account reservation keeps the original queued for
+            # truthful reads, but that original no longer owns a new send.
+            retired_image_originals = {(kind, owner, request_id)
+                for kind, owner, request_id, receipt in receipts
+                if kind == "image" and receipt.get("_retired_image_reservation")}
+            excluded_originals = late_saved_children | retired_image_originals
             # ReceiptProjection lazily loads completed bodies on mutation/copy.
             # Only queued Codex rows are changed by affinity planning; keep
             # every other detached projection intact and lazy.
@@ -3734,7 +3740,7 @@ class PoolAdmission:
                  if receipt.get("_route") == "codex" and receipt.get("status") == "queued"
                  else receipt)
                 for kind, owner, request_id, receipt in receipts
-                if (kind, owner, request_id) not in late_saved_children
+                if (kind, owner, request_id) not in excluded_originals
             ]
             if self.codex is not None:
                 self._reconcile_queued_codex_bindings(planning_rows, planning_receipts)
@@ -3758,7 +3764,7 @@ class PoolAdmission:
             quota_checks, quota_waits, quota_exclusive = depleted_checks(snapshot, planning_rows, now)
             from services.listing_program import additional_quota_checks
             additional_quota_checks(self.store, db, snapshot, planning_rows, planning_receipts, quota_checks, now)
-            product_work.release_quota_waits(self.store, db, product_state, receipts, quota_waits)
+            product_work.release_quota_waits(self.store, db, product_state, receipts, quota_waits, now=now)
             waiting_active_work_counts = workflow_scheduling.active_work_counts(planning_receipts)
             for deferred in selection.deferred:
                 r = self.store.read_receipt(db, deferred.ref.kind, deferred.ref.owner, deferred.ref.request_id)
@@ -4312,6 +4318,8 @@ class PoolAdmission:
                     raise AdmissionLost("original send or result already recorded")
             if _send_held(r):
                 raise AdmissionLost("original task send hold is active")
+            if context.kind == "image" and r.get("_retired_image_reservation"):
+                raise AdmissionLost("retired image original cannot be sent")
             expected_original = getattr(context, "expected_advanced_original", None)
             expected_advanced_session = getattr(context, "expected_advanced_session", False)
             if (expected_original is not None
@@ -4330,6 +4338,18 @@ class PoolAdmission:
             if not replacement_send_allowed(self.store, db, context.kind, context.owner, context.request_id, r):
                 raise AdmissionLost("completion original changed before send")
             if context.kind == "image":
+                if r.get("_retired_image_handoff") is not None:
+                    from services.account_exit import archived_exit
+                    from services.retired_image_handoff import switch_ready
+                    marker = r["_retired_image_handoff"]
+                    original = self.store.read_receipt(db, "image", context.owner, marker.get("original_id")) if isinstance(marker, dict) else None
+                    parent = self.store.runtime(db, (original or {}).get("_product_work_key", ""))
+                    if (not parent or not switch_ready(self.store, db, parent, r, now)
+                            or not r.get("provider_account_identity") or not r.get("provider_binding_id")
+                            or r["provider_account_identity"] == original.get("provider_account_identity")
+                            or r["provider_binding_id"] == original.get("provider_binding_id")
+                            or not archived_exit(self.store, db, original, commit=final_guard, queued_owner=context.owner)):
+                        raise AdmissionLost("retired image authority changed before send")
                 if r.get("_confirmed_terminal_successor") is not None:
                     from services.confirmed_terminal_attempt import validate_image_receipt
                     validate_image_receipt(self.store, db, context.owner, r, now)
@@ -4949,6 +4969,23 @@ class PoolAdmission:
             if self._stop.is_set():
                 self._reject_before_send(context, AdmissionLost("PROVIDER_STOPPING"))
                 return
+            if context.kind == "image" and r.get("_retired_image_handoff"):
+                # Image reference upload precedes the generation POST. Check
+                # the withdrawn-account proof before entering the handler as
+                # well as at the later irreversible generation send guard.
+                from services.account_exit import archived_exit
+                from services.retired_image_handoff import switch_ready
+                with self._final_guard_transaction(context) as (db, _accounts, final_guard):
+                    current = self.store.read_receipt(db, "image", context.owner, context.request_id)
+                    marker = (current or {}).get("_retired_image_handoff")
+                    original = self.store.read_receipt(db, "image", context.owner, marker.get("original_id")) if isinstance(marker, dict) else None
+                    parent = self.store.runtime(db, (original or {}).get("_product_work_key", ""))
+                    now = float(self.clock())
+                    if (not current or current.get("_claim_id") != context.claim or current.get("status") != "running"
+                            or not _live_claim_deadline(current, now) or not parent
+                            or not switch_ready(self.store, db, parent, current, now)
+                            or not archived_exit(self.store, db, original, commit=final_guard, queued_owner=context.owner)):
+                        raise AdmissionLost("retired image authority changed before preparation")
             with executing(context):
                 self.handlers[context.kind](context, body)
                 if context.preparation_lost:

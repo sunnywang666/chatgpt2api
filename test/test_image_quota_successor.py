@@ -84,6 +84,583 @@ def test_image_receipt_id_is_accepted_as_the_durable_request_identity():
     assert is_successor(original, candidate, after_send=True)
 
 
+@pytest.mark.parametrize("changed", [None, "prompt", "image", "binding", "owner", "hash"])
+def test_distinct_steps_only_match_when_frozen_image_inputs_and_identity_match(changed):
+    from services.image_task_service import _request_hash
+    from services.product_work import _same_frozen_image_attempt_input
+    from services.retired_image_handoff import preceding_unsent_image
+
+    parent = {"owner": "owner", "key": "work", "source": "internal:listing", "product_ref": "p"}
+    base = {"prompt": "original image prompt", "model": "gpt-image-2", "retain_conversation": True,
+            "provider_binding_id": "binding", "provider_account_identity": "account",
+            "client_conversation_id": "client", "conversation_id": "chat", "parent_message_id": "answer",
+            "images": [(b"synthetic-image", "source.png", "image/png")]}
+    inputs, pairs = {}, []
+    for rid, step in (("failed", "image-old"), ("queued", "image-new")):
+        payload = {**copy.deepcopy(base), "_product_work": {"product_ref": "p", "step_ref": step}}
+        inputs[rid] = {"mode": "edit", "payload": payload, "identity": {"id": "owner", "role": "admin",
+                       "_trusted_source": "internal:listing"}}
+        member = {"kind": "image", "owner": "owner", "request_id": rid, "step_ref": step}
+        row = {"id": rid, "owner_id": "owner", "_input_ref": rid, "_product_work_key": "work",
+               "_source": "internal:listing", "_product_work": payload["_product_work"], "mode": "edit",
+               "request_hash": _request_hash("edit", payload), **{key: base[key] for key in (
+                   "provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id")}}
+        pairs.append((member, row))
+
+    pairs[0][1].update(status="error", error_code="RESULT_UNRECOVERABLE", upstream_outcome="not_submitted",
+        upstream_unfinished=False, _submission_started=False, upstream_submission_started=False,
+        _executing=False, _turn_reserved=False, _claim_id="old-claim", _claim_until=10.0,
+        _sequence=1, parent_message_id="answer", request_message_id="local-preparation-id", recovery_retryable=True,
+        last_recovery_failure={"type": "ImageGenerationError", "phase": "prepare_conversation"},
+        _execution_timeline=[{"stage": "accepted"}, {"stage": "execution_claimed"},
+                             {"stage": "task_finished", "task_status": "error", "image_count": 0}])
+    pairs[1][1].update(_sequence=2, parent_message_id="answer")
+
+    if changed == "prompt":
+        inputs["queued"]["payload"]["prompt"] = "changed"
+    elif changed == "image":
+        inputs["queued"]["payload"]["images"] = [(b"different-image", "source.png", "image/png")]
+    elif changed == "binding":
+        inputs["queued"]["payload"]["provider_binding_id"] = "other"
+    elif changed == "owner":
+        inputs["queued"]["identity"]["id"] = "other"
+    elif changed == "hash":
+        pairs[1][1]["request_hash"] = "changed"
+
+    if changed in {"prompt", "image", "binding"}:
+        payload = inputs["queued"]["payload"]
+        pairs[1][1]["request_hash"] = _request_hash("edit", payload)
+        pairs[1][1]["provider_binding_id"] = payload["provider_binding_id"]
+
+    class Inputs:
+        def load_input(self, ref):
+            return inputs[ref]
+
+    assert pairs[0][1]["request_hash"] != pairs[1][1]["request_hash"]
+    assert _same_frozen_image_attempt_input(Inputs(), parent, *pairs[0], *pairs[1]) is (changed is None)
+    assert preceding_unsent_image(Inputs(), parent, *pairs[0], *pairs[1], 20.0) is (changed is None)
+    if changed is None:
+        for damage in ({"_claim_until": 21.0}, {"_executing": True}, {"_submission_started": True},
+                       {"upstream_outcome": "unknown"}, {"_pending_image_output": ["possible"]},
+                       {"_recovery_paused": True}, {"last_recovery_failure": None},
+                       {"_execution_timeline": [{"stage": "execution_claimed"}, {"stage": "send_call_started"}]}):
+            prior = {**pairs[0][1], **damage}
+            assert not preceding_unsent_image(Inputs(), parent, pairs[0][0], prior, *pairs[1], 20.0)
+
+
+@pytest.mark.parametrize("damage", [None, "paused", "original_sent", "old_sent", "old_live",
+                                    "missing_text", "old_other_prompt", "original_hash", "old_hash", "old_step",
+                                    "revision", "missing_media", "trailing_prompt", "unproved_history",
+                                    "original_claim", "original_unknown", "original_pending", "original_hold",
+                                    "original_binding", "original_requested_account", "duplicate_member", "context_changed",
+                                    "foreign_endpoint", "unexpected_control", "unproved_message", "observed_asset"])
+@pytest.mark.parametrize("terminal", ["success", "unknown", "reserved-restart", "quota-resume", "expired-reserved", "missing-child", "stopped-resume", "refused-claim"])
+def test_retired_image_source_requires_exact_original_and_proved_history(damage, terminal, monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    import sqlite3
+    from services.image_task_service import _request_hash
+    from services.product_work import _key
+    from services.retired_image_handoff import queued_source, reserve, _REQUIRED
+    from services.text_task_service import TextTaskService
+
+    owner = "owner"
+    key = _key("internal:listing", owner, "product")
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE requests(owner TEXT, id TEXT, request_hash TEXT, receipt TEXT)")
+    db.execute("CREATE TABLE image_requests(task_key TEXT PRIMARY KEY, receipt TEXT NOT NULL)")
+    inputs, receipts, members = {}, {}, []
+    authority = {"provider_binding_id": "binding", "provider_account_identity": "account",
+                 "client_conversation_id": "client", "conversation_id": "chat"}
+    for index in range(2):
+        rid, step = f"text-{index}", f"text-step-{index}"
+        work = {"product_ref": "product", "step_ref": step}
+        parent_cursor = None if index == 0 else "answer-0"
+        body = {"client_request_id": rid, "client_conversation_id": "client", "product_work": work,
+                "parent_message_id": parent_cursor, "messages": [{"role": "user", "content": "prompt"}]}
+        digest = TextTaskService._submission_identity(owner, body)[1]
+        row = {"request_id": rid, "owner_id": owner, "status": "succeeded", "upstream_outcome": "completed",
+               "_submission_started": True, "_source": "internal:listing", "_product_work_key": key,
+               "_product_work": work, "_input_ref": rid, "_sequence": index + 1, "request_message_id": f"request-{index}",
+               "parent_message_id": f"answer-{index}", "content": f"saved-{index}", **authority}
+        if parent_cursor:
+            row["_submission_parent_message_id"] = parent_cursor
+        db.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, rid, digest, json.dumps(row)))
+        inputs[rid], receipts[("text", rid)] = body, row
+        members.append({"kind": "text", "owner": owner, "request_id": rid, "step_ref": step})
+    prompt = {"task": "ecommerce_main_image", "title": "synthetic", "facts": {},
+              "requirements": [*sorted(_REQUIRED), "Return one finished 1152x1536 main image.",
+                  "when facts explicitly contain set_count, render it as a separate designed sticker near the product, not joined to the title",
+                  "add smaller theme-adaptive foreground and midground accent elements for depth; they support rather than compete with the product"]}
+    base = {"prompt": json.dumps(prompt), "model": "gpt-image-2", "retain_conversation": True,
+            "parent_message_id": "answer-1", "images": [(b"synthetic", "source.png", "image/png")], **authority}
+    for index, rid in enumerate(("old", "queued")):
+        step = "image-old" if index == 0 else "image-new"
+        work = {"product_ref": "product", "step_ref": step}
+        payload = {**copy.deepcopy(base), "_product_work": work}
+        row = {"id": rid, "owner_id": owner, "mode": "edit", "_source": "internal:listing",
+               "model": "gpt-image-2", "upstream_model": "", "size": "", "quality": "auto",
+               "_product_work_key": key, "_product_work": work, "_input_ref": rid,
+               "request_hash": _request_hash("edit", payload), "parent_message_id": "answer-1",
+               "_sequence": index + 3, "_submission_started": False, "_turn_reserved": False,
+               "upstream_unfinished": False, "binding_status": "bound", **authority}
+        if index == 0:
+            row.update(status="error", error_code="RESULT_UNRECOVERABLE", upstream_outcome="not_submitted",
+                       upstream_submission_started=False, _executing=False, _claim_id="expired", _claim_until=10.0,
+                       request_message_id="old-preparation-message",
+                       recovery_retryable=True, last_recovery_failure={"type": "ImageGenerationError",
+                       "phase": "prepare_conversation"}, _execution_timeline=[{"stage": "accepted"},
+                       {"stage": "execution_claimed"}, {"stage": "pre_submit_failure"},
+                       {"stage": "execution_claimed"}, {"stage": "execution_claimed"},
+                       {"stage": "execution_claimed"}, {"stage": "task_finished", "task_status": "error"}])
+        else:
+            row.update(status="queued", _execution_timeline=[{"stage": "accepted"}])
+        inputs[rid] = {"mode": "edit", "identity": {"id": owner, "role": "admin",
+                       "_trusted_source": "internal:listing"}, "payload": payload}
+        receipts[("image", rid)] = row
+        members.append({"kind": "image", "owner": owner, "request_id": rid, "step_ref": step})
+        db.execute("INSERT INTO image_requests VALUES(?,?)", (f"{owner}:{rid}", json.dumps(row)))
+    parent = {"key": key, "owner": owner, "source": "internal:listing", "product_ref": "product",
+              "state": "active", "members": members, "results_saved": False, "archive_keys": [],
+              "admission_control": {"state": "active", "version": 0, "slot_held": True}}
+
+    if terminal == "expired-reserved": receipts[("image", "old")]["_turn_reserved"] = True
+    if terminal == "refused-claim":
+        import hashlib
+        request_ref = hashlib.sha256((owner + ":queued").encode()).hexdigest()[:24]
+        receipts[("image", "queued")].update(_executing=False, upstream_submission_started=False,
+            _execution_timeline=[{"stage": "accepted"}, {"stage": "execution_claimed"},
+                {"stage": "pre_submit_failure", "phase": "before_submit", "request_ref": request_ref,
+                 "error_type": "AdmissionLost", "reason": "account_unavailable"}])
+
+    if damage == "paused": parent["admission_control"]["state"] = "paused"
+    if damage == "original_sent": receipts[("image", "queued")]["_submission_started"] = True
+    if damage == "original_claim": receipts[("image", "queued")]["_claim_id"] = "active"
+    if damage == "original_unknown": receipts[("image", "queued")]["upstream_outcome"] = "unknown"
+    if damage == "original_pending": receipts[("image", "queued")]["_pending_image_output"] = {"possible": True}
+    if damage == "original_hold": receipts[("image", "queued")]["_send_hold"] = True
+    if damage == "unproved_message":
+        receipts[("image", "queued")].update(request_message_id="unproved", _execution_timeline=[{"stage": "accepted"}])
+    if damage == "observed_asset": receipts[("image", "queued")]["_first_qualified_image_assets_observed_at"] = 2
+    if damage == "original_binding": receipts[("image", "queued")]["provider_binding_id"] = "other"
+    if damage == "original_requested_account": receipts[("image", "queued")]["_requested_account_identity"] = "other"
+    if damage == "duplicate_member": members.insert(0, copy.deepcopy(members[0]))
+    if damage == "context_changed": inputs["text-0"]["messages"][0]["content"] = "changed"
+    if damage == "unproved_history":
+        receipts[("image", "queued")].update(_executing=False, upstream_submission_started=False,
+            _execution_timeline=[{"stage": "accepted"}, {"stage": "execution_claimed"},
+                {"stage": "pre_submit_failure", "phase": "before_submit", "request_ref": "different",
+                 "error_type": "AdmissionLost", "reason": "account_unavailable"}])
+    if damage == "old_sent": receipts[("image", "old")]["upstream_submission_started"] = True
+    if damage == "old_live": receipts[("image", "old")]["_claim_until"] = 30.0
+    if damage == "missing_text": receipts.pop(("text", "text-0"))
+    if damage == "old_other_prompt":
+        inputs["old"]["payload"]["prompt"] = "other"
+        receipts[("image", "old")]["request_hash"] = _request_hash("edit", inputs["old"]["payload"])
+    if damage == "original_hash": receipts[("image", "queued")]["request_hash"] = "wrong"
+    if damage == "old_hash": receipts[("image", "old")]["request_hash"] = "wrong"
+    if damage == "old_step": members[2]["step_ref"] = "image-new"
+    if damage in {"revision", "missing_media", "trailing_prompt"}:
+        for rid in ("old", "queued"):
+            payload = inputs[rid]["payload"]
+            if damage == "revision":
+                revised = copy.deepcopy(prompt)
+                revised["requirements"].append("Make the left item larger.")
+                payload["prompt"] = json.dumps(revised)
+            if damage == "missing_media": payload["images"] = []
+            if damage == "trailing_prompt": payload["prompt"] += "\nRevise the previous image."
+            receipts[("image", rid)]["request_hash"] = _request_hash("edit", payload)
+    if damage in {"foreign_endpoint", "unexpected_control"}:
+        for rid in ("old", "queued"):
+            payload = inputs[rid]["payload"]
+            if damage == "foreign_endpoint": payload["base_url"] = "https://forbidden.invalid"
+            if damage == "unexpected_control": payload["_completion_of"] = "other"
+            receipts[("image", rid)]["request_hash"] = _request_hash("edit", payload)
+
+    class Memory:
+        def runtime(self, _db, _key): return parent
+        def load_input(self, ref): return inputs[ref]
+        def read_receipt(self, _db, kind, _owner, rid): return receipts.get((kind, rid))
+        def write_receipt(self, _db, kind, _owner, rid, row): receipts[(kind, rid)] = copy.deepcopy(row)
+        def save_input(self, value):
+            inputs["prepared"] = copy.deepcopy(value)
+            return "prepared"
+        @contextmanager
+        def transaction(self):
+            yield db
+
+    store = Memory()
+    result = queued_source(store, db, owner, receipts[("image", "queued")], 20.0)
+    assert bool(result) is (damage is None)
+    if result:
+        assert result["member"]["request_id"] == "queued"
+        assert [entry["content"] for entry in result["history"]] == ["prompt", "saved-0", "prompt", "saved-1"]
+        import services.account_exit
+        real_archived_exit = services.account_exit.archived_exit
+        monkeypatch.setattr(services.account_exit, "archived_exit",
+                            lambda _store, _db, receipt, **kwargs: receipt.get("provider_account_identity") == "account")
+        before = copy.deepcopy(receipts[("image", "queued")])
+        old_before = copy.deepcopy(receipts[("image", "old")])
+        state = reserve(store, owner, "queued", 20.0)
+        assert state == reserve(store, owner, "queued", 20.0)
+        after = receipts[("image", "queued")]
+        assert {k: v for k, v in after.items() if k != "_retired_image_reservation"} == before
+        assert receipts[("image", "old")] == {**old_before, "_turn_reserved": False}
+        prepared = inputs[state["prepared_input"]]["payload"]
+        assert prepared["prompt"] == inputs["queued"]["payload"]["prompt"]
+        assert prepared["images"] == inputs["queued"]["payload"]["images"]
+        assert not any(prepared.get(k) for k in ("provider_binding_id", "provider_account_identity",
+                                                  "conversation_id", "parent_message_id"))
+
+        # Repeat against the real TaskStore schema and the real image
+        # registration transaction; no upstream or rule service is started.
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from services.task_store import TaskStore
+        from services.image_task_service import ImageTaskService
+        actual = TaskStore(tmp_path / "actual.sqlite3")
+        admission = SimpleNamespace(wake=Mock())
+        images = ImageTaskService(tmp_path / "actual-images.json", store=actual, admission=admission)
+        actual_rows = copy.deepcopy(receipts)
+        actual_rows[("image", "queued")].pop("_retired_image_reservation", None)
+        actual_rows[("image", "queued")]["waiting"] = {"reasons": ["bound_account_unavailable"]}
+        if terminal == "expired-reserved": actual_rows[("image", "old")]["_turn_reserved"] = True
+        for (_kind, rid), row in actual_rows.items():
+            row["_input_ref"] = actual.save_input(inputs[rid])
+        with actual.transaction() as tx:
+            for (kind, rid), row in actual_rows.items():
+                if kind == "text":
+                    digest = TextTaskService._submission_identity(owner, inputs[rid])[1]
+                    tx.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, rid, digest, json.dumps(row)))
+                else:
+                    actual.write_receipt(tx, kind, owner, rid, row)
+            actual.set_runtime(tx, key, parent)
+        from test.test_pool_admission import build, Clock
+        (tmp_path / "accounts.json").write_text(json.dumps([{
+            "access_token": "old-synthetic-token", "account_id": "old-account",
+            "provider_account_identity": "account", "conversation_binding_ids": ["binding"],
+            "type": "Plus", "status": "禁用", "quota": 99, "source_type": "web",
+            "limits_progress": [{"feature_name": "image_gen", "remaining": 9}],
+            "capacity_observed_at": datetime.now(timezone.utc).isoformat(),
+        }, {
+            "access_token": "synthetic-token", "account_id": "other-account",
+            "provider_account_identity": "other-identity", "conversation_binding_ids": ["other-binding"],
+            "type": "Plus", "status": "正常", "quota": 99, "source_type": "web",
+            "limits_progress": [{"feature_name": "image_gen", "remaining": 9}],
+            "capacity_observed_at": datetime.now(timezone.utc).isoformat(),
+        }]))
+        _accounts, _other_store, pool = build(tmp_path, Clock())
+        pool.store = actual
+        monkeypatch.setattr(services.account_exit, "archived_exit", real_archived_exit)
+        monkeypatch.setattr("services.account_service.account_service", _accounts)
+        old_account = next(row for row in _accounts.admission_accounts() if row["provider_account_identity"] == "account")
+        assert services.account_exit.record_archived_work(actual, old_account, archived={"chat"}, visible=set()) == 1
+        assert _accounts.delete_accounts([old_account["access_token"]])["removed"] == 1
+        images.admission = pool
+        text_service = TextTaskService(actual.path, runner=Mock(), clock=pool.clock, admission=pool)
+        completion = GenerationCompletionService(text_service, images, WorkLifecycleService(text_service, images, clock=pool.clock),
+                                                  clock=pool.clock)
+        if terminal == "stopped-resume":
+            pool._stop.set()
+            completion.process_one()
+            with actual.connect() as tx:
+                assert not actual.read_receipt(tx, "image", owner, "queued").get("_retired_image_reservation")
+            pool._stop.clear()
+        if terminal == "reserved-restart":
+            reserved = reserve(actual, owner, "queued", pool.clock.now)
+            assert reserved
+            with actual.connect() as tx:
+                assert actual.read_receipt(tx, "image", owner, reserved["attempt_id"]) is None
+                pre_registration_root = actual.read_receipt(tx, "image", owner, "queued")
+            from services.retired_image_handoff import read_projection
+            pre_registration = read_projection(actual, owner, pre_registration_root)
+            assert pre_registration["status"] == "not_started" and pre_registration["result_ready"] is False
+            assert pre_registration["attempt_id"] == reserved["attempt_id"]
+            assert all(value is None for value in pre_registration["attempt_authority"].values())
+            completion = GenerationCompletionService(text_service, images,
+                WorkLifecycleService(text_service, images, clock=pool.clock), clock=pool.clock)
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        peer_store = TaskStore(actual.path)
+        peer_images = ImageTaskService(tmp_path / "peer-images.json", store=peer_store, admission=pool)
+        peer_text = TextTaskService(peer_store.path, runner=Mock(), clock=pool.clock, admission=pool)
+        peer_completion = GenerationCompletionService(peer_text, peer_images,
+            WorkLifecycleService(peer_text, peer_images, clock=pool.clock), clock=pool.clock)
+        barrier = Barrier(2)
+        def poll(worker):
+            barrier.wait(timeout=5)
+            worker.process_one()
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            list(workers.map(poll, (completion, peer_completion)))
+        with actual.connect() as tx:
+            real_state = actual.read_receipt(tx, "image", owner, "queued")["_retired_image_reservation"]
+            if terminal == "reserved-restart":
+                assert real_state == {**reserved, "registered": True}
+            assert tx.execute("SELECT count(*) FROM image_requests WHERE json_extract(receipt, '$._retired_image_handoff.original_id')='queued'").fetchone()[0] == 1
+        restarted = GenerationCompletionService(text_service, images, WorkLifecycleService(text_service, images, clock=pool.clock),
+                                                 clock=pool.clock)
+        restarted.process_one()  # restart/poll never allocates another child
+        with actual.connect() as tx:
+            original = actual.read_receipt(tx, "image", owner, "queued")
+            child = actual.read_receipt(tx, "image", owner, real_state["attempt_id"])
+            assert actual.read_receipt(tx, "image", owner, "old")["_turn_reserved"] is False
+            assert original["status"] == "queued" and original["_submission_started"] is False
+            assert child and child["status"] == "queued" and child["_submission_started"] is False
+            assert child["_retired_image_handoff"]["original_id"] == "queued"
+            from services.retired_image_handoff import switch_ready
+            assert switch_ready(actual, tx, actual.runtime(tx, key), child, 20.0)
+        from services.retired_image_handoff import read_projection
+        projection = read_projection(actual, owner, original)
+        assert projection["protocol"] == "image-retired-account-v1"
+        assert projection["original_id"] == "queued" and projection["attempt_id"] == child["id"]
+        assert projection["status"] == "queued" and projection["result_ready"] is False
+        assert projection["original_authority"]["parent_message_id"] == "answer-1"
+        assert all(value is None for value in projection["attempt_authority"].values())
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import api.task_results as task_results
+        monkeypatch.setattr(task_results, "image_task_service", images)
+        monkeypatch.setattr(task_results, "require_identity", lambda *_args, **_kwargs: {"id": owner, "role": "admin"})
+        monkeypatch.setattr(task_results, "require_image_policy", lambda *_args, **_kwargs: None)
+        app = FastAPI()
+        app.include_router(task_results.create_router())
+        with TestClient(app) as client:
+            unbound_root = client.get("/api/task-results/image/queued").json()
+            unbound_child = client.get("/api/task-results/image/" + child["id"]).json()
+        assert unbound_root["status"] == "queued" and unbound_root["retired_image_successor"] == projection
+        assert unbound_child["status"] == "queued" and unbound_child["result_ready"] is False
+
+        sends = []
+        preparations = []
+        def image_handler(payload):
+            from services.request_context import current_request
+            preparations.append(payload["prompt"])
+            context = current_request.get()
+            context.before_send()
+            payload["progress_callback"].record_submission_started()
+            sends.append((payload["prompt"], payload["images"], payload["provider_account_identity"]))
+            context.release_turn()
+            return {"data": [{"b64_json": "c2F2ZWQ="}],
+                    "_provider_binding_id": payload["provider_binding_id"],
+                    "_provider_account_identity": payload["provider_account_identity"],
+                    "_conversation_id": "new-chat", "_parent_message_id": "new-answer"}
+        images.edit_handler = image_handler
+        pool.register("image", lambda context, body: images._run_task(
+            owner + ":" + context.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+        if terminal == "quota-resume":
+            import time
+            pool.clock.now = int(time.time()) + 1
+            class WallClock(datetime):
+                @classmethod
+                def now(cls, tz=None): return cls.fromtimestamp(pool.clock.now, tz)
+            monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
+            _accounts.update_account("synthetic-token", {"limits_progress": [{"feature_name": "image_gen", "remaining": 0}],
+                "capacity_observed_at": datetime.fromtimestamp(pool.clock.now, timezone.utc).isoformat(),
+                "capacity_used_since_observation": False}, quiet=True)
+            assert pool.claim_next() is None
+            with actual.connect() as tx:
+                waiting_child = actual.read_receipt(tx, "image", owner, child["id"])
+                waiting_parent = actual.runtime(tx, key)
+            assert waiting_parent["admission_control"]["slot_held"] is False
+            assert waiting_child["waiting"]["next_check_at"] == pool.clock.now + 1800
+            pool.clock.now += 1
+            _accounts.update_account("synthetic-token", {"limits_progress": [{"feature_name": "image_gen", "remaining": 9}],
+                "capacity_observed_at": datetime.fromtimestamp(pool.clock.now, timezone.utc).isoformat(),
+                "capacity_used_since_observation": False}, quiet=True)
+        claim = pool.claim_next()
+        if not claim:
+            with actual.connect() as tx:
+                details = actual.read_receipt(tx, "image", owner, child["id"])
+            account = _accounts.get_account("synthetic-token")
+            pytest.fail(str({"waiting": details.get("waiting"), "ready": details.get("_ready_at"),
+                "account": {k: account.get(k) for k in ("status", "managed_disabled", "limits_progress", "capacity_observed_at", "capacity_used_since_observation")}}))
+        assert claim.request_id == child["id"]
+        with TestClient(app) as client:
+            bound_root = client.get("/api/task-results/image/queued").json()
+            bound_child = client.get("/api/task-results/image/" + child["id"]).json()
+        bound = bound_root["retired_image_successor"]
+        assert bound_root["status"] == "queued" and bound["status"] == "running" and not bound["result_ready"]
+        assert bound_child["status"] == "running"
+        assert all(bound["attempt_authority"][k] for k in ("provider_binding_id", "provider_account_identity", "client_conversation_id"))
+        assert bound["attempt_authority"]["conversation_id"] is None and bound["attempt_authority"]["parent_message_id"] is None
+        from services.request_context import AdmissionLost
+        def reappear(token, identity, binding):
+            with _accounts.admission_transaction():
+                _accounts._accounts[token] = {**old_account, "access_token": token,
+                    "provider_account_identity": identity, "conversation_binding_ids": [binding], "status": "正常"}
+                _accounts._save_accounts()
+        # A reference upload can happen inside the handler before before_send.
+        # An old identity returning after claim must block even that preparation.
+        reappear("returned-before-preparation", "account", "different-binding")
+        pool.execute(claim)
+        assert preparations == [] and sends == []
+        with actual.connect() as tx:
+            assert actual.read_receipt(tx, "image", owner, "queued")["_submission_started"] is False
+            assert actual.read_receipt(tx, "image", owner, child["id"])["_submission_started"] is False
+        assert _accounts.delete_accounts(["returned-before-preparation"])["removed"] == 1
+        pool.clock.now += 2
+        claim = pool.claim_next()
+        assert claim and claim.request_id == child["id"]
+        reappear("returned-identity", "account", "different-binding")
+        with pytest.raises(AdmissionLost):
+            claim.before_send()
+        with actual.connect() as tx:
+            assert actual.read_receipt(tx, "image", owner, "queued")["_submission_started"] is False
+            assert actual.read_receipt(tx, "image", owner, child["id"])["_submission_started"] is False
+        assert _accounts.delete_accounts(["returned-identity"])["removed"] == 1
+        pool.clock.now += 2
+        claim = pool.claim_next()
+        assert claim and claim.request_id == child["id"]
+        reappear("returned-binding", "different-identity", "binding")
+        with pytest.raises(AdmissionLost):
+            claim.before_send()
+        assert _accounts.delete_accounts(["returned-binding"])["removed"] == 1
+        pool.clock.now += 2
+        claim = pool.claim_next()
+        assert claim and claim.request_id == child["id"]
+        with actual.transaction() as tx:
+            paused_parent = actual.runtime(tx, key)
+            paused_parent["admission_control"]["state"] = "paused"
+            actual.set_runtime(tx, key, paused_parent)
+        with pytest.raises(AdmissionLost):
+            claim.before_send()
+        with actual.transaction() as tx:
+            paused_parent = actual.runtime(tx, key)
+            paused_parent["admission_control"]["state"] = "active"
+            actual.set_runtime(tx, key, paused_parent)
+        pool.clock.now += 2
+        claim = pool.claim_next()
+        assert claim and claim.request_id == child["id"]
+        with actual.transaction() as tx:
+            changed = actual.read_receipt(tx, "image", owner, child["id"])
+            expected_client = changed["client_conversation_id"]
+            changed["client_conversation_id"] = "unrelated-client"
+            actual.write_receipt(tx, "image", owner, child["id"], changed)
+        with pytest.raises(AdmissionLost):
+            claim.before_send()
+        with actual.transaction() as tx:
+            changed = actual.read_receipt(tx, "image", owner, child["id"])
+            assert changed["_submission_started"] is False
+            changed["client_conversation_id"] = expected_client
+            actual.write_receipt(tx, "image", owner, child["id"], changed)
+        pool.clock.now += 2
+        claim = pool.claim_next()
+        assert claim and claim.request_id == child["id"]
+        if terminal == "unknown":
+            claim.before_send()
+            pool.update_claim(claim, status="unknown", upstream_outcome="unknown", upstream_unfinished=True,
+                              _executing=False, _turn_reserved=False)
+            restarted.process_one()
+            assert pool.claim_next() is None
+            with actual.connect() as tx:
+                unresolved = actual.read_receipt(tx, "image", owner, child["id"])
+                unchanged_root = actual.read_receipt(tx, "image", owner, "queued")
+                assert unresolved["status"] == "unknown" and unresolved["_submission_started"] is True
+                assert unchanged_root["status"] == "queued" and unchanged_root["_submission_started"] is False
+                assert tx.execute("SELECT count(*) FROM image_requests WHERE json_extract(receipt, '$._retired_image_handoff.original_id')='queued'").fetchone()[0] == 1
+            unknown_projection = read_projection(actual, owner, unchanged_root)
+            assert unknown_projection["status"] == "unknown" and unknown_projection["result_ready"] is False
+            with TestClient(app) as client:
+                unknown_root = client.get("/api/task-results/image/queued").json()
+                unknown_child = client.get("/api/task-results/image/" + child["id"]).json()
+            assert unknown_root["status"] == "queued" and unknown_root["retired_image_successor"] == unknown_projection
+            assert unknown_child["status"] == "unknown" and not unknown_child["result_ready"]
+            assert sends == []
+            return
+        pool.execute(claim)
+        with actual.connect() as tx:
+            sent_root = actual.read_receipt(tx, "image", owner, "queued")
+            sent_child = actual.read_receipt(tx, "image", owner, child["id"])
+            assert sent_root["status"] == "queued" and sent_root["_submission_started"] is False
+            assert sent_child["_submission_started"] is True
+            assert sent_child["status"] == "success"
+        assert sends == [(base["prompt"], base["images"], "other-identity")]
+        assert pool.claim_next() is None
+        final_projection = read_projection(actual, owner, sent_root)
+        assert final_projection["status"] == "succeeded" and final_projection["result_ready"] is True
+        assert final_projection["attempt_authority"]["conversation_id"] == "new-chat"
+        with actual.transaction() as tx:
+            contradictory = actual.read_receipt(tx, "image", owner, child["id"])
+            contradictory["upstream_submission_started"] = False
+            actual.write_receipt(tx, "image", owner, child["id"], contradictory)
+        contradictory_view = read_projection(actual, owner, sent_root)
+        assert contradictory_view["status"] == "unknown" and contradictory_view["result_ready"] is False
+        with actual.transaction() as tx:
+            contradictory = actual.read_receipt(tx, "image", owner, child["id"])
+            contradictory["upstream_submission_started"] = True
+            actual.write_receipt(tx, "image", owner, child["id"], contradictory)
+        if terminal == "missing-child":
+            # Synthetic storage-loss simulation: a recorded registration can
+            # never recreate its now-missing child, even after a restart.
+            with actual.transaction() as tx:
+                tx.execute("DELETE FROM image_requests WHERE task_key=?", (owner + ":" + child["id"],))
+            restarted.process_one()
+            with actual.connect() as tx:
+                assert actual.read_receipt(tx, "image", owner, child["id"]) is None
+            assert read_projection(actual, owner, sent_root) is None
+            assert pool.claim_next() is None and len(sends) == 1
+            return
+        with TestClient(app) as client:
+            root_get = client.get("/api/task-results/image/queued")
+            child_get = client.get("/api/task-results/image/" + child["id"])
+        assert root_get.status_code == 200 and root_get.json()["status"] == "queued"
+        assert root_get.json()["result_ready"] is False and root_get.json()["retired_image_successor"] == final_projection
+        assert child_get.status_code == 200 and child_get.json()["status"] == "succeeded"
+        with actual.connect() as tx:
+            assert actual.read_receipt(tx, "image", owner, "queued") == sent_root
+            assert actual.read_receipt(tx, "image", owner, child["id"]) == sent_child
+        from services.text_task_service import TextTaskService
+        def review_runner(body, on_cursor):
+            from services.request_context import current_request
+            current_request.get().before_send()
+            return {"content": "synthetic review passed", "provider_binding_id": body["provider_binding_id"],
+                    "provider_account_identity": body["provider_account_identity"],
+                    "conversation_id": body["conversation_id"], "parent_message_id": "review-answer"}
+        text_service.runner = review_runner
+        pool.register("text", lambda context, body: text_service._run(context.owner, context.request_id, body))
+        text_service.submit(owner, {"client_request_id": "review", "client_conversation_id": sent_child["client_conversation_id"],
+            "provider_binding_id": sent_child["provider_binding_id"],
+            "provider_account_identity": sent_child["provider_account_identity"], "conversation_id": "new-chat",
+            "parent_message_id": "new-answer", "model": "fixture-text",
+            "messages": [{"role": "user", "content": "review this image"}],
+            "product_work": {"product_ref": "product", "step_ref": "direct-listing.content.main-image-review:synthetic"}},
+            source="internal:listing")
+        review_claim = pool.claim_next()
+        assert review_claim and review_claim.request_id == "review"
+        pool.execute(review_claim)
+        with actual.connect() as tx:
+            review = actual.read_receipt(tx, "text", owner, "review")
+            assert review["status"] == "succeeded" and review["content"] == "synthetic review passed"
+        from services.product_work import ProductWorkService
+        lifecycle = ProductWorkService(text_service, images, clock=lambda: 1000.0)
+        reappear("returned-after-success", "account", "different-binding")
+        assert read_projection(actual, owner, sent_root) == final_projection
+        from services.work_lifecycle import WorkLifecycleError
+        with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_ARCHIVE_AUTHORITY_CHANGED"):
+            lifecycle.close({"id": owner, "role": "admin", "_trusted_source": "internal:listing"}, "product")
+        assert _accounts.delete_accounts(["returned-after-success"])["removed"] == 1
+        closed = lifecycle.close({"id": owner, "role": "admin", "_trusted_source": "internal:listing"}, "product")
+        assert closed["state"] == "closing"
+        archived = []
+        def archive_one(who, rid, value):
+            with actual.connect() as tx:
+                row = actual.read_receipt(tx, "text", who, rid) or actual.read_receipt(tx, "image", who, rid)
+            archived.append((rid, value, row["conversation_id"]))
+            return {"request_id": rid, "conversation_id": row["conversation_id"], "archived": value}
+        text_service.archive_product_work = archive_one
+        images.archive_product_work = archive_one
+        archives = WorkLifecycleService(text_service, images, clock=pool.clock)
+        for _ in range(5):
+            archives.process_one()
+            state = lifecycle.get({"id": owner, "role": "admin", "_trusted_source": "internal:listing"}, "product")
+            if state["state"] == "completed":
+                break
+        with actual.connect() as tx:
+            archive_rows = [json.loads(value) for value, in tx.execute("SELECT value FROM task_runtime WHERE name LIKE 'work:%'")]
+        assert state["state"] == "completed", json.dumps([row["archive"] for row in archive_rows])
+        assert archived == [("review", True, "new-chat")]
+        assert read_projection(actual, owner, sent_root) == final_projection
+
+
 def _quota_fixture(tmp_path, monkeypatch, upstream_model="", *, legacy_turns=1):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
