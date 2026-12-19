@@ -1324,9 +1324,140 @@ def test_a_resumed_program_with_no_current_original_must_not_reserve_a_slot(runt
             change = {"wrong_marker": {"tail": "foreign"}, "wrong_account": {"account": "another"},
                       "waiting": {"status": "waiting"}}[case]
             store.set_runtime(db, name, {**marker, **change})
-            handoffs = {}
-            program.reserve_continuations(store, db, {key: store.runtime(db, key)}, handoffs, runtime[0].now, set())
-            assert not handoffs
+            assert not program.continuation_places(store, db, {key: store.runtime(db, key)}, set())
     runtime[0].now += 70
     text.submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
     assert pool.claim_next().request_id == "competing"
+
+
+def _ending_program(runtime, stage):
+    pool = one_slot(runtime)
+    begin(runtime)
+    if stage == "image":
+        for _ in range(STEPS.index("image")):
+            series_answer(runtime, next_turn(runtime))
+    claim = next_turn(runtime)
+    assert claim.kind == stage
+    claim.before_send()
+    claim.terminal(True)
+    receipt = claim.receipt()
+    assert receipt["status"] == "running" and receipt["_upstream_terminal"] is True
+    assert not receipt["_turn_reserved"] and not program.ready_keys(runtime[2])
+    assert not receipt.get("content") and not receipt.get("data")
+    runtime[0].now += 6
+    return pool, claim
+
+
+@pytest.mark.parametrize("stage", ["text", "image"])
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_program_place_spans_transport_terminal_to_result_commit(runtime, stage, capacity):
+    pool, claim = _ending_program(runtime, stage)
+    settings = pool.settings()
+    pool.settings = lambda: {**settings, "chat_account_concurrency": capacity}
+    runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    if capacity == 2:
+        other = pool.claim_next()
+        assert other and other.request_id == "competing"
+        other.before_send()
+        runtime[0].now += 6
+        runtime[4].submit(OWNER, make_turn("additional", ref="product-work-v1:" + "d" * 64), source=SOURCE)
+    assert pool.claim_next() is None
+    # No new generation or replay merely because the transport was released.
+    original = claim.receipt()
+    assert original["_last_sent_sequence"] == original.get("_send_sequence", 0) == 0
+    assert sum(event["stage"] == "send_guard_passed" for event in original["_execution_timeline"]) == 1
+
+
+@pytest.mark.parametrize("stage", ["text", "image"])
+@pytest.mark.parametrize("condition", ["paused", "expired", "ended"])
+def test_program_place_does_not_charge_a_stale_local_save(runtime, stage, condition):
+    from test.test_original_procurement_intake import _series_controls
+    pool, claim = _ending_program(runtime, stage)
+    if condition == "paused":
+        svc, caller = _series_controls(runtime)
+        ctl = svc.admission_control(caller, PRODUCT, True, 0)["admission_control"]
+        assert ctl["state"] in ("paused", "pausing")
+    elif condition == "expired":
+        update_receipt(runtime, stage, OWNER, claim.request_id, _claim_until=runtime[0].now - 1)
+    else:
+        update_receipt(runtime, stage, OWNER, claim.request_id, _executing=False, _claim_id=None)
+    runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    assert pool.claim_next().request_id == "competing"
+
+
+@pytest.mark.parametrize("during_save", [True, False])
+def test_program_place_is_respected_by_non_program_work_and_release(runtime, during_save):
+    if during_save:
+        pool, _ = _ending_program(runtime, "text")
+    else:
+        pool = one_slot(runtime)
+        begin(runtime)
+        series_answer(runtime, next_turn(runtime))
+        runtime[0].now += 70
+    text_submit(runtime, "independent", product=None)
+    assert pool.claim_next() is None
+    if not during_save:
+        key, = program.ready_keys(runtime[2])
+        assert program.advance_one(runtime[4], runtime[5], key, lambda *_: {"state": "blocked", "code": "NO_SOURCE"})
+        assert pool.claim_next().request_id == "independent"
+
+
+
+@pytest.mark.parametrize("stage", ["text", "image", "calculation"])
+def test_prepared_competitor_rechecks_reserved_product_place_before_send(runtime, stage):
+    from services.pool_admission import PreparedCapacityBusy
+    if stage == "calculation":
+        pool = one_slot(runtime)
+        begin(runtime)
+        series_answer(runtime, next_turn(runtime))
+        runtime[0].now += 70
+    else:
+        pool, _ = _ending_program(runtime, stage)
+    settings = pool.settings()
+    pool.settings = lambda: {**settings, "chat_account_concurrency": 2}
+    runtime[4].submit(OWNER, make_turn("spare", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    other = pool.claim_next()
+    assert other and other.request_id == "spare"
+    pool.settings = lambda: settings
+    with pytest.raises(PreparedCapacityBusy):
+        pool.before_send(other, defer_prepared_capacity=True)
+    assert other.receipt()["_submission_started"] is False
+
+
+
+@pytest.mark.parametrize("stage", ["text", "image"])
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_live_program_setup_keeps_one_shared_slot_without_blocking_a_spare(runtime, stage, capacity):
+    pool = one_slot(runtime)
+    settings = pool.settings()
+    pool.settings = lambda: {**settings, "chat_account_concurrency": capacity}
+    begin(runtime)
+    if stage == "image":
+        for _ in range(STEPS.index("image")):
+            series_answer(runtime, next_turn(runtime))
+    original = next_turn(runtime)
+    assert original and original.kind == stage
+    assert original.receipt()["_submission_started"] is False
+    runtime[0].now += 6
+    text_submit(runtime, "other", product=None)
+    if capacity == 2:
+        spare = pool.claim_next()
+        assert spare and spare.request_id == "other"
+        spare.before_send()
+        runtime[0].now += 6
+        text_submit(runtime, "third", product=None)
+    assert pool.claim_next() is None
+    original.before_send()
+    assert original.receipt()["_submission_started"] is True
+
+
+def test_ready_next_turn_cannot_lose_its_account_to_an_older_independent_chat(runtime):
+    pool = one_slot(runtime)
+    begin(runtime)
+    original = next_turn(runtime)
+    text_submit(runtime, "other", product=None)
+    series_answer(runtime, original)
+    runtime[0].now += 70
+    claim = next_turn(runtime)
+    assert claim and claim.request_id == PRIOR
+    claim.before_send()

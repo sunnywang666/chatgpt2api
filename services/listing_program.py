@@ -115,35 +115,57 @@ def _notify(store, db, key, state, account=None):
     db.listing_ready = True
 
 
-def reserve_continuations(store, db, parents, handoffs, now, deferred):
-    """Preserve only places with a real successful tail, until its successor is saved.
+def _active_parent(store, db, parents, key, program_id):
+    # The send guard only reads the current account's active receipts. Fetch
+    # its exact parent by key instead of loading every historical product.
+    parent = parents.get(key) if parents is not None else store.runtime(db, key)
+    if (parent and parent.get("key") == key and parent.get("source") == _SOURCE
+            and parent.get("_listing_program") == program_id and parent.get("state") == "active"
+            and admission_control(parent)["state"] == "active"):
+        return parent
+    return None
 
-    The marker is inserted in the same commit as the answer. A fresh product
-    cannot take that place while validation or image conversion runs. No time
-    window, active browser, worker poll or workbench acknowledgement is used.
+
+def owns_program_place(store, db, parents, kind, owner, rid, row):
+    """Only the current member of an admitted program owns its account place."""
+    key, program_id = row.get("_product_work_key"), row.get("_listing_program")
+    if (not program_id or not key or row.get("_source") != _SOURCE
+            or row.get("_send_hold") or row.get("_recovery_paused")):
+        return False
+    parent = _active_parent(store, db, parents, key, program_id)
+    if not parent or parent.get("owner") != owner or not admission_control(parent)["slot_held"]:
+        return False
+    tail = (parent.get("members") or [{}])[-1]
+    return (tail.get("kind") == kind and tail.get("request_id") == rid and tail.get("owner") == owner
+            and tail.get("step_ref") == (row.get("_product_work") or {}).get("step_ref"))
+
+
+def continuation_places(store, db, parents, deferred):
+    """An account place moves from a live save to a ready tail in one commit.
+
+    This is a physical place, also for competing legacy continuations or
+    already prepared work. No timeout or workbench acknowledgement is needed.
+    Installing the successor clears the marker in its own transaction.
     """
-    import math
+    places = {}
     for name, raw in db.execute("SELECT name,value FROM task_runtime WHERE name GLOB 'listing_advance:*'"):
         key = name[len(_READY):]
-        parent = parents.get(key)
-        if not parent or key in deferred or parent.get("state") != "active":
-            continue
         marker = json.loads(raw)
+        if key in deferred or not marker.get("account"):
+            continue
+        parent = _active_parent(store, db, parents, key, marker["id"])
+        if not parent or (parent.get("members") or [{}])[-1].get("request_id") != marker["tail"]:
+            continue
         control = admission_control(parent)
-        if (marker.get("account") and marker["id"] == parent.get("_listing_program")
-                and control["state"] == "active"
-                and (parent.get("members") or [{}])[-1].get("request_id") == marker["tail"]):
-            if not control["slot_held"]:
-                # Resume releases the old lease. While the next descriptor is
-                # computed, reserve only a proven ready tail on this account.
-                # A queued, quota-blocked member has no such result.
-                state = store.runtime(db, _PROGRAM + key)
-                if (control["version"] < 1 or not state or state.get("id") != marker["id"]
-                        or not _current(store, db, key, state, reservation_account=marker["account"])):
-                    continue
-            # The planner expects a timestamp. This is valid for the current
-            # decision only. The next admission reads the same durable marker.
-            handoffs.setdefault(marker["account"], []).append(math.nextafter(now, math.inf))
+        if not control["slot_held"]:
+            # Resume releases the old lease. Reserve only an exact ready
+            # result. A queued, quota-blocked member has no such result.
+            state = store.runtime(db, _PROGRAM + key)
+            if (control["version"] < 1 or not state or state.get("id") != marker["id"]
+                    or not _current(store, db, key, state, reservation_account=marker["account"])):
+                continue
+        places[key] = marker["account"]
+    return places
 
 
 def on_saved(db, kind, owner, rid, row, store=None):

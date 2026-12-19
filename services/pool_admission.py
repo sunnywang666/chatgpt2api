@@ -2431,9 +2431,10 @@ class PoolAdmission:
         product_works = product_state or {}
         product_handoffs = (self.store.product_handoffs(product_works, now)
                     if db is not None and not capacity_only and not dashboard else {})
-        if (self.listing_executor is not None and db is not None and not capacity_only and not dashboard):
-            from services.listing_program import reserve_continuations
-            reserve_continuations(self.store, db, product_works, product_handoffs, now, self.listing_executor.deferred())
+        program_places = {}
+        if self.listing_executor is not None and db is not None:
+            from services.listing_program import continuation_places, owns_program_place
+            program_places = continuation_places(self.store, db, product_state, self.listing_executor.deferred())
         if inspected_series is not None:
             from services.listing_sequence import protect_just_committed
             if protect_just_committed(db, product_works, inspected_series, product_handoffs, now):
@@ -2735,6 +2736,16 @@ class PoolAdmission:
             # never prove a live send or allow speculative setup overlap.
             deadline = scheduling_time(r.get("_claim_until")) if status == "running" else None
             live_claim = deadline is not None and deadline > now
+            # Program setup, the committed model turn and a live local save
+            # share one place across text and image. The final send guard
+            # counts its own reservation as a turn, never also as setup.
+            program_local = (live_claim and r.get("_listing_program") and self.listing_executor is not None
+                             and db is not None and r.get("provider_account_identity")
+                             and (_preparing_chat(r) or (r.get("_claim_id") and r.get("_executing") is True
+                                and r.get("_submission_started") is True and r.get("_upstream_terminal") is True))
+                             and owns_program_place(self.store, db, product_state, kind, owner, request_id, r))
+            if program_local:
+                program_places[r["_product_work_key"]] = r["provider_account_identity"]
             if status == "running" and r.get("_executing") and (live_claim or deadline is None and r.get("_claim_id")):
                 active_bytes += int(r.get("_input_bytes") or 0)
                 if kind == "image" or r.get("_operation") == "image":
@@ -2744,7 +2755,7 @@ class PoolAdmission:
                     if (r.get("_submission_started") is True and r.get("_upstream_terminal") is True
                             and r.get("_turn_reserved") is False):
                         finishing_text += 1
-            if resource and (not capacity_only or dashboard) and _preparing_chat(r):
+            if resource and not program_local and (not capacity_only or dashboard) and _preparing_chat(r):
                 family = "image" if kind == "image" or r.get("_operation") == "image" else "text"
                 preparing[family, resource] = preparing.get((family, resource), 0) + 1
                 # Setup can legitimately overlap across transports, but both
@@ -2842,6 +2853,9 @@ class PoolAdmission:
                 elif valid_parent and parent.get("state") == "active":
                     product_fair_group = "product-continuation"
                     product_lane = "continuation"
+                    if (self.listing_executor is not None and db is not None and r.get("_listing_program")
+                            and owns_program_place(self.store, db, product_state, kind, owner, request_id, r)):
+                        product_lane = "program"
                 elif valid_parent and parent.get("state") == "queued" and parent.get("slot_held") is False:
                     product_fair_group = "product-new"
                     product_lane = "new"
@@ -2963,6 +2977,9 @@ class PoolAdmission:
             plan = self.accounts._normalize_account_type(account.get("type"))
             image_slots = image_capacity(account, settings)
             turn_key, image_key = "chat_turn:" + key, "image:" + key
+            if program_places:
+                occupied[turn_key] = occupied.get(turn_key, 0) + sum(
+                    reserved == identity for reserved in program_places.values())
             # Account activity and send pacing are separate controls. The
             # default remains one active Chat turn per account; a validated
             # setting may raise it without changing the 10/60s pacing clocks.
