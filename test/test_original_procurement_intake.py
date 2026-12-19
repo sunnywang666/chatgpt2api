@@ -87,6 +87,9 @@ def http(runtime, monkeypatch):
         invoke.get = lambda: client.get(path + "/original-intake", headers=headers)
         invoke.series = lambda data: client.post("/api/conversation-bindings/text-sequences/procurement",
                                                   json=data, headers=headers)
+        series_path = "/api/conversation-bindings/text-sequences/procurement"
+        invoke.pending = lambda: client.get(series_path + "/" + ORIGINAL + "/prepared", headers=headers)
+        invoke.activate = lambda proof: client.post(series_path + "/activate", json=proof, headers=headers)
         yield invoke
 
 
@@ -578,6 +581,159 @@ def test_series_keep_legacy_work_scope_without_borrowing_a_new_callers_fairness(
         assert "fairness" not in claim.receipt()["_product_work"]
         series_answer(runtime, claim)
     assert runtime[3].claim_next() is None
+
+
+@pytest.mark.parametrize("rival", ["other_series", "first", "next", "image", "cross_product"])
+def test_prepared_series_cannot_be_overtaken_by_a_single_message_or_another_group(runtime, http, rival):
+    from uuid import uuid4
+    from services.work_lifecycle import WorkLifecycleError
+    from test.test_product_work_admission import image_submit
+
+    proof = http.series({"turns": three_turns(), "prepare_only": True}).json()
+    if rival == "other_series":
+        second = three_turns()
+        for turn in second:
+            turn["client_request_id"] = str(uuid4())
+        assert http.series({"turns": second, "prepare_only": True}).status_code == 409
+        assert http.series({"turns": second}).status_code == 409
+    elif rival == "image":
+        with pytest.raises(WorkLifecycleError, match="PROCUREMENT_SERIES_ACTIVE"):
+            image_submit(runtime, "early-photo", owner=OWNER, source=SOURCE, product=PRODUCT)
+    else:
+        other = "product-work-v1:" + "a" * 64
+        candidate = make_turn(str(uuid4()) if rival == "first" else PRIOR, ref=other if rival == "cross_product" else PRODUCT)
+        with pytest.raises(WorkLifecycleError):
+            runtime[4].submit(OWNER, candidate, source=SOURCE)
+    assert runtime[3].claim_next() is None
+    assert http.pending().json() == proof
+    assert http.activate(proof).status_code == 200
+    assert runtime[3].claim_next().request_id == ORIGINAL
+
+
+@pytest.mark.parametrize("source", [SOURCE, "internal:content", None])
+@pytest.mark.parametrize("step", ["first", "child", "active_child"])
+def test_unrelated_text_cannot_take_a_frozen_request_id(runtime, http, source, step):
+    from services.work_lifecycle import WorkLifecycleError
+
+    proof = http.series({"turns": three_turns(), "prepare_only": True}).json()
+    rid = ORIGINAL if step == "first" else PRIOR
+    if step == "active_child":
+        assert http.activate(proof).status_code == 200
+    plain = {"client_request_id": rid, "client_conversation_id": "an-unrelated-conversation",
+             "messages": [{"role": "user", "content": "separate"}], "model": "fixture-text"}
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_SERIES_CONFLICT"):
+        runtime[4].submit(OWNER, plain, source=source)
+    assert read(runtime, "text", OWNER, rid) is None
+    # Different users' request ids remain independent, including after prepare.
+    assert runtime[4].submit("other", plain, source=source)["status"] == "queued"
+    assert http.activate(proof).status_code == 200
+    assert read(runtime, "text", OWNER, ORIGINAL)["status"] == "queued"
+
+
+def test_staged_series_survives_lost_receipts_but_does_not_send_on_prepare(runtime, http):
+    turns = three_turns()
+    response = http.series({"turns": turns, "prepare_only": True})
+    assert response.status_code == 200, response.text
+    proof = response.json()
+    assert set(proof) == {"state", "product_ref", "request_ids", "activation_id"}
+    assert proof["state"] == "prepared" and proof["product_ref"] == PRODUCT
+    assert proof["request_ids"] == [t["client_request_id"] for t in turns]
+    assert http.pending().json() == proof
+    assert http.series({"turns": turns, "prepare_only": True}).json() == proof
+    assert runtime[3].claim_next() is None
+    assert not read(runtime, "text", OWNER, ORIGINAL)
+    assert http.series({"turns": turns}).status_code == 409
+    assert runtime[3].claim_next() is None
+    # Both a request which never arrived and an ACK lost after commit leave
+    # only the same one-use activation. An old worker cannot enqueue a copy.
+    assert http.activate(proof).json()["request_id"] == ORIGINAL
+    assert http.pending().status_code == 404
+    assert http.activate(proof).json()["request_id"] == ORIGINAL
+    assert http.series({"turns": turns, "prepare_only": True}).status_code == 409
+    for turn in turns:
+        claimed = runtime[3].claim_next()
+        assert claimed.request_id == turn["client_request_id"]
+        assert runtime[2].load_input(claimed.receipt()["_input_ref"])["messages"] == turn["messages"]
+        series_answer(runtime, claimed)
+    assert http.activate(proof).json()["request_id"] == ORIGINAL
+    assert runtime[3].claim_next() is None
+
+
+@pytest.mark.parametrize("fault", ["id", "order", "tail", "product", "extra", "user", "owner", "source",
+                                   "ticket", "input", "changed", "original"])
+def test_prepared_group_never_takes_an_unproven_activation(runtime, http, monkeypatch, fault):
+    from services.original_procurement import _scope_key, _ticket
+    turns = three_turns()
+    proof = http.series({"turns": turns, "prepare_only": True}).json()
+    with runtime[2].connect() as db:
+        permit = runtime[2].runtime(db, _scope_key(ORIGINAL))
+    if fault == "id":
+        proof["activation_id"] = "1" * 32
+    elif fault == "order":
+        proof["request_ids"][1:] = proof["request_ids"][1:][::-1]
+    elif fault == "tail":
+        proof["request_ids"].pop()
+    elif fault == "product":
+        proof["product_ref"] = "product-work-v1:" + "1"*64
+    elif fault == "extra":
+        proof["turns"] = turns
+    elif fault in ("user", "owner"):
+        monkeypatch.setattr(api, "require_identity", lambda *_args, **_kw: (
+            {"id": OWNER, "role": "user"} if fault == "user" else {"id": "another", "role": "admin"}))
+        assert http.pending().status_code == 404
+    elif fault == "source":
+        monkeypatch.setattr(api, "trusted_source", lambda *_: "internal:copy")
+    elif fault == "ticket":
+        _ticket(runtime[2], permit["ticket"]).unlink()
+    elif fault == "input":
+        (runtime[2].input_dir / permit["inputs"][-1]).unlink()
+    elif fault == "changed":
+        turns[-1]["messages"][0]["content"][2]["image_url"]["url"] = "data:image/png;base64,YWJjZA=="
+        assert http.series({"turns": turns, "prepare_only": True}).status_code == 409
+        import json
+        (runtime[2].input_dir / permit["inputs"][-1]).write_text(json.dumps(turns[-1]))
+    else:
+        from services.work_lifecycle import WorkLifecycleError
+        with pytest.raises(WorkLifecycleError):
+            runtime[4].submit(OWNER, turns[0], source=SOURCE)
+        assert runtime[3].claim_next() is None
+        return
+    assert http.activate(proof).status_code in (404, 409, 422)
+    assert not read(runtime, "text", OWNER, ORIGINAL)
+    assert runtime[3].claim_next() is None
+
+
+def test_restoring_prepared_input_cannot_activate_a_spent_original(runtime, http, tmp_path):
+    from contextlib import closing
+    import sqlite3
+    turns = three_turns()
+    proof = http.series({"turns": turns, "prepare_only": True}).json()
+    snapshot = tmp_path / "staged.sqlite3"
+    store = runtime[2]
+    with store.connect() as live, closing(sqlite3.connect(snapshot)) as backup:
+        live.backup(backup)
+    assert http.activate(proof).status_code == 200
+    assert runtime[3].claim_next().request_id == ORIGINAL
+    with closing(sqlite3.connect(snapshot)) as backup, store.connect() as live:
+        backup.backup(live)
+    assert http.pending().status_code == 404
+    assert http.activate(proof).status_code == 409
+    assert http.series({"turns": turns, "prepare_only": True}).status_code == 409
+    assert http.series({"turns": turns}).status_code == 409
+    assert runtime[3].claim_next() is None
+
+
+def test_only_one_activation_can_consume_a_prepared_group(runtime, http):
+    from services.listing_sequence import activate
+    turns = three_turns()
+    proof = http.series({"turns": turns, "prepare_only": True}).json()
+    with ThreadPoolExecutor(4) as threads:
+        calls = [threads.submit(activate, runtime[4], OWNER, proof, SOURCE) for _ in range(4)]
+    assert [f.result()["request_id"] for f in calls] == [ORIGINAL] * 4
+    assert runtime[3].claim_next().request_id == ORIGINAL
+    assert runtime[3].claim_next() is None
+    with runtime[2].connect() as db:
+        assert db.execute("SELECT count(*) FROM requests WHERE id=?", (ORIGINAL,)).fetchone()[0] == 1
 
 
 def test_series_http_single_acceptance_persists_all_turns_and_never_echoes_private_inputs(runtime, http):

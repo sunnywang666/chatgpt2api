@@ -92,6 +92,122 @@ def preview(service, owner, turns, source):
     return _submission(service, owner, turns, source)[1]
 
 
+def _stage_view(permit):
+    return {"state": "prepared", "activation_id": permit["activation_id"],
+            "request_ids": [entry[0] for entry in permit["entries"]], "product_ref": permit["product_ref"]}
+
+
+def _child(owner, first):
+    return {"state": "series_child", "owner": owner, "first": first}
+
+
+def require_unreserved_text(store, db, owner, rid):
+    """The requests primary key is independent of the route and product metadata."""
+    from services.original_procurement import _ID, _scope_key
+    if re.fullmatch(_ID, rid):
+        permit = store.runtime(db, _scope_key(rid))
+        if permit and permit.get("owner") == owner:
+            _require(permit.get("state") not in ("prepared_series", "activated_series", "series_child"))
+
+
+def _group_scope(owner, ref):
+    # Reserve the product during the short inert phase without making it
+    # visible to the scheduler. It is replaced atomically by the live parent.
+    return "prepared_listing:" + _key(_SOURCE, owner, ref)
+
+
+def _pending(store, db, owner, rid):
+    from services.original_procurement import _scope_key, live_ticket
+    permit = store.runtime(db, _scope_key(rid))
+    _require(permit and permit.get("state") == "prepared_series" and permit.get("owner") == owner
+             and permit.get("request_id") == rid and permit.get("source") == _SOURCE
+             and not store.read_receipt(db, "text", owner, rid) and live_ticket(store, permit)
+             and store.runtime(db, _group_scope(owner, permit["product_ref"])) == rid
+             and all(store.runtime(db, _scope_key(item)) == _child(owner, rid)
+                     for item, _ in permit["entries"][1:]))
+    return permit
+
+
+def prepare(service, owner, turns, source):
+    """Save all inputs before the first dispatch is armed. This cannot create a task."""
+    import secrets
+    from services.original_procurement import _scope_key, arm_scope
+    entries, prior = _submission(service, owner, turns, source)
+    _require(prior is None)
+    store, rid = service.store, entries[0][0]
+    ref = turns[0]["product_work"]["product_ref"]
+    with store.connect() as db:
+        if store.runtime(db, _scope_key(rid)) is not None:
+            existing = _pending(store, db, owner, rid)
+            _require(existing["entries"] == entries and existing["product_ref"] == ref)
+            return _stage_view(existing)
+    refs = []
+    try:
+        for turn in turns:
+            refs.append(store.save_input(turn))
+        with store.transaction() as db:
+            if store.runtime(db, _scope_key(rid)) is not None:
+                existing = _pending(store, db, owner, rid)
+                _require(existing["entries"] == entries and existing["product_ref"] == ref)
+                return _stage_view(existing)
+            _require(not store.runtime(db, _key(source, owner, ref))
+                     and store.runtime(db, _group_scope(owner, ref)) is None)
+            store.set_runtime(db, _group_scope(owner, ref), rid)
+            for item, _ in entries:
+                _require(store.runtime(db, _scope_key(item)) is None
+                         and not db.execute("SELECT 1 FROM requests WHERE id=? LIMIT 1", (item,)).fetchone())
+                if item != rid:
+                    store.set_runtime(db, _scope_key(item), _child(owner, rid))
+            permit = {"state": "prepared_series", "owner": owner, "source": source,
+                      "request_id": rid, "product_ref": ref, "entries": entries, "inputs": refs,
+                      "activation_id": secrets.token_hex(16)}
+            arm_scope(store, db, permit)
+        return _stage_view(permit)
+    finally:
+        # A lost commit acknowledgement must never delete another submitter's
+        # retained inputs, or a group that was activated in the meantime.
+        with store.connect() as db:
+            keep = store.runtime(db, _scope_key(rid)) or {}
+            saved = store.read_receipt(db, "text", owner, rid) or {}
+        if refs and keep.get("inputs") != refs and saved.get("_input_ref") != refs[0]:
+            for name in refs:
+                (store.input_dir / name).unlink(missing_ok=True)
+
+
+def pending(service, owner, rid):
+    from services.original_procurement import _ID
+    _require(isinstance(rid, str) and re.fullmatch(_ID, rid))
+    with service.store.connect() as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN DEFERRED")
+        return _stage_view(_pending(service.store, db, owner, rid))
+
+
+def activate(service, owner, claim, source):
+    """Consume only the pre-existing frozen group. No caller input can reconstruct a lost group."""
+    _require(source == _SOURCE and service.admission is not None)
+    ids = claim["request_ids"]
+    rid = ids[0]
+    with service.store.connect() as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN DEFERRED")
+        accepted = service.store.read_receipt(db, "text", owner, rid)
+        if accepted:
+            _require(accepted.get("_listing_activation") == claim and accepted.get("_source") == source)
+            return service._public(accepted)
+        permit = _pending(service.store, db, owner, rid)
+    _require(_stage_view(permit) == claim)
+    try:
+        turns = [service.store.load_input(name) for name in permit["inputs"]]
+    except (OSError, TypeError, ValueError):
+        _require(False)
+    _validate(owner, turns, source)
+    _require(permit["entries"] == [list(service._submission_identity(owner, turn)) for turn in turns])
+    with locking_product_conversations([turns[0]]):
+        return service._submit_prepared(owner, turns[0], source=source,
+                                        _series=(permit["entries"], permit["inputs"][1:]), _activation=permit)
+
+
 def submit(service, owner, turns, source):
     entries, prior = _submission(service, owner, turns, source)
     if prior is not None:
@@ -231,8 +347,25 @@ def _next(store, db, plan):
             current.get("_listing_replacement"))
 
 
-def attach(service, db, owner, receipt, body, previous, series, continuation):
-    """Check and move the program cursor in the same transaction as the ordinary receipt."""
+def attach(service, db, owner, receipt, body, previous, series, continuation, activation=None):
+    """Check and advance the program cursor in the ordinary receipt transaction."""
+    from services.original_procurement import _scope_key
+    rid = receipt["request_id"]
+    if activation is not None:
+        _require(series is not None and continuation is None)
+        if previous:
+            _require(previous.get("_listing_activation") == _stage_view(activation))
+        else:
+            _require(_pending(service.store, db, owner, rid) == activation
+                     and activation["entries"] == series[0] and activation["inputs"][1:] == series[1])
+            db.execute("DELETE FROM task_runtime WHERE name=?", (_group_scope(owner, activation["product_ref"]),))
+            receipt["_listing_activation"] = _stage_view(activation)
+            service.store.set_runtime(db, _scope_key(rid), {"state": "activated_series", "owner": owner, "request_id": rid})
+    elif continuation is not None:
+        child = service.store.runtime(db, _scope_key(rid))
+        if child is not None:
+            _require(not previous and child == _child(owner, continuation[0]["first"]))
+            db.execute("DELETE FROM task_runtime WHERE name=?", (_scope_key(rid),))
     work = body.get("product_work")
     if series is None and continuation is None:
         return
@@ -243,7 +376,6 @@ def attach(service, db, owner, receipt, body, previous, series, continuation):
     store = service.store
     slot = _PREFIX + key
     existing = store.runtime(db, slot)
-    rid = receipt["request_id"]
     if series is not None:
         entries, refs = series
         if previous:
@@ -251,7 +383,9 @@ def attach(service, db, owner, receipt, body, previous, series, continuation):
             return
         _require(existing is None and not store.runtime(db, key))
         for item, _ in entries[1:]:
-            _require(not db.execute("SELECT 1 FROM requests WHERE owner=? AND id=?", (owner, item)).fetchone())
+            expected = _child(owner, rid) if activation else None
+            _require(store.runtime(db, _scope_key(item)) == expected
+                     and not db.execute("SELECT 1 FROM requests WHERE owner=? AND id=?", (owner, item)).fetchone())
         receipt.update(_listing_first=rid, _listing_index=0, _listing_series=entries,
                        _listing_inputs=refs, _listing_more=True)
     elif continuation is not None:
