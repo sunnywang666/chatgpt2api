@@ -959,14 +959,14 @@ def _archived_gallery_branch(store, owner, original, previous):
         seen.add(cursor)
 
 
-def _queued_source(store, db, owner, rid, digest, old, child_id):
+def _queued_source(store, db, owner, rid, digest, old, child_id, *, completed_read=False):
     """Only a never-claimed listing turn or its exact committed replacement."""
     from services.product_work import (_cancel_unsent_eligible, _cancelled_unsent_step,
         _key, _saved_current_session_result, admission_control)
     from services.task_store import _send_hold_eligible
     from services.text_task_service import TextTaskService as Text
 
-    from services.account_exit import archived_exit
+    from services.account_exit import archived_exit, covered_by_archive
 
     meta = old.get("_product_work")
     from services.account_state_lock import AccountStateBusy
@@ -975,7 +975,17 @@ def _queued_source(store, db, owner, rid, digest, old, child_id):
     except AccountStateBusy:
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     steps = ("direct-listing.content.copy:", "direct-listing.generic.recovery:", "direct-listing.gallery.review:")
-    if departed:
+    # A re-added login must block fresh work, but cannot revoke the proof
+    # behind an already saved replacement. Only a read-only GET can use it.
+    archived_read = False
+    if completed_read and child_id and old.get("status") == "cancelled":
+        child = store.read_receipt(db, "text", owner, child_id)
+        archived_read = (db.execute("PRAGMA query_only").fetchone()[0] == 1
+                         and _saved_current_session_result(child)
+                         and not child.get("_recovery_paused") and not child.get("_send_hold")
+                         and child.get("_supersedes_request_id") == rid
+                         and covered_by_archive(store, db, old))
+    if departed or archived_read:
         steps += ("direct-listing.procurement.source-facts:", "direct-listing.content.attributes:")
     if (not isinstance(meta, dict) or not isinstance(meta.get("product_ref"), str)
             or not str(meta.get("step_ref")).startswith(steps)
@@ -1046,7 +1056,7 @@ def _queued_source(store, db, owner, rid, digest, old, child_id):
     if not refs:
         reject()
     if cursor != body["parent_message_id"]:
-        if not departed or images:
+        if not (departed or archived_read) or images:
             reject()
         _archived_gallery_branch(store, owner, old, previous)
         refs = refs[:1]
@@ -1061,7 +1071,8 @@ def _queued_source(store, db, owner, rid, digest, old, child_id):
 
 def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
            allow_late_original=False, prepare_copy=False, failed_copy_result=None, gallery_preview=None,
-           gallery_child_id=None, gallery_read=False, allow_queued=False, registered_child=None):
+           gallery_child_id=None, gallery_read=False, allow_queued=False, registered_child=None,
+           completed_read=False):
     from services.advanced_session_successor import _idle, has_independent_hold
     from services.product_work import admission_control
     from services.text_task_service import TextTaskService
@@ -1078,7 +1089,8 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
     if allow_queued and original.get("status") in {"queued", "cancelled"}:
         if mode is not None or failed_copy_result is not None:
             reject()
-        return _queued_source(store, db, owner, original_id, row[0], original, registered_child)
+        return _queued_source(store, db, owner, original_id, row[0], original, registered_child,
+                              completed_read=completed_read)
     non_text = _non_text_recognition(original)
     correction = (_missing_copy_correction(store, db, owner, original, now,
                                            historical=allow_late_original)
@@ -1495,7 +1507,7 @@ def gallery_archive_chain(store, db, parent, old, current, now):
 
 
 def validate(store, db, owner, child, now, *, body=None, registering=False,
-             require_target_current=True, closing_review=False):
+             require_target_current=True, closing_review=False, completed_read=False):
     from services.account_service import account_service
     from services.model_service import model_catalog_service
 
@@ -1535,6 +1547,7 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     digest, old, parent = source(store, db, owner, original_id, now,
         input_hash=marker.get("original_input_hash"), mode=None if queued else marker.get("mode"),
         allow_queued=queued, registered_child=child["request_id"] if queued and not registering else None,
+        completed_read=completed_read and not registering and not require_target_current,
         gallery_child_id=child.get("request_id"), failed_copy_result=marker.get("failed_copy_result"),
         allow_late_original=unavailable and not registering and (
             late_child_observed(child) or switched))
