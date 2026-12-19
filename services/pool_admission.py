@@ -1389,6 +1389,7 @@ class PoolAdmission:
         # account guard still decide every actual capacity reservation.
         self._checking_send = set()
         self._thread = None
+        self.listing_executor = None
         self._next_codex_probe = 0.0
         self._next_image_probe = 0.0
         self._quota_checks = {}
@@ -1443,11 +1444,15 @@ class PoolAdmission:
         with self._worker_lock:
             if self._thread is None:
                 self._thread = self._start_worker("original-task-admission", self._loop)
+                if self.listing_executor is not None:
+                    self._start_worker("listing-continuations", self.listing_executor.run)
 
     def stop(self, *, timeout=2.0):
         with self._worker_lock:
             self._stop.set()
             workers = tuple(self._workers)
+            if self.listing_executor is not None:
+                self.listing_executor.signal.set()
         self.wake()
         # Use one budget across all writers. A timed-out caller can join the
         # same workers later. Never detach their store or replace their claims.
@@ -2426,6 +2431,9 @@ class PoolAdmission:
         product_works = product_state or {}
         product_handoffs = (self.store.product_handoffs(product_works, now)
                     if db is not None and not capacity_only and not dashboard else {})
+        if (self.listing_executor is not None and db is not None and not capacity_only and not dashboard):
+            from services.listing_program import reserve_continuations
+            reserve_continuations(db, product_works, product_handoffs, now, self.listing_executor.deferred())
         if inspected_series is not None:
             from services.listing_sequence import protect_just_committed
             if protect_just_committed(db, product_works, inspected_series, product_handoffs, now):
@@ -3719,6 +3727,8 @@ class PoolAdmission:
             selection = choose_next(snapshot, now)
             from services.quota_wait import depleted_checks
             quota_checks, quota_waits, quota_exclusive = depleted_checks(snapshot, planning_rows, now)
+            from services.listing_program import additional_quota_checks
+            additional_quota_checks(self.store, db, snapshot, planning_rows, planning_receipts, quota_checks, now)
             product_work.release_quota_waits(self.store, db, product_state, receipts, quota_waits)
             waiting_active_work_counts = workflow_scheduling.active_work_counts(planning_receipts)
             for deferred in selection.deferred:
@@ -4984,6 +4994,8 @@ def configure_original_task_admission():
     text_task_service.admission = admission
     admission.listing_text = text_task_service
     image_task_service.admission = admission
+    from services.listing_program import configured_executor
+    admission.listing_executor = configured_executor(text_task_service, image_task_service)
     from services.work_lifecycle import WorkLifecycleService
     admission.work_lifecycle = WorkLifecycleService(text_task_service, image_task_service)
     from services.generation_completion import GenerationCompletionService

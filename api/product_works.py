@@ -108,6 +108,9 @@ def capability_payload(request, authorization, observation=None):
                     "capacity_source": "eligible_chat_turn_total", "cross_kind": True,
                     "close_after_archive": True, "adoption": True, "procurement_series": True,
                     "prepared_procurement_series": True}
+        admission = getattr(getattr(service, "text", None), "admission", None)
+        if getattr(admission, "listing_executor", None) is not None:
+            protocol["product_program"] = "wb-ozon-v1"
         if getattr(request, "query_params", {}).get("protocol_only") == "true":
             return protocol
         observed_read = getattr(service, "observe_product_capacity_limit", None)

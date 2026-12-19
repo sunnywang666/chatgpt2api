@@ -107,6 +107,9 @@ def require_unreserved_text(store, db, owner, rid):
     if re.fullmatch(_ID, rid):
         permit = store.runtime(db, _scope_key(rid))
         if permit and permit.get("owner") == owner:
+            if permit.get("state") == "program_turn":
+                from services.listing_program import require_registration
+                require_registration(permit, owner, rid)
             _require(permit.get("state") not in ("prepared_series", "activated_series", "series_child"))
 
 
@@ -151,7 +154,8 @@ def prepare(service, owner, turns, source):
                 _require(existing["entries"] == entries and existing["product_ref"] == ref)
                 return _stage_view(existing)
             _require(not store.runtime(db, _key(source, owner, ref))
-                     and store.runtime(db, _group_scope(owner, ref)) is None)
+                     and store.runtime(db, _group_scope(owner, ref)) is None
+                     and store.runtime(db, "listing_program:" + _key(_SOURCE, owner, ref)) is None)
             store.set_runtime(db, _group_scope(owner, ref), rid)
             for item, _ in entries:
                 _require(store.runtime(db, _scope_key(item)) is None
