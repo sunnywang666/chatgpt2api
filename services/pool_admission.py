@@ -2433,7 +2433,7 @@ class PoolAdmission:
                     if db is not None and not capacity_only and not dashboard else {})
         if (self.listing_executor is not None and db is not None and not capacity_only and not dashboard):
             from services.listing_program import reserve_continuations
-            reserve_continuations(db, product_works, product_handoffs, now, self.listing_executor.deferred())
+            reserve_continuations(self.store, db, product_works, product_handoffs, now, self.listing_executor.deferred())
         if inspected_series is not None:
             from services.listing_sequence import protect_just_committed
             if protect_just_committed(db, product_works, inspected_series, product_handoffs, now):

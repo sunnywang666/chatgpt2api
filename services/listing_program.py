@@ -58,13 +58,13 @@ def _hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _current(store, db, key, state):
+def _current(store, db, key, state, *, reservation_account=None):
     """Recheck ownership on both sides of any slow, read-only computation."""
     if not state or state.get("status") != "ready":
         return False
     parent = store.runtime(db, key)
     if not state["turns"]:
-        return parent is None
+        return parent is None and reservation_account is None
     if (not parent or parent.get("owner") != state["owner"] or parent.get("source") != _SOURCE
             or parent.get("state") != "active" or parent.get("_listing_program") != state["id"]
             or parent.get("fairness") != state["fairness"]
@@ -76,7 +76,10 @@ def _current(store, db, key, state):
     if (last["kind"], last["request_id"], last["step_ref"]) != (tail["kind"], (tail.get("quota_ids") or [tail["rid"]])[-1], tail["step_ref"]):
         return False
     row = _turn_result(store, db, key, state, tail)
-    return _finished(row, tail["kind"], key, state, tail)
+    if not _finished(row, tail["kind"], key, state, tail):
+        return False
+    return (reservation_account is None or (row["provider_account_identity"] == reservation_account
+                                            and tail.get("proof") == _proof(row, tail["kind"])))
 
 
 def _finished(row, kind, key, state, entry):
@@ -112,7 +115,7 @@ def _notify(store, db, key, state, account=None):
     db.listing_ready = True
 
 
-def reserve_continuations(db, parents, handoffs, now, deferred):
+def reserve_continuations(store, db, parents, handoffs, now, deferred):
     """Preserve only places with a real successful tail, until its successor is saved.
 
     The marker is inserted in the same commit as the answer. A fresh product
@@ -128,8 +131,16 @@ def reserve_continuations(db, parents, handoffs, now, deferred):
         marker = json.loads(raw)
         control = admission_control(parent)
         if (marker.get("account") and marker["id"] == parent.get("_listing_program")
-                and control["state"] == "active" and control["slot_held"]
+                and control["state"] == "active"
                 and (parent.get("members") or [{}])[-1].get("request_id") == marker["tail"]):
+            if not control["slot_held"]:
+                # Resume releases the old lease. While the next descriptor is
+                # computed, reserve only a proven ready tail on this account.
+                # A queued, quota-blocked member has no such result.
+                state = store.runtime(db, _PROGRAM + key)
+                if (control["version"] < 1 or not state or state.get("id") != marker["id"]
+                        or not _current(store, db, key, state, reservation_account=marker["account"])):
+                    continue
             # The planner expects a timestamp. This is valid for the current
             # decision only. The next admission reads the same durable marker.
             handoffs.setdefault(marker["account"], []).append(math.nextafter(now, math.inf))

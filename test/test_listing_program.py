@@ -1272,3 +1272,61 @@ def test_no_quote_read_before_the_whole_original_set_and_no_unverified_success(r
     assert admission.claim_next() is None
     with store.connect() as db:
         assert "market" not in store.runtime(db, program._PROGRAM + key)
+
+def test_resumed_successful_tail_preserves_priority_during_calculation(runtime):
+    from test.test_original_procurement_intake import _series_controls
+
+    pool = one_slot(runtime)
+    _, _, store, _, text, images = runtime
+    service, identity = _series_controls(runtime)
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    key, = program.ready_keys(store)
+    paused = service.admission_control(identity, PRODUCT, True, 0)["admission_control"]
+    assert paused["state"] == "paused" and not paused["slot_held"]
+    text.submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    resumed = service.admission_control(identity, PRODUCT, False, paused["version"])["admission_control"]
+    assert resumed["state"] == "active" and not resumed["slot_held"]
+    runtime[0].now += 70
+
+    def calculate(action, body):
+        assert pool.claim_next() is None, "a ready resumed original must precede a new product"
+        return rules(action, body)
+
+    assert program.advance_one(text, images, key, calculate)
+    assert pool.claim_next().request_id == PRIOR
+    assert len(program.read(store, OWNER, PRODUCT)["steps"]) == 2
+
+
+@pytest.mark.parametrize("case", ["pause", "backoff", "changed", "wrong_marker", "wrong_account", "waiting"])
+def test_a_resumed_program_with_no_current_original_must_not_reserve_a_slot(runtime, case):
+    from test.test_original_procurement_intake import _series_controls
+
+    pool = one_slot(runtime)
+    _, _, store, _, text, _ = runtime
+    service, identity = _series_controls(runtime)
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    key, = program.ready_keys(store)
+    paused = service.admission_control(identity, PRODUCT, True, 0)["admission_control"]
+    if case != "pause":
+        service.admission_control(identity, PRODUCT, False, paused["version"])
+    if case == "backoff":
+        pool.listing_executor.rules = lambda *_: (_ for _ in ()).throw(program.MarketUnavailable())
+        pool.listing_executor.process(key)
+        assert key in pool.listing_executor.deferred()
+    elif case == "changed":
+        update_receipt(runtime, "text", OWNER, ORIGINAL, content="different answer")
+    elif case in ("wrong_marker", "wrong_account", "waiting"):
+        with store.transaction() as db:
+            name = (program._PROGRAM if case == "waiting" else program._READY) + key
+            marker = store.runtime(db, name)
+            change = {"wrong_marker": {"tail": "foreign"}, "wrong_account": {"account": "another"},
+                      "waiting": {"status": "waiting"}}[case]
+            store.set_runtime(db, name, {**marker, **change})
+            handoffs = {}
+            program.reserve_continuations(store, db, {key: store.runtime(db, key)}, handoffs, runtime[0].now, set())
+            assert not handoffs
+    runtime[0].now += 70
+    text.submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    assert pool.claim_next().request_id == "competing"
