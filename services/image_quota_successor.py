@@ -195,7 +195,7 @@ def quota_result(store, db, root, current):
     return rows, winner
 
 
-def confirmed_history(store, db, root, *, current=None, registering=False, for_result=False):
+def confirmed_history(store, db, root, *, current=None, registering=False, for_result=False, read_only=False):
     """Re-read the same product, ordered attempts and frozen image bytes.
 
     The original receipt owns the single live reservation. Only a proved
@@ -237,7 +237,7 @@ def confirmed_history(store, db, root, *, current=None, registering=False, for_r
             origin = store.read_receipt(db, "image", owner, origin_id)
             if (not origin or root.get("upstream_submission_started") is not True or not retired_successor(origin, root)
                     or not covered_by_archive(store, db, origin, queued_owner=owner)
-                    or not switch_ready(store, db, work, root, time.time(), quota_chain=True)
+                    or not switch_ready(store, db, work, root, time.time(), quota_chain=True, read_only=read_only)
                     or not members or members[0].get("request_id") != origin_id):
                 return None
             members = members[1:]

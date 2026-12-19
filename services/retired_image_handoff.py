@@ -181,6 +181,37 @@ def independent_main_image(body):
     return True
 
 
+def _review_image_chain_end(store, db, parent, image):
+    """Locate the last physical member; only proved quota tails may be skipped."""
+    from services.image_quota_successor import _preserved_refusal, unsent_attempt
+    state = (image or {}).get("_completion") or {}
+    history = state.get("quota_history")
+    if not history:
+        return image.get("id") if image else None
+    try:
+        ids = [item["attempt_id"] for item in history] + [state["replacement_id"]]
+        winner = state["selected_id"]
+        members = parent["members"]
+        expected = [{"kind": "image", "owner": parent["owner"], "request_id": rid,
+                     "step_ref": image["_product_work"]["step_ref"]} for rid in ids]
+        first = members.index(expected[0])
+        if (ids[0] != image["id"] or len(ids) != len(set(ids)) or winner not in ids
+                or members[first:first + len(ids)] != expected):
+            return None
+        for i in range(ids.index(winner) + 1, len(ids)):
+            row = store.read_receipt(db, "image", parent["owner"], ids[i])
+            if not row:
+                return None
+            if i < len(history):
+                if not _preserved_refusal(row, history[i], for_result=True):
+                    return None
+            elif (not unsent_attempt(row) or row.get("error_code") != "COMPLETION_ORIGINAL_RECOVERED"):
+                return None
+        return ids[-1]
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        return None
+
+
 def _legacy_review_handoff_preserves_image(store, db, parent, image_id):
     """Recognize only a committed same-step withdrawal after this image."""
     from services.product_work import _cancelled_unsent_step
@@ -195,7 +226,10 @@ def _legacy_review_handoff_preserves_image(store, db, parent, image_id):
     winner_id = quota_state.get("selected_id") if quota_state.get("quota_history") else image_id
     if not isinstance(winner_id, str) or not winner_id:
         return False
-    indices = [i for i, m in enumerate(members) if isinstance(m, dict) and m.get("kind") == "image" and m.get("request_id") == winner_id]
+    end_id = _review_image_chain_end(store, db, parent, image)
+    if not isinstance(end_id, str) or not end_id:
+        return False
+    indices = [i for i, m in enumerate(members) if isinstance(m, dict) and m.get("kind") == "image" and m.get("request_id") == end_id]
     if len(indices) != 1 or indices[0] + 2 >= len(members):
         return False
     old_member, new_member = members[indices[0] + 1:indices[0] + 3]
@@ -521,8 +555,9 @@ def legacy_review_context(store, db, owner, old, parent, now, *, child_id=None):
         if quota_root:
             from services.image_quota_successor import quota_result
             quota = quota_result(store, db, quota_root, image)
-            if not quota or quota[1].get("id") != image.get("id"):
+            if not quota or _review_image_chain_end(store, db, parent, quota_root) != image.get("id"):
                 return None
+            image = quota[1]
         retired_child = quota_root or image
         marker = (retired_child or {}).get(FIELD)
         root = store.read_receipt(db, "image", owner, marker.get("original_id")) if isinstance(marker, dict) else None
@@ -669,7 +704,7 @@ def _child_identity(original, child, prepared):
     return True
 
 
-def switch_ready(store, db, parent, child, now, *, quota_chain=False):
+def switch_ready(store, db, parent, child, now, *, quota_chain=False, read_only=False):
     from services.image_task_service import _request_hash
     from services.product_work import _claims
     marker = child.get(FIELD) if isinstance(child, dict) else None
@@ -678,7 +713,7 @@ def switch_ready(store, db, parent, child, now, *, quota_chain=False):
     if (not registration_successor(original, child)
             or not switched and parent.get("_retired_image_pending") != child.get("id")
             or not queued_source(store, db, parent["owner"], original, now, attempt_id=child["id"], switched=switched,
-                                 quota_chain=quota_chain)):
+                                 quota_chain=quota_chain, read_only=read_only)):
         return False
     original_index = next((i for i, m in enumerate(parent["members"])
                            if m.get("kind") == "image" and m.get("request_id") == original["id"]), None)
@@ -826,7 +861,8 @@ def read_projection(store, owner, observed):
                 quota_id = quota_state.get("replacement_id")
                 quota_child = store.read_receipt(db, "image", owner, quota_id) if isinstance(quota_id, str) else None
                 quota_verified = bool(confirmed_history(store, db, child, current=quota_child,
-                    registering=quota_child is None and not quota_state.get("registered_id"), for_result=True))
+                    registering=quota_child is None and not quota_state.get("registered_id"), for_result=True,
+                    read_only=bool(quota_child and quota_state.get("registered_id") == quota_id)))
                 if not quota_verified:
                     return None
             if (not switched and parent.get("_retired_image_pending") != child["id"]

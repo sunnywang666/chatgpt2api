@@ -123,7 +123,7 @@ def test_single_activation_drives_all_ai_steps_without_a_workbench_observer(runt
     assert runtime[3].claim_next() is None
 
 
-@pytest.mark.parametrize("after_image", ["same_account", "image_quota", "image_quota_review_handoff", "image_quota_wait", "image_quota_twice", "image_quota_late_before", "image_quota_late_after_send", "image_quota_late_after_selection", "review_handoff", "second_handoff", "third_handoff", "tampered_intermediate", "tampered_image", "paused_after", "tampered_handoff", "original_recovers", "target_unknown", "stale_target", "all_exhausted", "all_exhausted_periodic", "unresolved", "paused"])
+@pytest.mark.parametrize("after_image", ["same_account", "image_quota", "image_quota_review_handoff", "image_quota_late_review", "image_quota_twice_late_review", "image_quota_wait", "image_quota_twice", "image_quota_late_before", "image_quota_late_after_send", "image_quota_late_after_selection", "review_handoff", "second_handoff", "third_handoff", "tampered_intermediate", "tampered_image", "paused_after", "tampered_handoff", "original_recovers", "target_unknown", "stale_target", "all_exhausted", "all_exhausted_periodic", "unresolved", "paused"])
 def test_retired_account_image_continues_in_program_without_quota_fiction(runtime, monkeypatch, after_image):
     import json
     import time
@@ -220,7 +220,14 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
             update_receipt(runtime, "image", OWNER, state["attempt_id"], status="success", data=[{"b64_json":base64.b64encode(IMAGE).decode()}],
                 upstream_outcome="generated", upstream_unfinished=False, upstream_submission_started=True, binding_status="bound",
                 result_file_ids=["late-result"], _executing=False, _turn_reserved=False)
-        if after_image == "image_quota_late_before":
+        if after_image == "image_quota_twice_late_review":
+            claim = pool.claim_next()
+            assert claim and claim.request_id == next_id
+            pool.execute(claim)
+            for _ in range(3): completion.process_one()
+            next_id = row(runtime, "image", OWNER, state["attempt_id"])["_completion"]["replacement_id"]
+            assert row(runtime, "image", OWNER, next_id)
+        if after_image in {"image_quota_late_before", "image_quota_late_review", "image_quota_twice_late_review"}:
             late_first()
             for _ in range(3): completion.process_one()
             child = row(runtime, "image", OWNER, state["attempt_id"])
@@ -257,7 +264,7 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
     else:
         image_answer(runtime, claim)
     update_receipt(runtime, "image", OWNER, child["id"], conversation_id="quota-child-chat" if after_image.startswith("image_quota") and child["id"] != state["attempt_id"] else "retired-child-chat",
-                   request_message_id="quota-request-" + state["attempt_id"] if after_image == "image_quota_late_before" else "retired-child-request", upstream_submission_started=True)
+                   request_message_id="quota-request-" + state["attempt_id"] if after_image in {"image_quota_late_before", "image_quota_late_review", "image_quota_twice_late_review"} else "retired-child-request", upstream_submission_started=True)
     from services.retired_image_handoff import switch_ready, resolved_originals
     from services.image_quota_successor import saved_quota_result
     with store.connect() as db:
@@ -274,10 +281,10 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
             assert original_id in resolved_originals(store, db, parent, updated, clock.now)
     completion.process_one()
     assert program.ready_keys(store) == [key]
-    if after_image == "image_quota_review_handoff" or after_image != "same_account" and not after_image.startswith("image_quota"):
+    if after_image in {"image_quota_review_handoff", "image_quota_late_review", "image_quota_twice_late_review"} or after_image != "same_account" and not after_image.startswith("image_quota"):
         from services.account_service import account_service, AccountService
         from services.model_service import model_catalog_service
-        target_suffix = "3" if after_image == "image_quota_review_handoff" else "2"
+        target_suffix = "3" if after_image in {"image_quota_review_handoff", "image_quota_late_review", "image_quota_twice_late_review"} else "2"
         with accounts.admission_transaction():
             accounts._accounts["fixture-token-" + target_suffix] = {"access_token": "fixture-token-" + target_suffix, "account_id": "upstream-" + target_suffix,
                 "provider_account_identity": "account-" + target_suffix, "type": "Plus", "status": "正常", "quota": 99,
@@ -347,7 +354,7 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
             assert pool.claim_next() is None
             assert set(pool._quota_checks) == {a["provider_account_identity"] for a in accounts.admission_accounts()}
             assert all(due == clock.now + 1800 for due in pool._quota_checks.values())
-        if after_image in {"image_quota_review_handoff", "review_handoff", "second_handoff", "third_handoff", "tampered_intermediate", "tampered_image", "paused_after", "tampered_handoff"}:
+        if after_image in {"image_quota_review_handoff", "image_quota_late_review", "image_quota_twice_late_review", "review_handoff", "second_handoff", "third_handoff", "tampered_intermediate", "tampered_image", "paused_after", "tampered_handoff"}:
             assert program.recover_waiting_text(text, key)
             if after_image in {"second_handoff", "third_handoff", "tampered_intermediate"}:
                 with store.connect() as db:
@@ -412,13 +419,13 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
     review.before_send()
     review_row = row(runtime, "text", OWNER, review.request_id)
     update_receipt(runtime, "text", OWNER, review.request_id, content='{"received":true}', _upstream_terminal=True,
-                   conversation_id="review-child-chat" if after_image in {"image_quota_review_handoff", "review_handoff", "second_handoff", "third_handoff", "tampered_handoff"} else "quota-child-chat" if after_image.startswith("image_quota") and child["id"] != state["attempt_id"] else "retired-child-chat",
+                   conversation_id="review-child-chat" if after_image in {"image_quota_review_handoff", "image_quota_late_review", "image_quota_twice_late_review", "review_handoff", "second_handoff", "third_handoff", "tampered_handoff"} else "quota-child-chat" if after_image.startswith("image_quota") and child["id"] != state["attempt_id"] else "retired-child-chat",
                    parent_message_id="response-" + review.request_id,
                    provider_account_identity=review_row["provider_account_identity"],
                    provider_binding_id=review_row["provider_binding_id"])
     finish(runtime, "text", OWNER, review.request_id)
     clock.now += 5
-    if after_image in {"image_quota_review_handoff", "review_handoff", "second_handoff", "third_handoff", "tampered_handoff"}:
+    if after_image in {"image_quota_review_handoff", "image_quota_late_review", "image_quota_twice_late_review", "review_handoff", "second_handoff", "third_handoff", "tampered_handoff"}:
         assert program.recover_waiting_text(text, key) is False
     assert next_turn(runtime, engine) is None
     certificate = program.certificate(store, OWNER, PRODUCT)
@@ -428,7 +435,7 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
         **({"quota_original_id": state["attempt_id"], "quota_winner_id": child["id"]} if after_image.startswith("image_quota") and child["id"] != state["attempt_id"] else {})}
     from services.retired_image_handoff import read_projection
     projection = read_projection(store, OWNER, row(runtime, "image", OWNER, original_id))
-    assert projection and projection["result_ready"] is (not after_image.startswith("image_quota") or after_image == "image_quota_late_before")
+    assert projection and projection["result_ready"] is (not after_image.startswith("image_quota") or after_image in {"image_quota_late_before", "image_quota_late_review", "image_quota_twice_late_review"})
     with store.connect() as db:
         assert store.runtime(db, key)["state"] == "closing"
     archived = []
@@ -447,8 +454,8 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
             break
     assert parent["state"] == "completed"
     projection = read_projection(store, OWNER, row(runtime, "image", OWNER, original_id))
-    assert projection and projection["result_ready"] is (not after_image.startswith("image_quota") or after_image == "image_quota_late_before")
-    assert (review.request_id, "review-child-chat" if after_image in {"image_quota_review_handoff", "review_handoff", "second_handoff", "third_handoff", "tampered_handoff"} else "quota-child-chat" if after_image.startswith("image_quota") and child["id"] != state["attempt_id"] else "retired-child-chat") in archived
+    assert projection and projection["result_ready"] is (not after_image.startswith("image_quota") or after_image in {"image_quota_late_before", "image_quota_late_review", "image_quota_twice_late_review"})
+    assert (review.request_id, "review-child-chat" if after_image in {"image_quota_review_handoff", "image_quota_late_review", "image_quota_twice_late_review", "review_handoff", "second_handoff", "third_handoff", "tampered_handoff"} else "quota-child-chat" if after_image.startswith("image_quota") and child["id"] != state["attempt_id"] else "retired-child-chat") in archived
     if after_image in {"review_handoff", "second_handoff", "third_handoff", "tampered_handoff"}:
         assert any(chat == "retired-child-chat" for _, chat in archived)
 
