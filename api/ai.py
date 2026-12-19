@@ -407,6 +407,11 @@ class EditableFileTaskRequest(BaseModel):
     client_task_id: str | None = None
 
 
+class ProcurementSeriesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    turns: list[ConversationBindingTextRequest] = Field(min_length=2)
+
+
 class OriginalProcurementRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     prepared_at_ms: int = Field(strict=True, gt=0, lt=2**53)
@@ -1151,6 +1156,37 @@ def create_router() -> APIRouter:
         if not proof:
             raise HTTPException(404, detail={"code": "PROCUREMENT_ORIGINAL_UNPROVEN"})
         return proof
+
+    @router.post("/api/conversation-bindings/text-sequences/procurement")
+    async def register_procurement_series(body: ProcurementSeriesRequest, request: Request, response: Response,
+                                           authorization: str | None = Header(default=None)):
+        from services.listing_sequence import preview
+        identity, source = workbench_input_identity(request, authorization)
+        if not identity.get("id"):
+            raise HTTPException(404, detail={"code": "TASK_NOT_FOUND"})
+        owner = str(identity["id"])
+        response.headers["Cache-Control"] = "private, no-store"
+        turns = []
+        for item in body.turns:
+            payload = item.model_dump(mode="python")
+            if item.supersedes_request_id is None:
+                payload.pop("supersedes_request_id", None)
+            turns.append(payload)
+        try:
+            # Authorize every immutable message before accepting any of them.
+            # A replay of a committed sequence is a receipt read only.
+            existing = await run_in_threadpool(preview, text_task_service, owner, turns, source)
+            if existing is not None:
+                return existing
+            for turn in turns:
+                text = request_text(turn["messages"])
+                await filter_or_log(LoggedCall(identity, "/api/conversation-bindings/text-sequences/procurement",
+                                               turn["model"], "采购图片分批分析", request_text=text), text)
+            return await run_in_threadpool(text_task_service.submit_procurement_series, owner, turns, source=source)
+        except WorkLifecycleError as exc:
+            raise HTTPException(exc.status, detail={"code": exc.code}) from None
+        except ConversationBindingError as exc:
+            raise HTTPException(409, detail={"code": exc.code}) from None
 
     @router.post("/api/conversation-bindings/text-requests/{request_id}/admit-original")
     async def admit_original_procurement(request_id: str, body: OriginalProcurementRequest, request: Request,

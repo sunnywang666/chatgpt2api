@@ -1101,6 +1101,8 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
                 raise WorkLifecycleError("PRODUCT_WORK_STEP_CONFLICT")
             receipt.update(_product_work_key=key, _product_work=metadata)
             return parent
+        if parent.get("_listing_series") and receipt.get("_listing_first") != parent["_listing_series"]:
+            raise WorkLifecycleError("PROCUREMENT_SERIES_ACTIVE")
         active = parent.get("active_session")
         handoff = receipt.get("_text_account_handoff")
         image_marker = receipt.get("_confirmed_terminal_successor") if kind == "image" else None
@@ -1251,6 +1253,10 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
             "session_epoch": max(len(parent["retired_sessions"]) + 1, prior_epoch + 1)}
     store.invalidate_product_tail(db, parent)
     parent["members"].append(member)
+    if receipt.get("_listing_more"):
+        parent["_listing_series"] = receipt["_listing_first"]
+    elif receipt.get("_listing_first"):
+        parent.pop("_listing_series", None)
     receipt.update(_product_work_key=key, _product_work=metadata)
     _save(store, db, parent)
     return parent
@@ -4452,6 +4458,8 @@ class ProductWorkService:
                 raise WorkLifecycleError("PRODUCT_WORK_VERSION_REQUIRED")
             if expected_version is not None and expected_version != version:
                 raise WorkLifecycleError("PRODUCT_WORK_VERSION_CONFLICT")
+            if parent.get("_listing_series") and outcome == "completed":
+                raise WorkLifecycleError("PROCUREMENT_SERIES_ACTIVE")
             members = None
             failed_copy = ()
             if failed_copy_result is not None:
@@ -4644,6 +4652,8 @@ class ProductWorkService:
             # publication work.  The lifecycle slot stays intact until the
             # existing archive closeout decides otherwise.
             self.store.invalidate_product_tail(db, parent)
+            if parent.pop("_listing_series", None):
+                db.execute("DELETE FROM task_runtime WHERE name=?", ("listing_series:" + parent["key"],))
             parent.update(state="closing", outcome=outcome, results_saved=True, results_saved_at=now,
                           cleanup_pending=bool(targets), updated_at=now,
                           admission_control={**control, "slot_held": False})
@@ -4732,6 +4742,8 @@ class ProductWorkService:
                 }
             _save(self.store, db, parent)
             if paused:
+                if parent.get("_listing_series"):
+                    db.execute("DELETE FROM task_runtime WHERE name=?", ("listing_series:" + parent["key"],))
                 self.store.invalidate_product_tail(db, parent)
             else:
                 self.store.signal_product_tail(db, parent)

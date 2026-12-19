@@ -2,7 +2,7 @@
 import asyncio
 import base64
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import json
 import threading
@@ -42,6 +42,10 @@ def original(runtime):
 def fixture_upstream(runtime, monkeypatch, *, fail_slot=1, saved_ids=False, cursor=True):
     from services import openai_backend_api
     from services.protocol import conversation
+    # This suite fakes the upstream, files and wire client. Counting the
+    # fixture prompt must also be local. A cold BPE download can outlive
+    # the image observation even before the simulated send is reached.
+    monkeypatch.setattr(conversation, "encoding_for_model", lambda _model: SimpleNamespace(encode=str.split))
     runtime.admission.recoveries["text"] = lambda owner, rid: runtime.service.read(owner, rid)
     observed = SimpleNamespace(sends=[], reads=[], downloads=[], resolves=[], lists=[], active=False,
                                download_failure=False, before_download=None, before_read=None, before_resolve=None,
@@ -173,6 +177,41 @@ def test_restart_recovers_original_image_without_a_second_send(runtime, monkeypa
         assert handle.read() == prefix
     assert len(observed.sends) == len(observed.downloads) == len(runtime.logs.list(type="call")) == 1
     assert runtime.admission.resource_snapshot()["chat_turn"]["inflight"] == 0
+
+
+@pytest.mark.parametrize("age", [299, 301])
+def test_image_capacity_is_rechecked_after_prompt_preparation(runtime, monkeypatch, age):
+    from services import owned_accounts
+    from services.protocol import conversation
+
+    observed = fixture_upstream(runtime, monkeypatch)
+    measured = datetime.fromisoformat(runtime.account["capacity_observed_at"])
+
+    class Wall(datetime):
+        offset = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            return measured.astimezone(tz) + timedelta(seconds=cls.offset)
+
+    def prepare_tokens(text):
+        assert not observed.sends
+        Wall.offset = age
+        return text.split()
+
+    monkeypatch.setattr(owned_accounts, "datetime", Wall)
+    monkeypatch.setattr(conversation, "encoding_for_model", lambda _model: SimpleNamespace(encode=prepare_tokens))
+    execute(runtime, "openai_v1_image_generations")
+    before = original(runtime)
+    assert Wall.offset == age
+    if age == 299:
+        assert before["status"] == "unknown"
+        assert len(observed.sends) == 1
+    else:
+        assert before["status"] == "queued" and before["upstream_outcome"] == "not_sent"
+        assert not observed.sends and not before["_submission_started"]
+        assert [item["reason"] for item in before["_execution_timeline"]
+                if item["stage"] == "pre_submit_failure"] == ["image_capability_unavailable"]
 
 
 def test_missing_cursor_recovers_by_original_message_not_latest_image(runtime, monkeypatch):

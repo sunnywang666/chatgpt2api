@@ -32,6 +32,10 @@ def _require(value):
 
 
 def validate_original(body, request_id, previous_id, source):
+    return _validate_turn(body, request_id, previous_id, source)
+
+
+def _validate_turn(body, request_id, previous_id, source, *, planned_batch=None):
     work = body.get("product_work") or {}
     ref = work.get("product_ref", "")
     match = _STEP.fullmatch(work.get("step_ref", ""))
@@ -39,12 +43,16 @@ def validate_original(body, request_id, previous_id, source):
              and request_id == body.get("client_request_id")
              and re.fullmatch(r"product-work-v1:[a-f0-9]{64}", ref)
              and body.get("client_conversation_id") == "direct-listing-product:" + ref
-             and match and work.get("fairness") and body.get("thinking_effort") == "standard"
+             and match and (work.get("fairness") or planned_batch is not None and "fairness" not in work)
+             and body.get("thinking_effort") == "standard"
              and body.get("model", "").strip() and body.get("image_model", "gpt-image-2") == "gpt-image-2"
              and set(body) <= {"client_request_id", "client_conversation_id", "messages", "model",
                                 "image_model", "thinking_effort", "product_work", *_CURSOR})
     batch = match[2]
-    if previous_id is None:
+    if planned_batch is not None:
+        _require(previous_id is None and (batch is None or batch == str(planned_batch))
+                 and all(body.get(k) is None for k in _CURSOR))
+    elif previous_id is None:
         _require(batch in (None, "1") and all(body.get(k) is None for k in _CURSOR))
     else:
         _require(re.fullmatch(_ID, previous_id) and previous_id != request_id and batch != "1"

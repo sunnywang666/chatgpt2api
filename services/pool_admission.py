@@ -2411,7 +2411,7 @@ class PoolAdmission:
         return indexed
 
     def _snapshot(self, rows, receipts, settings, types, now, cursor, workflow_state=None, product_state=None, *, db=None,
-                  capacity_only=False, dashboard=False):
+                  capacity_only=False, dashboard=False, inspected_series=None):
         # Both dashboard views have every original, including UNKNOWN and
         # terminal transfer evidence. Only a live scoped second slot needs
         # the planner's exact queued/bound candidate check.
@@ -2426,6 +2426,10 @@ class PoolAdmission:
         product_works = product_state or {}
         product_handoffs = (self.store.product_handoffs(product_works, now)
                     if db is not None and not capacity_only and not dashboard else {})
+        if inspected_series is not None:
+            from services.listing_sequence import protect_just_committed
+            if protect_just_committed(db, product_works, inspected_series, product_handoffs, now):
+                self._event.set()
         # Product parents are opt-in and intentionally separate from generic
         # work rows: one product may contain both text and image originals.
         # Retained parents track ownership/closeout, not generation capacity.
@@ -3577,6 +3581,10 @@ class PoolAdmission:
             return ()
 
     def _claim_next(self, limit):
+        inspected_series = None
+        if listing_text := getattr(self, "listing_text", None):
+            from services.listing_sequence import advance
+            inspected_series = advance(listing_text)
         # Catalog lookup may perform a metadata read; never do that under the
         # database/account transaction or occupy an execution worker waiting.
         # UNKNOWN originals only need result recovery, never a new allocation.
@@ -3706,7 +3714,8 @@ class PoolAdmission:
                     if kind == "text" and (owner, rid) in provisional else (kind, owner, rid, r)
                     for kind, owner, rid, r in planning_receipts]
             snapshot = self._snapshot(planning_rows, planning_receipts, settings, types, now,
-                                      self.store.runtime(db, "fairness", {}), workflow_state, product_state, db=db)
+                                      self.store.runtime(db, "fairness", {}), workflow_state, product_state, db=db,
+                                      inspected_series=inspected_series)
             selection = choose_next(snapshot, now)
             from services.quota_wait import depleted_checks
             quota_checks, quota_waits, quota_exclusive = depleted_checks(snapshot, planning_rows, now)
@@ -4973,6 +4982,7 @@ def configure_original_task_admission():
         owner, request_id, _dependent_waiting_id=child_id)
     admission.recoveries["image"] = lambda owner, request_id: image_task_service.resume_poll({"id": owner, "role": "user"}, request_id)
     text_task_service.admission = admission
+    admission.listing_text = text_task_service
     image_task_service.admission = admission
     from services.work_lifecycle import WorkLifecycleService
     admission.work_lifecycle = WorkLifecycleService(text_task_service, image_task_service)

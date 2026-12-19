@@ -96,6 +96,7 @@ on:
       - services/first_turn_allocation.py
       - services/product_work.py
       - services/original_procurement.py
+      - services/listing_sequence.py
       - scripts/review_original_procurement.py
       - services/content_filter.py
       - services/task_store.py

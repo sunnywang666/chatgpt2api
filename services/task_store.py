@@ -653,6 +653,12 @@ def _product_changed(db, kind, owner, request_id, receipt):
                     and isinstance(account, str) and account and not receipt.get("_recovery_paused")
                     and not receipt.get("_send_hold") and receipt.get("_route") != "codex"
                     and (receipt.get("content") if kind == "text" else receipt.get("data")))
+    if kind == "text" and source == "internal:listing" and can_continue and receipt.get("_listing_more"):
+        if db.in_transaction:
+            from services.listing_sequence import record_answer
+            record_answer(db, owner, request_id, receipt)
+        # This successor belongs to the pool even without any live subscribers.
+        can_continue = False
     db.product_keys.setdefault((str(owner), source), {})[(kind, request_id)] = (
         receipt["_product_work_key"], account if can_continue else None)
 
