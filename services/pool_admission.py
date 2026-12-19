@@ -3564,7 +3564,7 @@ class PoolAdmission:
         return claims[0] if claims else None
 
     def claim_ready(self, *, limit=None):
-        """Reserve independent first turns within this consumer's free places."""
+        """Reserve independent product turns within this consumer's free places."""
         if self._stop.is_set() or (limit is not None and (type(limit) is not int or limit < 1)):
             return ()
         try:
@@ -3774,16 +3774,16 @@ class PoolAdmission:
                 return None
             if self.codex is not None:
                 self._reconcile_queued_codex_bindings(final_rows, receipts, db=db)
-            # Reuse the expensive history only inside this writer/account
-            # transaction. Claims for bound sessions, workflow dependencies,
-            # images and retries continue to use a freshly built plan.
+            # One history read can fill distinct accounts. A claim can change
+            # its parent's eligibility, so do not reuse a parent or an account
+            # within this writer transaction. Every send still checks live state.
             claims = []
-            used_turns = set()
+            used_turns, used_products = set(), set()
             while selection.dispatch and not self._stop.is_set():
                 pick = selection.dispatch
                 r = self.store.read_receipt(db, pick.ref.kind, pick.ref.owner, pick.ref.request_id)
-                turn = self._independent_first_turn(snapshot, pick, r, product_state)
-                if claims and (not turn or turn in used_turns):
+                turn = self._independent_product_turn(snapshot, pick, r, product_state)
+                if claims and (not turn or turn in used_turns or r.get("_product_work_key") in used_products):
                     break
                 context = self._reserve_dispatch(db, snapshot, pick, r, settings, final_rows,
                                                  receipts, provisional, bounded_original_saved)
@@ -3794,29 +3794,43 @@ class PoolAdmission:
                         or self._stop.is_set()):
                     break
                 used_turns.add(turn)
+                used_products.add(r["_product_work_key"])
                 snapshot = after_product_reservation(snapshot, pick, self.store.runtime(db, "fairness"))
                 selection = choose_next(snapshot, float(self.clock()))
             return tuple(claims)
 
     @staticmethod
-    def _independent_first_turn(snapshot, pick, r, product_state):
-        # A claim can change the eligibility of other members of the same
-        # ProductWork. Only coalesce genuinely independent first messages.
+    def _independent_product_turn(snapshot, pick, r, product_state):
         if (pick.ref.kind != "text" or not r or r.get("_route", "chat") != "chat"
                 or r.get("_operation", "text") != "text" or expected_send_count(r) != 1
                 or r.get("_work_key") or r.get("_scheduling") or r.get("_forward_protocol")
-                or r.get("provider_account_identity") or r.get("provider_binding_id")
-                or r.get("conversation_id") or r.get("_previous_request_id")
-                or r.get("_submission_started") is not False or snapshot.scoped_extra_turn):
+                or r.get("_previous_request_id") or r.get("_submission_started") is not False
+                or snapshot.scoped_extra_turn):
             return None
         parent = product_state.get(r.get("_product_work_key"))
-        if not parent or parent.get("state") != "queued" or len(parent.get("members", ())) != 1:
+        if not parent:
+            return None
+        physical = physical_conversation_key(r)
+        if physical:
+            # An ordinary saved continuation already owns the parent and
+            # account. A fresh binding, a transfer or pending switch can
+            # change other offers. Replan those through the single-claim path.
+            if (parent.get("state") != "active" or not parent.get("slot_held")
+                    or parent.get("_quota_pending") or not r.get("provider_binding_id")
+                    or r.get("provider_account_identity") != pick.account
+                    or r.get("_supersedes_incomplete") or r.get("_completion_of")
+                    or r.get("_missing_successor_resume") or product_work.advanced_session_required(r)
+                    or not any(need.resource == physical for need in pick.needs)):
+                return None
+        elif (r.get("provider_account_identity") or r.get("provider_binding_id") or r.get("conversation_id")
+              or parent.get("state") != "queued" or len(parent.get("members", ())) != 1):
             return None
         turn = None
         for need in pick.needs:
             if need.resource.startswith("chat_turn:"):
                 turn = need.resource
-            elif need.resource not in {"execution_input_bytes", "chat_executor"} and not need.resource.startswith("text_setup:"):
+            elif (need.resource not in {"execution_input_bytes", "chat_executor", physical}
+                  and not need.resource.startswith("text_setup:")):
                 return None
         return turn
 

@@ -315,7 +315,7 @@ def fairness_subgroup_key(source: str, group: str | None) -> str:
 
 
 def after_product_reservation(snapshot: Snapshot, pick: Dispatch, cursor: dict) -> Snapshot:
-    """Charge an unsent first turn to this transaction's remaining offers.
+    """Charge an unsent product turn to this transaction's remaining offers.
 
     Keep the active row as its conversation's order head. Do not advance
     the HTTP clock: only the sending edge may consume a real time slot.
