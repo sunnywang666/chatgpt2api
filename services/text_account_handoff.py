@@ -969,7 +969,11 @@ def _queued_source(store, db, owner, rid, digest, old, child_id):
     from services.account_exit import archived_exit
 
     meta = old.get("_product_work")
-    departed = archived_exit(store, db, old)
+    from services.account_state_lock import AccountStateBusy
+    try:
+        departed = archived_exit(store, db, old)
+    except AccountStateBusy:
+        reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     steps = ("direct-listing.content.copy:", "direct-listing.generic.recovery:", "direct-listing.gallery.review:")
     if departed:
         steps += ("direct-listing.procurement.source-facts:", "direct-listing.content.attributes:")

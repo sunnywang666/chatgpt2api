@@ -39,6 +39,7 @@ def h(tmp_path, monkeypatch, request):
                         if identity == "new-account" else ("model_not_listed", 1000.0, None))
     monkeypatch.setattr(account_service, "text_successor_targets", accounts.text_successor_targets)
     monkeypatch.setattr(account_service, "admission_accounts", accounts.admission_accounts)
+    monkeypatch.setattr(account_service, "admission_transaction", accounts.admission_transaction)
     monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
     monkeypatch.setattr(account_service, "inspect_bound_text_model_account", accounts.inspect_bound_text_model_account)
     monkeypatch.setattr(account_service, "create_text_conversation_binding",
@@ -3323,6 +3324,72 @@ def test_last_copy_redo_from_saved_or_stopped_session(h, monkeypatch, case):
     assert product.close(identity, "one-product", outcome=outcome, results_saved=True, expected_version=1)["state"] == "closing"
     assert WorkLifecycleService(service, None, clock=service.clock).process_one()
     assert product.get(identity, "one-product")["state"] == outcome
+
+
+@pytest.mark.parametrize("operation", ["reenable", "reappear", "alias", "change_during_scan"])
+def test_archived_exit_never_uses_a_stale_account_file(h, monkeypatch, operation):
+    from services.account_exit import archived_exit, record_archived_work
+    from services.account_state_lock import AccountStateBusy
+    store = h[1]
+    _queued_bound(h)
+    accounts, disabled = _retire_archived(h, remove=False)
+    other = AccountService(accounts.storage)
+    token = disabled["access_token"]
+    def publish():
+        return record_archived_work(store, disabled, archived={"old-chat"}, visible=set())
+    if operation == "reenable":
+        other.update_account(token, {"status": "正常"})
+        with pytest.raises(ValueError, match="IDENTITY_CHANGED"):
+            publish()
+        return
+    if operation == "change_during_scan":
+        import services.account_exit as exit_module
+        original_key = exit_module._key
+        changed = False
+        def replace(row):
+            nonlocal changed
+            if not changed:
+                changed = True
+                other.update_account(token, {"status": "正常"})
+            return original_key(row)
+        monkeypatch.setattr(exit_module, "_key", replace)
+        with pytest.raises((ValueError, AccountStateBusy)):
+            publish()
+        assert changed
+        with store.connect() as db:
+            receipt = store.read_receipt(db, "text", "owner", "first")
+            assert store.runtime(db, original_key(receipt)) is None
+        return
+    assert publish() == 1
+    assert accounts.delete_accounts([token])["removed"] == 1
+    with other.admission_transaction():
+        if operation == "reappear":
+            other._accounts[token] = {**disabled, "status": "正常"}
+        else:
+            other._accounts["new-token"]["conversation_binding_ids"] = ["old-binding", "new-binding"]
+        other._save_accounts()
+    with store.connect() as db:
+        receipt = store.read_receipt(db, "text", "owner", "first")
+        # No stale observation is permission to omit a live archive.
+        try:
+            assert not archived_exit(store, db, receipt)
+        except AccountStateBusy:
+            pass
+        with accounts.admission_transaction():
+            assert not archived_exit(store, db, receipt)
+
+
+def test_handoff_read_refreshes_retired_authority_after_another_instance_removed_login(h):
+    from services.account_exit import record_archived_work
+    service, store = h[:2]
+    _queued_bound(h)
+    accounts, disabled = _retire_archived(h, remove=False)
+    assert record_archived_work(store, disabled, archived={"old-chat"}, visible=set()) == 1
+    other = AccountService(accounts.storage)
+    assert other.delete_accounts([disabled["access_token"]])["removed"] == 1
+    offer = service.read_account_handoff("owner", "old", source="internal:listing")
+    assert offer["original_bound_model_eligibility"]["reason"] == "account_retired"
+    assert len(offer["targets"]) == 1
 
 
 def test_queued_handoff_after_explicit_archived_exit_never_uses_the_old_login(h, monkeypatch):

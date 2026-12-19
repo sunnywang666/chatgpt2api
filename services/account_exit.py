@@ -7,6 +7,7 @@ to move work. No credentials or chat contents are kept in this record.
 import hashlib
 import json
 import time
+from contextlib import ExitStack, contextmanager
 
 
 def _key(receipt):
@@ -27,6 +28,25 @@ def _bindings(account):
     return set(aliases) | ({primary} if primary else set())
 
 
+@contextmanager
+def _authority(*, loaded):
+    from services.account_service import account_service
+    from services.account_state_lock import AccountStateBusy
+    from services.pool_admission import PoolAdmission
+    guard = account_service.admission_transaction()
+    # Never reload a JSON file while holding the shared receipt writer.
+    acquired = (guard.acquire_loaded(timeout=PoolAdmission.WRITER_ACCOUNT_WAIT_SECS) if loaded
+                else guard.acquire(timeout=PoolAdmission.CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS))
+    if not acquired:
+        raise AccountStateBusy("account exit authority changed or busy")
+    try:
+        if getattr(account_service, "_account_commit_uncertain", False):
+            raise AccountStateBusy("account exit authority uncertain")
+        yield account_service
+    finally:
+        guard.release()
+
+
 def _disabled_account(account):
     from services.account_service import account_service
     bindings = _bindings(account)
@@ -45,7 +65,8 @@ def _disabled_account(account):
 
 def record_archived_work(store, account, *, archived, visible):
     """Persist only the observed physical archive, never an AI result or a release."""
-    row = _disabled_account(account)
+    with _authority(loaded=False):
+        row = _disabled_account(account)
     identity = row["provider_account_identity"]
     bindings = _bindings(row)
     if (not bindings or not isinstance(archived, set) or not isinstance(visible, set)
@@ -53,7 +74,7 @@ def record_archived_work(store, account, *, archived, visible):
             or not archived.isdisjoint(visible)):
         raise ValueError("ACCOUNT_EXIT_INVENTORY_INVALID")
     keys = {}
-    with store.transaction() as db:
+    with ExitStack() as commit, store.transaction() as db:
         now = time.time()
         for table in ("requests", "image_requests"):
             rows = db.execute(f"""SELECT json_remove(receipt,'$.content','$.data') FROM {table}
@@ -76,6 +97,8 @@ def record_archived_work(store, account, *, archived, visible):
                     if type(seq) is not int or seq < 1:
                         raise ValueError("ACCOUNT_EXIT_SEQUENCE_REQUIRED")
                     keys[key] = max(keys.get(key, 0), seq)
+        # Only hold the file lock for the final comparison and commit.
+        commit.enter_context(_authority(loaded=True))
         _disabled_account(account)
         for key, newest in keys.items():
             existing = store.runtime(db, key)
@@ -96,11 +119,15 @@ def covered_by_archive(store, db, receipt):
             and 0 < receipt["_sequence"] <= proof["last_sequence"])
 
 
-def archived_exit(store, db, receipt):
+def archived_exit(store, db, receipt, *, commit=None):
     """One exact product and physical conversation. Inert while the login exists."""
-    from services.account_service import account_service
     if not covered_by_archive(store, db, receipt):
         return False
-    return not any(a.get("provider_account_identity") == receipt["provider_account_identity"]
-                   or receipt["provider_binding_id"] in _bindings(a)
-                   for a in account_service.admission_accounts())
+    # A read-only preview can refresh after another process removed a login.
+    # On a writable connection, acquire_loaded must instead reject a stale view.
+    read_only = commit is None and db.execute("PRAGMA query_only").fetchone()[0] == 1
+    with ExitStack() as local:
+        accounts = (commit if commit is not None else local).enter_context(_authority(loaded=not read_only))
+        return not any(a.get("provider_account_identity") == receipt["provider_account_identity"]
+                       or receipt["provider_binding_id"] in _bindings(a)
+                       for a in accounts.admission_accounts())

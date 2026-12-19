@@ -4445,7 +4445,7 @@ class ProductWorkService:
         adopted = _adopted_recognition_input(adopted_recognition_rejections)
         if adopted is not None and outcome != "completed":
             raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID", 400)
-        with self.store.transaction() as db:
+        with ExitStack() as authority, self.store.transaction() as db:
             parent = self._load(db, identity, product_ref)
             version = parent.get("version", 1)
             if expected_version is None and version > 1:
@@ -4605,7 +4605,12 @@ class ProductWorkService:
                     if not account or not receipt.get("provider_binding_id"):
                         raise WorkLifecycleError("PRODUCT_WORK_ARCHIVE_BINDING_REQUIRED")
                     from services.account_exit import archived_exit
-                    if archived_exit(self.store, db, receipt):
+                    from services.account_state_lock import AccountStateBusy
+                    try:
+                        departed = archived_exit(self.store, db, receipt, commit=authority)
+                    except AccountStateBusy:
+                        raise WorkLifecycleError("PRODUCT_WORK_ARCHIVE_AUTHORITY_BUSY", 503) from None
+                    if departed:
                         # This exact product session was archived and reread
                         # before removal. Never reacquire a deleted login.
                         continue
