@@ -1887,18 +1887,42 @@ class AdmissionTests(unittest.TestCase):
         with self.store.transaction() as db:
             queries = []
             db.set_trace_callback(queries.append)
-            self.store.send_guard_receipts(db, ("queued", "running", "not_started", "unknown", "failed", "error"))
+            statuses = ("queued", "running", "not_started", "unknown", "failed", "error")
+            self.store.send_guard_receipts(db, statuses)
+            self.store.send_guard_receipts(db, statuses, turn_only=True)
             self.store.capacity_transfer_candidates(db)
             self.store.conversation_receipts(db, [{"conversation_id": "one"}])
             self.store.text_successor_links(db)
             db.set_trace_callback(None)
             scans = [q for q in queries if "INDEXED BY " in q]
-            self.assertEqual(len(scans), 7)
+            self.assertEqual(len(scans), 9)
             for query in scans:
                 program = list(db.execute("EXPLAIN " + query))
                 parses = [op[5] for op in program if op[1] in {"Function", "PureFunc"}
                           and str(op[5]).startswith(("json_extract(", "json_type(", "json_remove("))]
                 self.assertEqual(parses, [], query[:120])
+
+    def test_shared_projection_reads_keep_writer_and_unmapped_reader_consistent(self):
+        self.submit("preserve-read")
+        with self.store.transaction() as db:
+            modes = ("journal_mode", "synchronous", "locking_mode", "busy_timeout")
+            before = [db.execute("PRAGMA " + x).fetchone() for x in modes]
+            queries = []
+            db.set_trace_callback(queries.append)
+            def keys():
+                return [(kind, owner, rid, row["status"]) for kind, owner, rid, row in
+                        self.store.claim_receipts(db, statuses=("queued", "running"))]
+
+            mapped = keys()
+            self.assertTrue(db.in_transaction)
+            self.assertEqual(mapped, [("text", "happy", "preserve-read", "queued")])
+            # The same hot path must work with SQLite's optional mapping off.
+            db.execute("PRAGMA mmap_size=0")
+            self.assertEqual(keys(), mapped)
+            db.set_trace_callback(None)
+            self.assertEqual(sum(s.startswith("PRAGMA mmap_size=") for s in queries), 2)
+            self.assertEqual([db.execute("PRAGMA " + x).fetchone() for x in modes], before)
+            self.assertTrue(db.in_transaction)
 
     def test_guard_includes_overlapping_legacy_rows_in_the_right_sets(self):
         statuses = ("queued", "not_started", "running", "unknown", "failed", "error")
@@ -2921,6 +2945,162 @@ class AdmissionTests(unittest.TestCase):
             if self.admission._recovery_thread is not None:
                 self.admission._recovery_thread.join(2)
             restore()
+
+    def test_unbound_turn_projection_agrees_with_full_occupancy_and_keeps_competitors(self):
+        self.terminal_empty_correction_pair()
+        statuses = ("queued", "not_started", "running", "unknown", "failed", "error")
+        owner = "happy"
+        with self.store.transaction() as db:
+            def check(expected):
+                counts = []
+                for narrow in (False, True):
+                    current, corrections = self.store.send_guard_receipts(db, statuses, turn_only=narrow)
+                    rows = current + corrections
+                    snapshot = self.admission._snapshot(self.admission._rows(), rows, self.admission._settings(),
+                                                        {}, self.clock(), {}, db=db, capacity_only=True)
+                    counts.append([s.occupied for s in snapshot.resources if s.key.startswith("chat_turn:")])
+                self.assertEqual(counts, [[expected], [expected]])
+                return rows
+
+            def insert(rid, kind="text", **extra):
+                row = {"request_id": rid, "id": rid, "owner_id": owner, "status": "unknown",
+                       "provider_account_identity": "account-0", **extra}
+                if kind == "text":
+                    self.store.insert_text_request(db, owner, rid, "hash-" + rid, row)
+                else:
+                    self.store.write_receipt(db, kind, owner, rid, row)
+
+            check(0)
+            insert("retired", _upstream_terminal=True)
+            check(0)
+            insert("numeric", _upstream_terminal=1)
+            check(1)
+            insert("old-running", status="running", _submission_started=True, _turn_reserved=False)
+            check(2)
+            insert("legacy", status="failed", error_code="RESULT_UNRECOVERABLE", upstream_outcome="unknown")
+            check(3)
+            insert("unknown-image", "image", status="error", upstream_unfinished=True)
+            check(4)
+            insert("second-correction", status="succeeded", _terminal_empty_correction_of="original")
+            insert("prior-session", status="queued", _same_session_retry_of="old-running")
+            insert("image-link", "image", status="queued", _confirmed_terminal_successor={})
+            rows = check(4)
+            self.assertTrue({"correction", "second-correction", "prior-session", "image-link"}
+                            <= {rid for _, _, rid, _ in rows})
+            insert("unbound", provider_account_identity=None)
+            check(None)
+
+    def test_unbound_send_rechecks_conservative_refusal_in_original_transaction(self):
+        self.submit("new-first-turn")
+        context = self.admission.claim_next()
+        read = self.store.send_guard_receipts
+        seen = []
+
+        def read_guard(db, statuses, *, turn_only=False):
+            self.assertTrue(db.in_transaction)
+            seen.append((db, turn_only))
+            rows, corrections = read(db, statuses, turn_only=turn_only)
+            if turn_only:
+                # A missing transfer proof can only over-count a turn. Keep
+                # that extra reservation until the complete read succeeds.
+                rows.append(("text", "happy", "pending", {"status": "unknown"}))
+            return rows, corrections
+
+        with patch.object(self.store, "send_guard_receipts", side_effect=read_guard):
+            context.before_send_with_marker()
+        self.assertEqual([narrow for _, narrow in seen], [True, False])
+        self.assertIs(seen[0][0], seen[1][0])
+        self.assertTrue(self.read("text", "happy", "new-first-turn")["_submission_started"])
+
+    def test_first_text_send_does_not_deserialize_the_entire_waiting_queue_or_ended_turns(self):
+        self.submit("first")
+        ctx = self.admission.claim_next()
+        marker = "unrelated scheduling history " * 12
+        with self.store.transaction() as db:
+            for key, state in [("other", "queued"), ("ended", "unknown"), ("old-error", "failed")]:
+                row = {"request_id": key, "status": state, "_submission_started": state != "queued",
+                       "_upstream_terminal": state != "queued", "metadata": marker}
+                db.execute("INSERT INTO requests VALUES(?,?,?,?)", ("happy", key, "hash", json.dumps(row)))
+        loads = json.loads
+
+        def decode(raw):
+            self.assertNotIn(marker, raw)
+            return loads(raw)
+
+        with patch("services.task_store.json.loads", side_effect=decode):
+            ctx.before_send_with_marker()
+        self.assertTrue(self.read("text", "happy", "first")["_submission_started"])
+
+    def test_recovery_keeps_reserved_success_lineage_and_does_not_decode_inert_answers(self):
+        marker = "retired answer metadata " * 12
+        variants = [
+            ("done", {"status": "succeeded", "metadata": marker}),
+            ("reserved", {"status": "succeeded", "_turn_reserved": True}),
+            ("parent", {"status": "succeeded"}),
+            ("derived", {"status": "succeeded", "_supersedes_incomplete": True, "_supersedes_request_id": "parent"}),
+            ("competing", {"status": "succeeded", "_codex_fallback_of": "parent"}),
+            ("empty", {"status": "succeeded", "_terminal_empty_correction_of": "lost"}),
+            ("completion", {"status": "succeeded", "_completion": {}}),
+            ("session", {"status": "succeeded", "_same_session_retry_of": "other"}),
+            ("original", {"status": "unknown", "_upstream_terminal": True}),
+            ("queued", {"status": "queued"}),
+        ]
+        with self.store.transaction() as db:
+            for rid, row in variants:
+                db.execute("INSERT INTO requests VALUES(?,?,?,?)",
+                           ("happy", rid, "hash-" + rid, json.dumps({"request_id": rid, **row})))
+            db.execute("INSERT INTO requests VALUES(?,?,?,?)",
+                       ("unrelated", "parent", "other", json.dumps({"status": "succeeded", "metadata": marker})))
+            loads = json.loads
+
+            def decode(raw):
+                self.assertNotIn(marker, raw)
+                return loads(raw)
+
+            with patch("services.task_store.json.loads", side_effect=decode):
+                rows, hashes = self.store.recovery_text_snapshot(db)
+            self.assertEqual([(owner, rid) for _, owner, rid, _ in rows],
+                             [("happy", rid) for rid, _ in variants if rid != "done"])
+            self.assertEqual(hashes, {("happy", "parent"): "hash-parent"})
+
+    def test_image_recovery_seeks_only_pending_originals_in_acceptance_order(self):
+        # A successful picture can occupy hundreds of KB. Polling one missing
+        # result must not parse every completed picture on every worker tick.
+        for name in ("saved", "z-first", "a-second"):
+            self.image(name)
+        with self.store.transaction() as db:
+            for name in ("saved", "z-first", "a-second"):
+                r = self.store.read_receipt(db, "image", "happy", name)
+                if name == "saved":
+                    r.update(status="success", data=[{"b64_json": "A" * 500_000}])
+                else:
+                    r.update(status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                             conversation_id="chat-" + name, request_message_id="image-" + name,
+                             next_poll_at=0, client_conversation_id="client-" + name,
+                             provider_binding_id="binding-0", provider_account_identity="account-0")
+                self.store.write_receipt(db, "image", "happy", name, r)
+        recovered, sql = [], []
+        self.admission.recoveries["image"] = lambda owner, rid: recovered.append((owner, rid))
+        connect = self.store.connect
+
+        @contextmanager
+        def traced(*args, **kwargs):
+            with connect(*args, **kwargs) as db:
+                db.set_trace_callback(sql.append)
+                yield db
+
+        with patch.object(self.store, "connect", traced):
+            self.admission.recover_one()
+        self.assertEqual(recovered, [("happy", "z-first")])
+        self.assertEqual(self.calls, [])
+        queries = [q for q in sql if "FROM image_requests" in q and "status" in q]
+        self.assertTrue(queries)
+        with connect() as db:
+            for q in queries:
+                plan = [row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + q)]
+                self.assertFalse(any(step.startswith("SCAN image_requests") for step in plan), plan)
+                self.assertTrue(any("image_requests_claim_receipt_projection" in step for step in plan), plan)
+            self.assertEqual(self.store.read_receipt(db, "image", "happy", "saved")["data"][0]["b64_json"], "A" * 500_000)
 
     def test_completed_image_with_iso_creation_time_cannot_stop_text_recovery(self):
         self.image("saved-image")
