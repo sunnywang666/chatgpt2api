@@ -32,10 +32,16 @@ def refused_before_send(owner, request_id, row, now):
     until = scheduling_time(row.get("_claim_until"))
     if ready is None or ready > now or until is None or until > now:
         return False
+    return refused_claim_history(owner, request_id, row)
+
+
+def refused_claim_history(owner, request_id, row):
     # Expiry alone is insufficient. Older receipts omit the capacity reason.
     # Require the complete history from acceptance, with every claim refused.
     events = row.get("_execution_timeline", [])
-    if len(events) < 3 or len(events) % 2 != 1 or events[0]["stage"] != "accepted":
+    if (not isinstance(events, list) or len(events) < 3 or len(events) % 2 != 1
+            or not all(isinstance(e, dict) and isinstance(e.get("stage"), str) for e in events)
+            or events[0]["stage"] != "accepted"):
         return False
     ref = hashlib.sha256((owner + ":" + request_id).encode()).hexdigest()[:24]
     return all(claim["stage"] == "execution_claimed" and failure["stage"] == "pre_submit_failure"

@@ -6017,7 +6017,7 @@ class TextTaskService:
             return invalid
         return "CHAT_SUPERSEDE_PREDECESSOR_BUSY"
 
-    def _prepare_supersede(self, db, owner, body, receipt):
+    def _prepare_supersede(self, db, owner, body, receipt, *, retired_sources=None):
         if "supersedes_request_id" not in body:
             return
         if body.get("_confirmed_terminal_successor") is not None:
@@ -6061,7 +6061,9 @@ class TextTaskService:
                             "_source": old.get("_source"),
                             "_product_work": body["product_work"],
                             "_product_work_key": old.get("_product_work_key")})
-            validate(self.store, db, owner, receipt, self._now(), body=body, registering=True)
+            validated = validate(self.store, db, owner, receipt, self._now(), body=body, registering=True)
+            if retired_sources is not None and validated.get("_archived_account_exit") is True:
+                retired_sources.append(validated)
             return
         if body.get("_text_account_successor") is not None:
             from services.text_account_successor import FIELD, validate
@@ -7117,7 +7119,7 @@ class TextTaskService:
                    "request_parent_message_id": str(body.get("parent_message_id") or "").strip(),
                    "status": "queued", "boot": self.boot, "created_at": self._now(), "updated_at": self._now(),
                    "_execution_timeline": [{"stage": "accepted", "at": self._now()}]}
-        with self.store.transaction() as db:
+        with ExitStack() as registration, self.store.transaction() as db:
             previous = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             if previous and previous[0] != request_hash:
                 raise ConversationBindingError("request identity already has different input", code="CONVERSATION_REQUEST_CONFLICT")
@@ -7216,7 +7218,8 @@ class TextTaskService:
                             and body["provider_account_identity"] != receipt["_requested_account_identity"]):
                         raise ConversationBindingError("account selection conflicts with binding",
                                                        code="CHAT_ACCOUNT_SELECTION_CONFLICT")
-                expected_native_sequence = self._prepare_supersede(db, owner, body, receipt)
+                retired_sources = []
+                expected_native_sequence = self._prepare_supersede(db, owner, body, receipt, retired_sources=retired_sources)
                 self._prepare_unsent_retry(db, owner, body, receipt, source=source)
                 self._continue_public_session(db, owner, body, receipt)
                 from services.generation_completion import attach_replacement
@@ -7293,6 +7296,18 @@ class TextTaskService:
                 if _original_procurement is not None:
                     from services.original_procurement import spend_scope
                     spend_scope(self.store, db, _original_procurement[2][0])
+                # A separate process may have restored the account or an alias
+                # while preparing the child. Lock only for the final check and
+                # commit, so rollback always preserves the unsent original.
+                if retired_sources:
+                    from services.account_exit import archived_exit
+                    from services.account_state_lock import AccountStateBusy
+                    try:
+                        if not archived_exit(self.store, db, retired_sources[0], commit=registration):
+                            raise AccountStateBusy("withdrawn account returned")
+                    except AccountStateBusy as exc:
+                        raise ConversationBindingError("account changed during handoff",
+                            code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT") from exc
         if schedule and self.admission is not None:
             self.admission.wake()
         elif schedule:

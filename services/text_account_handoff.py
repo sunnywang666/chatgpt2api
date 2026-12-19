@@ -20,7 +20,10 @@ _MIGRATION_REASONS = frozenset({"model_not_listed", "model_quota_exhausted"})
 
 
 def migration_allowed(eligibility, *, non_text):
-    """Only an explicit same-model loss may move the original work to another account."""
+    """A same-model loss, or a server-proven departure for an unsent bound turn."""
+    if (not non_text and isinstance(eligibility, dict) and eligibility.get("state") == "blocked"
+            and eligibility.get("reason") == "account_retired"):
+        return True
     reasons = _MIGRATION_REASONS | ({"paid_account_required"} if non_text else set())
     return (isinstance(eligibility, dict) and eligibility.get("state") == "blocked"
             and eligibility.get("reason") in reasons)
@@ -228,6 +231,11 @@ def original_bound_model_eligibility(original):
             original["provider_account_identity"], original["model"])
     except (KeyError, RuntimeError, ValueError, TypeError):
         return {"state": "unknown", "reason": "inspection_unavailable", "observed_at": None}
+    # source() discards submitted or persisted departure markers and
+    # rebuilds this flag with the exact local work and archive proof.
+    if (account_reason == "binding_unavailable"
+            and original.get("_queued_transfer") and original.get("_archived_account_exit") is True):
+        return {"state": "blocked", "reason": "account_retired", "observed_at": None}
     # Retain the legacy paid_account_required reason for older readers.
     # Exact account and model failures take priority.
     if account_reason not in {"ready", "paid_account_required", "model_quota_exhausted"}:
@@ -917,6 +925,40 @@ def _missing_copy_correction(store, db, owner, child, now, *, historical=False):
     return _missing_copy_attributes(child, attributes, old)
 
 
+def _archived_gallery_branch(store, owner, original, previous):
+    """A frozen repair may branch at the gallery, not the most recent reply.
+
+    Require every intervening repair to form one complete, saved, immutable
+    chain. They are sibling work, not part of this request's prompt.
+    """
+    from services.text_task_service import TextTaskService as Text
+
+    gallery = "direct-listing.gallery.review:"
+    repair = "direct-listing.generic.recovery:"
+    if (len(previous) < 2 or not original["_product_work"]["step_ref"].startswith(repair)
+            or not previous[0][0]["step_ref"].startswith(gallery)
+            or previous[0][1]["parent_message_id"] != original["parent_message_id"]):
+        reject()
+    cursor = original["parent_message_id"]
+    seen = {cursor}
+    for member, prior, digest in previous[1:]:
+        try:
+            frozen = store.load_input(prior["_input_ref"])
+        except (OSError, ValueError, KeyError, TypeError):
+            reject()
+        if (not member["step_ref"].startswith(repair)
+                or prior.get("_source") != original["_source"]
+                or prior.get("request_id") != member["request_id"]
+                or prior.get("parent_message_id") in seen or not isinstance(frozen, dict)
+                or frozen.get("product_work") != prior["_product_work"]
+                or not Text._workbench_input_at_parent(owner, member["request_id"], digest, prior, frozen, cursor)
+                or any(prior.get(k) not in (None, cursor)
+                       for k in ("_submission_parent_message_id", "request_parent_message_id"))):
+            reject()
+        cursor = prior["parent_message_id"]
+        seen.add(cursor)
+
+
 def _queued_source(store, db, owner, rid, digest, old, child_id):
     """Only a never-claimed listing turn or its exact committed replacement."""
     from services.product_work import (_cancel_unsent_eligible, _cancelled_unsent_step,
@@ -924,10 +966,19 @@ def _queued_source(store, db, owner, rid, digest, old, child_id):
     from services.task_store import _send_hold_eligible
     from services.text_task_service import TextTaskService as Text
 
+    from services.account_exit import archived_exit
+
     meta = old.get("_product_work")
+    from services.account_state_lock import AccountStateBusy
+    try:
+        departed = archived_exit(store, db, old)
+    except AccountStateBusy:
+        reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+    steps = ("direct-listing.content.copy:", "direct-listing.generic.recovery:", "direct-listing.gallery.review:")
+    if departed:
+        steps += ("direct-listing.procurement.source-facts:", "direct-listing.content.attributes:")
     if (not isinstance(meta, dict) or not isinstance(meta.get("product_ref"), str)
-            or not str(meta.get("step_ref")).startswith(("direct-listing.content.copy:",
-                "direct-listing.generic.recovery:", "direct-listing.gallery.review:"))
+            or not str(meta.get("step_ref")).startswith(steps)
             or old.get("_source") != "internal:listing" or old.get("request_id") != rid
             or old.get("_send_hold") or old.get("_recovery_paused")
             or old.get("_product_work_key") != _key("internal:listing", owner, meta["product_ref"])
@@ -953,7 +1004,8 @@ def _queued_source(store, db, owner, rid, digest, old, child_id):
         reject()
     if old["status"] == "queued":
         if (index != len(members) - 1 or child_id or not _send_hold_eligible(old)
-                or not _cancel_unsent_eligible(old) or not old["_execution_timeline"]):
+                or not _cancel_unsent_eligible(old, archived_owner=owner if departed else None)
+                or not old["_execution_timeline"]):
             reject()
     elif (not child_id or index + 1 >= len(members)
           or members[index + 1] != {**member, "request_id": child_id}
@@ -970,7 +1022,7 @@ def _queued_source(store, db, owner, rid, digest, old, child_id):
         reject()
     # A new conversation cannot rely on invisible messages in the old one.
     # Require the exact successful text history and its submitted cursor.
-    refs, images = [], []
+    refs, images, previous = [], [], []
     cursor = None
     for m in members[:index]:
         if m.get("owner") != owner or m.get("kind") not in {"text", "image"}:
@@ -988,13 +1040,20 @@ def _queued_source(store, db, owner, rid, digest, old, child_id):
                     "provider_account_identity", "conversation_id", "client_conversation_id"))):
             reject()
         cursor = prior["parent_message_id"]
+        previous.append((m, prior, saved[0]))
         refs.append({"request_id": m["request_id"], "input_hash": saved[0],
                      "result_sha256": hashlib.sha256(prior["content"].encode()).hexdigest()})
-    if not refs or cursor != body["parent_message_id"]:
+    if not refs:
         reject()
+    if cursor != body["parent_message_id"]:
+        if not departed or images:
+            reject()
+        _archived_gallery_branch(store, owner, old, previous)
+        refs = refs[:1]
     history = []
     _context(store, db, owner, parent, refs, history=history)
     _image_context(store, db, owner, parent, images)
+    old["_archived_account_exit"] = departed
     old["_queued_transfer"] = {"messages": history + body["messages"], "context_refs": refs,
                                "image_task_ids": images, "thinking_effort": body.get("thinking_effort")}
     return digest, old, parent
@@ -1015,6 +1074,7 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
     original.pop("_verified_gallery", None)
     original.pop("_gallery_continuation", None)
     original.pop("_queued_transfer", None)
+    original.pop("_archived_account_exit", None)
     if allow_queued and original.get("status") in {"queued", "cancelled"}:
         if mode is not None or failed_copy_result is not None:
             reject()
