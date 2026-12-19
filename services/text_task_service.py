@@ -6681,7 +6681,7 @@ class TextTaskService:
                     try:
                         digest, original, _parent = handoff_source(self.store, db, owner, original_id, self._now(),
                             prepare_copy=child is None, allow_queued=True,
-                            registered_child=child and child["request_id"])
+                            registered_child=child and child["request_id"], completed_read=not for_submission)
                         unavailable = bool(original.get("_missing_copy_result"))
                     except ConversationBindingError as exc:
                         # Only GET may report the short preview window.
@@ -6693,7 +6693,8 @@ class TextTaskService:
                         unavailable = True
                 redo_budget = {}
                 if child:
-                    validate(self.store, db, owner, child, self._now(), require_target_current=False)
+                    validate(self.store, db, owner, child, self._now(), require_target_current=False,
+                             completed_read=not for_submission)
                     if unavailable and not exhausted:
                         redo_budget = saved_copy_redo_budget(self.store, db, _parent, child, self._now())
                         from services.text_account_handoff import stopped_gallery_send, exhausted_listing_handoff_failure

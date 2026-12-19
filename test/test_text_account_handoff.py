@@ -3648,6 +3648,51 @@ def test_explicit_archived_exit_continues_proven_steps_once(h, name, refused):
     assert product.close(user, "one-product", expected_version=view["version"])["archive"]["total"] == 1
 
 
+@pytest.mark.parametrize("name", ["content.attributes", "procurement.source-facts"])
+@pytest.mark.parametrize("change", ["identity", "alias"])
+@pytest.mark.parametrize("damage", ["pause", "missing archive", "wrong source"])
+def test_archived_exit_completed_mapping_survives_rejoin_only_for_readback(h, name, change, damage):
+    service, store, target, _, _ = h
+    request = _queued_bound(h, step=f"direct-listing.{name}:old")
+    accounts, disabled = _retire_archived(h)
+    source = "internal:listing"
+    _, history = service.queued_handoff_messages("owner", "old", request, source=source)
+    service.submit_account_handoff("owner", "old", request, source=source, filtered_messages=history)
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == "child"
+    service.admission.execute(claim)
+    first = service.read_account_handoff("owner", "old", source=source)
+    assert first["existing"]["status"] == "succeeded"
+    peer = AccountService(accounts.storage)
+    with peer.admission_transaction():
+        if change == "identity":
+            peer._accounts[disabled["access_token"]] = {**disabled, "status": "正常"}
+        else:
+            peer._accounts["new-token"]["conversation_binding_ids"] = ["old-binding", "new-binding"]
+        peer._save_accounts()
+    read = service.read_account_handoff("owner", "old", source=source)
+    assert read["original_status"] == "cancelled" and read["mode"] == "queued_unsent"
+    assert read["existing"] == first["existing"] and not read["targets"]
+    assert read["existing"]["request_id"] == "child" and read["existing"]["target_account_ref"] == target
+    with pytest.raises(ConversationBindingError):
+        service.read_account_handoff("owner", "old", source=source, for_submission=True)
+    with store.transaction() as db:
+        child = store.read_receipt(db, "text", "owner", "child")
+        if damage == "pause":
+            child["_recovery_paused"] = True
+        elif damage == "missing archive":
+            from services.account_exit import _key
+            old = store.read_receipt(db, "text", "owner", "old")
+            store.set_runtime(db, _key(old), {"last_sequence": 0})
+        else:
+            child["_supersedes_request_id"] = "other"
+        store.write_receipt(db, "text", "owner", "child", child)
+    with pytest.raises(ConversationBindingError):
+        service.read_account_handoff("owner", "old", source=source)
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
+
+
 def _refusal(store, **changes):
     with store.transaction() as db:
         old = store.read_receipt(db, "text", "owner", "old")
