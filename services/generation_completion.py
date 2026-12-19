@@ -1813,11 +1813,20 @@ class GenerationCompletionService:
     def process_one(self, *, dispatch=None):
         from services.image_quota_successor import eligible_original, readable_reservation
         continuations = []
+        listing_quota = []
         # Only newly accepted pure-generation requests opt into the automatic
         # policy. Upgrading never silently replays historical UNKNOWN receipts.
         with self.store.transaction() as db:
             for kind, owner, rid, row in self.store.claim_receipts(
                     db, statuses=("unknown", "failed", "error"), include_pending_completion=True):
+                if (kind == "image" and row.get("_listing_program") and not row.get("_completion_of")
+                        and not row.get("_completion") and eligible_original(row)):
+                    from services.product_work import admission_control
+                    work = self.store.runtime(db, row.get("_product_work_key", ""))
+                    if (work and work.get("_listing_program") == row["_listing_program"]
+                            and work.get("state") == "active" and admission_control(work)["state"] == "active"):
+                        listing_quota.append((owner, rid))
+                    continue
                 if (row.get("_automatic_generation_recovery") and not row.get("_completion")
                         and not row.get("_completion_of") and row.get("status") in {"unknown", "failed", "error"}
                         and not row.get("_recovery_paused") and not row.get("_recovery_suppressed")
@@ -1829,6 +1838,10 @@ class GenerationCompletionService:
                 state = row.get("_completion") or {}
                 if not isinstance(state, dict) or "quota_history" in state and not readable_reservation(state):
                     continue
+                if (kind == "image" and row.get("_listing_program") and state.get("selected_id")
+                        and state.get("quota_history")):
+                    from services.listing_program import on_saved
+                    on_saved(db, kind, owner, rid, row, self.store)
                 if (state.get("state") not in (None, "completed", "result_ready")
                         and not row.get("_recovery_paused") and not row.get("_recovery_suppressed")):
                     # Original-result recovery can finish after automatic
@@ -1839,6 +1852,9 @@ class GenerationCompletionService:
                     child = self._select(db, kind, owner, rid, row)
                     if state.get("selected_id"):
                         self.store.write_receipt(db, kind, owner, rid, row)
+                        if kind == "image" and row.get("_listing_program"):
+                            from services.listing_program import on_saved
+                            on_saved(db, kind, owner, rid, row, self.store)
                     elif (kind == "image" and state.get("quota_failover") is True
                             and state.get("quota_history") and row.get("_source") == "internal:listing"
                             and state.get("state") == "replacement_pending"
@@ -1846,6 +1862,15 @@ class GenerationCompletionService:
                             and due <= float(self.clock())
                             and ((child is None and not state.get("registered_id")) or eligible_original(child))):
                         continuations.append((owner, rid, state["replacement_id"]))
+        for owner, rid in listing_quota:
+            try:
+                with self.store.connect() as db:
+                    root = self.store.read_receipt(db, "image", owner, rid)
+                    identity = self._verified_quota_identity(db, owner, rid, root)
+                self.quota_failover(identity, rid, continue_on_quota=True)
+            except (OSError, ValueError, WorkLifecycleError):
+                # Keep the original receipt for the next bounded recovery pass.
+                pass
         for owner, rid, expected in continuations:
             # Local registration only. Account choice and the actual send go
             # through normal admission. A crash resumes the same reserved ID.

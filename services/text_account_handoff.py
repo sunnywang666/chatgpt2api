@@ -974,6 +974,17 @@ def _queued_source(store, db, owner, rid, digest, old, child_id, *, completed_re
         departed = archived_exit(store, db, old, queued_owner=owner)
     except AccountStateBusy:
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+    if old.get("_listing_program") and ((old.get("status") == "queued" and not child_id)
+                                        or (old.get("status") == "cancelled" and child_id)):
+        from services.listing_program import queued_handoff_context
+        parent = store.runtime(db, old.get("_product_work_key", ""))
+        try:
+            transfer = queued_handoff_context(store, db, owner, old, parent or {}, child_id, departed=departed)
+        except (ValueError, KeyError, TypeError, OSError):
+            reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+        old["_archived_account_exit"] = departed
+        old["_queued_transfer"] = transfer
+        return digest, old, parent
     steps = ("direct-listing.content.copy:", "direct-listing.generic.recovery:", "direct-listing.gallery.review:")
     # A re-added login must block fresh work, but cannot revoke the proof
     # behind an already saved replacement. Only a read-only GET can use it.
@@ -1398,7 +1409,7 @@ def body_from_source(original_id, digest, original, parent, payload,
             or original["status"] == "succeeded" and not unavailable and original_id not in {
                 ref.get("request_id") for ref in payload.get("context_refs", []) if isinstance(ref, dict)}
             or not isinstance(payload.get("messages"), list) or not payload["messages"]
-            or not isinstance(refs, list) or len(refs) > 8
+            or not isinstance(refs, list) or (len(refs) > 8 and not (queued and original.get("_listing_program")))
             or not (non_text or unavailable) and not refs
             or not TextTaskService._json_exportable(payload["messages"])):
         reject()
