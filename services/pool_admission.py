@@ -1819,12 +1819,7 @@ class PoolAdmission:
                 links = _verified_incomplete_compact_links(text_receipts, hashes)
                 verified_current_incomplete_leaves = _verified_current_incomplete_leaves(links)
                 verified_saved_incomplete_successor_parents = _verified_saved_incomplete_successor_parents(links)
-            image_receipts = [("image", receipt["owner_id"], receipt["id"], receipt)
-                              for _, raw in db.execute(
-                                  "SELECT task_key,receipt FROM image_requests WHERE "
-                                  "json_extract(receipt,'$.status') IN (?,?,?)",
-                                  ("unknown", "failed", "error"))
-                              for receipt in (json.loads(raw),)]
+            image_receipts = list(self.store.recovery_images(db))
             dependent = []
             if self.dependent_recovery is not None:
                 queued_keys = {r.get("_product_work_key") for _, _, _, r in text_receipts
@@ -4410,23 +4405,24 @@ class PoolAdmission:
             needs_image_capacity = (r.get("_route") != "codex"
                                     and (context.kind == "image" or r.get("_operation") == "image"))
             active_statuses = ("queued", "not_started", "running", "unknown", "failed", "error")
-            # Chat capacity needs the active occupancy set plus pending
-            # completions.  Reuse that strict superset for the earlier
-            # physical/image checks, but retain their narrower predicate so a
-            # terminal pending completion never becomes a conversation fence.
+            # A bound conversation or image still needs every physical and
+            # unfinished reservation. A fresh independent text can first
+            # check just the rows able to hold or transfer a shared turn.
+            def guard_rows(*, turn_only=False):
+                active, completed = self.store.send_guard_receipts(db, active_statuses, turn_only=turn_only)
+                if r.get("_submission_started") is False:
+                    for kind, owner, request_id, row in active:
+                        if (kind, owner, request_id) == (context.kind, context.owner, context.request_id):
+                            row["_turn_reserved"] = True
+                            break
+                    else:
+                        raise AdmissionLost("original task claim changed")
+                return active, completed
+
             capacity_receipts = None
+            turn_only = not physical and not needs_image_capacity and r.get("_submission_started") is False
             if r.get("_route", "chat") == "chat":
-                capacity_receipts, corrections = self.store.send_guard_receipts(db, active_statuses)
-            if capacity_receipts is not None and r.get("_submission_started") is False:
-                # Count this candidate in both capacity checks under the same
-                # writer transaction as the send marker. Other preparations
-                # keep their local worker and conversation, not a model turn.
-                for kind, owner, request_id, row in capacity_receipts:
-                    if (kind, owner, request_id) == (context.kind, context.owner, context.request_id):
-                        row["_turn_reserved"] = True
-                        break
-                else:
-                    raise AdmissionLost("original task claim changed")
+                capacity_receipts, corrections = guard_rows(turn_only=turn_only)
             if physical or needs_image_capacity:
                 occupancy = ([(kind, owner, request_id, other)
                               for kind, owner, request_id, other in capacity_receipts
@@ -4466,9 +4462,20 @@ class PoolAdmission:
             if r.get("_submission_started") and sequence <= int(r.get("_last_sent_sequence") or 0):
                 raise AdmissionLost("original model request was already submitted")
             if capacity_receipts is not None:
-                capacity_receipts.extend(corrections)
-                snapshot = self._snapshot(accounts, capacity_receipts, self._settings(), {}, now, {},
-                                          db=db, capacity_only=True)
+                def turn_snapshot(active, completed):
+                    active.extend(completed)
+                    return self._snapshot(accounts, active, self._settings(), {}, now, {}, db=db, capacity_only=True)
+
+                snapshot = turn_snapshot(capacity_receipts, corrections)
+                if turn_only:
+                    # Omitting e.g. a queued extension of a completed prefix
+                    # can keep an old turn counted. Never refuse a send on that
+                    # basis. Restore the full evidence in this same transaction.
+                    selected_key = next((account_clock_key(a) for a in accounts
+                                         if a.get("provider_account_identity") == r.get("provider_account_identity")), None)
+                    turn = next((s for s in snapshot.resources if s.key == "chat_turn:" + str(selected_key)), None)
+                    if turn is None or turn.occupied is None or turn.occupied > turn.capacity:
+                        snapshot = turn_snapshot(*guard_rows())
             final_guard.enter_context(self._bounded_account_guard(loaded=True))
             current_rows = self._rows()
             if not self._same_account_authority(accounts, current_rows):

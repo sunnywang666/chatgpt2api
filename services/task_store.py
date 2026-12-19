@@ -435,6 +435,28 @@ _TURN_CORRECTION = ("CASE WHEN json_extract(receipt,'$.status')='succeeded' AND 
 _CAPACITY_TRANSFER = ("CASE WHEN json_type(receipt,'$._advanced_session')='object' OR "
                       "(json_type(receipt,'$._supersedes_incomplete')='true' AND "
                       "json_extract(receipt,'$.status')='succeeded') THEN 1 ELSE 0 END")
+# An independent, unbound text send only consumes a Chat turn. Keep every
+# running/possibly unresolved row, including unowned originals and numeric
+# lookalikes. Never pick a retry by dropping its competing correction. Other
+# releases (e.g. an unsent continuation) are rechecked in the full view if
+# the conservative count cannot grant the turn.
+_TURN_EVIDENCE = ("CASE WHEN json_extract(receipt,'$.status')='running' OR "
+                  "(json_extract(receipt,'$.status') IN ('unknown','failed','error') AND "
+                  "json_type(receipt,'$._upstream_terminal') IS NOT 'true') OR "
+                  "json_type(receipt,'$._terminal_empty_correction_of') IS NOT NULL OR "
+                  "json_type(receipt,'$._same_session_retry_of') IS NOT NULL OR "
+                  "json_type(receipt,'$._confirmed_terminal_successor') IS NOT NULL OR "
+                  "json_type(receipt,'$._completed_successor_evidence') IS NOT NULL OR "
+                  "json_type(receipt,'$._advanced_session') IS NOT NULL THEN 1 ELSE 0 END")
+# A saved success can still own a turn, be a retry or invalidate another
+# successor. The referenced parent keys are added in recovery_text_snapshot.
+_RECOVERY_TEXT = ("CASE WHEN json_extract(receipt,'$.status')='succeeded' AND "
+                  "json_type(receipt,'$._turn_reserved') IS NOT 'true' AND "
+                  "json_type(receipt,'$._completion') IS NULL AND "
+                  "json_type(receipt,'$._same_session_retry_of') IS NULL AND "
+                  "json_type(receipt,'$._terminal_empty_correction_of') IS NULL AND "
+                  "json_type(receipt,'$._supersedes_request_id') IS NULL AND "
+                  "json_type(receipt,'$._codex_fallback_of') IS NULL THEN 0 ELSE 1 END")
 _CONTENT_TYPE = "json_type(receipt,'$.content')"
 _DATA_TYPE = "json_type(receipt,'$.data')"
 
@@ -809,8 +831,8 @@ class TaskStore:
                         fields = [_CLAIM_STATUS, identity, _PENDING_COMPLETION, _UNFINISHED,
                                   _CAPACITY_TRANSFER, _CONVERSATION]
                         if table == "requests":
-                            fields.extend((_TURN_CORRECTION, _SUCCESSOR_PARENT, _SUCCESSOR_FALLBACK))
-                        fields.extend((_CONTENT_TYPE, _DATA_TYPE, _CLAIM_METADATA))
+                            fields.extend((_TURN_CORRECTION, _SUCCESSOR_PARENT, _SUCCESSOR_FALLBACK, _RECOVERY_TEXT))
+                        fields.extend((_TURN_EVIDENCE, _CONTENT_TYPE, _DATA_TYPE, _CLAIM_METADATA))
                         definition = f"CREATE INDEX {index} ON {table}({','.join(fields)})"
                         existing = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (index,)).fetchone()
                         if existing is not None and existing[0] != definition:
@@ -1112,7 +1134,8 @@ class TaskStore:
             yield "image", row["owner_id"], row["id"], row
 
     def claim_receipts(self, db, *, statuses=None, include_pending_completion=False,
-                       include_upstream_unfinished=False, dashboard=False, include_turn_corrections=False):
+                       include_upstream_unfinished=False, dashboard=False, include_turn_corrections=False,
+                       turn_only=False):
         """Return every receipt from its covering scheduling projection.
 
         ``content`` and ``data`` retain their ordinary mapping behavior, but
@@ -1130,6 +1153,8 @@ class TaskStore:
             conditions.append(f"{_UNFINISHED}=1")
         where = (" WHERE (" + " OR ".join(conditions) + ")" if conditions
                  else " WHERE 0" if statuses is not None else "")
+        if turn_only:
+            where += (" AND " if where else " WHERE ") + f"{_TURN_EVIDENCE}=1"
         # The send guard also needs a few successful text corrections. Never
         # apply this text-only predicate to historical image metadata.
         text_where = where
@@ -1199,6 +1224,19 @@ class TaskStore:
                   original['conversation_id'], *external_request_ids)
         return self._projected_receipts(db, where, values)
 
+    @staticmethod
+    def recovery_images(db):
+        # Seek by status in the existing projection before touching image data.
+        # Rowid keeps the original tie-break for identical polling times. Sort
+        # only keys, never the potentially large canonical image payloads.
+        rows = db.execute(
+            "SELECT receipt FROM image_requests WHERE rowid IN ("
+            "SELECT rowid FROM image_requests INDEXED BY image_requests_claim_receipt_projection "
+            f"WHERE {_CLAIM_STATUS} IN ('unknown','failed','error')) ORDER BY rowid")
+        for raw, in rows:
+            receipt = json.loads(raw)
+            yield "image", receipt["owner_id"], receipt["id"], receipt
+
     def recovery_text_snapshot(self, db):
         """Keep every possible lineage conflict, without scanning saved answers.
 
@@ -1206,7 +1244,10 @@ class TaskStore:
         those keys together using the owner/id primary key in this read snapshot.
         Never infer a missing hash from a receipt.
         """
-        rows = self._projected_receipts(db, "", (), text_only=True)
+        where = (f" WHERE {_RECOVERY_TEXT}=1 OR (owner,id) IN "
+                 f"(SELECT owner,{_SUCCESSOR_PARENT} FROM requests INDEXED BY requests_claim_receipt_projection "
+                 f"WHERE {_SUCCESSOR_PARENT} IS NOT NULL)")
+        rows = self._projected_receipts(db, where, (), text_only=True)
         parents = {(owner, parent) for _, owner, _, row in rows
                    if row.get("_supersedes_incomplete") is True
                    and isinstance(parent := row.get("_supersedes_request_id"), str) and parent}
@@ -1219,6 +1260,12 @@ class TaskStore:
         return rows, hashes
 
     def _projected_receipts(self, db, where, values, *, dashboard=False, text_only=False, text_where=None):
+        # Large claim indexes are scanned repeatedly by short-lived connections.
+        # Let SQLite share clean pages for these reads, without changing its
+        # journal, sync mode or write path. Builds without mmap ignore the hint.
+        if isinstance(db, _ReceiptConnection) and not getattr(db, "_projection_reads", False):
+            db.execute("PRAGMA mmap_size=268435456")
+            db._projection_reads = True
         rows = []
 
         def load_canonical(kind, owner, request_id):
@@ -1269,10 +1316,11 @@ class TaskStore:
             rows.append(projected("image", compact_receipt["owner_id"], compact_receipt["id"], compact_receipt, content, data))
         return rows
 
-    def send_guard_receipts(self, db, statuses):
+    def send_guard_receipts(self, db, statuses, *, turn_only=False):
         """Keep the old active order, then append corrections absent from it."""
         rows = self.claim_receipts(db, statuses=statuses, include_pending_completion=True,
-                                   include_upstream_unfinished=True, include_turn_corrections=True)
+                                   include_upstream_unfinished=True, include_turn_corrections=True,
+                                   turn_only=turn_only)
         active, corrections = [], []
         for record in rows:
             kind, _, _, row = record
