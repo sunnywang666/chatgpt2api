@@ -106,7 +106,7 @@ def capability_payload(request, authorization, observation=None):
             timing["service_lookup_ms"] = max(0.0, (time.monotonic() - service_started) * 1000)
         protocol = {"protocol": "product-work-v1", "shared_capacity_scope": "provider",
                     "capacity_source": "eligible_chat_turn_total", "cross_kind": True,
-                    "close_after_archive": True, "adoption": True}
+                    "close_after_archive": True, "adoption": True, "procurement_series": True}
         if getattr(request, "query_params", {}).get("protocol_only") == "true":
             return protocol
         observed_read = getattr(service, "observe_product_capacity_limit", None)

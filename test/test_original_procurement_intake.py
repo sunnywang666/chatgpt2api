@@ -85,6 +85,8 @@ def http(runtime, monkeypatch):
             return client.post(path + "/admit-original", json=body, headers=headers)
 
         invoke.get = lambda: client.get(path + "/original-intake", headers=headers)
+        invoke.series = lambda data: client.post("/api/conversation-bindings/text-sequences/procurement",
+                                                  json=data, headers=headers)
         yield invoke
 
 
@@ -450,3 +452,359 @@ def test_review_binds_nonsequenced_images_even_if_acceptance_sequence_is_unchang
         review.review_intake(store.path, selection, apply=True)
     assert not runtime[4].read_original_procurement(OWNER, ORIGINAL)
     assert read(runtime, "text", OWNER, ORIGINAL) is None
+
+def three_turns():
+    import json
+    result = []
+    for pos, rid in enumerate([ORIGINAL, PRIOR, "36a47c74-1c5c-45f3-9ebc-4f02648259fc"], 1):
+        item = "source-facts" if pos == 3 else f"source-facts-batch:{pos}"
+        turn = make_turn(rid, item)
+        prompt = dict(task="direct_listing_procurement_fine_screen_batch" if pos == 1 else
+                      "direct_listing_procurement_fine_screen_more_images", batch=pos, batchCount=3,
+                      responseRule='Do not decide yet. Reply exactly with {"received":true} and wait for the remaining images.'
+                      if pos < 3 else 'This is the last batch. Return the complete combined result described in the batch 1 instructions.')
+        label = "source:" + str(pos)
+        turn["messages"][0]["content"][1]["text"] = label
+        if pos == 1:
+            prompt.update(batchImageRefs=[label], instructions={"task": "direct_listing_procurement_fine_screen"})
+        else:
+            prompt.update(images=[{"attachmentRef": label}])
+        turn["messages"][0]["content"][0]["text"] = json.dumps(prompt)
+        result.append(turn)
+    return result
+
+
+def series_answer(rt, claim, content='{"received":true}', *, completed=True):
+    claim.before_send()
+    original = read(rt, "text", OWNER, claim.request_id)
+    account = original["provider_account_identity"]
+    number = account.rsplit("-", 1)[1]
+    cursor = dict(provider_binding_id=f"binding-{number}", provider_account_identity=account,
+                  conversation_id="first-chat", parent_message_id="response-" + claim.request_id)
+    update_receipt(rt, "text", OWNER, claim.request_id, content=content, _upstream_terminal=completed, **cursor)
+    if completed:
+        finish(rt, "text", OWNER, claim.request_id)
+    rt[0].now += 5
+    return cursor
+
+
+def test_pool_runs_all_fine_screen_turns_after_client_disconnect(runtime):
+    # This is the only submission. No poll, subscription or client acknowledgement
+    # takes place between turns, even when the original dispatcher is restarted.
+    from test.test_pool_admission import build
+    from services.text_task_service import TextTaskService
+    turns = three_turns()
+    first = runtime[4].submit_procurement_series(OWNER, turns, source=SOURCE)
+    assert first["request_id"] == ORIGINAL
+    assert read(runtime, "text", OWNER, PRIOR) is None
+    claim = runtime[3].claim_next()
+    assert claim.request_id == ORIGINAL
+    cursor = series_answer(runtime, claim)
+    runtime[0].now += 75
+    _, _, restarted = build(runtime[2].path.parent, runtime[0])
+    TextTaskService(runtime[2].path, admission=restarted, clock=runtime[0])
+    for turn in turns[1:]:
+        claim = restarted.claim_next()
+        assert claim and claim.request_id == turn["client_request_id"]
+        saved = read(runtime, "text", OWNER, claim.request_id)
+        assert all(saved[field] == val for field, val in cursor.items())
+        assert saved["_product_work"] == turn["product_work"]
+        assert runtime[2].load_input(saved["_input_ref"])["messages"] == turn["messages"]
+        assert restarted.claim_next() is None
+        cursor = series_answer(runtime, claim, '{"received":true}' if claim.request_id == PRIOR else '{"result":"final"}')
+    assert restarted.claim_next() is None
+    assert [r["request_id"] for r in parent(runtime, read(runtime, "text", OWNER, ORIGINAL))["members"]] == [
+        turn["client_request_id"] for turn in turns]
+    assert runtime[4].submit_procurement_series(OWNER, turns, source=SOURCE)["request_id"] == ORIGINAL
+    assert restarted.claim_next() is None
+
+
+@pytest.mark.parametrize("content", ["", "I received it", '{"received":1}', '{"received":false}',
+                                     '{"received":true,"extra":1}', '{"received":false,"received":true}'])
+def test_pool_series_never_advances_a_malformed_receipt(runtime, content):
+    runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    series_answer(runtime, runtime[3].claim_next(), content)
+    assert runtime[3].claim_next() is None
+    assert read(runtime, "text", OWNER, PRIOR) is None
+
+
+def test_pool_series_only_one_next_message_under_concurrent_dispatchers(runtime):
+    service = runtime[4]
+    turns = three_turns()
+    service.submit_procurement_series(OWNER, turns, source=SOURCE)
+    series_answer(runtime, runtime[3].claim_next())
+    with ThreadPoolExecutor(2) as workers:
+        claims = list(workers.map(lambda _: runtime[3].claim_next(), range(2)))
+    assert [c.request_id for c in claims if c] == [PRIOR]
+    assert len(parent(runtime, read(runtime, "text", OWNER, ORIGINAL))["members"]) == 2
+
+
+
+
+def test_series_http_single_acceptance_persists_all_turns_and_never_echoes_private_inputs(runtime, http):
+    turns = three_turns()
+    response = http.series({"turns": turns})
+    assert response.status_code == 200, response.text
+    assert response.json()["request_id"] == ORIGINAL and not any(k.startswith("_") for k in response.json())
+    assert "base64" not in response.text
+    assert http.series({"turns": turns}).json()["request_id"] == ORIGINAL
+    turns[-1]["messages"][0]["content"][2]["image_url"]["url"] = "data:image/png;base64,YWJk"
+    assert http.series({"turns": turns}).status_code == 409
+    claim = runtime[3].claim_next()
+    series_answer(runtime, claim)
+    assert runtime[3].claim_next().request_id == PRIOR
+
+
+@pytest.mark.parametrize("bad", ["origin", "external", "company", "binding", "prior", "mixed", "model",
+                                 "extra", "order", "empty", "duplicate", "total", "malformed", "cursor", "policy"])
+def test_series_http_bad_plan_never_starts_an_initial_message(runtime, http, bad, monkeypatch):
+    turns = three_turns()
+    last = turns[-1]
+    if bad == "origin":
+        monkeypatch.setattr(api, "trusted_source", lambda *_: "internal:copy")
+    elif bad == "external":
+        monkeypatch.setattr(api, "is_external", lambda _: True)
+    elif bad == "company":
+        monkeypatch.setattr(api, "require_identity", lambda *_args, **_kwargs: {"id": OWNER, "role": "user"})
+    elif bad == "binding":
+        last["provider_binding_id"] = "borrowed"
+    elif bad == "prior":
+        last["supersedes_request_id"] = "old"
+    elif bad == "mixed":
+        last["product_work"]["product_ref"] = "product-work-v1:" + "b"*64
+    elif bad == "model":
+        last["model"] = "special"
+    elif bad == "extra":
+        last["messages"][0]["content"][0]["new"] = "wrong"
+    elif bad == "order":
+        turns.reverse()
+    elif bad == "empty":
+        turns = []
+    elif bad == "duplicate":
+        last["client_request_id"] = ORIGINAL
+    elif bad == "total":
+        turns.pop()
+    elif bad == "malformed":
+        last["messages"] = [{"role": "user", "content": [None, {}, {}]}]
+    elif bad == "cursor":
+        last["parent_message_id"] = "borrowed"
+    elif bad == "policy":
+        async def review(call, text):
+            if "last batch" in text:
+                raise api.HTTPException(403, detail="blocked")
+        monkeypatch.setattr(api, "filter_or_log", review)
+    assert http.series({"turns": turns}).status_code in (400, 403, 404, 409, 422)
+    assert runtime[3].claim_next() is None
+    assert not read(runtime, "text", OWNER, ORIGINAL)
+
+
+def _series_controls(runtime):
+    from services.product_work import ProductWorkService
+    return (ProductWorkService(runtime[4], runtime[5], clock=runtime[0]),
+            {"id": OWNER, "role": "admin", "_trusted_source": SOURCE})
+
+
+def test_series_admission_pause_retains_answer_then_reacquires_only_on_claim(runtime):
+    runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    series_answer(runtime, runtime[3].claim_next())
+    service, caller = _series_controls(runtime)
+    paused = service.admission_control(caller, PRODUCT, True, 0)["admission_control"]
+    assert paused["state"] == "paused" and not paused["slot_held"]
+    assert runtime[3].claim_next() is None
+    assert read(runtime, "text", OWNER, PRIOR) is None
+    resumed = service.admission_control(caller, PRODUCT, False, paused["version"])["admission_control"]
+    assert resumed["state"] == "active" and not resumed["slot_held"]
+    assert runtime[3].claim_next().request_id == PRIOR
+
+
+def test_series_delayed_original_notification_cannot_displace_next_receipt(runtime):
+    runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    series_answer(runtime, runtime[3].claim_next())
+    middle = runtime[3].claim_next()
+    assert middle.request_id == PRIOR
+    update_receipt(runtime, "text", OWNER, ORIGINAL, _duplicate_signal=True)
+    series_answer(runtime, middle)
+    assert runtime[3].claim_next().request_id == three_turns()[2]["client_request_id"]
+
+
+@pytest.mark.parametrize("field,value", [("_turn_reserved", True), ("_upstream_terminal", False),
+    ("upstream_outcome", "unknown"), ("_recovery_claim_id", "claim"), ("recovery_claim_id", "claim"),
+    ("_executing", True), ("_submission_started", False), ("_send_hold", {"reason":"manual"}),
+    ("parent_message_id", ""), ("_recovery_paused", True)])
+def test_series_rechecks_exact_answer_and_idle_original_before_registering_next(runtime, field, value):
+    runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    series_answer(runtime, runtime[3].claim_next())
+    update_receipt(runtime, "text", OWNER, ORIGINAL, **{field:value})
+    from services.listing_sequence import advance
+    advance(runtime[4])
+    assert read(runtime, "text", OWNER, PRIOR) is None
+
+
+def test_series_never_replays_an_ambiguous_send_and_resumes_only_with_the_original_answer(runtime):
+    runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    series_answer(runtime, runtime[3].claim_next(), completed=False)
+    update_receipt(runtime, "text", OWNER, ORIGINAL, status="unknown", _executing=False,
+                   upstream_outcome="unknown", upstream_unfinished=True)
+    from services.listing_sequence import advance
+    for _ in range(3):
+        advance(runtime[4])
+    assert read(runtime, "text", OWNER, PRIOR) is None
+    update_receipt(runtime, "text", OWNER, ORIGINAL, _upstream_terminal=True)
+    finish(runtime, "text", OWNER, ORIGINAL)
+    assert runtime[3].claim_next().request_id == PRIOR
+
+
+def test_series_one_owner_between_turns_no_early_close_or_manual_interleaving(runtime):
+    from services.work_lifecycle import WorkLifecycleError
+    runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    cursor = series_answer(runtime, runtime[3].claim_next())
+    service, caller = _series_controls(runtime)
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_SERIES_ACTIVE"):
+        service.close(caller, PRODUCT)
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_SERIES_ACTIVE"):
+        runtime[4].submit(OWNER, {**make_turn(PRIOR, "source-facts-batch:2"), **cursor}, source=SOURCE)
+    assert read(runtime, "text", OWNER, PRIOR) is None
+    assert runtime[3].claim_next().request_id == PRIOR
+
+
+def test_series_rolls_back_success_signal_with_the_original_answer(runtime):
+    runtime[4].submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    series_answer(runtime, runtime[3].claim_next(), completed=False)
+    store = runtime[2]
+    with pytest.raises(RuntimeError, match="rollback"):
+        with store.transaction() as db:
+            r = store.read_receipt(db, "text", OWNER, ORIGINAL)
+            r.update(status="succeeded", _executing=False, _turn_reserved=False, _upstream_terminal=True,
+                     upstream_outcome="completed", upstream_unfinished=False)
+            store.write_receipt(db, "text", OWNER, ORIGINAL, r)
+            assert db.execute("SELECT 1 FROM task_runtime WHERE name GLOB 'listing_series:*'").fetchone()
+            raise RuntimeError("rollback")
+    with store.connect() as db:
+        assert not db.execute("SELECT 1 FROM task_runtime WHERE name GLOB 'listing_series:*'").fetchone()
+    assert read(runtime, "text", OWNER, PRIOR) is None
+
+
+def test_series_through_actual_admission_executor_without_client_or_next_http_call(runtime, http):
+    from services.request_context import current_request
+
+    clock, _, store, admission, text, _ = runtime
+    sent = []
+    turns = three_turns()
+
+    def upstream(body, on_cursor):
+        context = current_request.get()
+        row = context.receipt()
+        account = row["provider_account_identity"]
+        binding = "binding-" + account.rsplit("-", 1)[1]
+        if sent:
+            assert body["provider_binding_id"] == binding
+            assert body["conversation_id"] == "the-same-conversation"
+            assert body["parent_message_id"] == "response-" + sent[-1]
+        on_cursor({"provider_binding_id": binding, "provider_account_identity": account})
+        context.before_send_with_marker()
+        sent.append(context.request_id)
+        return dict(content='{"received":true}' if len(sent) < 3 else '{"final":true}', _upstream_terminal=True,
+                    provider_binding_id=binding, provider_account_identity=account,
+                    conversation_id="the-same-conversation", parent_message_id="response-" + sent[-1])
+
+    text.runner = upstream
+    admission.register("text", lambda c, b: text._run(c.owner, c.request_id, b))
+    assert http.series({"turns": turns}).status_code == 200
+    for index, body in enumerate(turns):
+        claim = admission.claim_next()
+        assert claim and claim.request_id == body["client_request_id"], sent
+        admission.execute(claim)
+        r = claim.receipt()
+        assert r["status"] == "succeeded", (r.get("error_code"), sent)
+        assert len(sent) == index + 1
+        clock.now += 15
+    assert sent == [t["client_request_id"] for t in turns]
+    assert admission.claim_next() is None
+    with store.connect() as db:
+        assert not db.execute("SELECT 1 FROM task_runtime WHERE name GLOB 'listing_series:*'").fetchone()
+
+
+def test_series_runs_in_real_background_loop_while_workbench_is_offline(runtime, http):
+    import threading
+    from services.request_context import current_request
+
+    clock, accounts, _, pool, text, _ = runtime
+    accounts.update_account("fixture-token-1", {"managed_disabled": True}, quiet=True)
+    pool.settings = lambda: {"image_account_concurrency": 4, "codex_max_concurrency": 4,
+                             "chat_account_concurrency": 1}
+    finished = threading.Event()
+    sent = []
+    turns = three_turns()
+
+    def remote(body, on_cursor):
+        context = current_request.get()
+        on_cursor({"provider_binding_id": "binding-0", "provider_account_identity": "account-0"})
+        context.before_send_with_marker()
+        sent.append(context.request_id)
+        if len(sent) == 1:
+            # Competing work is already queued when the first answer arrives.
+            text.submit(OWNER, make_turn("competing-id", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+        if len(sent) == 4:
+            finished.set()
+        clock.now += 1
+        return dict(content='{"received":true}' if context.request_id in (ORIGINAL, PRIOR) else '{"result":"complete"}',
+                    _upstream_terminal=True, provider_binding_id="binding-0", provider_account_identity="account-0",
+                    conversation_id="other-chat" if context.request_id == "competing-id" else "series-chat",
+                    parent_message_id="reply-" + sent[-1])
+
+    text.runner = remote
+    pool.register("text", lambda c, b: text._run(c.owner, c.request_id, b))
+    assert http.series({"turns": turns}).status_code == 200
+    pool.start()
+    try:
+        assert finished.wait(8), sent
+    finally:
+        pool.stop(timeout=4)
+    assert sent == [t["client_request_id"] for t in turns] + ["competing-id"]
+    assert all(read(runtime, "text", OWNER, rid)["status"] == "succeeded" for rid in sent)
+
+
+def test_series_answer_between_dispatch_read_and_writer_fences_only_its_account(runtime, monkeypatch):
+    from services import listing_sequence
+    clock, _, _, pool, text, _ = runtime
+    pool.settings = lambda: {"image_account_concurrency": 4, "codex_max_concurrency": 4,
+                             "chat_account_concurrency": 1}
+    text.submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    old = pool.claim_next()
+    assert old and old.request_id == ORIGINAL
+    account = old.receipt()["provider_account_identity"]
+    for letter in ("a", "b"):
+        text.submit(OWNER, make_turn("competing-" + letter, ref="product-work-v1:" + letter * 64), source=SOURCE)
+    advance = listing_sequence.advance
+    def inject(service):
+        seen = advance(service)
+        assert not seen
+        series_answer(runtime, old)
+        clock.now += 75
+        return seen
+    with monkeypatch.context() as patch:
+        patch.setattr(listing_sequence, "advance", inject)
+        claims = pool.claim_ready()
+    assert len(claims) == 1 and claims[0].request_id.startswith("competing-")
+    assert claims[0].receipt()["provider_account_identity"] != account
+    assert pool._event.is_set()
+    next_turn = pool.claim_next()
+    assert next_turn.request_id == PRIOR and next_turn.receipt()["provider_account_identity"] == account
+
+
+def test_series_missing_frozen_input_releases_only_this_place_never_substitutes(runtime):
+    _, accounts, store, pool, text, _ = runtime
+    accounts.update_account("fixture-token-1", {"managed_disabled": True}, quiet=True)
+    pool.settings = lambda: {"image_account_concurrency": 4, "codex_max_concurrency": 4,
+                             "chat_account_concurrency": 1}
+    text.submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+    series_answer(runtime, pool.claim_next())
+    template = store.input_dir / read(runtime, "text", OWNER, ORIGINAL)["_listing_inputs"][0]
+    contents = template.read_bytes()
+    template.unlink()
+    text.submit(OWNER, make_turn("competing", ref="product-work-v1:" + "e"*64), source=SOURCE)
+    assert pool.claim_next().request_id == "competing"
+    assert read(runtime, "text", OWNER, PRIOR) is None
+    template.write_bytes(contents)
+    finish(runtime, "text", OWNER, "competing")
+    assert pool.claim_next().request_id == PRIOR

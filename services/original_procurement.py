@@ -32,6 +32,10 @@ def _require(value):
 
 
 def validate_original(body, request_id, previous_id, source):
+    return _validate_turn(body, request_id, previous_id, source)
+
+
+def _validate_turn(body, request_id, previous_id, source, *, planned_batch=None):
     work = body.get("product_work") or {}
     ref = work.get("product_ref", "")
     match = _STEP.fullmatch(work.get("step_ref", ""))
@@ -44,7 +48,10 @@ def validate_original(body, request_id, previous_id, source):
              and set(body) <= {"client_request_id", "client_conversation_id", "messages", "model",
                                 "image_model", "thinking_effort", "product_work", *_CURSOR})
     batch = match[2]
-    if previous_id is None:
+    if planned_batch is not None:
+        _require(previous_id is None and (batch is None or batch == str(planned_batch))
+                 and all(body.get(k) is None for k in _CURSOR))
+    elif previous_id is None:
         _require(batch in (None, "1") and all(body.get(k) is None for k in _CURSOR))
     else:
         _require(re.fullmatch(_ID, previous_id) and previous_id != request_id and batch != "1"

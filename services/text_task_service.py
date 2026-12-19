@@ -357,6 +357,8 @@ class TextTaskService:
         self.clock = clock or time.time
         from services.text_eligibility_watch import TextEligibilityWatch
         self.eligibility_watch = TextEligibilityWatch(self.store, clock=self.clock)
+        if admission is not None:
+            admission.listing_text = self
         self.recovery_reader = recovery_reader or conversation_binding_service.read_text_request
         self.boot = uuid.uuid4().hex
         if self.store.path.exists():
@@ -6606,6 +6608,10 @@ class TextTaskService:
             return self._submit_prepared(owner, body, source=source,
                                          _resume_absent_successor=_resume_absent_successor)
 
+    def submit_procurement_series(self, owner, turns, *, source):
+        from services.listing_sequence import submit
+        return submit(self, owner, turns, source)
+
     def read_account_successor(self, owner, original_id, *, source):
         """Read the original hash and its one child without recovery or sending."""
         from services.text_account_successor import source as eligible_source, FIELD, validate
@@ -7065,7 +7071,7 @@ class TextTaskService:
         raise WorkLifecycleError("PROCUREMENT_ORIGINAL_UNPROVEN")
 
     def _submit_prepared(self, owner, body, *, source=None, _resume_absent_successor=False,
-                         _original_procurement=None):
+                         _original_procurement=None, _series=None, _series_next=None):
         from services.durable_forward import dispatch_model
         from services.workflow_scheduling import normalize_scheduling
         if "_scheduling" in body:
@@ -7139,6 +7145,11 @@ class TextTaskService:
                 return self._public(json.loads(previous[1]))
             schedule = not previous
             previous_receipt = json.loads(previous[1]) if previous else None
+            if source == "internal:listing" and body.get("product_work"):
+                from services.listing_sequence import attach
+                attach(self, db, owner, receipt, body, previous_receipt, _series, _series_next)
+                if _series is not None and previous_receipt:
+                    return self._public(previous_receipt)
             if (previous_receipt and previous_receipt.get("_product_work_key")
                     and source is not None and previous_receipt.get("_source") != source):
                 from services.work_lifecycle import WorkLifecycleError
