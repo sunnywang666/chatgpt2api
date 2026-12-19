@@ -637,6 +637,8 @@ def _unpack(value):
 class _ReceiptConnection(sqlite3.Connection):
     """Only opaque wakeups travel between a transaction and local subscribers."""
     product_keys = None
+    listing_ready = False
+    listing_probe_keys = None
 
 
 def _product_changed(db, kind, owner, request_id, receipt):
@@ -653,6 +655,11 @@ def _product_changed(db, kind, owner, request_id, receipt):
                     and isinstance(account, str) and account and not receipt.get("_recovery_paused")
                     and not receipt.get("_send_hold") and receipt.get("_route") != "codex"
                     and (receipt.get("content") if kind == "text" else receipt.get("data")))
+    if source == "internal:listing" and receipt.get("_listing_program"):
+        if db.in_transaction and can_continue:
+            from services.listing_program import on_saved
+            on_saved(db, kind, owner, request_id, receipt)
+        can_continue = False
     if kind == "text" and source == "internal:listing" and can_continue and receipt.get("_listing_more"):
         if db.in_transaction:
             from services.listing_sequence import record_answer
@@ -668,6 +675,8 @@ class _LocalWriteOrder:
         self.condition = threading.Condition()
         self.turns = []
         self.product_listeners = {}
+        self.listing_signal = threading.Event()
+        self.listing_result_keys = set()
         # Only bridge the live response-to-next-turn gap. No reservation
         # survives a restart, a listener disconnect or an abandoned tail.
         self.turn_handoffs = {}
@@ -932,6 +941,12 @@ class TaskStore:
         finally:
             db.close()
         # Exceptions (including a commit failure) never reach this point.
+        if getattr(db, "listing_ready", False):
+            self._local_order.listing_signal.set()
+        if pending := getattr(db, "listing_probe_keys", None):
+            with self._local_order.condition:
+                self._local_order.listing_result_keys.update(pending)
+            self._local_order.listing_signal.set()
         if changes := getattr(db, "product_keys", None):
             self._local_order.committed(changes)
 
@@ -1160,7 +1175,11 @@ class TaskStore:
         where = (" WHERE (" + " OR ".join(conditions) + ")" if conditions
                  else " WHERE 0" if statuses is not None else "")
         if turn_only:
-            where += (" AND " if where else " WHERE ") + f"{_TURN_EVIDENCE}=1"
+            # A bound program can own the interval between materializing its
+            # successor and claiming it. Keep those queued rows in the narrow
+            # send guard too, using the existing covering projection.
+            where += ((" AND " if where else " WHERE ") + f"({_TURN_EVIDENCE}=1 OR "
+                      f"({_CLAIM_STATUS}='queued' AND instr({_CLAIM_METADATA}, '\"_listing_program\"')>0))")
         # The send guard also needs a few successful text corrections. Never
         # apply this text-only predicate to historical image metadata.
         text_where = where

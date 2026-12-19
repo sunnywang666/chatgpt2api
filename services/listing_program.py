@@ -1,0 +1,1156 @@
+"""One frozen listing, advanced from the pool's committed results.
+
+The calculator receives no accounts, credentials or authority to send. Only
+this process chooses the original product, supplies verified bytes and calls
+the normal text/image admission paths. Registration and the new program
+position commit in the *same* SQLite transaction.
+"""
+from __future__ import annotations
+
+import base64
+from contextvars import ContextVar
+from datetime import datetime, timezone
+import hashlib
+import http.client
+import os
+import socket
+import json
+import re
+import secrets
+import sqlite3
+import time
+import uuid
+
+from services.product_work import (
+    _key, _saved_current_image_result, _saved_current_session_result,
+    admission_control, locking_product_conversations, normalize_product_work,
+)
+from services.work_lifecycle import WorkLifecycleError
+
+_SOURCE = "internal:listing"
+_PROGRAM = "listing_program:"
+_READY = "listing_advance:"
+_CURSOR = ("provider_binding_id", "provider_account_identity", "conversation_id", "parent_message_id")
+_STEP_KINDS = {"procurement", "category", "gallery", "attributes", "copy", "image", "image_review", "diagnose"}
+# This token is process-local and is never accepted from an API request.
+_registering = ContextVar("listing_program_registration", default=None)
+
+
+def _require(condition, code="LISTING_PROGRAM_CONFLICT"):
+    if not condition:
+        raise WorkLifecycleError(code)
+
+
+def _id(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value)
+
+
+def _digest(obj):
+    data = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _hash(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _current(store, db, key, state, *, reservation_account=None):
+    """Recheck ownership on both sides of any slow, read-only computation."""
+    if not state or state.get("status") != "ready":
+        return False
+    parent = store.runtime(db, key)
+    if not state["turns"]:
+        return parent is None and reservation_account is None
+    if (not parent or parent.get("owner") != state["owner"] or parent.get("source") != _SOURCE
+            or parent.get("state") != "active" or parent.get("_listing_program") != state["id"]
+            or parent.get("fairness") != state["fairness"]
+            or admission_control(parent)["state"] != "active"
+            or parent.get("members", []) != _program_members(state)):
+        return False
+    tail = state["turns"][-1]
+    last = parent["members"][-1]
+    if (last["kind"], last["request_id"], last["step_ref"]) != (tail["kind"], (tail.get("quota_ids") or [tail["rid"]])[-1], tail["step_ref"]):
+        return False
+    row = _turn_result(store, db, key, state, tail)
+    if not _finished(row, tail["kind"], key, state, tail):
+        return False
+    return (reservation_account is None or (row["provider_account_identity"] == reservation_account
+                                            and tail.get("proof") == _proof(row, tail["kind"])))
+
+
+def _finished(row, kind, key, state, entry):
+    if (not row or row.get("_listing_program") != state["id"]
+            or row.get("_product_work_key") != key or row.get("_source") != _SOURCE
+            or row.get("_product_work", {}).get("step_ref") != entry["step_ref"]
+            or (row.get("client_conversation_id") != entry.get("client", state["client"])
+                and entry.get("winner_id") != (row.get("id") or row.get("request_id")))
+            or row.get("_send_hold") or row.get("_recovery_paused")
+            or not all(isinstance(row.get(k), str) and row[k].strip() for k in _CURSOR)):
+        return False
+    return (_saved_current_session_result(row) and row.get("_upstream_terminal") is True if kind == "text"
+            else _saved_current_image_result(row))
+
+
+def _proof(row, kind):
+    stable = {field: row.get(field) for field in _CURSOR}
+    stable["answer"] = row.get("content") if kind == "text" else row.get("data")
+    return _digest(stable)
+
+
+def _name(owner, ref):
+    _require(isinstance(owner, str) and owner and isinstance(ref, str)
+             and re.fullmatch(r"product-work-v1:[0-9a-f]{64}", ref))
+    return _key(_SOURCE, owner, ref)
+
+
+def _notify(store, db, key, state, account=None):
+    store.set_runtime(db, _PROGRAM + key, state)
+    marker = {"id": state["id"], "account": account,
+              "tail": (state["turns"][-1].get("quota_ids") or [state["turns"][-1]["rid"]])[-1] if state["turns"] else None}
+    store.set_runtime(db, _READY + key, marker)
+    db.listing_ready = True
+
+
+def _active_parent(store, db, parents, key, program_id):
+    # The send guard only reads the current account's active receipts. Fetch
+    # its exact parent by key instead of loading every historical product.
+    parent = parents.get(key) if parents is not None else store.runtime(db, key)
+    if (parent and parent.get("key") == key and parent.get("source") == _SOURCE
+            and parent.get("_listing_program") == program_id and parent.get("state") == "active"
+            and admission_control(parent)["state"] == "active"):
+        return parent
+    return None
+
+
+def owns_program_place(store, db, parents, kind, owner, rid, row):
+    """Only the current member of an admitted program owns its account place."""
+    key, program_id = row.get("_product_work_key"), row.get("_listing_program")
+    if (not program_id or not key or row.get("_source") != _SOURCE
+            or row.get("_send_hold") or row.get("_recovery_paused")):
+        return False
+    parent = _active_parent(store, db, parents, key, program_id)
+    if not parent or parent.get("owner") != owner or not admission_control(parent)["slot_held"]:
+        return False
+    tail = (parent.get("members") or [{}])[-1]
+    return (tail.get("kind") == kind and tail.get("request_id") == rid and tail.get("owner") == owner
+            and tail.get("step_ref") == (row.get("_product_work") or {}).get("step_ref"))
+
+
+def continuation_places(store, db, parents, deferred):
+    """An account place moves from a live save to a ready tail in one commit.
+
+    This is a physical place, also for competing legacy continuations or
+    already prepared work. No timeout or workbench acknowledgement is needed.
+    Installing the successor clears the marker in its own transaction.
+    """
+    places = {}
+    for name, raw in db.execute("SELECT name,value FROM task_runtime WHERE name GLOB 'listing_advance:*'"):
+        key = name[len(_READY):]
+        marker = json.loads(raw)
+        if key in deferred or not marker.get("account"):
+            continue
+        parent = _active_parent(store, db, parents, key, marker["id"])
+        if not parent or (parent.get("members") or [{}])[-1].get("request_id") != marker["tail"]:
+            continue
+        control = admission_control(parent)
+        if not control["slot_held"]:
+            # Resume releases the old lease. Reserve only an exact ready
+            # result. A queued, quota-blocked member has no such result.
+            state = store.runtime(db, _PROGRAM + key)
+            if (control["version"] < 1 or not state or state.get("id") != marker["id"]
+                    or not _current(store, db, key, state, reservation_account=marker["account"])):
+                continue
+        places[key] = marker["account"]
+    return places
+
+
+def on_saved(db, kind, owner, rid, row, store=None):
+    """Queue only successful, fully retired originals. No remote operation here."""
+    from services.task_store import TaskStore
+    key = row["_product_work_key"]
+    state = TaskStore.runtime(db, _PROGRAM + key)
+    if (not state or state["status"] != "waiting" or state["owner"] != owner
+            or not state["turns"]):
+        return
+    tail = state["turns"][-1]
+    if tail["kind"] != kind or rid not in (tail.get("quota_ids") or [tail["rid"]]):
+        return
+    if tail.get("quota_ids"):
+        if store is None:
+            if db.listing_probe_keys is None:
+                db.listing_probe_keys = set()
+            db.listing_probe_keys.add(key)
+            return
+        row = _turn_result(store, db, key, state, tail)
+    if not _finished(row, kind, key, state, tail):
+        return
+    tail["proof"] = _proof(row, kind)
+    tail["savedAt"] = _now()
+    state["status"] = "ready"
+    _notify(TaskStore, db, key, state, row["provider_account_identity"])
+
+
+def register_member(store, db, key, parent, member, row):
+    """Called at ordinary member insertion, never on an idempotent read."""
+    token = _registering.get()
+    state = store.runtime(db, _PROGRAM + key)
+    if state is None:
+        _require(token is None and not parent.get("_listing_program"))
+        return
+    if token and token.get("handoff") and member.get("kind") == "text":
+        from services.text_account_handoff import FIELD, QUEUED_MODE
+        tail = state["turns"][-1] if state.get("turns") else None
+        marker = row.get(FIELD) or {}
+        _require(token.get("key") == key and state == token.get("state") and tail
+                 and state.get("status") == "waiting" and tail["kind"] == "text"
+                 and (tail.get("quota_ids") or [tail["rid"]])[-1] == marker.get("original_request_id") and marker.get("mode") == QUEUED_MODE
+                 and token.get("child") == member["request_id"] and tail["step_ref"] == member["step_ref"]
+                 and parent.get("_listing_program") == state["id"] and parent.get("state") == "active"
+                 and admission_control(parent)["state"] == "active"
+                 and member["request_id"] not in (tail.get("quota_ids") or [tail["rid"]]))
+        _verify_chain(store, db, key, {**state, "turns":state["turns"][:-1]})
+        row["_listing_program"] = state["id"]
+        tail.setdefault("quota_ids", [tail["rid"]]).append(member["request_id"])
+        store.set_runtime(db, _PROGRAM + key, state)
+        return
+    if token is None and member.get("kind") == "image" and row.get("_image_quota_failover"):
+        from services.image_quota_successor import confirmed_history, registration_successor
+        tail = state["turns"][-1] if state.get("turns") else None
+        root = store.read_receipt(db, "image", state["owner"], tail["rid"]) if tail else None
+        _require(state.get("status") == "waiting" and tail and tail["kind"] == "image"
+                 and parent.get("_listing_program") == state["id"] and parent.get("state") == "active"
+                 and admission_control(parent)["state"] == "active"
+                 and root and root.get("_listing_program") == state["id"]
+                 and registration_successor(root, row)
+                 and confirmed_history(store, db, root, current=row, registering=True),
+                 "LISTING_PROGRAM_CONFLICT")
+        row["_listing_program"] = state["id"]
+        tail.setdefault("quota_ids", [tail["rid"]]).append(member["request_id"])
+        store.set_runtime(db, _PROGRAM + key, state)
+        return
+    _require(token is not None and token["key"] == key and state == token["state"])
+    _require(_current(store, db, key, state))
+    entry = token["entry"]
+    _require(member == dict(kind=entry["kind"], owner=state["owner"], request_id=entry["rid"],
+                            step_ref=entry["step_ref"]))
+    _require(parent["key"] == key and parent["owner"] == state["owner"]
+             and parent.get("fairness") == state["fairness"] and row["client_conversation_id"] == entry["client"])
+    # A correction to an old receipt made during calculation must prevent a
+    # successor derived from its previous answer, even if the tail is intact.
+    _verify_chain(store, db, key, state)
+    if entry["stage"] == "procurement":
+        from services.original_procurement import _scope_key
+        require_registration(store.runtime(db, _scope_key(entry["rid"])), state["owner"], entry["rid"])
+        store.set_runtime(db, _scope_key(entry["rid"]), {"owner": state["owner"],
+                          "state": "consumed", "request_id": entry["rid"]})
+    parent["_listing_program"] = row["_listing_program"] = state["id"]
+    state["turns"].append(entry)
+    state["status"] = "waiting"
+    store.set_runtime(db, _PROGRAM + key, state)
+    db.execute("DELETE FROM task_runtime WHERE name=?", (_READY + key,))
+
+
+def _program_members(state):
+    return [dict(kind=entry["kind"], owner=state["owner"], request_id=rid, step_ref=entry["step_ref"])
+            for entry in state["turns"] for rid in entry.get("quota_ids", [entry["rid"]])]
+
+
+def _turn_result(store, db, key, state, entry):
+    root = store.read_receipt(db, entry["kind"], state["owner"], entry["rid"])
+    if not entry.get("quota_ids"):
+        return root
+    if entry["kind"] == "text":
+        from services.text_account_handoff import validate
+        from services.conversation_binding_service import ConversationBindingError
+        ids = entry["quota_ids"]
+        if len(ids) < 2 or len(ids) != len(set(ids)) or ids[0] != entry["rid"]:
+            return None
+        child = store.read_receipt(db, "text", state["owner"], ids[-1])
+        if not child:
+            return None
+        try:
+            validate(store, db, state["owner"], child, time.time(), require_target_current=False, completed_read=True)
+        except (ConversationBindingError, ValueError, OSError, KeyError, TypeError):
+            return None
+        entry["winner_id"] = ids[-1]
+        return child
+    from services.image_quota_successor import quota_result
+    completion = (root or {}).get("_completion") or {}
+    history = completion.get("quota_history") or []
+    ids = [item.get("attempt_id") for item in history] + [completion.get("replacement_id")]
+    if ids != entry["quota_ids"] or not completion.get("selected_id"):
+        return None
+    current = store.read_receipt(db, "image", state["owner"], ids[-1])
+    result = quota_result(store, db, root, current)
+    if not result or result[1].get("id") != completion["selected_id"]:
+        return None
+    winner = result[1]
+    entry["winner_id"] = winner["id"]
+    return winner
+
+
+def _verify_chain(store, db, key, state):
+    rows = []
+    for entry in state["turns"]:
+        kind = entry["kind"]
+        row = _turn_result(store, db, key, state, entry)
+        _require(_finished(row, kind, key, state, entry)
+                 and entry.get("proof") == _proof(row, kind), "LISTING_ORIGINAL_RESULT_CHANGED")
+        rows.append(row)
+    return rows
+
+
+def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, departed=False):
+    """Rebuild only this program's proved, completed steps as passive context."""
+    from services.product_work import _cancel_unsent_eligible, _cancelled_unsent_step
+    from services.task_store import _send_hold_eligible
+    key = old.get("_product_work_key")
+    state = store.runtime(db, _PROGRAM + key) if key else None
+    indices = [i for i, item in enumerate((state or {}).get("turns", []))
+               if old.get("request_id") in (item.get("quota_ids") or [item.get("rid")])]
+    _require(state and state.get("owner") == owner and state.get("status") in ({"waiting", "ready", "completed", "skipped"} if child_id else {"waiting"})
+             and state.get("id") == old.get("_listing_program") == parent.get("_listing_program")
+             and parent.get("key") == key and parent.get("owner") == owner
+             and parent.get("source") == old.get("_source") == _SOURCE
+             and parent.get("product_ref") == state.get("ref")
+             and old.get("_product_work", {}).get("product_ref") == state.get("ref")
+             and parent.get("state") in ({"active", "closing", "completed"} if child_id else {"active"})
+             and (child_id or admission_control(parent)["state"] == "active" and not parent.get("active_session"))
+             and len(indices) == 1 and (child_id or indices[0] == len(state["turns"]) - 1)
+             and state["turns"][indices[0]]["kind"] == "text"
+             and parent.get("members") == _program_members(state))
+    turn = state["turns"][indices[0]]
+    _require(old.get("_product_work", {}).get("step_ref") == turn["step_ref"]
+             and all(isinstance(old.get(k), str) and old[k] for k in
+                     ("provider_binding_id", "provider_account_identity", "client_conversation_id", "model")))
+    if child_id:
+        member = dict(kind="text", owner=owner, request_id=old["request_id"], step_ref=turn["step_ref"])
+        ids = turn.get("quota_ids") or []
+        _require(old["request_id"] in ids and ids.index(old["request_id"]) + 1 < len(ids)
+                 and ids[ids.index(old["request_id"]) + 1] == child_id
+                 and _cancelled_unsent_step(store, db, parent, member, old, allow_historical=True))
+    else:
+        _require((turn.get("quota_ids") or [turn["rid"]])[-1] == old["request_id"])
+        _require(_send_hold_eligible(old))
+        if old["request_id"] != turn["rid"]:
+            from services.text_account_handoff import validate
+            validate(store, db, owner, old, time.time(), require_target_current=False, completed_read=True)
+        _require(_cancel_unsent_eligible(old, archived_owner=owner if departed else None,
+                                         program_handoff=old["request_id"] != turn["rid"]))
+    prior = {**state, "turns": state["turns"][:indices[0]]}
+    rows = _verify_chain(store, db, key, prior)
+    _require(rows)
+    envelope = store.load_input(state["input"])
+    _require(_digest(envelope) == state["digest"])
+    sources = _sources(envelope["media"])
+    messages, refs, images = [], [], []
+    for entry, row in zip(prior["turns"], rows, strict=True):
+        descriptor = store.load_input(entry["descriptor"])
+        _require(_digest(descriptor) == entry["descriptor_digest"])
+        parts = [{"type":"text", "text": descriptor["prompt"]}]
+        for label, mime, data in _attachments(descriptor, sources):
+            parts.extend([{"type":"text", "text":label}, {"type":"image_url", "image_url":{
+                "url":"data:" + mime + ";base64," + base64.b64encode(data).decode()}}])
+        if entry["kind"] == "image":
+            from services.image_thread import saved_image_bytes
+            original = saved_image_bytes(row)
+            _require(_hash(original) == entry["original_sha256"])
+            mime = ("image/png" if original.startswith(b"\x89PNG\r\n\x1a\n") else
+                    "image/jpeg" if original.startswith(b"\xff\xd8\xff") else
+                    "image/webp" if original.startswith(b"RIFF") and original[8:12] == b"WEBP" else None)
+            _require(mime is not None)
+            raw = store.load_input(entry["rendered"])["data"]
+            _require(_hash(raw) == entry["rendered_sha256"])
+            ref = "pool-asset:" + entry["rid"]
+            sources[("generated_main", ref)] = (entry["rendered_sha256"], entry["content_type"], raw)
+            images.append(row["id"])
+            messages.extend([{"role":"user", "content":parts},
+                {"role":"user", "content":[{"type":"text", "text":"Saved image from the preceding step:"},
+                    {"type":"image_url", "image_url":{"url":"data:" + mime + ";base64," + base64.b64encode(original).decode()}}]}])
+            continue
+        from services.text_task_service import TextTaskService
+        digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, row["request_id"])).fetchone()
+        retained = store.load_input(row["_input_ref"])
+        _require(digest and TextTaskService._submission_identity(owner, retained) == (row["request_id"], digest[0])
+                 and retained["messages"][-1] == {"role":"user", "content":parts})
+        messages.extend([{"role":"user", "content":parts}, {"role":"assistant", "content":row["content"]}])
+        refs.append({"request_id":row["request_id"], "input_hash":digest[0],
+                     "result_sha256":hashlib.sha256(row["content"].encode()).hexdigest()})
+    body = store.load_input(old["_input_ref"])
+    from services.text_task_service import TextTaskService
+    digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, old["request_id"])).fetchone()
+    _require(digest and TextTaskService._submission_identity(owner, body) == (old["request_id"], digest[0]))
+    if old["request_id"] != turn["rid"]:
+        from services.text_account_handoff import validate
+        validate(store, db, owner, old, time.time(), require_target_current=False, completed_read=True)
+        # An existing child already carries the complete proved history.
+        messages = []
+        marker = old["_text_account_handoff"]
+        refs, images = marker["context_refs"], marker["image_task_ids"]
+    return {"messages":messages + body["messages"], "context_refs":refs, "image_task_ids":images,
+            "thinking_effort":body.get("thinking_effort")}
+
+
+def _view(state):
+    return {"program_id": state["id"], "product_ref": state["ref"], "state": state["status"],
+            "procurement_turns": state["procurement_turns"], **state["origin"],
+            **({"adopted_first": True} if state.get("adopted_first") is True else {}),
+            "steps": [{"request_id": t["rid"], "kind": t["kind"], "stage": t["stage"],
+                       "step_id": t["step"], "saved": "proof" in t} for t in state["turns"]],
+            **({"code": state["code"]} if "code" in state else {})}
+
+
+def read(store, owner, ref):
+    key = _name(owner, ref)
+    with store.connect() as db:
+        state = store.runtime(db, _PROGRAM + key)
+        _require(state and state["owner"] == owner and state["ref"] == ref, "LISTING_PROGRAM_NOT_FOUND")
+    return {**_view(state), **({"activation_id": state["token"]} if state["status"] == "prepared" else {})}
+
+
+def _picture(raw):
+    _require(isinstance(raw, str))
+    split = re.fullmatch(r"data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)", raw)
+    _require(split)
+    data = base64.b64decode(split[2], validate=True)
+    _require(data and len(data) <= 20 * 1024 * 1024)
+    return split[1], data
+
+
+def _sources(media):
+    _require(type(media) is list and media)
+    lookup = {}
+    for image in media:
+        _require(type(image) is dict and set(image) == {"sourceImageRef", "url", "sha256", "data"})
+        key = (image["sourceImageRef"], image["url"])
+        _require(all(isinstance(v, str) and v.strip() for v in key) and key not in lookup)
+        mime, data = _picture(image["data"])
+        _require(_hash(data) == image["sha256"], "LISTING_INPUT_IMAGE_MISMATCH")
+        lookup[key] = (image["sha256"], mime, data)
+    return lookup
+
+
+def _validate(owner, envelope):
+    _require(type(envelope) is dict and set(envelope) == {
+        "program_id", "product_ref", "fairness", "client_conversation_id",
+        "text_model", "copy_model", "copy_effort", "image_model", "image_conversation_model",
+        "image_size", "input", "media", "procurement_turns",
+    })
+    ref = envelope["product_ref"]
+    key = _name(owner, ref)
+    _require(_id(envelope["program_id"])
+             and envelope["client_conversation_id"] == "direct-listing-product:" + ref
+             and envelope["image_model"] == "gpt-image-2"
+             and envelope["image_size"] == "1152x1536"
+             and envelope["image_conversation_model"] == "gpt-5-6-instant"
+             and envelope["copy_effort"] == ("high" if envelope["copy_model"] == "gpt-5-6-thinking" else "standard")
+             and all(isinstance(envelope[key], str) and re.fullmatch(
+                 r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", envelope[key]) for key in ("text_model", "copy_model")))
+    normalize_product_work(dict(product_ref=ref, step_ref="listing", fairness=envelope["fairness"]))
+    _require(type(envelope["input"]) is dict and type(envelope["input"].get("content")) is dict)
+    job = envelope["input"]["content"]
+    _require(_id(job.get("jobId")) and _id(job.get("runId"))
+             and isinstance(job.get("payloadHash"), str) and re.fullmatch("[a-f0-9]{64}", job["payloadHash"]))
+    turns = envelope["procurement_turns"]
+    _require(type(turns) is list and turns)
+    for i, turn in enumerate(turns):
+        step = "source-facts" if i == len(turns) - 1 else f"source-facts-batch:{i + 1}"
+        _require(type(turn) is dict and set(turn) == {"request_id", "step_ref", "step_id"}
+                 and _id(turn["request_id"]) and turn["step_id"] == step
+                 and turn["step_ref"] == f"direct-listing.procurement.source-facts:{job['jobId']}:{step}")
+    _require(turns[0]["request_id"] == envelope["program_id"]
+             and len(set(turn["request_id"] for turn in turns)) == len(turns))
+    _sources(envelope["media"])
+    return key
+
+
+def _reservation(owner, ref, first):
+    return {"state": "program_turn", "owner": owner, "product_ref": ref, "first": first}
+
+
+def require_registration(permit, owner, rid):
+    token = _registering.get()
+    _require(token and permit == _reservation(owner, token["state"]["ref"], token["state"]["id"])
+             and token["entry"]["rid"] == rid and token["entry"]["stage"] == "procurement"
+             and token["state"]["owner"] == owner)
+
+
+def prepare(store, owner, envelope):
+    """Freeze without starting a turn. Repeated delivery can only read the same plan."""
+    key = _validate(owner, envelope)
+    from services.listing_sequence import _group_scope
+    from services.original_procurement import _scope_key
+    fingerprint = _digest(envelope)
+    record = _PROGRAM + key
+    name = store.save_input(envelope)
+    try:
+        with store.transaction() as db:
+            prior = store.runtime(db, record)
+            if prior is not None:
+                _require(prior["digest"] == fingerprint and prior["owner"] == owner and not prior.get("adopted_first"))
+                current = prior
+            else:
+                _require(store.runtime(db, key) is None
+                         and store.runtime(db, _group_scope(owner, envelope["product_ref"])) is None)
+                turns = envelope["procurement_turns"]
+                reservation = _reservation(owner, envelope["product_ref"], envelope["program_id"])
+                for turn in turns:
+                    rid = turn["request_id"]
+                    _require(store.runtime(db, _scope_key(rid)) is None and
+                             not db.execute("SELECT 1 FROM requests WHERE id=? LIMIT 1", (rid,)).fetchone())
+                    store.set_runtime(db, _scope_key(rid), reservation)
+                job = envelope["input"]["content"]
+                current = dict(id=envelope["program_id"], owner=owner, ref=envelope["product_ref"],
+                               origin=dict(source_job_id=job["jobId"], source_run_id=job["runId"],
+                                           source_payload_hash=job["payloadHash"]),
+                               procurement_turns=turns,
+                               client=envelope["client_conversation_id"], fairness=envelope["fairness"],
+                               token=secrets.token_hex(16), status="prepared", turns=[],
+                               input=name, digest=fingerprint)
+                store.set_runtime(db, record, current)
+        return {**_view(current), **({"activation_id": current["token"]} if current["status"] == "prepared" else {})}
+    finally:
+        _clean(store, name, record, "input")
+
+
+def _clean(store, name, record, field):
+    # Never remove a retained original when a commit acknowledgement was lost.
+    with store.connect() as db:
+        saved = store.runtime(db, record) or {}
+    if saved.get(field) != name and not any(
+            name in (turn.get("descriptor"), turn.get("rendered")) for turn in saved.get("turns", [])):
+        (store.input_dir / name).unlink(missing_ok=True)
+
+
+def activate(store, owner, ref, program_id, activation_id):
+    key = _name(owner, ref)
+    with store.transaction() as db:
+        current = store.runtime(db, _PROGRAM + key)
+        _require(current and current["owner"] == owner and current["ref"] == ref and current["id"] == program_id
+                 and isinstance(activation_id, str) and secrets.compare_digest(activation_id, current["token"]))
+        if current["status"] == "prepared":
+            _require(store.runtime(db, key) is None and not current["turns"])
+            current["status"] = "ready"
+            _notify(store, db, key, current)
+        return _view(current)
+
+
+def _evidence(store, state, envelope, receipts, instant):
+    extra = {}
+    if "market" in state:
+        market = store.load_input(state["market"])
+        _require(_digest(market) == state["market_digest"], "LISTING_MARKET_RECEIPT_CHANGED")
+        extra["market"] = market
+    return {**extra, "input": envelope["input"], "receipts": receipts, "evaluatedAt": instant,
+            "identity": {"productRef": state["ref"], "fairness": state["fairness"]},
+            "images": [{k: img[k] for k in ("sourceImageRef", "url", "sha256")}
+                       for img in envelope["media"]]}
+
+
+def certificate(store, owner, ref):
+    """Prove what actually completed. A read may never render a missing asset."""
+    key = _name(owner, ref)
+    with store.connect() as db:
+        db.execute("BEGIN")
+        state = store.runtime(db, _PROGRAM + key)
+        _require(state and state["owner"] == owner and state["ref"] == ref
+                 and state["status"] in ("completed", "skipped"))
+        rows = _verify_chain(store, db, key, state)
+        _require(all(item["kind"] != "image" or item.get("rendered") for item in state["turns"]))
+    result = store.load_input(state["output"])
+    envelope = store.load_input(state["input"])
+    _require(_digest(result) == state["output_digest"] and result["state"] == state["status"]
+             and _digest(envelope) == state["digest"] and envelope["product_ref"] == ref)
+    receipts = _history(store, key, state, rows, {}, None)
+    if state["status"] == "completed":
+        _approved_images(state, result, receipts)
+    view = _view(state)
+    for step, row, entry in zip(view["steps"], rows, state["turns"], strict=True):
+        if entry["kind"] == "image":
+            step["original_sha256"] = entry["original_sha256"]
+        step.update({k: row[k] for k in _CURSOR}, terminal=True)
+        actual = row.get("request_id") if entry["kind"] == "text" else row.get("id")
+        if actual != entry["rid"]:
+            _require(entry.get("quota_ids") and entry.get("winner_id") == actual
+                     and actual in entry["quota_ids"] and row.get("client_conversation_id"))
+            proof = {"kind":"queued_unsent_handoff" if entry["kind"] == "text" else "confirmed_image_quota",
+                     "original_unsent":entry["kind"] == "text"}
+            if entry["kind"] == "text":
+                previous = entry["quota_ids"][-2]
+                _require(actual == entry["quota_ids"][-1]
+                         and row.get("_text_account_handoff", {}).get("original_request_id") == previous)
+                proof["previous_request_id"] = previous
+            step.update(resolved_request_id=actual, client_conversation_id=row["client_conversation_id"],
+                        replacement_proof=proof)
+    # Caller replays the rule evidence separately. Keep the transport's
+    # immutable model choices out of the calculator's input schema.
+    settings = {name: envelope[name] for name in (
+        "text_model", "copy_model", "copy_effort", "image_model", "image_conversation_model", "image_size")}
+    return {**view, "result": result, "model_settings": settings,
+            "evidence": _evidence(store, state, envelope, receipts, state["evaluated_at"])}
+
+
+def _calculated_image(store, key, state, position, row, descriptor, rules):
+    from services.image_thread import saved_image_bytes
+    original = saved_image_bytes(row)
+    item = state["turns"][position]
+    profile = descriptor["context"]["poolWatermarkProfile"]
+    _require(profile in ("none", "hair_accessory", "balloon"))
+    if not item.get("rendered"):
+        _require(rules is not None)
+        rendered = rules("image", {"original": base64.b64encode(original).decode(), "watermarkProfile": profile})
+        raw = base64.b64decode(rendered["bytes"], validate=True)
+        _require(rendered["originalSha256"] == _hash(original) and raw and _hash(raw) == rendered["sha256"]
+                 and rendered["contentType"] in ("image/jpeg", "image/png") and rendered["watermarkProfile"] == profile)
+        name = store.save_input(dict(data=raw))
+        try:
+            with store.transaction() as db:
+                live = store.runtime(db, _PROGRAM + key)
+                _require(live == state and _current(store, db, key, live))
+                _verify_chain(store, db, key, live)
+                item.update(rendered=name, rendered_sha256=rendered["sha256"], original_sha256=_hash(original),
+                            content_type=rendered["contentType"])
+                store.set_runtime(db, _PROGRAM + key, state)
+        finally:
+            _clean(store, name, _PROGRAM + key, "output")
+    raw = store.load_input(item["rendered"])["data"]
+    _require(_hash(raw) == item["rendered_sha256"] and _hash(original) == item["original_sha256"])
+    asset = dict(reference="pool-asset:" + item["rid"], sourceImageRef=descriptor["context"]["sourceImageRef"],
+                 contentType=item["content_type"], watermarkProfile=profile, sha256=_hash(raw))
+    return asset, raw
+
+
+def _approved_images(state, result, receipts):
+    """The immutable material selects a subset of renders. Rejected drafts stay private."""
+    images = result["material"]["content"]["images"]
+    _require(type(images) is list and images)
+    indexed = {t["step"]: (index, t) for index, t in enumerate(state["turns"])}
+    _require(len(indexed) == len(state["turns"]) == len(receipts))
+    approved = set()
+    for chosen in images:
+        pos, item = indexed[chosen["imageStepId"]]
+        review_pos, review = indexed[chosen["reviewStepId"]]
+        asset = chosen["asset"]
+        reference = "pool-asset:" + item["rid"]
+        judgment = chosen["review"]
+        _require(item["kind"] == "image" and item["stage"] == "image" and item["rid"] not in approved
+                 and pos < review_pos and review["kind"] == "text" and review["stage"] == "image_review"
+                 and asset == receipts[pos]["asset"] and asset["reference"] == reference
+                 and asset["sha256"] == item["rendered_sha256"]
+                 and receipts[review_pos]["descriptor"]["context"]["generatedAssetReference"] == reference
+                 and all(judgment.get(k) is True for k in (
+                     "title_rendered", "product_matches_source", "quantity_matches_sale_spec", "aspect_ratio_3_4"))
+                 and all(isinstance(judgment.get(k), str) and judgment[k].strip() for k in ("evidence", "rendered_title")),
+                 "LISTING_PROGRAM_IMAGE_NOT_APPROVED")
+        approved.add(item["rid"])
+    return approved
+
+
+def asset_bytes(store, owner, ref, rid, original=False):
+    """Read only the exact pair selected for delivery, never render on a read."""
+    from services.image_thread import saved_image_bytes
+    key = _name(owner, ref)
+    with store.connect() as db:
+        db.execute("BEGIN")
+        state = store.runtime(db, _PROGRAM + key)
+        _require(state and state["owner"] == owner and state["ref"] == ref and state["status"] == "completed")
+        result = store.load_input(state["output"])
+        _require(_digest(result) == state["output_digest"] and result["state"] == "completed")
+        selected = [image for image in result["material"]["content"]["images"]
+                    if image["asset"]["reference"] == "pool-asset:" + rid]
+        _require(len(selected) == 1, "LISTING_PROGRAM_IMAGE_NOT_FOUND")
+        chosen = selected[0]
+        matches = [t for t in state["turns"] if t["kind"] == "image" and t["rid"] == rid
+                   and t["step"] == chosen["imageStepId"] and t.get("rendered")]
+        _require(len(matches) == 1 and chosen["asset"]["sha256"] == matches[0]["rendered_sha256"],
+                 "LISTING_PROGRAM_IMAGE_NOT_FOUND")
+        item = matches[0]
+        row = _turn_result(store, db, key, state, item)
+        _require(_finished(row, "image", key, state, item) and _proof(row, "image") == item["proof"])
+    if original:
+        data = saved_image_bytes(row)
+        _require(_hash(data) == item["original_sha256"])
+    else:
+        data = store.load_input(item["rendered"])["data"]
+        _require(_hash(data) == item["rendered_sha256"])
+    return data
+
+
+def _history(store, key, state, rows, sources, rules):
+    receipts = []
+    for position, (entry, row) in enumerate(zip(state["turns"], rows, strict=True)):
+        descriptor = store.load_input(entry["descriptor"])
+        _require(entry["descriptor_digest"] == _digest(descriptor) and entry["step"] == descriptor["stepId"]
+                 and entry["stage"] == descriptor["stage"])
+        answer = dict(stepId=entry["step"], descriptor=descriptor, savedAt=entry["savedAt"])
+        if entry["kind"] == "image":
+            asset, raw = _calculated_image(store, key, state, position, row, descriptor, rules)
+            answer.update(asset=asset, result={k: asset[k] for k in ("sourceImageRef", "reference", "sha256")})
+            sources[("generated_main", asset["reference"])] = (asset["sha256"], asset["contentType"], raw)
+        else:
+            answer["result"] = row["content"]
+        receipts.append(answer)
+    return receipts
+
+
+def _attachments(step, sources):
+    _require(type(step.get("images")) is list and len(step["images"]) <= 32)
+    media = []
+    for ref in step["images"]:
+        key = ref["sourceImageRef"], ref["url"]
+        _require(key in sources, "LISTING_ORIGINAL_IMAGE_MISSING")
+        digest, mime, data = sources[key]
+        _require(ref.get("sha256") == digest, "LISTING_ORIGINAL_IMAGE_CHANGED")
+        media.append((key[0], mime, data))
+    return media
+
+
+def _submit(text, images, key, state, step, sources, envelope, cursor):
+    from services.content_filter import check_request
+    store = text.store
+    _require(type(step) is dict and step.get("stage") in _STEP_KINDS
+             and isinstance(step.get("prompt"), str) and step["prompt"].strip()
+             and isinstance(step.get("stepId"), str) and 0 < len(step["stepId"]) <= 200
+             and all(t["step"] != step["stepId"] for t in state["turns"]))
+    _require(step["stage"] != "image" or cursor)
+    media = _attachments(step, sources)
+    check_request(step["prompt"])
+    position = len(state["turns"])
+    turns = state["procurement_turns"]
+    if position < len(turns):
+        reserved = turns[position]
+        _require(step["stage"] == "procurement" and step["stepId"] == reserved["step_id"])
+        rid, step_ref = reserved["request_id"], reserved["step_ref"]
+    else:
+        _require(step["stage"] != "procurement")
+        rid = str(uuid.uuid5(uuid.UUID(state["id"]), key + "/" + step["stepId"]))
+        step_ref = step["stepId"]
+    work = normalize_product_work(dict(product_ref=state["ref"], step_ref=step_ref, fairness=state["fairness"]))
+    kind = "image" if step["stage"] == "image" else "text"
+    name = store.save_input(step)
+    client = cursor.pop("client_conversation_id", state["client"])
+    entry = dict(kind=kind, rid=rid, step=step["stepId"], step_ref=step_ref, stage=step["stage"], client=client,
+                 descriptor=name, descriptor_digest=_digest(step))
+    token = _registering.set(dict(entry=entry, key=key, state=state))
+    try:
+        _require(not text.admission._stop.is_set())
+        if kind == "text":
+            content = [{"type": "text", "text": step["prompt"]}]
+            for label, mime, raw in media:
+                content.extend([{"type": "text", "text": label},
+                    {"type": "image_url", "image_url": {
+                        "url": "data:" + mime + ";base64," + base64.b64encode(raw).decode()}}])
+            body = dict(client_request_id=rid, client_conversation_id=client, **cursor,
+                        model=(envelope["copy_model"] if step["stage"] in ("attributes", "copy", "category")
+                               else "gpt-5-6-instant" if step["stage"] == "diagnose" else envelope["text_model"]),
+                        thinking_effort=(envelope["copy_effort"] if step["stage"] in ("attributes", "copy", "category")
+                                         else "standard"),
+                        product_work=work,
+                        messages=[{"role": "user", "content": content}])
+            with locking_product_conversations([body], budget_seconds=0.2):
+                text._submit_prepared(state["owner"], body, source=_SOURCE)
+        else:
+            _require(media and images is not None)
+            identity = {"id": state["owner"], "role": "admin", "_trusted_source": _SOURCE,
+                        "external_image_client": True}
+            images.submit_edit(identity, client_task_id=rid, prompt=step["prompt"], model=envelope["image_model"],
+                               upstream_model=envelope["image_conversation_model"], size=envelope["image_size"],
+                               quality="high",
+                               retain_conversation=True, client_conversation_id=client, **cursor,
+                               product_work=work, images=[(raw, "source-" + str(i) + "." + mime[6:], mime)
+                                                        for i, (_, mime, raw) in enumerate(media)])
+    finally:
+        _registering.reset(token)
+        _clean(store, name, _PROGRAM + key, "descriptor")
+
+
+def archive_parent(store, db, state):
+    """Only the pool's saved terminal result can request its own normal close."""
+    key = _name(state["owner"], state["ref"])
+    pending = store.runtime(db, _READY + key)
+    parent = store.runtime(db, key)
+    _require(parent and parent.get("key") == key and parent.get("owner") == state["owner"]
+             and parent.get("source") == _SOURCE and parent.get("_listing_program") == state["id"]
+             and parent.get("fairness") == state["fairness"] and parent.get("version", 1) == 1
+             and store.runtime(db, _PROGRAM + key) == state and state["turns"]
+             and state["status"] in ("completed", "skipped")
+             and pending and pending.get("id") == state["id"]
+             and pending.get("tail") == (state["turns"][-1].get("quota_ids") or [state["turns"][-1]["rid"]])[-1]
+             and admission_control(parent)["state"] == "active"
+             and [(row["kind"], row["owner"], row["request_id"], row["step_ref"]) for row in parent["members"]]
+             == [(item["kind"], item["owner"], item["request_id"], item["step_ref"]) for item in _program_members(state)])
+    _verify_chain(store, db, key, state)
+    # Removal and the normal per-conversation archive work commit together.
+    db.execute("DELETE FROM task_runtime WHERE name=?", (_READY + key,))
+    return parent
+
+
+def _archive_saved(text, images, state):
+    from services.product_work import ProductWorkService
+    result = text.store.load_input(state["output"])
+    _require(_digest(result) == state["output_digest"] and result["state"] == state["status"])
+    ProductWorkService(text, images, clock=text.clock)._close(
+        None, state["ref"], expected_version=1, saved_program=state)
+    return True
+
+
+class MarketUnavailable(Exception):
+    """The original price observation could not be refreshed. No AI retry."""
+
+
+def _record_market(store, key, state, body, rules):
+    # The original procurement answers must be complete. Revalidation in the
+    # local reader derives a bounded set of exact SKUs; it never accepts URLs.
+    _require("market" not in state and len(state["turns"]) == len(state["procurement_turns"])
+             and state["turns"] and all(t["stage"] == "procurement" for t in state["turns"]))
+    with store.connect() as db:
+        db.execute("BEGIN")
+        _require(store.runtime(db, _PROGRAM + key) == state and _current(store, db, key, state))
+        _verify_chain(store, db, key, state)
+    try:
+        value = rules("market", body)
+        if type(value) is not dict or value.get("state") != "observed" or type(value.get("market")) is not dict:
+            raise MarketUnavailable()
+        market = value["market"]
+        evaluated_at = _now()
+        result = rules("next", {**body, "market": market, "evaluatedAt": evaluated_at})
+        if (type(result) is not dict or result.get("state") not in ("next", "skipped") or
+                result.get("state") == "next" and result["step"]["stage"] == "procurement"):
+            # A changed specification or a stale read grants no new authority.
+            raise MarketUnavailable()
+    except Exception as exc:
+        raise MarketUnavailable() from exc
+    name = store.save_input(market)
+    try:
+        with store.transaction() as db:
+            live = store.runtime(db, _PROGRAM + key)
+            _require(live == state and _current(store, db, key, live))
+            _verify_chain(store, db, key, live)
+            state.update(market=name, market_digest=_digest(market))
+            store.set_runtime(db, _PROGRAM + key, state)
+    finally:
+        _clean(store, name, _PROGRAM + key, "market")
+    return result, evaluated_at
+
+
+def advance_one(text, images, key, rules):
+    """Process one acknowledged tail. The rules call holds no DB or account lock."""
+    store = text.store
+    with store.connect() as db:
+        db.execute("BEGIN")
+        state = store.runtime(db, _PROGRAM + key)
+        finish_only = state and state["status"] in ("completed", "skipped")
+        if finish_only:
+            if not store.runtime(db, _READY + key):
+                return False
+        elif _current(store, db, key, state):
+            rows = _verify_chain(store, db, key, state)
+        else:
+            return False
+    if finish_only:
+        return _archive_saved(text, images, state)
+    envelope = store.load_input(state["input"])
+    _require(_digest(envelope) == state["digest"] and envelope["product_ref"] == state["ref"]
+             and envelope["program_id"] == state["id"])
+    sources = _sources(envelope["media"])
+    receipts = _history(store, key, state, rows, sources, rules)
+    now = _now()
+    body = _evidence(store, state, envelope, receipts, now)
+    result = rules("next", body)
+    _require(type(result) is dict)
+    if result.get("state") == "market_required":
+        result, now = _record_market(store, key, state, body, rules)
+    if result.get("state") == "next":
+        cursor = {k: rows[-1][k] for k in (*_CURSOR, "client_conversation_id")} if rows else {}
+        _submit(text, images, key, state, result["step"], sources, envelope, cursor)
+        return True
+    status = result.get("state")
+    _require(status in ("skipped", "completed", "blocked"))
+    if status == "completed":
+        _require(rows and state["turns"][-1]["stage"] == "image_review" and result.get("material"))
+        _approved_images(state, result, receipts)
+    else:
+        _require(isinstance(result.get("code"), str) and re.fullmatch("[A-Z_0-9]{1,140}", result["code"]))
+    name = store.save_input(result)
+    try:
+        with store.transaction() as db:
+            live = store.runtime(db, _PROGRAM + key)
+            _require(live == state and _current(store, db, key, live))
+            _verify_chain(store, db, key, live)
+            state.update(status=status, output=name, output_digest=_digest(result), evaluated_at=now)
+            if "code" in result:
+                state["code"] = result["code"]
+            archive = bool(rows) and status in ("completed", "skipped")
+            if archive:
+                _notify(store, db, key, state)
+            else:
+                store.set_runtime(db, _PROGRAM + key, state)
+                db.execute("DELETE FROM task_runtime WHERE name=?", (_READY + key,))
+            if rows:
+                from services.product_work import _save
+                parent = store.runtime(db, key)
+                # The durable result releases admission now. A crash before
+                # close resumes only the archive, independently of Workbench.
+                parent.update(admission_control={**admission_control(parent), "slot_held": False})
+                _save(store, db, parent)
+    finally:
+        _clean(store, name, _PROGRAM + key, "output")
+    return _archive_saved(text, images, state) if archive else True
+
+
+def ready_keys(store):
+    with store.connect() as db:
+        return [name[len(_READY):] for name, in db.execute(
+            "SELECT name FROM task_runtime WHERE name GLOB 'listing_advance:*' "
+            "ORDER BY (json_extract(value,'$.tail') IS NULL),rowid")]
+
+
+def waiting_text_keys(store):
+    with store.connect() as db:
+        return [name[len(_PROGRAM):] for name, in db.execute(
+            "SELECT t.name FROM task_runtime t JOIN requests r "
+            "ON r.owner=json_extract(t.value,'$.owner') AND r.id=coalesce("
+            "json_extract(t.value,'$.turns[#-1].quota_ids[#-1]'),json_extract(t.value,'$.turns[#-1].rid')) "
+            "WHERE t.name GLOB 'listing_program:*' AND json_extract(t.value,'$.status')='waiting' "
+            "AND json_extract(t.value,'$.turns[#-1].kind')='text' "
+            "AND (json_extract(r.receipt,'$.status')='queued' "
+            "AND json_extract(r.receipt,'$._submission_started')=0 "
+            "OR json_extract(r.receipt,'$.status')='succeeded' "
+            "AND json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))>1)")]
+
+
+def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
+    """Include other explicitly depleted accounts in this program's metadata sweep."""
+    from services.owned_accounts import _parse_observed_at
+    from services.quota_wait import RECHECK_SECONDS, _zero
+    from services.task_store import _send_hold_eligible
+    eligible = set()
+    for kind, owner, rid, receipt in receipts:
+        key = receipt.get("_product_work_key")
+        if (kind != "text" or not key or not receipt.get("_listing_program")
+                or receipt.get("_source") != _SOURCE or not _send_hold_eligible(receipt)):
+            continue
+        state, parent = store.runtime(db, _PROGRAM + key), store.runtime(db, key)
+        try:
+            valid = (isinstance(state, dict) and isinstance(parent, dict)
+                     and state.get("owner") == parent.get("owner") == owner
+                     and state.get("status") == "waiting" and parent.get("state") == "active"
+                     and state.get("turns") and state["turns"][-1].get("kind") == "text"
+                     and (state["turns"][-1].get("quota_ids") or [state["turns"][-1]["rid"]])[-1] == rid
+                     and state.get("id") == parent.get("_listing_program") == receipt.get("_listing_program")
+                     and parent.get("members") == _program_members(state)
+                     and admission_control(parent)["state"] == "active")
+        except (KeyError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            continue
+        eligible.add((kind, owner, rid))
+    accounts = {row.get("provider_account_identity"): row for row in rows}
+    for request in snapshot.requests:
+        if ((request.ref.kind, request.ref.owner, request.ref.request_id) not in eligible
+                or request.route != "chat" or request.operation != "text" or not request.bound_account
+                or request.ready_at is None or request.ready_at > now or not request.payload_saved
+                or not request.send_count_valid or any(n.resource.startswith("product_admission_paused:") for n in request.needs)):
+            continue
+        for offer in snapshot.offers:
+            if (offer.route, offer.model, offer.operation) != ("chat", request.model, "text"):
+                continue
+            row = accounts.get(offer.account)
+            if not row or row.get("managed_disabled") or row.get("status") in {"禁用", "异常"}:
+                continue
+            blocked = set(offer.ineligible_reasons) - {"model_limit_zero"}
+            if row.get("status") == "限流":
+                blocked.discard("account_disabled")
+            stamp = _parse_observed_at(row.get("capacity_observed_at"))
+            if blocked or offer.enabled or not _zero(row, request.model) or stamp is None or stamp.timestamp() > now:
+                continue
+            due = stamp.timestamp() + RECHECK_SECONDS
+            checks[offer.account] = min(checks.get(offer.account, due), due)
+
+
+def recover_waiting_text(text, key):
+    """Advance only a locally unsent program turn with proven account loss."""
+    store = text.store
+    with store.transaction() as db:
+        state = store.runtime(db, _PROGRAM + key)
+        if not state or state.get("status") != "waiting" or not state.get("turns"):
+            return False
+        tail = state["turns"][-1]
+        if tail["kind"] != "text":
+            return False
+        ids = tail.get("quota_ids") or [tail["rid"]]
+        if len(ids) > 1:
+            child = store.read_receipt(db, "text", state["owner"], ids[-1])
+            if child:
+                on_saved(db, "text", state["owner"], ids[-1], child, store)
+            if (store.runtime(db, _PROGRAM + key) or {}).get("status") != "waiting":
+                return False
+        old = store.read_receipt(db, "text", state["owner"], ids[-1])
+        if not old or old.get("status") != "queued" or old.get("_submission_started") is not False:
+            return False
+    offer = text.read_account_handoff(state["owner"], old["request_id"], source=_SOURCE, for_submission=True)
+    eligibility = offer.get("original_bound_model_eligibility") or {}
+    if (offer.get("mode") != "queued_unsent" or eligibility.get("state") != "blocked"
+            or eligibility.get("reason") not in {"model_quota_exhausted", "model_not_listed", "account_retired"}
+            or not offer.get("targets")):
+        return False
+    child = str(uuid.uuid5(uuid.UUID(state["id"]), "text-handoff/" + old["request_id"]))
+    payload = {"client_request_id":child, "original_input_hash":offer["original_input_hash"],
+               "target_account_ref":offer["targets"][0]["target_account_ref"], "messages":[], "context_refs":[],
+               "product_work":offer["product_work"], "mode":"queued_unsent",
+               "expected_product_work_version":offer["expected_product_work_version"]}
+    from services.content_filter import check_request, request_text
+    _, messages = text.queued_handoff_messages(state["owner"], old["request_id"], payload, source=_SOURCE)
+    check_request(request_text(messages))
+    token = _registering.set({"handoff":True, "key":key, "state":state, "child":child})
+    try:
+        _require(not text.admission._stop.is_set())
+        text.submit_account_handoff(state["owner"], old["request_id"], payload, source=_SOURCE,
+                                    filtered_messages=messages)
+    finally:
+        _registering.reset(token)
+    return True
+
+
+class ListingExecutor:
+    """Run pure boundary calculations independently of model workers and observers."""
+
+    def __init__(self, text, images, rules):
+        self.text = text
+        self.images = images
+        self.rules = rules
+        self._running = set()
+        self._retry = {}
+        self._waiting_probe = set()
+        self._errors = {}
+        self.signal = text.store._local_order.listing_signal
+
+    def deferred(self):
+        with self.text.admission._worker_lock:
+            now = time.monotonic()
+            return {key for key, deadline in self._retry.items()
+                    if deadline > now and key not in self._waiting_probe}
+
+    def run(self):
+        admission = self.text.admission
+        while not admission._stop.is_set():
+            self.signal.clear()
+            try:
+                ready = ready_keys(self.text.store)
+                waiting = waiting_text_keys(self.text.store)
+                with self.text.store._local_order.condition:
+                    results = set(self.text.store._local_order.listing_result_keys)
+                keys = list(dict.fromkeys([*ready, *results, *waiting]))
+            except (ValueError, OSError, sqlite3.Error):
+                admission._stop.wait(1.0)
+                continue
+            for key in keys:
+                if admission._stop.is_set():
+                    return
+                with admission._worker_lock:
+                    if len(self._running) >= 4:
+                        break
+                    if (key in self._running or self._retry.get(key, 0) > time.monotonic()
+                            and not (key in self._waiting_probe and (key in ready or key in results))):
+                        continue
+                    self._running.add(key)
+                    if not admission._start_worker("listing-result", self.process, key):
+                        self._running.discard(key)
+                        return
+                    # The calculator is running again; reserve its handoff
+                    # before another admission can observe the old backoff.
+                    self._retry.pop(key, None)
+                    self._waiting_probe.discard(key)
+                    with self.text.store._local_order.condition:
+                        self.text.store._local_order.listing_result_keys.discard(key)
+            # Also discover commits made by a different service process.
+            self.signal.wait(1.0)
+
+    def process(self, key):
+        admission = self.text.admission
+        delay = 0
+        waiting_probe = False
+        try:
+            if not advance_one(self.text, self.images, key, self.rules):
+                waiting_probe = True
+                recover_waiting_text(self.text, key)
+                delay = 5
+        except MarketUnavailable:
+            # Exclude just this product from reservations while prices recover.
+            delay = 300
+            self._errors[key] = "MarketUnavailable"
+        except Exception as exc:
+            # Input corruption, an unavailable calculator or a competing
+            # transition leaves the exact original pending. Never retry an
+            # upstream submission here. Do not log payloads or supplier data.
+            delay = 5
+            self._errors[key] = type(exc).__name__
+        finally:
+            with admission._worker_lock:
+                if delay:
+                    self._retry[key] = time.monotonic() + delay
+                    if waiting_probe:
+                        self._waiting_probe.add(key)
+                    else:
+                        self._waiting_probe.discard(key)
+                else:
+                    self._errors.pop(key, None)
+                    self._retry.pop(key, None)
+                self._running.discard(key)
+            self.signal.set()
+            admission.wake()
+
+
+def stop_program(store, db, parent, outcome):
+    key = parent["key"]
+    state = store.runtime(db, _PROGRAM + key)
+    _require(state and state["id"] == parent["_listing_program"])
+    if state["status"] not in ("completed", "skipped"):
+        state["status"] = outcome
+        store.set_runtime(db, _PROGRAM + key, state)
+    db.execute("DELETE FROM task_runtime WHERE name=?", (_READY + key,))
+
+
+
+# A private Unix socket, never a client-selected network location. The peer
+# runs the same immutable commerce rules as the approved workbench image, in
+# a separate process with no credentials, storage access or external network.
+_SOCKET = "/run/pool-rules/listing.sock"
+_MAX_REPLY = 40 * 1024 * 1024
+
+
+class _PrivateRulesConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(_SOCKET)
+
+
+def local_rules(action, payload):
+    _require(action in ("next", "image", "market"))
+    connection = _PrivateRulesConnection("localhost", timeout=30)
+    try:
+        body = json.dumps(payload, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode()
+        _require(len(body) <= _MAX_REPLY, "LISTING_CALCULATOR_INPUT_TOO_LARGE")
+        connection.request("POST", "/" + action, body=body,
+                           headers={"Content-Type": "application/json", "Connection": "close"})
+        response = connection.getresponse()
+        _require(response.status == 200 and response.getheader("Content-Type") == "application/json",
+                 "LISTING_CALCULATOR_UNAVAILABLE")
+        data = response.read(_MAX_REPLY + 1)
+        _require(len(data) <= _MAX_REPLY and data, "LISTING_CALCULATOR_REPLY_INVALID")
+        decoded = json.loads(data)
+        _require(type(decoded) is dict)
+        return decoded
+    finally:
+        connection.close()
+
+
+def configured_executor(text, images):
+    if os.environ.get("POOL_LISTING_PROGRAM") == "1":
+        return ListingExecutor(text, images, local_rules)
+    return None

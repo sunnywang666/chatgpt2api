@@ -1,0 +1,1506 @@
+"""Durable autonomous product workflow with a real scheduler and fake AI."""
+import base64
+from copy import deepcopy
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from services import listing_program as program
+from services.product_work import ProductWorkService
+from services.work_lifecycle import WorkLifecycleError
+from test.test_original_procurement_intake import OWNER, ORIGINAL, PRIOR, JOB, PRODUCT, FAIR, SOURCE, make_turn, series_answer
+from test.test_product_work_admission import runtime, receipt as row, update_receipt, text_submit
+
+IMAGE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+SHA = hashlib.sha256(IMAGE).hexdigest()
+MEDIA = {"sourceImageRef": "wb-1", "url": "https://example.invalid/one", "sha256": SHA}
+def procurement_turns(job, ids):
+    result = []
+    for i, rid in enumerate(ids):
+        item = "source-facts" if i == len(ids) - 1 else f"source-facts-batch:{i+1}"
+        result.append(dict(request_id=rid, step_id=item, step_ref=f"direct-listing.procurement.source-facts:{job}:{item}"))
+    return result
+
+
+PLAN = {"program_id": ORIGINAL, "product_ref": PRODUCT, "client_conversation_id": "direct-listing-product:" + PRODUCT,
+        "fairness": FAIR, "text_model": "fixture-text", "copy_model": "fixture-text", "image_model": "gpt-image-2",
+        "image_size": "1152x1536", "copy_effort": "standard", "image_conversation_model": "gpt-5-6-instant",
+        "input": {"fixture": True, "content": {"jobId": JOB, "runId": PRIOR, "payloadHash": "b" * 64}},
+        "procurement_turns": procurement_turns(JOB, [ORIGINAL, PRIOR]),
+        "media": [{**MEDIA, "data": "data:image/png;base64," + base64.b64encode(IMAGE).decode()}]}
+STEPS = ["procurement", "procurement", "gallery", "attributes", "copy", "image", "image_review"]
+
+
+def step_id(i):
+    return PLAN["procurement_turns"][i]["step_id"] if i < 2 else "step-" + str(i)
+
+
+def rules(name, body):
+    if name == "image":
+        assert base64.b64decode(body["original"]) == IMAGE
+        return {"originalSha256": SHA, "watermarkProfile": "none", "contentType": "image/jpeg",
+                "sha256": hashlib.sha256(b"output").hexdigest(), "bytes": base64.b64encode(b"output").decode()}
+    assert name == "next"
+    saved = body["receipts"]
+    assert [turn["stepId"] for turn in saved] == [step_id(i) for i in range(len(saved))]
+    assert all(t["descriptor"]["stage"] == STEPS[i] for i, t in enumerate(saved))
+    if len(saved) == len(STEPS):
+        return {"state": "completed", "material": {"content": {"images": [{
+            "imageStepId": saved[-2]["stepId"], "reviewStepId": saved[-1]["stepId"], "asset": saved[-2]["asset"],
+            "review": {"evidence": "exact source and approved render", "title_rendered": True,
+                       "quantity_matches_sale_spec": True, "product_matches_source": True,
+                       "aspect_ratio_3_4": True, "rendered_title": "fixture"}
+        }]}}}
+    position = len(saved)
+    stage = STEPS[position]
+    images = [MEDIA]
+    if stage == "image_review":
+        asset = saved[-1]["asset"]
+        images.insert(0, {"sourceImageRef": "generated_main", "url": asset["reference"], "sha256": asset["sha256"]})
+    return {"state": "next", "step": {"stage": stage, "stepId": step_id(position),
+        "prompt": "Frozen step " + str(position), "images": images,
+        "context": {"poolWatermarkProfile": "none", "sourceImageRef": "wb-1",
+                    **({"generatedAssetReference": asset["reference"]} if stage == "image_review" else {})}}}
+
+
+def begin(runtime):
+    store = runtime[2]
+    prepared = program.prepare(store, OWNER, PLAN)
+    assert prepared == program.prepare(store, OWNER, PLAN)
+    assert not program.ready_keys(store)
+    activated = program.activate(store, OWNER, PRODUCT, ORIGINAL, prepared["activation_id"])
+    assert activated["state"] == "ready"
+    return prepared
+
+
+def next_turn(runtime, engine=rules):
+    _, _, store, admission, text, images = runtime
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, engine)
+    return admission.claim_next()
+
+
+def image_answer(runtime, claim):
+    claim.before_send()
+    original = row(runtime, "image", OWNER, claim.request_id)
+    update_receipt(runtime, "image", OWNER, claim.request_id, status="success", _turn_reserved=False,
+                   _executing=False, upstream_unfinished=False, upstream_outcome="generated",
+                   binding_status="bound", data=[{"b64_json": base64.b64encode(IMAGE).decode()}],
+                   parent_message_id="image-reply-" + claim.request_id, result_file_ids=["file-1"],
+                   conversation_id=original["conversation_id"])
+    runtime[0].now += 5
+
+
+def test_single_activation_drives_all_ai_steps_without_a_workbench_observer(runtime):
+    prepared = begin(runtime)
+    requests = []
+    for stage in STEPS:
+        claim = next_turn(runtime)
+        assert claim and claim.kind == ("image" if stage == "image" else "text")
+        assert claim.request_id not in requests
+        requests.append(claim.request_id)
+        assert not program.ready_keys(runtime[2])
+        if stage == "image":
+            image_answer(runtime, claim)
+        else:
+            series_answer(runtime, claim)
+    assert next_turn(runtime) is None
+    assert not program.ready_keys(runtime[2])
+    final = program.certificate(runtime[2], OWNER, PRODUCT)
+    assert final["state"] == "completed"
+    assert final["model_settings"] == {key: PLAN[key] for key in (
+        "text_model", "copy_model", "copy_effort", "image_model", "image_conversation_model", "image_size")}
+    assert "model_settings" not in final["evidence"]
+    assert program.asset_bytes(runtime[2], OWNER, PRODUCT, requests[-2]) == b"output"
+    assert [s["request_id"] for s in final["steps"]] == requests
+    assert final["steps"][-2]["original_sha256"] == SHA
+    assert program.asset_bytes(runtime[2], OWNER, PRODUCT, requests[-2], True) == IMAGE
+    for owner, rid in ((OWNER, requests[0]), ("not-owner", requests[-2])):
+        with pytest.raises(WorkLifecycleError):
+            program.asset_bytes(runtime[2], owner, PRODUCT, rid, True)
+    assert program.activate(runtime[2], OWNER, PRODUCT, ORIGINAL, prepared["activation_id"])["state"] == "completed"
+    assert runtime[3].claim_next() is None
+
+
+def test_ambiguous_read_does_not_let_another_product_take_or_fork_the_turn(runtime):
+    begin(runtime)
+    claim = next_turn(runtime)
+    claim.before_send()
+    update_receipt(runtime, "text", OWNER, claim.request_id, status="unknown", _turn_reserved=False,
+                   _executing=False, upstream_unfinished=True)
+    assert not program.ready_keys(runtime[2])
+    with pytest.raises(WorkLifecycleError):
+        text_submit(runtime, "alien", owner=OWNER, product=PRODUCT)
+    assert row(runtime, "text", OWNER, "alien") is None
+    assert len(program.read(runtime[2], OWNER, PRODUCT)["steps"]) == 1
+
+
+@pytest.mark.parametrize("field", ["input", "media", "text_model", "copy_model", "program_id"])
+def test_replaying_activation_never_replaces_frozen_input(runtime, field):
+    begin(runtime)
+    request = deepcopy(PLAN)
+    if field == "input":
+        request["input"]["changed"] = True
+    elif field == "media":
+        request["media"][0]["sha256"] = "0" * 64
+    elif field in ("text_model", "copy_model"):
+        request[field] = "other"
+    else:
+        request[field] = "00000000-0000-0000-0000-000000000000"
+    with pytest.raises(WorkLifecycleError):
+        program.prepare(runtime[2], OWNER, request)
+    with pytest.raises(WorkLifecycleError):
+        program.activate(runtime[2], OWNER, PRODUCT, ORIGINAL, "incorrect")
+    with pytest.raises(WorkLifecycleError):
+        program.read(runtime[2], "other-owner", PRODUCT)
+    assert len(program.ready_keys(runtime[2])) == 1
+
+
+
+def test_real_calculator_runs_every_turn_across_one_pool_registration(runtime, monkeypatch, tmp_path):
+    import os
+    import json
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    checkout = os.getenv("WORKBENCH_CHECKOUT")
+    if not checkout:
+        pytest.skip("isolated cross-repository rule server needs a compiled WORKBENCH_CHECKOUT")
+    helper = Path(checkout) / "test" / "support" / "pool-listing-calculator.mjs"
+    assert helper.is_file()
+    from services.task_store import TaskStore
+    with tempfile.TemporaryDirectory(prefix="listing-", dir="/tmp") as directory:
+        socket_path = str(Path(directory, "pool.sock"))
+        monkeypatch.setattr(program, "_SOCKET", socket_path)
+        with subprocess.Popen(["node", str(helper), socket_path], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True, cwd=checkout,
+                              env={"PATH": os.environ["PATH"]}) as proc:
+            try:
+                fixture = json.loads(proc.stdout.readline())
+                body = fixture["body"]
+                monkeypatch.setattr(program, "_now", lambda: body["evaluatedAt"])
+                identity, source = body["identity"], fixture["source"]
+                data = base64.b64decode(source)
+                plan = dict(PLAN, input=body["input"], fairness=identity["fairness"],
+                            procurement_turns=procurement_turns(body["input"]["content"]["jobId"], [ORIGINAL]),
+                            product_ref=identity["productRef"],
+                            client_conversation_id="direct-listing-product:" + identity["productRef"],
+                            media=[{**m, "sha256": hashlib.sha256(data).hexdigest(),
+                                    "data": "data:image/png;base64," + source} for m in body["images"]])
+                _, _, store, admission, text, images = runtime
+                reference = identity["productRef"]
+                pending = program.prepare(store, OWNER, plan)
+                program.activate(store, OWNER, reference, ORIGINAL, pending["activation_id"])
+                stages, seen, accounts = [], set(), set()
+                for _ in range(35):
+                    key, = program.ready_keys(store)
+                    assert program.advance_one(text, images, key, program.local_rules)
+                    with store.connect() as db:
+                        state = TaskStore.runtime(db, program._PROGRAM + key)
+                    if state["status"] != "waiting":
+                        assert state["status"] == "completed", (stages, state.get("code"))
+                        break
+                    turn = state["turns"][-1]
+                    step = store.load_input(turn["descriptor"])
+                    stages.append(step["stage"])
+                    claim = admission.claim_next()
+                    assert claim and claim.request_id == turn["rid"] and claim.request_id not in seen, stages
+                    accounts.add(claim.receipt()["provider_account_identity"])
+                    seen.add(claim.request_id)
+                    if claim.kind == "text":
+                        proc.stdin.write(json.dumps(step, ensure_ascii=False) + "\n")
+                        proc.stdin.flush()
+                        series_answer(runtime, claim, json.loads(proc.stdout.readline()))
+                    else:
+                        monkeypatch.setitem(globals(), "IMAGE", data)
+                        image_answer(runtime, claim)
+                else:
+                    pytest.fail("execution did not converge")
+                assert {"procurement", "gallery", "attributes", "copy", "image", "image_review"} <= set(stages)
+                assert len(accounts) == 1
+                assert len(seen) == len(stages)
+                assert not program.ready_keys(store)
+                result = program.certificate(store, OWNER, reference)
+                assert set(result["result"]["material"]) == {"procurement", "content"}
+                print("autonomous stages", stages, "accounts", len(accounts), "unique requests", len(seen))
+            finally:
+                proc.stdin.close()
+                assert proc.wait(timeout=10) == 0
+
+
+
+def one_slot(runtime, engine=rules):
+    clock, accounts, store, pool, text, images = runtime
+    accounts.update_account("fixture-token-1", {"managed_disabled": True}, quiet=True)
+    pool.settings = lambda: {"image_account_concurrency": 4, "codex_max_concurrency": 4,
+                             "chat_account_concurrency": 1}
+    pool.listing_executor = program.ListingExecutor(text, images, engine)
+    return pool
+
+
+def test_no_ten_second_handoff_between_text_image_and_review_and_release_on_completion(runtime):
+    pool = one_slot(runtime)
+    begin(runtime)
+    order = []
+    for index, stage in enumerate(STEPS):
+        claim = next_turn(runtime)
+        assert claim and claim.request_id != "competing" and claim.kind == ("image" if stage == "image" else "text")
+        if index == 0:
+            runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+        order.append(claim.request_id)
+        if stage == "image":
+            image_answer(runtime, claim)
+        else:
+            series_answer(runtime, claim)
+        # Much longer than the old handoff. An independent job cannot take
+        # the only place during normal conversion, evaluation, or review.
+        runtime[0].now += 70
+        assert pool.claim_next() is None, stage
+    assert len(set(order)) == len(STEPS)
+    assert next_turn(runtime).request_id == "competing"
+    assert program.read(runtime[2], OWNER, PRODUCT)["state"] == "completed"
+
+
+def test_real_dispatcher_continues_all_stages_without_workbench_polls(runtime):
+    import threading
+    clock, _, store, _, _, _ = runtime
+    done = threading.Event()
+    callbacks = []
+    errors = []
+
+    def respond(claim, body):
+        try:
+            callbacks.append((claim.kind, claim.request_id))
+            if claim.request_id == "competing":
+                done.set()
+                return
+            if len(callbacks) == 1:
+                runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+            if claim.kind == "image":
+                image_answer(runtime, claim)
+            else:
+                series_answer(runtime, claim)
+            clock.now += 17
+        except Exception as exc:
+            errors.append(exc)
+            done.set()
+            raise
+
+    pool = one_slot(runtime)
+    pool.register("text", respond)
+    pool.register("image", respond)
+    begin(runtime)
+    pool.start()
+    try:
+        assert done.wait(10), (callbacks, pool.listing_executor._errors)
+    finally:
+        pool.stop(timeout=5)
+    assert not errors
+    result = program.certificate(store, OWNER, PRODUCT)
+    assert [t["stage"] for t in result["steps"]] == STEPS
+    assert [c[1] for c in callbacks] == [s["request_id"] for s in result["steps"]] + ["competing"]
+
+
+def test_retry_reacquires_handoff_only_when_calculation_restarts(runtime, monkeypatch):
+    import threading
+    import time
+
+    pool = one_slot(runtime)
+    executor = pool.listing_executor
+    key = "synthetic-original"
+    failed, running, release = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+
+    def advance(*args):
+        calls.append(key)
+        if len(calls) == 1:
+            failed.set()
+            raise RuntimeError("synthetic calculator unavailable")
+        running.set()
+        assert release.wait(3)
+        return True
+
+    monkeypatch.setattr(program, "ready_keys", lambda store: [key] if len(calls) < 2 else [])
+    monkeypatch.setattr(program, "advance_one", advance)
+    thread = threading.Thread(target=executor.run)
+    thread.start()
+    try:
+        assert failed.wait(3)
+        deadline = time.monotonic() + 3
+        while key not in executor.deferred() and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert key in executor.deferred(), "a genuine backoff must release its handoff"
+        with pool._worker_lock:
+            executor._retry[key] = time.monotonic() - 1
+        executor.signal.set()
+        assert running.wait(3)
+        assert key not in executor.deferred(), "a running retry must reserve its handoff again"
+    finally:
+        release.set()
+        pool._stop.set()
+        executor.signal.set()
+        thread.join(3)
+        pool.stop(timeout=3)
+        assert not thread.is_alive()
+
+
+def test_expired_backoff_restores_saved_product_priority_before_executor_restarts(runtime):
+    import time
+
+    pool = one_slot(runtime)
+    begin(runtime)
+    first = next_turn(runtime)
+    series_answer(runtime, first)
+    key, = program.ready_keys(runtime[2])
+    runtime[4].submit(OWNER, make_turn('competing', ref='product-work-v1:' + 'c' * 64), source=SOURCE)
+    executor = pool.listing_executor
+    # The calculator has failed, but no result is lost and no new request is sent.
+    executor.rules = lambda *_: (_ for _ in ()).throw(RuntimeError('calculator unavailable'))
+    executor.process(key)
+    assert key in executor.deferred()
+    # Once the backoff expires, priority must not depend on a result worker
+    # having started or on the old ten-second in-memory handoff.
+    executor._retry[key] = time.monotonic() - 1
+    runtime[0].now += 70
+    assert key not in executor.deferred()
+    assert pool.claim_next() is None
+    assert program.read(runtime[2], OWNER, PRODUCT)['state'] == 'ready'
+    # A genuine subsequent failure starts a new backoff and releases the place.
+    executor.process(key)
+    assert key in executor.deferred()
+    assert pool.claim_next().request_id == 'competing'
+    # Waiting observations never count as a calculator backoff reservation.
+    executor._waiting_probe.add(key)
+    assert key not in executor.deferred()
+
+
+
+def _finish_original_program(runtime):
+    begin(runtime)
+    for stage in STEPS:
+        claim = next_turn(runtime)
+        if stage == "image":
+            image_answer(runtime, claim)
+        else:
+            series_answer(runtime, claim)
+    key, = program.ready_keys(runtime[2])
+    return key
+
+
+def test_saved_product_archives_only_its_final_conversation_and_retains_readable_images(runtime, monkeypatch):
+    from services.work_lifecycle import WorkLifecycleService
+    from test.test_original_procurement_intake import _series_controls
+
+    clock, _, store, pool, text, images = runtime
+    service, identity = _series_controls(runtime)
+    calls = []
+
+    def archive(owner, rid, desired):
+        calls.append((owner, rid, desired))
+        return {"request_id": rid, "conversation_id": "first-chat", "archived": desired}
+
+    for svc in (text, images):
+        monkeypatch.setattr(svc, "archive_product_work", archive)
+    key = _finish_original_program(runtime)
+    assert program.advance_one(text, images, key, rules)
+    before = service.get(identity, PRODUCT)
+    assert before["state"] == "closing" and before["archive"]["pending"] == 1
+    assert not before["admission_control"]["slot_held"] and not calls
+    saved = program.certificate(store, OWNER, PRODUCT)
+    assert not program.ready_keys(store)
+    lifecycle = WorkLifecycleService(text, images, clock=clock)
+    assert lifecycle.process_one()
+    assert calls == [(OWNER, saved["steps"][-1]["request_id"], True)]
+    assert service.get(identity, PRODUCT)["state"] == "completed"
+    assert program.certificate(store, OWNER, PRODUCT) == saved
+    assert program.asset_bytes(store, OWNER, PRODUCT, saved["steps"][-2]["request_id"]) == b"output"
+    assert not lifecycle.process_one() and not pool.claim_next()
+
+
+
+def test_crash_after_persist_retries_only_close_on_the_same_owner_and_terminal_turn(runtime, monkeypatch):
+    from test.test_original_procurement_intake import _series_controls
+
+    _, _, store, _, text, images = runtime
+    service, identity = _series_controls(runtime)
+    key = _finish_original_program(runtime)
+    with monkeypatch.context() as patch:
+        def crash(*_):
+            raise OSError("crash before closing")
+        patch.setattr(program, "_archive_saved", crash)
+        with pytest.raises(OSError, match="crash before"):
+            program.advance_one(text, images, key, rules)
+    saved = program.certificate(store, OWNER, PRODUCT)
+    assert saved["state"] == "completed" and program.ready_keys(store) == [key]
+    assert not service.get(identity, PRODUCT)["admission_control"]["slot_held"]
+
+    def no_recalculation(*_):
+        pytest.fail("a durable result must never restart generation")
+    with monkeypatch.context() as patch:
+        previous = text.store.load_input
+        with store.connect() as db:
+            name = store.runtime(db, program._PROGRAM + key)["output"]
+        patch.setattr(text.store, "load_input", lambda ref: {"state": "changed"} if ref == name else previous(ref))
+        with pytest.raises(WorkLifecycleError):
+            program.advance_one(text, images, key, no_recalculation)
+        assert not service.get(identity, PRODUCT)["archive"]["pending"]
+    assert program.advance_one(text, images, key, no_recalculation)
+    assert not program.ready_keys(store)
+    assert not program.advance_one(text, images, key, no_recalculation)
+    assert service.get(identity, PRODUCT)["archive"]["pending"] == 1
+    assert program.certificate(store, OWNER, PRODUCT) == saved
+
+
+def test_late_success_during_pause_waits_and_then_uses_the_exact_original_answer(runtime, monkeypatch):
+    from test.test_original_procurement_intake import _series_controls
+
+    _, _, store, pool, text, images = runtime
+    service, identity = _series_controls(runtime)
+    begin(runtime)
+    claim = next_turn(runtime)
+    assert claim.request_id == ORIGINAL
+    before_send = type(claim).before_send
+    def pause_after_send(original):
+        result = before_send(original)
+        service.admission_control(identity, PRODUCT, True, 0)
+        return result
+    with monkeypatch.context() as patch:
+        patch.setattr(type(claim), "before_send", pause_after_send)
+        series_answer(runtime, claim)
+    key, = program.ready_keys(store)
+    assert not program.advance_one(text, images, key, rules)
+    assert pool.claim_next() is None
+    assert service.get(identity, PRODUCT)["admission_control"]["state"] in ("pausing", "paused")
+    paused = service.get(identity, PRODUCT)["admission_control"]
+    service.admission_control(identity, PRODUCT, False, paused["version"])
+    assert program.advance_one(text, images, key, rules)
+    successor = pool.claim_next()
+    assert successor.request_id == PRIOR and successor.request_id != ORIGINAL
+    assert len(program.read(store, OWNER, PRODUCT)["steps"]) == 2
+
+
+def test_queued_next_turn_retains_priority_after_long_wait_and_executor_recreation(runtime):
+    pool = one_slot(runtime)
+    begin(runtime)
+    first = next_turn(runtime)
+    series_answer(runtime, first)
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    # A new executor has no in-memory handoff; the queued original must win.
+    pool.listing_executor = program.ListingExecutor(runtime[4], runtime[5], rules)
+    runtime[0].now += 70
+    claim = pool.claim_next()
+    assert claim and claim.request_id == PRIOR
+    assert claim.request_id != first.request_id
+
+
+@pytest.mark.parametrize("outcome", ["blocked", "skipped"])
+def test_terminal_outcome_releases_execution_slot_for_other_product(runtime, outcome):
+    pool = one_slot(runtime)
+    begin(runtime)
+    first = next_turn(runtime)
+    series_answer(runtime, first)
+    key, = program.ready_keys(runtime[2])
+    runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    assert program.advance_one(runtime[4], runtime[5], key, lambda *_: {"state": outcome, "code": "FIXTURE_STOP"})
+    assert program.read(runtime[2], OWNER, PRODUCT)["state"] == outcome
+    assert pool.claim_next().request_id == "competing"
+
+
+def test_unknown_sent_original_is_not_replaced_or_repeated_during_competition(runtime):
+    pool = one_slot(runtime)
+    begin(runtime)
+    original = next_turn(runtime)
+    original.before_send()
+    update_receipt(runtime, "text", OWNER, original.request_id, status="unknown", _turn_reserved=False,
+                   _executing=False, upstream_unfinished=True, _submission_started=True)
+    runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    runtime[0].now += 70
+    selected = pool.claim_next()
+    assert selected is None or selected.request_id != original.request_id
+    assert len(program.read(runtime[2], OWNER, PRODUCT)["steps"]) == 1
+    assert not program.ready_keys(runtime[2])
+
+
+def test_queued_original_resumes_before_competitor_after_account_unavailable(runtime):
+    pool = one_slot(runtime)
+    begin(runtime)
+    first = next_turn(runtime)
+    series_answer(runtime, first)
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    runtime[1].update_account("fixture-token-0", {"managed_disabled": True}, quiet=True)
+    runtime[0].now += 70
+    assert pool.claim_next() is None
+    runtime[1].update_account("fixture-token-0", {"managed_disabled": False, "status": "正常"}, quiet=True)
+    runtime[0].now += 1
+    claim = pool.claim_next()
+    assert claim and claim.request_id == PRIOR, (row(runtime, "text", OWNER, PRIOR).get("waiting"), row(runtime, "text", OWNER, "competing").get("waiting"))
+
+
+def test_image_quota_exhaustion_does_not_duplicate_queued_original(runtime):
+    pool = one_slot(runtime)
+    begin(runtime)
+    for _ in range(5):
+        claim = next_turn(runtime)
+        assert claim.kind == "text"
+        series_answer(runtime, claim)
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    turns = program.read(runtime[2], OWNER, PRODUCT)["steps"]
+    image_id = turns[-1]["request_id"]
+    runtime[1].update_account("fixture-token-0", {"limits_progress": [{"feature_name": "image_gen", "remaining": 0}]}, quiet=True)
+    runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    runtime[0].now += 70
+    claim = pool.claim_next()
+    assert claim is None or claim.request_id != image_id
+    assert len(program.read(runtime[2], OWNER, PRODUCT)["steps"]) == 6
+
+
+@pytest.mark.parametrize("restore_after", [60, 1800])
+def test_listing_queued_image_quota_check_and_original_resume(runtime, monkeypatch, restore_after):
+    from datetime import datetime, timezone
+    import time
+
+    clock, accounts, store, _, text, images = runtime
+    clock.now = int(time.time()) - 2
+    class WallClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(clock.now, tz)
+    monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
+    pool = one_slot(runtime)
+    begin(runtime)
+    for _ in range(5):
+        claim = next_turn(runtime)
+        assert claim and claim.kind == "text"
+        series_answer(runtime, claim)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    image_id = program.read(store, OWNER, PRODUCT)["steps"][-1]["request_id"]
+    start = clock.now
+    def capacity(remaining):
+        accounts.update_account("fixture-token-0", {
+            "limits_progress": [{"feature_name": "image_gen", "remaining": remaining}],
+            "capacity_observed_at": datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+            "capacity_used_since_observation": False}, quiet=True)
+    capacity(0)
+    assert pool.claim_next() is None
+    assert pool._quota_checks == {"account-0": start + 1800}
+    checks = []
+    monkeypatch.setattr(accounts, "refresh_image_capability", checks.append)
+    clock.now = start + 59
+    pool._refresh_waiting_image_capabilities()
+    assert checks == [] and pool.claim_next() is None
+    clock.now = start + restore_after
+    if restore_after == 1800:
+        pool._refresh_waiting_image_capabilities()
+        assert len(checks) == 1
+    capacity(2)
+    claim = pool.claim_next()
+    account = accounts.get_account("fixture-token-0")
+    assert claim and claim.request_id == image_id, (row(runtime, "image", OWNER, image_id).get("waiting"), {k: account.get(k) for k in ("status", "managed_disabled", "limits_progress", "capacity_observed_at", "capacity_used_since_observation")})
+    image_answer(runtime, claim)
+    assert len(program.read(store, OWNER, PRODUCT)["steps"]) == 6
+    assert len(program.ready_keys(store)) == 1
+    assert pool.claim_next() is None
+
+
+@pytest.mark.parametrize("late_original", ["none", "before_child", "after_child_send", "after_selection", "twice"])
+def test_listing_image_quota_refusal_automatically_continues_on_another_account(runtime, late_original, monkeypatch):
+    from services.generation_completion import GenerationCompletionService
+    from services.work_lifecycle import WorkLifecycleService
+
+    clock, _, store, pool, text, images = runtime
+    if late_original == "twice":
+        from datetime import datetime, timezone
+        import time
+        clock.now = int(time.time()) - 2
+        class WallClock(datetime):
+            @classmethod
+            def now(cls, tz=None): return cls.fromtimestamp(clock.now, tz)
+        monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
+    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    completion = GenerationCompletionService(text, images, WorkLifecycleService(text, images, clock=clock), clock=clock)
+    pool.generation_completion = completion
+    begin(runtime)
+    for _ in range(5):
+        claim = next_turn(runtime)
+        assert claim and claim.kind == "text"
+        series_answer(runtime, claim)
+    image = next_turn(runtime)
+    assert image and image.kind == "image"
+    sent = []
+    def refuse(context, body):
+        context.before_send()
+        sent.append(context.request_id)
+        context.release_turn()
+        pool.update_claim(context, status="error", error_code="NO_IMAGE_GENERATED",
+            upstream_outcome="failed", upstream_unfinished=False,
+            _authoritative_failure_reason="image_generation_quota_exhausted",
+            conversation_id="fixture-quota-chat-" + context.request_id, parent_message_id="fixture-quota-parent",
+            request_message_id="fixture-quota-request")
+    pool.register("image", refuse)
+    pool.execute(image)
+    from services.image_quota_successor import eligible_original
+    assert eligible_original(row(runtime, "image", OWNER, image.request_id)), "the saved rejection is a fully retired quota failure"
+    for _ in range(3):
+        completion.process_one()
+    original = row(runtime, "image", OWNER, image.request_id)
+    assert original.get("_listing_program")
+    replacement = (original.get("_completion") or {}).get("replacement_id")
+    assert replacement and replacement != image.request_id, (original.get("status"), original.get("_completion"), sent)
+    def late():
+        update_receipt(runtime, "image", OWNER, image.request_id, status="success", data=[{"b64_json":base64.b64encode(IMAGE).decode()}],
+            upstream_outcome="generated", upstream_unfinished=False, binding_status="bound", result_file_ids=["fixture-late"],
+            _executing=False, _turn_reserved=False)
+    if late_original == "before_child":
+        late()
+    else:
+        child = pool.claim_next()
+        assert child and child.request_id == replacement
+        if late_original == "twice":
+            pool.execute(child)
+            for _ in range(3): completion.process_one()
+            replacement = (row(runtime, "image", OWNER, image.request_id).get("_completion") or {}).get("replacement_id")
+            assert replacement and replacement not in sent
+            from datetime import datetime, timezone
+            clock.now += 2
+            runtime[1].update_account("fixture-token-0", {"limits_progress": [{"feature_name":"image_gen", "remaining":3}],
+                "capacity_observed_at": datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+                "capacity_used_since_observation":False}, quiet=True)
+            child = pool.claim_next()
+            assert child and child.request_id == replacement
+        if late_original == "after_child_send":
+            child.before_send()
+            late()
+            completion.process_one()
+            assert not program.ready_keys(store), "a submitted child retains its original result ownership"
+            update_receipt(runtime, "image", OWNER, replacement, status="success", _turn_reserved=False, _executing=False,
+                upstream_unfinished=False, upstream_outcome="generated", binding_status="bound",
+                data=[{"b64_json":base64.b64encode(IMAGE).decode()}], parent_message_id="fixture-child-answer",
+                result_file_ids=["file-1"], conversation_id="fixture-child-chat", request_message_id="fixture-child-request")
+        else:
+            image_answer(runtime, child)
+        update_receipt(runtime, "image", OWNER, replacement, request_message_id="fixture-child-request", conversation_id="fixture-child-chat")
+    from services.image_quota_successor import quota_result, saved_quota_result, confirmed_history
+    with store.connect() as db:
+        r = store.read_receipt(db, "image", OWNER, image.request_id)
+        c = store.read_receipt(db, "image", OWNER, replacement)
+        assert saved_quota_result(r if late_original == "before_child" else c)
+        assert confirmed_history(store, db, r, current=c, for_result=True)
+        assert quota_result(store, db, r, c)
+    completion.process_one()
+    completion.process_one()
+    if late_original == "after_selection":
+        late()
+        completion.process_one()
+        assert row(runtime, "image", OWNER, image.request_id)["_completion"]["selected_id"] == replacement
+    with store.connect() as db:
+        state = store.runtime(db, program._PROGRAM + program._name(OWNER, PRODUCT))
+        winner = program._turn_result(store, db, program._name(OWNER, PRODUCT), state, state["turns"][-1])
+        assert winner, state["turns"][-1]
+        assert program._finished(winner, "image", program._name(OWNER, PRODUCT), state, state["turns"][-1]), {k: winner.get(k) for k in ("_listing_program", "_product_work_key", "_source", "_product_work", "client_conversation_id", "id", "_send_hold", "_recovery_paused")}
+    assert program.ready_keys(store), (state["status"], row(runtime, "image", OWNER, image.request_id).get("status"), row(runtime, "image", OWNER, image.request_id).get("_completion"), row(runtime, "image", OWNER, replacement).get("status"))
+    review = next_turn(runtime)
+    assert review and review.kind == "text"
+    series_answer(runtime, review)
+    assert next_turn(runtime) is None
+    certificate = program.certificate(store, OWNER, PRODUCT)
+    assert certificate["state"] == "completed"
+    assert certificate["steps"][-2]["request_id"] == image.request_id
+    image_step = certificate["steps"][-2]
+    if late_original == "before_child":
+        assert "resolved_request_id" not in image_step and "replacement_proof" not in image_step
+    else:
+        assert image_step["resolved_request_id"] == replacement
+        assert image_step["client_conversation_id"] == row(runtime, "image", OWNER, replacement)["client_conversation_id"]
+        assert image_step["replacement_proof"] == {"kind":"confirmed_image_quota", "original_unsent":False}
+    assert program.asset_bytes(store, OWNER, PRODUCT, image.request_id, True) == IMAGE
+    archived = []
+    def archive(owner, rid, desired):
+        saved = row(runtime, "image", owner, rid) or row(runtime, "text", owner, rid)
+        archived.append(rid)
+        return {"request_id": rid, "conversation_id": saved["conversation_id"], "archived": desired}
+    monkeypatch.setattr(text, "archive_product_work", archive)
+    monkeypatch.setattr(images, "archive_product_work", archive)
+    lifecycle = WorkLifecycleService(text, images, clock=clock)
+    for _ in range(10):
+        if not lifecycle.process_one(): break
+    assert image.request_id in archived
+    assert late_original == "before_child" or replacement in archived
+
+
+def test_listing_missing_model_capacity_releases_new_product_and_resumes_original(runtime):
+    from datetime import datetime, timezone
+    import time
+    clock, accounts, store, pool, text, images = runtime
+    clock.now = time.time()
+    one_slot(runtime)
+    accounts.update_account("fixture-token-0", {"limits_progress": [
+        {"feature_name": "fixture-text", "remaining": 0}, {"feature_name": "image_gen", "remaining": 99}],
+        "capacity_observed_at": datetime.fromtimestamp(clock.now, timezone.utc).isoformat()}, quiet=True)
+    begin(runtime)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    competitor = make_turn("other-model", ref="product-work-v1:" + "d" * 64)
+    competitor["model"] = "fixture-other"
+    text.submit(OWNER, competitor, source=SOURCE)
+    claim = pool.claim_next()
+    assert claim and claim.request_id == "other-model"
+    series_answer(runtime, claim)
+    clock.now += 1
+    accounts.update_account("fixture-token-0", {"limits_progress": [
+        {"feature_name": "fixture-text", "remaining": 4}, {"feature_name": "image_gen", "remaining": 99}],
+        "capacity_observed_at": datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+        "capacity_used_since_observation": False}, quiet=True)
+    claim = pool.claim_next()
+    assert claim and claim.request_id == ORIGINAL
+
+
+@pytest.mark.parametrize("reason", ["unknown", "paused"])
+def test_listing_image_without_confirmed_unpaused_quota_never_rotates(runtime, reason):
+    from services.generation_completion import GenerationCompletionService
+    from services.work_lifecycle import WorkLifecycleService
+    from test.test_original_procurement_intake import _series_controls
+    clock, _, store, pool, text, images = runtime
+    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    completion = GenerationCompletionService(text, images, WorkLifecycleService(text, images, clock=clock), clock=clock)
+    begin(runtime)
+    for _ in range(5):
+        claim = next_turn(runtime)
+        series_answer(runtime, claim)
+    image = next_turn(runtime)
+    image.before_send()
+    if reason == "paused":
+        service, identity = _series_controls(runtime)
+        service.admission_control(identity, PRODUCT, True, 0)
+    update_receipt(runtime, "image", OWNER, image.request_id,
+        status="unknown" if reason == "unknown" else "error", _turn_reserved=False, _executing=False,
+        upstream_unfinished=reason == "unknown", upstream_outcome="unknown" if reason == "unknown" else "failed",
+        error_code="NO_IMAGE_GENERATED", _authoritative_failure_reason="image_generation_quota_exhausted")
+    for _ in range(3): completion.process_one()
+    original = row(runtime, "image", OWNER, image.request_id)
+    assert not (original.get("_completion") or {}).get("replacement_id")
+    assert len(program.read(store, OWNER, PRODUCT)["steps"]) == 6
+
+
+@pytest.mark.parametrize("second_exhaustion", [False, True])
+def test_listing_bound_text_quota_should_progress_without_client_handoff(runtime, monkeypatch, second_exhaustion):
+    import time
+    from datetime import datetime, timezone
+    clock, accounts, store, pool, text, images = runtime
+    clock.now = int(time.time()) - 2
+    class WallClock(datetime):
+        @classmethod
+        def now(cls, tz=None): return cls.fromtimestamp(clock.now, tz)
+    monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
+    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    begin(runtime)
+    first = next_turn(runtime)
+    assert first and first.request_id == ORIGINAL
+    series_answer(runtime, first)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    bound = row(runtime, "text", OWNER, PRIOR)["provider_account_identity"]
+    token = "fixture-token-0" if bound == "account-0" else "fixture-token-1"
+    accounts.update_account(token, {"limits_progress":[{"feature_name":"fixture-text","remaining":0},
+        {"feature_name":"image_gen","remaining":99}], "capacity_observed_at":datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+        "capacity_used_since_observation":False}, quiet=True)
+    assert pool.claim_next() is None
+    assert pool._quota_checks[bound] == clock.now + 1800
+    clock.now += 1
+    with store.connect() as db:
+        pending = store.read_receipt(db, "text", OWNER, PRIOR)
+        parent = store.runtime(db, pending["_product_work_key"])
+    assert not parent.get("active_session"), "the old session must be eligible for a safe queued handoff"
+    assert pending["_product_work"]["step_ref"].startswith("direct-listing.procurement.source-facts:")
+    from services.account_service import account_service, AccountService
+    from services.model_service import model_catalog_service
+    other = "account-1" if bound == "account-0" else "account-0"
+    target = AccountService.pool_account_ref(next(x for x in accounts.admission_accounts() if x["provider_account_identity"] == other))
+    monkeypatch.setattr(account_service, "text_successor_targets", lambda model, excluded: [{"target_account_ref":target}])
+    monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda binding, identity, model: "model_quota_exhausted" if identity == bound else "ready")
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw: ("binding-1" if other == "account-1" else "binding-0", other))
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed",clock.now,None))
+    import threading
+    if second_exhaustion:
+        barrier = threading.Barrier(2)
+        original_read = text.read_account_handoff
+        def simultaneous(*args, **kwargs):
+            offer = original_read(*args, **kwargs)
+            barrier.wait(timeout=3)
+            return offer
+        def attempt():
+            try:
+                return program.recover_waiting_text(text, key)
+            except Exception as exc:
+                return type(exc).__name__
+        with monkeypatch.context() as scoped:
+            scoped.setattr(text, "read_account_handoff", simultaneous)
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                outcomes = list(workers.map(lambda _: attempt(), range(2)))
+        assert True in outcomes
+        with store.connect() as db:
+            current = store.runtime(db, program._PROGRAM + key)
+        assert len(current["turns"][-1]["quota_ids"]) == 2
+    else:
+        executor_thread = threading.Thread(target=pool.listing_executor.run)
+        executor_thread.start()
+        try:
+            until = time.monotonic() + 8
+            while time.monotonic() < until:
+                with store.connect() as db:
+                    current = store.runtime(db, program._PROGRAM + key)
+                if current["turns"][-1].get("quota_ids"):
+                    break
+                time.sleep(.02)
+            assert current["turns"][-1].get("quota_ids"), pool.listing_executor._errors
+        finally:
+            pool.stop(timeout=3)
+            executor_thread.join(3)
+            assert not executor_thread.is_alive()
+            pool._stop.clear()
+    if second_exhaustion:
+        first_child = current["turns"][-1]["quota_ids"][-1]
+        original_token = "fixture-token-0" if bound == "account-0" else "fixture-token-1"
+        second_token = "fixture-token-1" if other == "account-1" else "fixture-token-0"
+        for account_token, remaining in ((original_token, 3), (second_token, 0)):
+            accounts.update_account(account_token, {"limits_progress":[{"feature_name":"fixture-text","remaining":remaining},
+                {"feature_name":"image_gen","remaining":99}], "capacity_observed_at":datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+                "capacity_used_since_observation":False}, quiet=True)
+        target = AccountService.pool_account_ref(next(x for x in accounts.admission_accounts() if x["provider_account_identity"] == bound))
+        monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda binding, identity, model: "model_quota_exhausted" if identity == other else "ready")
+        monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw: ("binding-0" if bound == "account-0" else "binding-1", bound))
+        assert program.recover_waiting_text(text, key)
+        assert row(runtime, "text", OWNER, first_child)["status"] == "cancelled"
+    from test.test_original_procurement_intake import _series_controls
+    service, identity = _series_controls(runtime)
+    service.admission_control(identity, PRODUCT, True, 0)
+    paused = service.get(identity, PRODUCT)["admission_control"]
+    service.admission_control(identity, PRODUCT, False, paused["version"])
+    child = pool.claim_next()
+    assert child and child.request_id != PRIOR
+    if second_exhaustion:
+        assert child.request_id != first_child
+    series_answer(runtime, child)
+    # Recreated executor must consume the committed child result promptly;
+    # there is no workbench poll or manual recovery call.
+    with store._local_order.condition:
+        store._local_order.listing_result_keys.clear()
+    store._local_order.listing_signal.clear()
+    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    restarted = threading.Thread(target=pool.listing_executor.run)
+    restarted.start()
+    try:
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            with store.connect() as db:
+                resumed = store.runtime(db, program._PROGRAM + key)
+            if len(resumed["turns"]) >= 3:
+                break
+            time.sleep(.02)
+        assert len(resumed["turns"]) >= 3, pool.listing_executor._errors
+    finally:
+        pool.stop(timeout=3)
+        restarted.join(3)
+        assert not restarted.is_alive()
+        pool._stop.clear()
+    next_claim = pool.claim_next()
+    assert next_claim and next_claim.request_id not in {ORIGINAL, PRIOR, child.request_id}
+    series_answer(runtime, next_claim)
+    for stage in STEPS[3:]:
+        claim = next_turn(runtime)
+        assert claim and claim.kind == ("image" if stage == "image" else "text"), (stage, program.read(store, OWNER, PRODUCT))
+        (image_answer if stage == "image" else series_answer)(runtime, claim)
+    assert next_turn(runtime) is None
+    certificate = program.certificate(store, OWNER, PRODUCT)
+    assert certificate["state"] == "completed"
+    assert certificate["steps"][1]["request_id"] == PRIOR
+    assert certificate["steps"][1]["resolved_request_id"] == child.request_id
+    assert certificate["steps"][1]["client_conversation_id"] == row(runtime, "text", OWNER, child.request_id)["client_conversation_id"]
+    previous = first_child if second_exhaustion else PRIOR
+    assert certificate["steps"][1]["replacement_proof"] == {"kind":"queued_unsent_handoff", "original_unsent":True,
+                                                               "previous_request_id":previous}
+    expected_client = "account-handoff:" + hashlib.sha256((previous + "\0" + child.request_id).encode()).hexdigest()
+    assert certificate["steps"][1]["client_conversation_id"] == expected_client
+    assert row(runtime, "text", OWNER, PRIOR)["status"] == "cancelled"
+    update_receipt(runtime, "text", OWNER, PRIOR, _submission_started=True)
+    with pytest.raises(WorkLifecycleError):
+        program.certificate(store, OWNER, PRODUCT)
+
+
+@pytest.mark.parametrize("after", ["early", "periodic", "peer"])
+def test_listing_bound_text_quota_early_restore_reuses_exact_queued_request(runtime, monkeypatch, after):
+    import time
+    from datetime import datetime, timezone
+    clock, accounts, store, pool, text, images = runtime
+    clock.now = int(time.time()) - 2
+    class WallClock(datetime):
+        @classmethod
+        def now(cls, tz=None): return cls.fromtimestamp(clock.now, tz)
+    monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
+    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    begin(runtime)
+    first = next_turn(runtime)
+    series_answer(runtime, first)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    bound = row(runtime, "text", OWNER, PRIOR)["provider_account_identity"]
+    token = "fixture-token-0" if bound == "account-0" else "fixture-token-1"
+    def capacity(n):
+        accounts.update_account(token, {"limits_progress":[{"feature_name":"fixture-text","remaining":n},
+            {"feature_name":"image_gen","remaining":99}], "capacity_observed_at":datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+            "capacity_used_since_observation":False}, quiet=True)
+    capacity(0)
+    other_token = "fixture-token-1" if token == "fixture-token-0" else "fixture-token-0"
+    accounts.update_account(other_token, {"limits_progress":[{"feature_name":"fixture-text","remaining":0},
+        {"feature_name":"image_gen","remaining":99}], "capacity_observed_at":datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+        "capacity_used_since_observation":False}, quiet=True)
+    assert pool.claim_next() is None
+    assert pool._quota_checks[bound] == clock.now + 1800
+    assert set(pool._quota_checks) == {"account-0", "account-1"}
+    assert all(due == clock.now + 1800 for due in pool._quota_checks.values())
+    competing = make_turn("quota-independent", ref="product-work-v1:" + "d" * 64)
+    competing["model"] = "fixture-other"
+    text.submit(OWNER, competing, source=SOURCE)
+    independent = pool.claim_next()
+    assert independent and independent.request_id == "quota-independent"
+    series_answer(runtime, independent)
+    clock.now += 1800 if after == "periodic" else 60
+    if after == "periodic":
+        observed = []
+        monkeypatch.setattr(accounts, "refresh_image_capability", lambda ref: observed.append(ref))
+        assert pool._refresh_waiting_image_capabilities()
+        assert set(observed) == {accounts.pool_account_ref(a) for a in accounts.admission_accounts()}
+    if after == "peer":
+        from services.account_service import account_service, AccountService
+        from services.model_service import model_catalog_service
+        other = "account-1" if bound == "account-0" else "account-0"
+        accounts.update_account(other_token, {"limits_progress":[{"feature_name":"fixture-text","remaining":3},
+            {"feature_name":"image_gen","remaining":99}], "capacity_observed_at":datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+            "capacity_used_since_observation":False}, quiet=True)
+        target = AccountService.pool_account_ref(next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == other))
+        monkeypatch.setattr(account_service, "text_successor_targets", lambda model, excluded: [{"target_account_ref":target}])
+        monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
+        monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda binding, identity, model: "model_quota_exhausted" if identity == bound else "ready")
+        monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw: ("binding-1" if other == "account-1" else "binding-0", other))
+        monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", clock.now, None))
+        assert program.recover_waiting_text(text, key)
+        replacement = pool.claim_next()
+        assert replacement and replacement.request_id != PRIOR
+        series_answer(runtime, replacement)
+        program.recover_waiting_text(text, key)
+        assert program.ready_keys(store) == [key]
+        return
+    capacity(3)
+    original = pool.claim_next()
+    assert original and original.request_id == PRIOR
+    series_answer(runtime, original)
+    assert len(program.read(store, OWNER, PRODUCT)["steps"]) == 2
+
+
+def test_text_handoff_after_image_proves_and_retains_saved_image_context(runtime, monkeypatch):
+    import time
+    from datetime import datetime, timezone
+    from services.account_service import account_service, AccountService
+    from services.model_service import model_catalog_service
+    clock, accounts, store, pool, text, images = runtime
+    clock.now = int(time.time()) - 2
+    class WallClock(datetime):
+        @classmethod
+        def now(cls, tz=None): return cls.fromtimestamp(clock.now, tz)
+    monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
+    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    begin(runtime)
+    for stage in STEPS[:-1]:
+        claim = next_turn(runtime)
+        (image_answer if stage == "image" else series_answer)(runtime, claim)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    with store.connect() as db:
+        state = store.runtime(db, program._PROGRAM + key)
+        review = store.read_receipt(db, "text", OWNER, state["turns"][-1]["rid"])
+    bound = review["provider_account_identity"]
+    other = "account-1" if bound == "account-0" else "account-0"
+    target = AccountService.pool_account_ref(next(x for x in accounts.admission_accounts() if x["provider_account_identity"] == other))
+    monkeypatch.setattr(account_service, "text_successor_targets", lambda model, excluded: [{"target_account_ref":target}])
+    monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda binding, identity, model: "model_quota_exhausted" if identity == bound else "ready")
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw: ("binding-1" if other == "account-1" else "binding-0", other))
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed",clock.now,None))
+    assert program.recover_waiting_text(text, key)
+    with store.connect() as db:
+        state = store.runtime(db, program._PROGRAM + key)
+        child = store.read_receipt(db, "text", OWNER, state["turns"][-1]["quota_ids"][-1])
+    body = store.load_input(child["_input_ref"])
+    assert any(isinstance(message["content"], list) and any(
+        part.get("image_url", {}).get("url") == "data:image/png;base64," + base64.b64encode(IMAGE).decode()
+        for part in message["content"] if isinstance(part, dict)) for message in body["messages"])
+    claim = pool.claim_next()
+    assert claim and claim.request_id == child["request_id"]
+    series_answer(runtime, claim)
+    assert program.recover_waiting_text(text, key) is False
+    assert next_turn(runtime) is None
+    assert program.certificate(store, OWNER, PRODUCT)["state"] == "completed"
+
+
+def test_text_handoff_keeps_more_than_eight_proved_turns(runtime, monkeypatch):
+    import time, uuid
+    from datetime import datetime
+    from services.account_service import account_service, AccountService
+    from services.model_service import model_catalog_service
+    clock, accounts, store, pool, text, images = runtime
+    clock.now = int(time.time()) - 2
+    class WallClock(datetime):
+        @classmethod
+        def now(cls, tz=None): return cls.fromtimestamp(clock.now, tz)
+    monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
+    plan = deepcopy(PLAN)
+    ids = [ORIGINAL] + [str(uuid.uuid5(uuid.UUID(ORIGINAL), f"long-{i}")) for i in range(1, 10)]
+    plan["procurement_turns"] = procurement_turns(JOB, ids)
+    monkeypatch.setitem(globals(), "PLAN", plan)
+    def long_rules(name, body):
+        assert name == "next"
+        position = len(body["receipts"])
+        return {"state":"next", "step":{"stage":"procurement", "stepId":plan["procurement_turns"][position]["step_id"],
+                "prompt":f"Frozen long step {position}", "images":[MEDIA], "context":{}}}
+    pool.listing_executor = program.ListingExecutor(text, images, long_rules)
+    begin(runtime)
+    for _ in range(9):
+        claim = next_turn(runtime, long_rules)
+        series_answer(runtime, claim)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, long_rules)
+    bound = row(runtime, "text", OWNER, ids[-1])["provider_account_identity"]
+    other = "account-1" if bound == "account-0" else "account-0"
+    target = AccountService.pool_account_ref(next(x for x in accounts.admission_accounts() if x["provider_account_identity"] == other))
+    monkeypatch.setattr(account_service, "text_successor_targets", lambda model, excluded: [{"target_account_ref":target}])
+    monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda binding, identity, model: "model_quota_exhausted" if identity == bound else "ready")
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw: ("binding-1" if other == "account-1" else "binding-0", other))
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed",clock.now,None))
+    assert program.recover_waiting_text(text, key)
+    with store.connect() as db:
+        state = store.runtime(db, program._PROGRAM + key)
+        child = store.read_receipt(db, "text", OWNER, state["turns"][-1]["quota_ids"][-1])
+    body = store.load_input(child["_input_ref"])
+    assert len(child["_text_account_handoff"]["context_refs"]) == 9
+    assert len(body["messages"]) == 19
+    assert [ref["request_id"] for ref in child["_text_account_handoff"]["context_refs"]] == ids[:-1]
+
+
+def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypatch):
+    import time
+    from datetime import datetime
+    from services import account_service as account_module
+    from services.account_exit import record_archived_work
+    from services.model_service import model_catalog_service
+    clock, accounts, store, pool, text, images = runtime
+    clock.now = int(time.time()) - 2
+    class WallClock(datetime):
+        @classmethod
+        def now(cls, tz=None): return cls.fromtimestamp(clock.now, tz)
+    monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
+    monkeypatch.setattr(account_module, "account_service", accounts)
+    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    begin(runtime)
+    first = next_turn(runtime)
+    series_answer(runtime, first)
+    update_receipt(runtime, "text", OWNER, ORIGINAL, _claim_id=None, _claim_until=0)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    pending = row(runtime, "text", OWNER, PRIOR)
+    bound = pending["provider_account_identity"]
+    current = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == bound)
+    accounts.update_account(current["access_token"], {"status":"禁用"})
+    disabled = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == bound)
+    assert record_archived_work(store, disabled, archived={pending["conversation_id"]}, visible=set()) == 1
+    assert accounts.delete_accounts([disabled["access_token"]])["removed"] == 1
+    other = "account-1" if bound == "account-0" else "account-0"
+    target = accounts.pool_account_ref(next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == other))
+    monkeypatch.setattr(accounts, "text_successor_targets", lambda model, excluded: [{"target_account_ref":target}])
+    monkeypatch.setattr(accounts, "inspect_bound_text_model_account", lambda binding, identity, model: "binding_unavailable" if identity == bound else "ready")
+    monkeypatch.setattr(accounts, "create_text_conversation_binding", lambda **kw: ("binding-1" if other == "account-1" else "binding-0", other))
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed",clock.now,None))
+    assert program.recover_waiting_text(text, key)
+    child = pool.claim_next()
+    assert child and child.request_id != PRIOR
+    assert row(runtime, "text", OWNER, PRIOR)["status"] == "cancelled"
+    series_answer(runtime, child)
+    program.recover_waiting_text(text, key)
+    assert program.ready_keys(store) == [key]
+
+
+@pytest.mark.parametrize("case", ["unknown", "paused", "no_target", "model_unknown", "restored_during_registration"])
+def test_text_handoff_never_rotates_without_current_proof(runtime, monkeypatch, case):
+    from services.account_service import account_service, AccountService
+    from services.model_service import model_catalog_service
+    from services.conversation_binding_service import ConversationBindingError
+    from test.test_original_procurement_intake import _series_controls
+    clock, accounts, store, pool, text, images = runtime
+    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    begin(runtime)
+    first = next_turn(runtime)
+    series_answer(runtime, first)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    if case == "unknown":
+        update_receipt(runtime, "text", OWNER, PRIOR, status="unknown", _submission_started=True,
+                       upstream_unfinished=True, upstream_outcome="unknown")
+    if case == "paused":
+        service, identity = _series_controls(runtime)
+        service.admission_control(identity, PRODUCT, True, 0)
+    bound = row(runtime, "text", OWNER, PRIOR)["provider_account_identity"]
+    other = "account-1" if bound == "account-0" else "account-0"
+    target = AccountService.pool_account_ref(next(x for x in accounts.admission_accounts() if x["provider_account_identity"] == other))
+    monkeypatch.setattr(account_service, "text_successor_targets", lambda model, excluded:
+                        [] if case == "no_target" else [{"target_account_ref":target}])
+    monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
+    inspections = []
+    def inspect(binding, identity, model):
+        if identity != bound or case == "model_unknown": return "ready"
+        inspections.append(identity)
+        return "ready" if case == "restored_during_registration" and len(inspections) > 1 else "model_quota_exhausted"
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", inspect)
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw: ("binding-1" if other == "account-1" else "binding-0", other))
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda identity, model:
+                        ("model_unknown" if identity == bound and case == "model_unknown" else "listed", clock.now, None))
+    try:
+        assert not program.recover_waiting_text(text, key)
+    except (ConversationBindingError, ValueError, WorkLifecycleError):
+        assert case in {"paused", "restored_during_registration"}
+    with store.connect() as db:
+        state = store.runtime(db, program._PROGRAM + key)
+        parent = store.runtime(db, key)
+    assert state["status"] == "waiting"
+    assert not state["turns"][-1].get("quota_ids")
+    assert [item["request_id"] for item in parent["members"]] == [ORIGINAL, PRIOR]
+    assert row(runtime, "text", OWNER, PRIOR)["status"] == ("unknown" if case == "unknown" else "queued")
+    if case == "restored_during_registration":
+        assert len(inspections) >= 2
+
+
+
+def test_market_refresh_is_owned_by_pool_after_original_receipts_and_survives_crash(runtime, monkeypatch):
+    begin(runtime)
+    seen = []
+    store, admission, text, images = runtime[2:]
+    marker = {"details": [{"provider_offer_id": "100001"}], "evaluatedAt": "2026-10-13T02:01:00.000Z"}
+
+    def observe(action, body):
+        if action == "market":
+            assert len(body["receipts"]) == 2
+            seen.append([r["stepId"] for r in body["receipts"]])
+            return {"state": "observed", "market": marker}
+        if action == "next" and len(body["receipts"]) >= 2:
+            if "market" not in body:
+                return {"state": "market_required"}
+            assert body["market"] == marker
+        return rules(action, body)
+
+    for _ in range(2):
+        series_answer(runtime, next_turn(runtime, observe))
+    key, = program.ready_keys(store)
+    with monkeypatch.context() as patch:
+        def interrupted(*args):
+            raise ConnectionError("between price receipt and Content")
+        patch.setattr(program, "_submit", interrupted)
+        with pytest.raises(ConnectionError):
+            program.advance_one(text, images, key, observe)
+    assert not admission.claim_next()
+    assert seen == [[step_id(0), step_id(1)]]
+    for stage in STEPS[2:]:
+        claim = next_turn(runtime, observe)
+        assert claim and claim.request_id not in (ORIGINAL, PRIOR)
+        if stage == "image":
+            image_answer(runtime, claim)
+        else:
+            series_answer(runtime, claim)
+    assert next_turn(runtime, observe) is None
+    assert seen == [[step_id(0), step_id(1)]]
+    assert program.certificate(store, OWNER, PRODUCT)["evidence"]["market"] == marker
+
+
+def test_unavailable_market_frees_only_this_reservation_and_keeps_the_original_answers(runtime):
+    begin(runtime)
+    for _ in range(2):
+        series_answer(runtime, next_turn(runtime))
+    store, admission, text, images = runtime[2:]
+    key, = program.ready_keys(store)
+    calls = []
+
+    def offline(action, body):
+        calls.append(action)
+        if action == "market":
+            raise TimeoutError()
+        return {"state": "market_required"}
+
+    executor = program.ListingExecutor(text, images, offline)
+    executor.process(key)
+    assert calls == ["next", "market"]
+    assert key in executor.deferred()
+    assert executor._retry[key] - program.time.monotonic() > 290
+    assert program.ready_keys(store) == [key]
+    assert admission.claim_next() is None
+    assert [s["saved"] for s in program.read(store, OWNER, PRODUCT)["steps"]] == [True, True]
+    assert next_turn(runtime).request_id not in (ORIGINAL, PRIOR)
+
+
+def test_no_quote_read_before_the_whole_original_set_and_no_unverified_success(runtime):
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    store, admission, text, images = runtime[2:]
+    key, = program.ready_keys(store)
+    calls = []
+
+    def missing(action, body):
+        calls.append(action)
+        if action == "market":
+            return {"state": "observed", "market": {"details": []}}
+        return {"state": "blocked"} if "market" in body else {"state": "market_required"}
+
+    with pytest.raises(program.WorkLifecycleError):
+        program.advance_one(text, images, key, missing)
+    assert calls == ["next"]
+    series_answer(runtime, next_turn(runtime))
+    with pytest.raises(program.MarketUnavailable):
+        program.advance_one(text, images, key, missing)
+    assert calls == ["next", "next", "market", "next"]
+    assert program.ready_keys(store) == [key]
+    assert admission.claim_next() is None
+    with store.connect() as db:
+        assert "market" not in store.runtime(db, program._PROGRAM + key)
+
+def test_resumed_successful_tail_preserves_priority_during_calculation(runtime):
+    from test.test_original_procurement_intake import _series_controls
+
+    pool = one_slot(runtime)
+    _, _, store, _, text, images = runtime
+    service, identity = _series_controls(runtime)
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    key, = program.ready_keys(store)
+    paused = service.admission_control(identity, PRODUCT, True, 0)["admission_control"]
+    assert paused["state"] == "paused" and not paused["slot_held"]
+    text.submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    resumed = service.admission_control(identity, PRODUCT, False, paused["version"])["admission_control"]
+    assert resumed["state"] == "active" and not resumed["slot_held"]
+    runtime[0].now += 70
+
+    def calculate(action, body):
+        assert pool.claim_next() is None, "a ready resumed original must precede a new product"
+        return rules(action, body)
+
+    assert program.advance_one(text, images, key, calculate)
+    assert pool.claim_next().request_id == PRIOR
+    assert len(program.read(store, OWNER, PRODUCT)["steps"]) == 2
+
+
+@pytest.mark.parametrize("case", ["pause", "backoff", "changed", "wrong_marker", "wrong_account", "waiting"])
+def test_a_resumed_program_with_no_current_original_must_not_reserve_a_slot(runtime, case):
+    from test.test_original_procurement_intake import _series_controls
+
+    pool = one_slot(runtime)
+    _, _, store, _, text, _ = runtime
+    service, identity = _series_controls(runtime)
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    key, = program.ready_keys(store)
+    paused = service.admission_control(identity, PRODUCT, True, 0)["admission_control"]
+    if case != "pause":
+        service.admission_control(identity, PRODUCT, False, paused["version"])
+    if case == "backoff":
+        pool.listing_executor.rules = lambda *_: (_ for _ in ()).throw(program.MarketUnavailable())
+        pool.listing_executor.process(key)
+        assert key in pool.listing_executor.deferred()
+    elif case == "changed":
+        update_receipt(runtime, "text", OWNER, ORIGINAL, content="different answer")
+    elif case in ("wrong_marker", "wrong_account", "waiting"):
+        with store.transaction() as db:
+            name = (program._PROGRAM if case == "waiting" else program._READY) + key
+            marker = store.runtime(db, name)
+            change = {"wrong_marker": {"tail": "foreign"}, "wrong_account": {"account": "another"},
+                      "waiting": {"status": "waiting"}}[case]
+            store.set_runtime(db, name, {**marker, **change})
+            assert not program.continuation_places(store, db, {key: store.runtime(db, key)}, set())
+    runtime[0].now += 70
+    text.submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    assert pool.claim_next().request_id == "competing"
+
+
+def _ending_program(runtime, stage):
+    pool = one_slot(runtime)
+    begin(runtime)
+    if stage == "image":
+        for _ in range(STEPS.index("image")):
+            series_answer(runtime, next_turn(runtime))
+    claim = next_turn(runtime)
+    assert claim.kind == stage
+    claim.before_send()
+    claim.terminal(True)
+    receipt = claim.receipt()
+    assert receipt["status"] == "running" and receipt["_upstream_terminal"] is True
+    assert not receipt["_turn_reserved"] and not program.ready_keys(runtime[2])
+    assert not receipt.get("content") and not receipt.get("data")
+    runtime[0].now += 6
+    return pool, claim
+
+
+@pytest.mark.parametrize("stage", ["text", "image"])
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_program_place_spans_transport_terminal_to_result_commit(runtime, stage, capacity):
+    pool, claim = _ending_program(runtime, stage)
+    settings = pool.settings()
+    pool.settings = lambda: {**settings, "chat_account_concurrency": capacity}
+    runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    if capacity == 2:
+        other = pool.claim_next()
+        assert other and other.request_id == "competing"
+        other.before_send()
+        runtime[0].now += 6
+        runtime[4].submit(OWNER, make_turn("additional", ref="product-work-v1:" + "d" * 64), source=SOURCE)
+    assert pool.claim_next() is None
+    # No new generation or replay merely because the transport was released.
+    original = claim.receipt()
+    assert original["_last_sent_sequence"] == original.get("_send_sequence", 0) == 0
+    assert sum(event["stage"] == "send_guard_passed" for event in original["_execution_timeline"]) == 1
+
+
+@pytest.mark.parametrize("stage", ["text", "image"])
+@pytest.mark.parametrize("condition", ["paused", "expired", "ended"])
+def test_program_place_does_not_charge_a_stale_local_save(runtime, stage, condition):
+    from test.test_original_procurement_intake import _series_controls
+    pool, claim = _ending_program(runtime, stage)
+    if condition == "paused":
+        svc, caller = _series_controls(runtime)
+        ctl = svc.admission_control(caller, PRODUCT, True, 0)["admission_control"]
+        assert ctl["state"] in ("paused", "pausing")
+    elif condition == "expired":
+        update_receipt(runtime, stage, OWNER, claim.request_id, _claim_until=runtime[0].now - 1)
+    else:
+        update_receipt(runtime, stage, OWNER, claim.request_id, _executing=False, _claim_id=None)
+    runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    assert pool.claim_next().request_id == "competing"
+
+
+@pytest.mark.parametrize("during_save", [True, False])
+def test_program_place_is_respected_by_non_program_work_and_release(runtime, during_save):
+    if during_save:
+        pool, _ = _ending_program(runtime, "text")
+    else:
+        pool = one_slot(runtime)
+        begin(runtime)
+        series_answer(runtime, next_turn(runtime))
+        runtime[0].now += 70
+    text_submit(runtime, "independent", product=None)
+    assert pool.claim_next() is None
+    if not during_save:
+        key, = program.ready_keys(runtime[2])
+        assert program.advance_one(runtime[4], runtime[5], key, lambda *_: {"state": "blocked", "code": "NO_SOURCE"})
+        assert pool.claim_next().request_id == "independent"
+
+
+@pytest.mark.parametrize("stage", ["text", "image", "calculation", "queued"])
+def test_prepared_competitor_rechecks_reserved_product_place_before_send(runtime, stage):
+    from services.pool_admission import PreparedCapacityBusy
+    if stage in ("calculation", "queued"):
+        pool = one_slot(runtime)
+        begin(runtime)
+        series_answer(runtime, next_turn(runtime))
+        runtime[0].now += 70
+    else:
+        pool, _ = _ending_program(runtime, stage)
+    settings = pool.settings()
+    pool.settings = lambda: {**settings, "chat_account_concurrency": 2}
+    runtime[4].submit(OWNER, make_turn("spare", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    other = pool.claim_next()
+    assert other and other.request_id == "spare"
+    pool.settings = lambda: settings
+    if stage == "queued":
+        key, = program.ready_keys(runtime[2])
+        assert program.advance_one(runtime[4], runtime[5], key, rules)
+    with pytest.raises(PreparedCapacityBusy):
+        pool.before_send(other, defer_prepared_capacity=True)
+    assert other.receipt()["_submission_started"] is False
+
+
+
+@pytest.mark.parametrize("stage", ["text", "image"])
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_live_program_setup_keeps_one_shared_slot_without_blocking_a_spare(runtime, stage, capacity):
+    pool = one_slot(runtime)
+    settings = pool.settings()
+    pool.settings = lambda: {**settings, "chat_account_concurrency": capacity}
+    begin(runtime)
+    if stage == "image":
+        for _ in range(STEPS.index("image")):
+            series_answer(runtime, next_turn(runtime))
+    original = next_turn(runtime)
+    assert original and original.kind == stage
+    assert original.receipt()["_submission_started"] is False
+    runtime[0].now += 6
+    text_submit(runtime, "other", product=None)
+    if capacity == 2:
+        spare = pool.claim_next()
+        assert spare and spare.request_id == "other"
+        spare.before_send()
+        runtime[0].now += 6
+        text_submit(runtime, "third", product=None)
+    assert pool.claim_next() is None
+    original.before_send()
+    assert original.receipt()["_submission_started"] is True
+
+
+def test_ready_next_turn_cannot_lose_its_account_to_an_older_independent_chat(runtime):
+    pool = one_slot(runtime)
+    begin(runtime)
+    original = next_turn(runtime)
+    text_submit(runtime, "other", product=None)
+    series_answer(runtime, original)
+    runtime[0].now += 70
+    claim = next_turn(runtime)
+    assert claim and claim.request_id == PRIOR
+    claim.before_send()
+
+
+@pytest.mark.parametrize("after", [1, 5, 6], ids=["text", "image", "review"])
+@pytest.mark.parametrize("condition", ["bound", "paused", "capacity"])
+def test_successor_queue_competes_with_prepared_work_until_claim(runtime, after, condition):
+    from services.pool_admission import PreparedCapacityBusy
+    from test.test_original_procurement_intake import _series_controls
+    pool = one_slot(runtime)
+    begin(runtime)
+    for stage in STEPS[:after]:
+        claim = next_turn(runtime)
+        assert claim
+        (image_answer if stage == "image" else series_answer)(runtime, claim)
+        runtime[0].now += 70
+    settings = pool.settings()
+    pool.settings = lambda: {**settings, "chat_account_concurrency": 2}
+    text_submit(runtime, "spare-chat", product=None)
+    spare = pool.claim_next()
+    assert spare and spare.request_id == "spare-chat"
+    if condition != "capacity":
+        pool.settings = lambda: settings
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    assert not program.ready_keys(runtime[2])
+    if condition == "paused":
+        svc, caller = _series_controls(runtime)
+        assert svc.admission_control(caller, PRODUCT, True, 0)["admission_control"]["state"] == "paused"
+    if condition == "bound":
+        with pytest.raises(PreparedCapacityBusy):
+            pool.before_send(spare, defer_prepared_capacity=True)
+        assert spare.receipt()["_submission_started"] is False
+        successor = pool.claim_next()
+        assert successor and successor.kind == ("image" if after == 5 else "text")
+        successor.before_send()
+        assert successor.receipt()["_submission_started"] is True
+    else:
+        spare.before_send()
+        assert spare.receipt()["_submission_started"] is True

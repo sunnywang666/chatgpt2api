@@ -965,6 +965,9 @@ def create_router() -> APIRouter:
         require_chat_text_policy(identity)
         return identity, source
 
+    from api.listing_programs import install_listing_routes
+    install_listing_routes(router, text_task_service, workbench_input_identity)
+
     @router.post("/api/conversation-bindings/text-requests/{request_id}/cancel-unsent")
     async def cancel_unsent_text(request_id: str, body: OrdinaryUnsentCancellationRequest, request: Request,
                                  response: Response, authorization: str | None = Header(default=None)):

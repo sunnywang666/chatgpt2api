@@ -1389,6 +1389,7 @@ class PoolAdmission:
         # account guard still decide every actual capacity reservation.
         self._checking_send = set()
         self._thread = None
+        self.listing_executor = None
         self._next_codex_probe = 0.0
         self._next_image_probe = 0.0
         self._quota_checks = {}
@@ -1443,11 +1444,15 @@ class PoolAdmission:
         with self._worker_lock:
             if self._thread is None:
                 self._thread = self._start_worker("original-task-admission", self._loop)
+                if self.listing_executor is not None:
+                    self._start_worker("listing-continuations", self.listing_executor.run)
 
     def stop(self, *, timeout=2.0):
         with self._worker_lock:
             self._stop.set()
             workers = tuple(self._workers)
+            if self.listing_executor is not None:
+                self.listing_executor.signal.set()
         self.wake()
         # Use one budget across all writers. A timed-out caller can join the
         # same workers later. Never detach their store or replace their claims.
@@ -2426,6 +2431,10 @@ class PoolAdmission:
         product_works = product_state or {}
         product_handoffs = (self.store.product_handoffs(product_works, now)
                     if db is not None and not capacity_only and not dashboard else {})
+        program_places = {}
+        if self.listing_executor is not None and db is not None:
+            from services.listing_program import continuation_places, owns_program_place
+            program_places = continuation_places(self.store, db, product_state, self.listing_executor.deferred())
         if inspected_series is not None:
             from services.listing_sequence import protect_just_committed
             if protect_just_committed(db, product_works, inspected_series, product_handoffs, now):
@@ -2727,6 +2736,24 @@ class PoolAdmission:
             # never prove a live send or allow speculative setup overlap.
             deadline = scheduling_time(r.get("_claim_until")) if status == "running" else None
             live_claim = deadline is not None and deadline > now
+            # Program setup, the committed model turn and a live local save
+            # share one place across text and image. The final send guard
+            # counts its own reservation as a turn, never also as setup.
+            # A ready successor already competes in the program lane in a
+            # normal claim. A send-only snapshot does not run that choice.
+            # Keep its place until a claim takes over or the planner records
+            # an actual wait. Paused or released parents cannot hold a turn.
+            queued_successor = (capacity_only and not dashboard and status == "queued"
+                                and r.get("_submission_started") is False and not r.get("waiting")
+                                and not r.get("_claim_id"))
+            program_local = (r.get("_listing_program") and self.listing_executor is not None
+                             and db is not None and r.get("provider_account_identity")
+                             and (queued_successor or (live_claim and (_preparing_chat(r)
+                                  or (r.get("_claim_id") and r.get("_executing") is True
+                                      and r.get("_submission_started") is True and r.get("_upstream_terminal") is True))))
+                             and owns_program_place(self.store, db, product_state, kind, owner, request_id, r))
+            if program_local:
+                program_places[r["_product_work_key"]] = r["provider_account_identity"]
             if status == "running" and r.get("_executing") and (live_claim or deadline is None and r.get("_claim_id")):
                 active_bytes += int(r.get("_input_bytes") or 0)
                 if kind == "image" or r.get("_operation") == "image":
@@ -2736,7 +2763,7 @@ class PoolAdmission:
                     if (r.get("_submission_started") is True and r.get("_upstream_terminal") is True
                             and r.get("_turn_reserved") is False):
                         finishing_text += 1
-            if resource and (not capacity_only or dashboard) and _preparing_chat(r):
+            if resource and not program_local and (not capacity_only or dashboard) and _preparing_chat(r):
                 family = "image" if kind == "image" or r.get("_operation") == "image" else "text"
                 preparing[family, resource] = preparing.get((family, resource), 0) + 1
                 # Setup can legitimately overlap across transports, but both
@@ -2834,6 +2861,9 @@ class PoolAdmission:
                 elif valid_parent and parent.get("state") == "active":
                     product_fair_group = "product-continuation"
                     product_lane = "continuation"
+                    if (self.listing_executor is not None and db is not None and r.get("_listing_program")
+                            and owns_program_place(self.store, db, product_state, kind, owner, request_id, r)):
+                        product_lane = "program"
                 elif valid_parent and parent.get("state") == "queued" and parent.get("slot_held") is False:
                     product_fair_group = "product-new"
                     product_lane = "new"
@@ -2955,6 +2985,9 @@ class PoolAdmission:
             plan = self.accounts._normalize_account_type(account.get("type"))
             image_slots = image_capacity(account, settings)
             turn_key, image_key = "chat_turn:" + key, "image:" + key
+            if program_places:
+                occupied[turn_key] = occupied.get(turn_key, 0) + sum(
+                    reserved == identity for reserved in program_places.values())
             # Account activity and send pacing are separate controls. The
             # default remains one active Chat turn per account; a validated
             # setting may raise it without changing the 10/60s pacing clocks.
@@ -3651,6 +3684,10 @@ class PoolAdmission:
                     self._codex_probe_index = (start + scanned) % len(candidates)
         planning_rows = self._read_account_authority()
         with self._settings_guard(), ExitStack() as final_account_guard, self.store.transaction() as db:
+            # Discovery and the writer wait may outlive stop(). Don't replan
+            # a claim returned by the drain or overwrite its original reason.
+            if self._stop.is_set():
+                return ()
             now = float(self.clock())
             # Keep completed result bodies out of the writer-held claim path.
             # claim_receipts rehydrates only active/linked dependencies; public
@@ -3719,6 +3756,8 @@ class PoolAdmission:
             selection = choose_next(snapshot, now)
             from services.quota_wait import depleted_checks
             quota_checks, quota_waits, quota_exclusive = depleted_checks(snapshot, planning_rows, now)
+            from services.listing_program import additional_quota_checks
+            additional_quota_checks(self.store, db, snapshot, planning_rows, planning_receipts, quota_checks, now)
             product_work.release_quota_waits(self.store, db, product_state, receipts, quota_waits)
             waiting_active_work_counts = workflow_scheduling.active_work_counts(planning_receipts)
             for deferred in selection.deferred:
@@ -4984,6 +5023,8 @@ def configure_original_task_admission():
     text_task_service.admission = admission
     admission.listing_text = text_task_service
     image_task_service.admission = admission
+    from services.listing_program import configured_executor
+    admission.listing_executor = configured_executor(text_task_service, image_task_service)
     from services.work_lifecycle import WorkLifecycleService
     admission.work_lifecycle = WorkLifecycleService(text_task_service, image_task_service)
     from services.generation_completion import GenerationCompletionService

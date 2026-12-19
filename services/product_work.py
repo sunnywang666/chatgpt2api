@@ -115,7 +115,7 @@ def _source(receipt):
 _CANCELLED_UNSENT_STEP = "_product_unsent_cancelled"
 
 
-def _cancel_unsent_eligible(receipt, *, archived_owner=None):
+def _cancel_unsent_eligible(receipt, *, archived_owner=None, program_handoff=False):
     """Keep this narrow: it is a local withdrawal before any model turn."""
     if not _unsent(receipt) or "_gallery_recognition" in receipt:
         return False
@@ -126,7 +126,9 @@ def _cancel_unsent_eligible(receipt, *, archived_owner=None):
             "_retry_cursor", "_same_session_retry_of", "_previous_request_id",
             "_terminal_empty_correction_of", "_forward_protocol", "_forward")):
         return False
-    if any(key.startswith(("_supersedes", "_codex", "recovery_", "_recovery")) for key in receipt):
+    if any(key.startswith(("_supersedes", "_codex", "recovery_", "_recovery"))
+           and not (program_handoff and key in {"_supersedes_request_id", "_supersedes_input_hash"})
+           for key in receipt):
         return False
     timeline = receipt.get("_execution_timeline")
     if timeline is not None and (not isinstance(timeline, list)
@@ -266,6 +268,20 @@ def _cancelled_unsent_step(store, db, parent, member, receipt, *, allow_historic
     original["status"] = "queued"
     if _cancel_unsent_eligible(original):
         return True
+    if original.get("_listing_program") and original.get("_text_account_handoff"):
+        from services.conversation_binding_service import ConversationBindingError
+        try:
+            from services.text_account_handoff import validate
+            validate(store, db, member["owner"], original, time.time(),
+                     require_target_current=False, completed_read=True)
+            if _cancel_unsent_eligible(original, program_handoff=True):
+                return True
+            from services.account_exit import covered_by_archive
+            if (covered_by_archive(store, db, original, queued_owner=member["owner"])
+                    and _cancel_unsent_eligible(original, archived_owner=member["owner"], program_handoff=True)):
+                return True
+        except (ConversationBindingError, ValueError, OSError, KeyError, TypeError):
+            return False
     from services.account_exit import covered_by_archive
     return (covered_by_archive(store, db, original, queued_owner=member["owner"])
             and _cancel_unsent_eligible(original, archived_owner=member["owner"]))
@@ -1256,6 +1272,9 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
             "product_version": parent.get("version", 1),
             "session_epoch": max(len(parent["retired_sessions"]) + 1, prior_epoch + 1)}
     store.invalidate_product_tail(db, parent)
+    if source == "internal:listing" and (not parent["members"] or parent.get("_listing_program")):
+        from services.listing_program import register_member
+        register_member(store, db, key, parent, member, receipt)
     parent["members"].append(member)
     if receipt.get("_listing_more"):
         parent["_listing_series"] = receipt["_listing_first"]
@@ -4441,6 +4460,12 @@ class ProductWorkService:
 
     def close(self, identity, product_ref, results_saved=True, outcome="completed", expected_version=None,
               adopted_recognition_rejections=None, failed_review_resume=None, failed_copy_result=None):
+        return self._close(identity, product_ref, results_saved, outcome, expected_version,
+                           adopted_recognition_rejections, failed_review_resume, failed_copy_result)
+
+    def _close(self, identity, product_ref, results_saved=True, outcome="completed", expected_version=None,
+               adopted_recognition_rejections=None, failed_review_resume=None, failed_copy_result=None,
+               *, saved_program=None):
         if outcome not in {"completed", "failed", "cancelled"}:
             raise WorkLifecycleError("PRODUCT_WORK_OUTCOME_INVALID", 400)
         if results_saved is not True:
@@ -4456,12 +4481,23 @@ class ProductWorkService:
         if adopted is not None and outcome != "completed":
             raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID", 400)
         with ExitStack() as authority, self.store.transaction() as db:
-            parent = self._load(db, identity, product_ref)
+            if saved_program is None:
+                parent = self._load(db, identity, product_ref)
+            else:
+                from services.listing_program import archive_parent
+                if identity is not None or outcome != "completed" or product_ref != saved_program["ref"]:
+                    raise WorkLifecycleError("LISTING_PROGRAM_CONFLICT")
+                parent = archive_parent(self.store, db, saved_program)
             version = parent.get("version", 1)
             if expected_version is None and version > 1:
                 raise WorkLifecycleError("PRODUCT_WORK_VERSION_REQUIRED")
             if expected_version is not None and expected_version != version:
                 raise WorkLifecycleError("PRODUCT_WORK_VERSION_CONFLICT")
+            if parent.get("_listing_program") and outcome == "completed":
+                progress = self.store.runtime(db, "listing_program:" + parent["key"])
+                if (not progress or progress["id"] != parent["_listing_program"]
+                        or progress["status"] not in ("completed", "skipped")):
+                    raise WorkLifecycleError("LISTING_PROGRAM_ACTIVE")
             if parent.get("_listing_series") and outcome == "completed":
                 raise WorkLifecycleError("PROCUREMENT_SERIES_ACTIVE")
             members = None
@@ -4656,6 +4692,9 @@ class ProductWorkService:
             # publication work.  The lifecycle slot stays intact until the
             # existing archive closeout decides otherwise.
             self.store.invalidate_product_tail(db, parent)
+            if parent.get("_listing_program") and outcome != "completed":
+                from services.listing_program import stop_program
+                stop_program(self.store, db, parent, outcome)
             if parent.pop("_listing_series", None):
                 db.execute("DELETE FROM task_runtime WHERE name=?", ("listing_series:" + parent["key"],))
             parent.update(state="closing", outcome=outcome, results_saved=True, results_saved_at=now,
