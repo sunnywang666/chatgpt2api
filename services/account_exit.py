@@ -109,19 +109,72 @@ def record_archived_work(store, account, *, archived, visible):
     return len(keys)
 
 
-def covered_by_archive(store, db, receipt):
-    """A later use of the same chat is outside the observed inventory."""
+def _draft_after_archive(store, db, owner, receipt, last):
+    """An unsubmitted next step can follow the last archived answer.
+
+    Only the handoff path may use this. It checks the frozen input and
+    history again. Never advance the inventory or treat a new send as archived.
+    """
+    from services.product_work import (_CANCELLED_UNSENT_STEP, _cancel_unsent_eligible,
+        _saved_current_image_result, _saved_current_session_result)
+    from services.task_store import _send_hold_eligible
+
+    draft = receipt
+    if receipt.get("status") == "cancelled":
+        # The caller also verifies the original cancellation against the
+        # exact child and parent version in the same transaction.
+        if (receipt.get("error_code") != "PRODUCT_WORK_STEP_CANCELLED"
+                or not isinstance(receipt.get(_CANCELLED_UNSENT_STEP), dict)):
+            return False
+        draft = dict(receipt, status="queued")
+        draft.pop(_CANCELLED_UNSENT_STEP)
+        draft.pop("error_code")
+    if (not _send_hold_eligible(draft) or not _cancel_unsent_eligible(draft, archived_owner=owner)
+            or draft.get("_send_hold") or not draft.get("parent_message_id")
+            or draft.get("_sequence") > store.runtime(db, "acceptance_sequence", 0)):
+        return False
+    parent = store.runtime(db, draft["_product_work_key"])
+    if not isinstance(parent, dict) or parent.get("owner") != owner:
+        return False
+    latest = 0
+    saved_cursor = False
+    for member in parent.get("members") or []:
+        if not isinstance(member, dict) or member.get("owner") != owner or member.get("kind") not in ("text", "image"):
+            return False
+        if member["kind"] == "text" and member.get("request_id") == draft.get("request_id"):
+            return saved_cursor and latest == last
+        prior = store.read_receipt(db, member["kind"], owner, member.get("request_id"))
+        if not prior:
+            return False
+        if _key(prior) != _key(draft):
+            continue
+        seq = prior.get("_sequence")
+        saved = _saved_current_session_result if member["kind"] == "text" else _saved_current_image_result
+        if (type(seq) is not int or not latest < seq <= last or not saved(prior)
+                or prior.get("client_conversation_id") != draft.get("client_conversation_id")):
+            return False
+        latest = seq
+        if member["kind"] == "text" and prior.get("parent_message_id") == draft["parent_message_id"]:
+            saved_cursor = True
+    return False
+
+
+def covered_by_archive(store, db, receipt, *, queued_owner=None):
+    """Actual use of a chat after the inventory is never covered."""
     key = _key(receipt)
     proof = store.runtime(db, key) if key else None
-    return (isinstance(proof, dict) and type(proof.get("archived_at")) in (int, float)
-            and 0 < proof["archived_at"] <= time.time()
-            and type(proof.get("last_sequence")) is int and type(receipt.get("_sequence")) is int
-            and 0 < receipt["_sequence"] <= proof["last_sequence"])
+    if (not isinstance(proof, dict) or type(proof.get("archived_at")) not in (int, float)
+            or not 0 < proof["archived_at"] <= time.time()
+            or type(proof.get("last_sequence")) is not int or proof["last_sequence"] <= 0
+            or type(receipt.get("_sequence")) is not int or receipt["_sequence"] <= 0):
+        return False
+    return (receipt["_sequence"] <= proof["last_sequence"]
+            or bool(queued_owner and _draft_after_archive(store, db, queued_owner, receipt, proof["last_sequence"])))
 
 
-def archived_exit(store, db, receipt, *, commit=None):
+def archived_exit(store, db, receipt, *, commit=None, queued_owner=None):
     """One exact product and physical conversation. Inert while the login exists."""
-    if not covered_by_archive(store, db, receipt):
+    if not covered_by_archive(store, db, receipt, queued_owner=queued_owner):
         return False
     # A read-only preview can refresh after another process removed a login.
     # On a writable connection, acquire_loaded must instead reject a stale view.

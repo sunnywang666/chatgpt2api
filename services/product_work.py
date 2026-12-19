@@ -267,7 +267,7 @@ def _cancelled_unsent_step(store, db, parent, member, receipt, *, allow_historic
     if _cancel_unsent_eligible(original):
         return True
     from services.account_exit import covered_by_archive
-    return (covered_by_archive(store, db, original)
+    return (covered_by_archive(store, db, original, queued_owner=member["owner"])
             and _cancel_unsent_eligible(original, archived_owner=member["owner"]))
 
 

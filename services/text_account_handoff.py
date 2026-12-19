@@ -971,7 +971,7 @@ def _queued_source(store, db, owner, rid, digest, old, child_id, *, completed_re
     meta = old.get("_product_work")
     from services.account_state_lock import AccountStateBusy
     try:
-        departed = archived_exit(store, db, old)
+        departed = archived_exit(store, db, old, queued_owner=owner)
     except AccountStateBusy:
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     steps = ("direct-listing.content.copy:", "direct-listing.generic.recovery:", "direct-listing.gallery.review:")
@@ -984,7 +984,7 @@ def _queued_source(store, db, owner, rid, digest, old, child_id, *, completed_re
                          and _saved_current_session_result(child)
                          and not child.get("_recovery_paused") and not child.get("_send_hold")
                          and child.get("_supersedes_request_id") == rid
-                         and covered_by_archive(store, db, old))
+                         and covered_by_archive(store, db, old, queued_owner=owner))
     if departed or archived_read:
         steps += ("direct-listing.procurement.source-facts:", "direct-listing.content.attributes:")
     if (not isinstance(meta, dict) or not isinstance(meta.get("product_ref"), str)
