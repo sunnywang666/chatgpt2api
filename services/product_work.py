@@ -1087,6 +1087,10 @@ def ensure_product_work(store, db, kind, owner, request_id, receipt, product_wor
         raise WorkLifecycleError("PRODUCT_WORK_BINDING_CONFLICT")
     _check_physical(store, db, receipt, key)
     parent = store.runtime(db, key)
+    if not parent and source == "internal:listing":
+        from services.listing_sequence import _group_scope
+        if store.runtime(db, _group_scope(owner, metadata["product_ref"])) is not None:
+            raise WorkLifecycleError("PROCUREMENT_SERIES_ACTIVE")
     member = {"kind": kind, "owner": owner, "request_id": request_id, "step_ref": metadata["step_ref"]}
     new_session = False
     session_switch = False

@@ -162,18 +162,22 @@ def spend_scope(store, db, permit):
         _require(False)
 
 
+def live_ticket(store, permit):
+    try:
+        info = _ticket(store, permit.get("ticket")).lstat()
+    except (OSError, WorkLifecycleError):
+        return False
+    return (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+            and info.st_nlink == 1 and info.st_size == 0 and info.st_uid == os.getuid())
+
+
 def original_scope(store, db, owner, rid):
     """Private local recovery admission. A timestamp or 404 never opens it."""
     permit = store.runtime(db, _scope_key(rid))
     if (not isinstance(permit, dict) or permit.get("state") != "reviewed"
             or permit.get("owner") != owner or permit.get("request_id") != rid):
         return None
-    try:
-        info = _ticket(store, permit.get("ticket")).lstat()
-    except (OSError, WorkLifecycleError):
-        return None
-    if not (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
-            and info.st_nlink == 1 and info.st_size == 0 and info.st_uid == os.getuid()):
+    if not live_ticket(store, permit):
         return None
     anchor = store.read_receipt(db, "text", owner, permit["anchor_id"])
     if (not anchor or anchor.get("_source") != _SOURCE or anchor.get("_input_ref") != permit["anchor_input"]

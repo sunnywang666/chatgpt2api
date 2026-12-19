@@ -7071,7 +7071,7 @@ class TextTaskService:
         raise WorkLifecycleError("PROCUREMENT_ORIGINAL_UNPROVEN")
 
     def _submit_prepared(self, owner, body, *, source=None, _resume_absent_successor=False,
-                         _original_procurement=None, _series=None, _series_next=None):
+                         _original_procurement=None, _series=None, _series_next=None, _activation=None):
         from services.durable_forward import dispatch_model
         from services.workflow_scheduling import normalize_scheduling
         if "_scheduling" in body:
@@ -7147,7 +7147,7 @@ class TextTaskService:
             previous_receipt = json.loads(previous[1]) if previous else None
             if source == "internal:listing" and body.get("product_work"):
                 from services.listing_sequence import attach
-                attach(self, db, owner, receipt, body, previous_receipt, _series, _series_next)
+                attach(self, db, owner, receipt, body, previous_receipt, _series, _series_next, _activation)
                 if _series is not None and previous_receipt:
                     return self._public(previous_receipt)
             if (previous_receipt and previous_receipt.get("_product_work_key")
@@ -7239,7 +7239,7 @@ class TextTaskService:
                 assigned_sequence = self.store.next_sequence(db)
                 if expected_native_sequence is not None and assigned_sequence != expected_native_sequence:
                     raise ConversationBindingError("native no-final acceptance order changed", code="CHAT_SUPERSEDE_INVALID")
-                receipt.update({"_input_ref": self.store.save_input(body),
+                receipt.update({"_input_ref": _activation["inputs"][0] if _activation is not None else self.store.save_input(body),
                                 "_sequence": assigned_sequence,
                                 "_source": source or "key:" + owner,
                                 "_input_bytes": _retained_size(body),
@@ -7308,9 +7308,9 @@ class TextTaskService:
                     ensure_work(self.store, db, "text", owner, request_id, receipt,
                                 source=receipt["_source"], scheduling=receipt.get("_scheduling"))
                 self.store.insert_text_request(db, owner, request_id, request_hash, receipt)
-                if _original_procurement is not None:
+                if _original_procurement is not None or _activation is not None:
                     from services.original_procurement import spend_scope
-                    spend_scope(self.store, db, _original_procurement[2][0])
+                    spend_scope(self.store, db, _activation if _activation is not None else _original_procurement[2][0])
                 # A separate process may have restored the account or an alias
                 # while preparing the child. Lock only for the final check and
                 # commit, so rollback always preserves the unsent original.

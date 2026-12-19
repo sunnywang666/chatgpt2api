@@ -410,6 +410,15 @@ class EditableFileTaskRequest(BaseModel):
 class ProcurementSeriesRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     turns: list[ConversationBindingTextRequest] = Field(min_length=2)
+    prepare_only: bool = Field(default=False, strict=True)
+
+
+class ProcurementSeriesActivation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    state: Literal["prepared"]
+    activation_id: str = Field(pattern="^[a-f0-9]{32}$")
+    request_ids: list[str] = Field(min_length=2)
+    product_ref: str = Field(pattern="^product-work-v1:[a-f0-9]{64}$")
 
 
 class OriginalProcurementRequest(BaseModel):
@@ -1176,13 +1185,47 @@ def create_router() -> APIRouter:
             # Authorize every immutable message before accepting any of them.
             # A replay of a committed sequence is a receipt read only.
             existing = await run_in_threadpool(preview, text_task_service, owner, turns, source)
+            if existing is not None and body.prepare_only:
+                raise WorkLifecycleError("PROCUREMENT_SERIES_CONFLICT")
             if existing is not None:
                 return existing
             for turn in turns:
                 text = request_text(turn["messages"])
                 await filter_or_log(LoggedCall(identity, "/api/conversation-bindings/text-sequences/procurement",
                                                turn["model"], "采购图片分批分析", request_text=text), text)
+            if body.prepare_only:
+                from services.listing_sequence import prepare
+                return await run_in_threadpool(prepare, text_task_service, owner, turns, source)
             return await run_in_threadpool(text_task_service.submit_procurement_series, owner, turns, source=source)
+        except WorkLifecycleError as exc:
+            raise HTTPException(exc.status, detail={"code": exc.code}) from None
+        except ConversationBindingError as exc:
+            raise HTTPException(409, detail={"code": exc.code}) from None
+
+    @router.get("/api/conversation-bindings/text-sequences/procurement/{request_id}/prepared")
+    async def prepared_procurement_series(request_id: str, request: Request, response: Response,
+                                          authorization: str | None = Header(default=None)):
+        from services.listing_sequence import pending
+        identity, _ = workbench_input_identity(request, authorization)
+        if not identity.get("id"):
+            raise HTTPException(404, detail={"code": "TASK_NOT_FOUND"})
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return await run_in_threadpool(pending, text_task_service, str(identity["id"]), request_id)
+        except WorkLifecycleError:
+            raise HTTPException(404, detail={"code": "TASK_NOT_FOUND"}) from None
+
+    @router.post("/api/conversation-bindings/text-sequences/procurement/activate")
+    async def start_procurement_series(body: ProcurementSeriesActivation, request: Request, response: Response,
+                                       authorization: str | None = Header(default=None)):
+        from services.listing_sequence import activate
+        identity, source = workbench_input_identity(request, authorization)
+        if not identity.get("id"):
+            raise HTTPException(404, detail={"code": "TASK_NOT_FOUND"})
+        response.headers["Cache-Control"] = "private, no-store"
+        try:
+            return await run_in_threadpool(activate, text_task_service, str(identity["id"]),
+                                            body.model_dump(mode="python"), source)
         except WorkLifecycleError as exc:
             raise HTTPException(exc.status, detail={"code": exc.code}) from None
         except ConversationBindingError as exc:
