@@ -309,6 +309,24 @@ def fairness_subgroup_key(source: str, group: str | None) -> str:
     return str(len(source)) + ':' + source + ':' + fairness_lane(group)
 
 
+def after_product_reservation(snapshot: Snapshot, pick: Dispatch, cursor: dict) -> Snapshot:
+    """Charge an unsent first turn to this transaction's remaining offers.
+
+    Keep the active row as its conversation's order head. Do not advance
+    the HTTP clock: only the sending edge may consume a real time slot.
+    """
+    from dataclasses import replace
+
+    costs = {n.resource: n.units for n in pick.needs}
+    resources = tuple(replace(r, occupied=r.occupied + costs[r.key])
+                      if r.key in costs and r.occupied is not None else r for r in snapshot.resources)
+    requests = tuple(replace(r, state="active") if r.ref == pick.ref else r for r in snapshot.requests)
+    return replace(snapshot, resources=resources, requests=requests, last_source=pick.source,
+                   last_account=pick.account, last_owner_by_source=tuple(cursor["owners"].items()),
+                   last_group_by_source=tuple(cursor["groups"].items()),
+                   last_subgroup_by_group=tuple(cursor["subgroups"].items()))
+
+
 def choose_next(snapshot: Snapshot, now: float) -> Selection:
     """Return at most one dispatch; the caller MUST reserve it atomically.
 

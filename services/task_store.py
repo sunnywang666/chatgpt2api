@@ -416,7 +416,25 @@ class ReceiptProjection(dict):
 # it rereads the canonical receipt to recompute json_remove.  These consumers
 # decode ordinary JSON text, so index and select the explicit TEXT expression.
 _CLAIM_METADATA = "CAST(json_remove(receipt,'$.content','$.data') AS TEXT)"
-_CLAIM_STATUS = "json_extract(receipt,'$.status')"
+# Keep small scheduling keys before the large metadata in the existing
+# covering index. SQLite maintains these expressions in the receipt write,
+# even for legacy SQL writers. No cross-transaction occupancy cache.
+# coalesce(...,NULL) preserves SQL types (including numeric lookalikes)
+# without SQLite 3.45's JSON subtype, even when used in an OR scan.
+_CLAIM_STATUS = "coalesce(json_extract(receipt,'$.status'),NULL)"
+_CONVERSATION = "coalesce(json_extract(receipt,'$.conversation_id'),NULL)"
+_SUCCESSOR_PARENT = "coalesce(json_extract(receipt,'$._supersedes_request_id'),NULL)"
+_SUCCESSOR_FALLBACK = "coalesce(json_extract(receipt,'$._codex_fallback_of'),NULL)"
+_PENDING_COMPLETION = ("CASE WHEN json_type(receipt,'$._completion')='object' AND "
+                       "coalesce(json_extract(receipt,'$._completion.state'),'') "
+                       "NOT IN ('completed','result_ready') THEN 1 ELSE 0 END")
+_UNFINISHED = "CASE WHEN json_extract(receipt,'$.upstream_unfinished')=1 THEN 1 ELSE 0 END"
+_TURN_CORRECTION = ("CASE WHEN json_extract(receipt,'$.status')='succeeded' AND "
+                    "(json_type(receipt,'$._same_session_retry_of') IS NOT NULL OR "
+                    "json_type(receipt,'$._terminal_empty_correction_of') IS NOT NULL) THEN 1 ELSE 0 END")
+_CAPACITY_TRANSFER = ("CASE WHEN json_type(receipt,'$._advanced_session')='object' OR "
+                      "(json_type(receipt,'$._supersedes_incomplete')='true' AND "
+                      "json_extract(receipt,'$.status')='succeeded') THEN 1 ELSE 0 END")
 _CONTENT_TYPE = "json_type(receipt,'$.content')"
 _DATA_TYPE = "json_type(receipt,'$.data')"
 
@@ -788,8 +806,12 @@ class TaskStore:
                     # side table, status filter, or legacy-row backfill.
                     for table, identity in (("requests", "owner,id"), ("image_requests", "task_key")):
                         index = f"{table}_claim_receipt_projection"
-                        definition = (f"CREATE INDEX {index} ON {table}"
-                                      f"({_CLAIM_STATUS},{identity},{_CLAIM_METADATA},{_CONTENT_TYPE},{_DATA_TYPE})")
+                        fields = [_CLAIM_STATUS, identity, _PENDING_COMPLETION, _UNFINISHED,
+                                  _CAPACITY_TRANSFER, _CONVERSATION]
+                        if table == "requests":
+                            fields.extend((_TURN_CORRECTION, _SUCCESSOR_PARENT, _SUCCESSOR_FALLBACK))
+                        fields.extend((_CONTENT_TYPE, _DATA_TYPE, _CLAIM_METADATA))
+                        definition = f"CREATE INDEX {index} ON {table}({','.join(fields)})"
                         existing = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (index,)).fetchone()
                         if existing is not None and existing[0] != definition:
                             # Upgrade both legacy expressions in this existing
@@ -1101,32 +1123,18 @@ class TaskStore:
         values = () if statuses is None else tuple(statuses)
         conditions = []
         if values:
-            # SQLite 3.45 can recompute the JSON-subtyped status expression
-            # from the canonical row when IN is part of an OR scan. In that
-            # path, extract status from the indexed TEXT projection instead.
-            # Keep the direct status index seek for status-only selection.
-            status = (f"json_extract({_CLAIM_METADATA},'$.status')"
-                      if include_pending_completion or include_upstream_unfinished or include_turn_corrections
-                      else _CLAIM_STATUS)
-            conditions.append(status + " IN (" + ",".join("?" for _ in values) + ")")
-        # Read exceptional occupancy from the existing covering projection too.
-        # Referring to canonical receipt here would parse every saved result
-        # while the final send guard holds the writer and account locks.
+            conditions.append(_CLAIM_STATUS + " IN (" + ",".join("?" for _ in values) + ")")
         if include_pending_completion:
-            conditions.append(f"(json_type({_CLAIM_METADATA},'$._completion')='object' AND "
-                              f"coalesce(json_extract({_CLAIM_METADATA},'$._completion.state'),'') "
-                              "NOT IN ('completed','result_ready'))")
+            conditions.append(f"{_PENDING_COMPLETION}=1")
         if include_upstream_unfinished:
-            conditions.append(f"json_extract({_CLAIM_METADATA},'$.upstream_unfinished')=1")
+            conditions.append(f"{_UNFINISHED}=1")
         where = (" WHERE (" + " OR ".join(conditions) + ")" if conditions
                  else " WHERE 0" if statuses is not None else "")
         # The send guard also needs a few successful text corrections. Never
         # apply this text-only predicate to historical image metadata.
         text_where = where
         if include_turn_corrections and where:
-            text_where += (f" OR (json_extract({_CLAIM_METADATA},'$.status')='succeeded' AND "
-                           f"(json_type({_CLAIM_METADATA},'$._same_session_retry_of') IS NOT NULL OR "
-                           f"json_type({_CLAIM_METADATA},'$._terminal_empty_correction_of') IS NOT NULL))")
+            text_where += f" OR {_TURN_CORRECTION}=1"
         return self._projected_receipts(db, where, values, dashboard=dashboard, text_where=text_where)
 
     @staticmethod
@@ -1281,9 +1289,7 @@ class TaskStore:
     def capacity_transfer_candidates(self, db):
         # The send guard's occupancy rows omit successful children. Find
         # possible transfers on both indexes, never from their status alone.
-        where = (f" WHERE json_type({_CLAIM_METADATA},'$._advanced_session')='object' OR "
-                 f"(json_type({_CLAIM_METADATA},'$._supersedes_incomplete')='true' AND "
-                 f"json_extract({_CLAIM_METADATA},'$.status')='succeeded')")
+        where = f" WHERE {_CAPACITY_TRANSFER}=1"
         return self._projected_receipts(db, where, ())
 
     @staticmethod
@@ -1292,8 +1298,7 @@ class TaskStore:
         # terminal, wrong-conversation and fallback children. One row matching
         # both sides of the OR still counts only once.
         links = {}
-        parent = f"json_extract({_CLAIM_METADATA},'$._supersedes_request_id')"
-        fallback = f"json_extract({_CLAIM_METADATA},'$._codex_fallback_of')"
+        parent, fallback = _SUCCESSOR_PARENT, _SUCCESSOR_FALLBACK
         for owner, rid, primary, alternate in db.execute(
                 f"SELECT owner,id,{parent},{fallback} FROM requests INDEXED BY requests_claim_receipt_projection "
                 f"WHERE {parent} IS NOT NULL OR {fallback} IS NOT NULL"):
@@ -1314,7 +1319,7 @@ class TaskStore:
             conversations.add(value)
         if not conversations:
             return []
-        where = f" WHERE json_extract({_CLAIM_METADATA},'$.conversation_id') IN (SELECT value FROM json_each(?))"
+        where = f" WHERE {_CONVERSATION} IN (SELECT value FROM json_each(?))"
         return self._projected_receipts(db, where, (json.dumps(sorted(conversations)),))
 
     def work_binding_candidates(self, db, conversation, *, product):
