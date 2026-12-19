@@ -3421,11 +3421,11 @@ def test_archived_exit_releases_authority_only_after_registration_commit(h, monk
 
 
 @pytest.mark.parametrize("change", ["identity", "alias"])
-def test_archived_exit_is_current_through_child_registration(h, monkeypatch, change):
+@pytest.mark.parametrize("timing", ["before", "after"])
+def test_archived_exit_is_current_through_child_registration(h, monkeypatch, change, timing):
     """A different admin process restores the original login before commit."""
     service, store, _, _, _ = h
-    request = _queued_bound(h, step="direct-listing.procurement.source-facts:old")
-    accounts, disabled = _retire_archived(h)
+    request, accounts, disabled = _queued_at_exit(h, "procurement.source-facts", timing)
     peer = AccountService(accounts.storage)
     source = "internal:listing"
     _, history = service.queued_handoff_messages("owner", "old", request, source=source)
@@ -3501,7 +3501,8 @@ def test_queued_handoff_after_explicit_archived_exit_never_uses_the_old_login(h,
 @pytest.mark.parametrize("h", ["direct-listing.gallery.review:first"], indirect=True)
 @pytest.mark.parametrize("damage", ["none", "other_step", "not_archived", "changed_input", "broken_chain",
                                      "duplicate_cursor", "unfinished", "sibling", "third_party"])
-def test_explicit_archived_exit_rebuilds_only_the_submitted_gallery_branch(h, damage):
+@pytest.mark.parametrize("timing", ["before", "after"])
+def test_explicit_archived_exit_rebuilds_only_the_submitted_gallery_branch(h, damage, timing):
     service, store, target, _, context = h
     source = "internal:listing"
     turn = {"client_conversation_id": "old-client", "model": "fixture-model", "provider_binding_id": "old-binding",
@@ -3522,9 +3523,10 @@ def test_explicit_archived_exit_rebuilds_only_the_submitted_gallery_branch(h, da
                          parent_message_id=cursor, _submission_started=True, _upstream_terminal=True,
                          _executing=False, _turn_reserved=False)
             store.write_receipt(db, "text", "owner", rid, prior)
-    request = _queued_bound(h, step=step + ":old")
-    if damage != "not_archived":
-        _retire_archived(h)
+    if damage == "not_archived":
+        request = _queued_bound(h, step=step + ":old")
+    else:
+        request, _, _ = _queued_at_exit(h, "generic.recovery", timing)
     if damage in ("unfinished", "duplicate_cursor", "sibling", "third_party", "changed_input"):
         with store.transaction() as db:
             prior = store.read_receipt(db, "text", "owner", "other-4")
@@ -3613,17 +3615,33 @@ def _retire_archived(h, *, remove=True):
     return accounts, disabled
 
 
+def _queued_at_exit(h, name, timing, *, refused=False):
+    """A delayed worker may register the next local step after the physical inventory."""
+    from services.account_exit import record_archived_work
+    if timing == "after":
+        accounts, disabled = _retire_archived(h)
+    elif timing == "during":
+        accounts, disabled = _retire_archived(h, remove=False)
+        assert record_archived_work(h[1], disabled, archived={"old-chat"}, visible=set()) == 1
+    request = _queued_bound(h, step=f"direct-listing.{name}:old")
+    if refused:
+        _refusal(h[1])
+    if timing == "during":
+        assert accounts.delete_accounts([disabled["access_token"]])["removed"] == 1
+    elif timing == "before":
+        accounts, disabled = _retire_archived(h)
+    return request, accounts, disabled
+
+
+@pytest.mark.parametrize("timing", ["before", "during", "after"])
 @pytest.mark.parametrize("name,refused", [
     ("procurement.source-facts", False), ("procurement.source-facts", True),
     ("content.attributes", False), ("gallery.review", False),
     ("content.copy", False), ("generic.recovery", False),
 ])
-def test_explicit_archived_exit_continues_proven_steps_once(h, name, refused):
+def test_explicit_archived_exit_continues_proven_steps_once(h, name, refused, timing):
     service, store, target, _, _ = h
-    request = _queued_bound(h, step=f"direct-listing.{name}:old")
-    if refused:
-        _refusal(store)
-    _retire_archived(h)
+    request, _, _ = _queued_at_exit(h, name, timing, refused=refused)
     source = "internal:listing"
     offer = service.read_account_handoff("owner", "old", source=source)
     assert offer["mode"] == "queued_unsent" and offer["original_bound_model_eligibility"]["reason"] == "account_retired"
@@ -3651,10 +3669,10 @@ def test_explicit_archived_exit_continues_proven_steps_once(h, name, refused):
 @pytest.mark.parametrize("name", ["content.attributes", "procurement.source-facts"])
 @pytest.mark.parametrize("change", ["identity", "alias"])
 @pytest.mark.parametrize("damage", ["pause", "missing archive", "wrong source"])
-def test_archived_exit_completed_mapping_survives_rejoin_only_for_readback(h, name, change, damage):
+@pytest.mark.parametrize("timing", ["before", "after"])
+def test_archived_exit_completed_mapping_survives_rejoin_only_for_readback(h, name, change, damage, timing):
     service, store, target, _, _ = h
-    request = _queued_bound(h, step=f"direct-listing.{name}:old")
-    accounts, disabled = _retire_archived(h)
+    request, accounts, disabled = _queued_at_exit(h, name, timing)
     source = "internal:listing"
     _, history = service.queued_handoff_messages("owner", "old", request, source=source)
     service.submit_account_handoff("owner", "old", request, source=source, filtered_messages=history)
@@ -3760,6 +3778,51 @@ def test_explicit_archived_exit_cannot_invent_a_transfer(h, case):
     with store.connect() as db:
         assert not store.read_receipt(db, "text", "owner", "child")
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("change", [
+    "claimed", "sent", "unknown", "hold", "wrong_parent", "other_client", "newer_answer",
+    "bad_sequence", "not_saved", "changed_request", "wrong_owner",
+])
+def test_new_unsent_turn_requires_the_last_archived_answer(h, change):
+    from services.account_exit import _key, covered_by_archive
+    service, store, _, _, _ = h
+    request, _, _ = _queued_at_exit(h, "content.attributes", "after")
+    source = "internal:listing"
+    with store.transaction() as db:
+        draft = store.read_receipt(db, "text", "owner", "old")
+        first = store.read_receipt(db, "text", "owner", "first")
+        inventory = store.runtime(db, _key(first))
+        assert inventory["last_sequence"] == first["_sequence"] < draft["_sequence"]
+        assert not covered_by_archive(store, db, draft)
+        assert covered_by_archive(store, db, draft, queued_owner="owner")
+        if change == "newer_answer":
+            first["_sequence"] = store.next_sequence(db)
+        elif change == "not_saved":
+            first["status"] = "unknown"
+        elif change == "wrong_owner":
+            assert not covered_by_archive(store, db, draft, queued_owner="someone-else")
+            return
+        else:
+            draft.update({
+                "claimed": {"_claim_id": "active"},
+                "sent": {"_submission_started": True},
+                "unknown": {"status": "unknown", "upstream_outcome": "unknown"},
+                "hold": {"_send_hold": True},
+                "wrong_parent": {"parent_message_id": "another-answer"},
+                "other_client": {"client_conversation_id": "another-client"},
+                "bad_sequence": {"_sequence": draft["_sequence"] + 1},
+                "changed_request": {"request_id": "another-task"},
+            }[change])
+        store.write_receipt(db, "text", "owner", "first", first)
+        store.write_receipt(db, "text", "owner", "old", draft)
+        assert not covered_by_archive(store, db, draft, queued_owner="owner")
+    with pytest.raises(ConversationBindingError):
+        service.submit_account_handoff("owner", "old", request, source=source, filtered_messages=[])
+    with store.connect() as db:
+        assert store.runtime(db, _key(first)) == inventory
+        assert store.read_receipt(db, "text", "owner", "old") == draft
+        assert not store.read_receipt(db, "text", "owner", "child")
 
 
 def _queued_bound(h, *, step="direct-listing.content.copy:old"):

@@ -7304,7 +7304,8 @@ class TextTaskService:
                     from services.account_exit import archived_exit
                     from services.account_state_lock import AccountStateBusy
                     try:
-                        if not archived_exit(self.store, db, retired_sources[0], commit=registration):
+                        if not archived_exit(self.store, db, retired_sources[0], commit=registration,
+                                             queued_owner=owner):
                             raise AccountStateBusy("withdrawn account returned")
                     except AccountStateBusy as exc:
                         raise ConversationBindingError("account changed during handoff",
