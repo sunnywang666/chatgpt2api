@@ -2126,6 +2126,35 @@ def test_successor_queue_competes_with_prepared_work_until_claim(runtime, after,
         assert spare.receipt()["_submission_started"] is True
 
 
+def test_low_space_observes_full_starts_behind_a_continuation_and_pacing():
+    from dataclasses import replace
+    from services.admission_planner import choose_next
+    from services.pool_admission import _full_program_queue
+    from test.test_admission_planner import request, fixture, resource_update
+
+    busy = request(1, operation="text", product_lane="program_start", group="start")
+    old = request(2, operation="text", account="account-0", product_lane="program")
+    snapshot = fixture(accounts=2, requests=[old, busy])
+    snapshot = replace(snapshot, offers=tuple(replace(o, model="continuing") if o.account=="account-0" else o
+                                              for o in snapshot.offers),
+                       requests=(replace(old, model="continuing"), busy))
+    snapshot = resource_update(snapshot, "account-1:turn", occupied=1, next_at=115.)
+    selected = choose_next(snapshot, 100.)
+    assert selected.dispatch.ref == old.ref and not selected.deferred
+    assert _full_program_queue(snapshot, selected, 100.)
+    assert choose_next(snapshot, 100.) == selected
+    for change in (dict(bound_account="account-1"), dict(state="active"), dict(ready_at=105.),
+                   dict(model="missing"), dict(payload_saved=False), dict(send_count_valid=False)):
+        altered = replace(snapshot, requests=(snapshot.requests[0], replace(busy, **change)))
+        assert not _full_program_queue(altered, choose_next(altered, 100.), 100.)
+    blocked = replace(snapshot, requests=(*snapshot.requests, request(0, operation="text", group="start", state="active")))
+    assert not _full_program_queue(blocked, choose_next(blocked, 100.), 100.)
+    alone = replace(snapshot, requests=(busy,))
+    assert _full_program_queue(alone, choose_next(alone, 100.), 100.)
+    free = resource_update(snapshot, "account-1:turn", occupied=0)
+    assert not _full_program_queue(free, choose_next(free, 100.), 100.)
+
+
 def test_low_space_defers_only_prefetch_while_first_turns_are_waiting(runtime, monkeypatch):
     import shutil
     from types import SimpleNamespace
@@ -2147,10 +2176,10 @@ def test_low_space_defers_only_prefetch_while_first_turns_are_waiting(runtime, m
     with monkeypatch.context() as patch:
         patch.setattr(shutil, "disk_usage", lambda path: (_ for _ in ()).throw(OSError()))
         assert pool.defer_listing_prefetch() is False
-    observed = pool._waiting_program_start_at
-    pool._waiting_program_start_at -= 61
+    observed = pool._prefetch_observation
+    pool._prefetch_observation = (observed[0] - 61, *observed[1:])
     assert pool.defer_listing_prefetch() is False
-    pool._waiting_program_start_at = observed
+    pool._prefetch_observation = observed
     available = 20 * 1024**3
     assert pool.defer_listing_prefetch() is False
     available -= 1
