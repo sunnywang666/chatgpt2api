@@ -785,9 +785,12 @@ def prepared_original(rt, monkeypatch, stages=("gallery",), *, legacy=False):
         claim = rt[3].claim_next()
         assert claim and claim.request_id == rid
         cursor = series_answer(rt, claim, '{"confirmed":true}')
+        if legacy:
+            cursor["parent_message_id"] = str(uuid4())
         with rt[2].transaction() as db:
             row = rt[2].read_receipt(db, "text", OWNER, rid)
-            row.update(finished_at=1700000115. + i, _submission_parent_message_id=before["parent_message_id"],
+            row.update(finished_at=1700000115. + i, parent_message_id=cursor["parent_message_id"],
+                       _submission_parent_message_id=before["parent_message_id"],
                        _claim_id=None, _claim_until=0)
             rt[2].write_receipt(db, "text", OWNER, rid, row)
         plan["original_prefix"]["receipts"].append(dict(plan["original_prefix"]["receipts"][0],
@@ -841,7 +844,8 @@ def test_prepared_content_keeps_its_queued_tail_and_every_previous_request(runti
                                        "reused-id", "other-product", "claim", "sent", "other-owner", "input", "chat",
                                        "missing-cursor", "altered-reply", "missing-reply", "renamed-stage", "changed-model",
                                        "race", "paused", "other-source", "preview", "media-ref", "original-sha", "primary", "original-terminal-false", "repeated-output", "interrupted",
-                                       "assessment-enabled", "different-root", "missing-root", "malformed-root"])
+                                       "assessment-enabled", "different-root", "missing-root", "malformed-root",
+                                       "ambiguous-image-ref", "generated-root-cycle"])
 def test_prepared_content_requires_the_exact_contiguous_original(runtime, monkeypatch, conflict):
     plan, engine, ids = prepared_original(runtime, monkeypatch, ("gallery", "attributes", "copy"), legacy=True)
     prefix = plan["original_prefix"]
@@ -903,6 +907,12 @@ def test_prepared_content_requires_the_exact_contiguous_original(runtime, monkey
             return original_engine(name, data)
     elif conflict == "paused":
         update_receipt(runtime, "text", OWNER, rid, _recovery_paused=True)
+    elif conflict == "generated-root-cycle":
+        root = prefix["receipts"][1]["currentParentMessageId"]
+        update_receipt(runtime, "text", OWNER, ids[0], request_parent_message_id=root, _submission_parent_message_id=root)
+    elif conflict == "ambiguous-image-ref":
+        plan["media"].append({**plan["media"][0], "url": "https://another.invalid/side.png"})
+        steps[0]["images"][0]["url"] = plan["media"][-1]["url"]
     elif conflict == "assessment-enabled":
         plan["input"]["procurement"]["preparedContent"]["sourceAssessment"] = True
     elif conflict == "different-root":

@@ -98,7 +98,7 @@ def _prepared_gallery(item, parts, sources):
         source = sources.get((ref, image['url']))
         p._require(source and source[0] == image['sha256'] and ref not in refs)
         refs.append(ref)
-    p._require(all(sum(key[0] == ref for key in sources) == 1 for ref in primary))
+    p._require(all(sum(key[0] == ref for key in sources) == 1 for ref in primary + refs))
     labels = [('primary_image_ref', ref) for ref in primary] + [('image_ref', ref) for ref in refs]
     markers, previews, categories = [], [], []
     pending = False
@@ -392,6 +392,8 @@ def adopt(store, owner, envelope, rules):
         if i < len(reported):
             _saved_reply(old, reported[i], entry, expected, previous, final=bool(prepared) or i + 1 == len(turns),
                          prepared=bool(prepared))
+            if i == 0 and old.get('request_parent_message_id'):
+                outputs.add(old['request_parent_message_id'])
             p._require(old['parent_message_id'] not in outputs)
             outputs.add(old['parent_message_id'])
             answers.append(dict(stepId=entry['step'], descriptor=step, savedAt=entry['savedAt'], result=old['content']))
