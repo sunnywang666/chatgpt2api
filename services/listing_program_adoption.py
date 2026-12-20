@@ -1,21 +1,23 @@
-"""Attach a proved, unclaimed original to one frozen listing program."""
+"""Attach an exact saved procurement prefix or unclaimed original to one frozen listing program."""
 import base64
 import secrets
+import time
+from datetime import datetime, timezone
 
 from services import listing_program as p
-from services.product_work import admission_control, normalize_product_work
+from services.product_work import _saved_current_session_result, admission_control, normalize_product_work
 from services.text_task_service import TextTaskService
 from services.original_procurement import _scope_key
-from services.listing_sequence import _group_scope, _object
+from services.listing_sequence import _group_scope, _object, procurement_acknowledged
 
 
 def _same_initial_request(actual, expected):
     if not isinstance(actual, dict):
         return False
     # An ordinary HTTP submission carries these model defaults; the
-    # equivalent internal request omits them. No bound cursor is admissible.
-    http_expected = {**expected, 'image_model': 'gpt-image-2', 'provider_binding_id': None,
-                     'provider_account_identity': None, 'conversation_id': None, 'parent_message_id': None}
+    # equivalent internal request omits them. Only a proved predecessor can bind a cursor.
+    http_expected = {'image_model': 'gpt-image-2', 'provider_binding_id': None,
+                     'provider_account_identity': None, 'conversation_id': None, 'parent_message_id': None, **expected}
     template = expected if set(actual) == set(expected) else http_expected
     if actual == template:
         return True
@@ -42,107 +44,178 @@ def _in_flight(old):
             '_recovery_claim_id', '_recovery_claim_until', '_last_sent_sequence')))
 
 
-def adopt(store, owner, envelope, rules):
-    key = p._validate(owner, envelope)
-    record = p._PROGRAM + key
-    fingerprint = p._digest(envelope)
-    # Pure calculation and filesystem reads happen outside the SQLite writer.
-    # A previously attached program is read as-is, even after it starts.
-    with store.connect() as db:
-        prior = store.runtime(db, record)
-        original = store.read_receipt(db, 'text', owner, envelope['program_id'])
-    if prior:
-        p._require(prior.get('owner') == owner and prior.get('digest') == fingerprint and prior.get('adopted_first') is True)
-        return p._view(prior)
-    p._require(original and original.get('_source') == p._SOURCE and original.get('_product_work_key') == key)
-    if _in_flight(original):
-        p._require(False, 'LISTING_PROGRAM_ORIGINAL_IN_FLIGHT')
-    provisional = {'ref': envelope['product_ref'], 'fairness': envelope['fairness']}
-    result = rules('next', p._evidence(store, provisional, envelope, [], p._now()))
-    p._require(type(result) is dict and result.get('state') == 'next')
-    step = result.get('step')
-    first = envelope['procurement_turns'][0]
+def _layout(owner, envelope):
+    p._require(type(envelope) is dict)
+    body = dict(envelope)
+    if 'original_prefix' not in body:
+        return p._validate(owner, body), [], True
+    prefix = body.pop('original_prefix')
+    key = p._validate(owner, body)
+    p._require(type(prefix) is dict and set(prefix) == {'receipts', 'queued'}
+               and type(prefix['queued']) is bool and type(prefix['receipts']) is list
+               and 0 < len(prefix['receipts']) < len(body['procurement_turns']))
+    return key, prefix['receipts'], prefix['queued']
+
+
+def _inputs(envelope, turn, step, sources, previous):
     p._require(type(step) is dict and step.get('stage') == 'procurement'
-               and step.get('stepId') == first['step_id'] and isinstance(step.get('prompt'), str)
+               and step.get('stepId') == turn['step_id'] and isinstance(step.get('prompt'), str)
                and step['prompt'].strip())
-    attachments = p._attachments(step, p._sources(envelope['media']))
     content = [{'type': 'text', 'text': step['prompt']}]
-    for label, mime, data in attachments:
+    for label, mime, data in p._attachments(step, sources):
         content.extend([{'type': 'text', 'text': label}, {'type': 'image_url',
             'image_url': {'url': 'data:' + mime + ';base64,' + base64.b64encode(data).decode()}}])
-    work = normalize_product_work({'product_ref': envelope['product_ref'], 'step_ref': first['step_ref'],
+    work = normalize_product_work({'product_ref': envelope['product_ref'], 'step_ref': turn['step_ref'],
                                    'fairness': envelope['fairness']})
-    expected = {'client_request_id': first['request_id'], 'client_conversation_id': envelope['client_conversation_id'],
-                'model': envelope['text_model'], 'thinking_effort': 'standard', 'product_work': work,
-                'messages': [{'role': 'user', 'content': content}]}
-    name = store.save_input(envelope)
-    descriptor = None
+    return {'client_request_id': turn['request_id'], 'client_conversation_id': envelope['client_conversation_id'],
+            'model': envelope['text_model'], 'thinking_effort': 'standard', 'product_work': work,
+            'messages': [{'role': 'user', 'content': content}],
+            **({k: previous[k] for k in p._CURSOR} if previous else {})}
+
+
+def _saved_ack(row, reported, entry, expected, prior):
+    p._require(_saved_current_session_result(row) and procurement_acknowledged(row['content'])
+               and row.get('_upstream_terminal', True) is True
+               and row.get('_executing') is False and row.get('_turn_reserved') is False
+               and not row.get('error_code') and not row.get('_original_result_observation')
+               and all(isinstance(row.get(k), str) and row[k].strip() for k in p._CURSOR))
+    p._require(reported == dict(provider='company_pool', requestId=entry['rid'], model=expected['model'],
+                                clientConversationId=entry['client'], providerBindingId=row['provider_binding_id'],
+                                providerAccountIdentity=row['provider_account_identity'],
+                                providerConversationId=row['conversation_id'], currentParentMessageId=row['parent_message_id']))
+    if prior:
+        p._require(all(row[k] == prior[k] for k in p._CURSOR[:-1])
+                   and row.get('_submission_parent_message_id') == prior['parent_message_id']
+                   and row['parent_message_id'] != prior['parent_message_id'])
+    stamp = row.get('finished_at')
+    p._require(type(stamp) in (float, int) and 0 < stamp <= time.time())
+    entry.update(savedAt=datetime.fromtimestamp(stamp, timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
+                 proof=p._proof(row, 'text'))
+    if '_upstream_terminal' not in row:
+        entry['legacy_ack'] = True
+
+
+def _read_original(store, db, owner, key, turn, pending):
+    rid = turn['request_id']
+    old = store.read_receipt(db, 'text', owner, rid)
+    p._require(old and old.get('request_id') == rid and old.get('_source') == p._SOURCE
+               and old.get('_product_work_key') == key and not old.get('_listing_program')
+               and not old.get('_listing_first') and not old.get('_send_hold') and not old.get('_recovery_paused')
+               and not old.get('_text_account_handoff') and not old.get('_image_quota_failover')
+               and not old.get('_supersedes_request_id') and not old.get('_superseded_by_request_id')
+               and store.runtime(db, _scope_key(rid)) is None)
+    if pending:
+        if _in_flight(old):
+            p._require(False, 'LISTING_PROGRAM_ORIGINAL_IN_FLIGHT')
+        p._require(TextTaskService._queued_read_snapshot(old) and not old.get('upstream_submission_started')
+                   and not any(old.get(field) for field in ('content', 'result', '_upstream_terminal',
+                                                            '_original_result_observation', '_recovery_claimed_at')))
+    match = db.execute('SELECT request_hash FROM requests WHERE owner=? AND id=?', (owner, rid)).fetchone()
+    p._require(match and match[0] and isinstance(old.get('_input_ref'), str) and old['_input_ref'])
+    return old, match[0]
+
+
+def _attached(prior, owner, digest):
+    p._require(prior.get('owner') == owner and prior.get('digest') == digest and prior.get('adopted_first') is True)
+    return p._view(prior)
+
+
+def adopt(store, owner, envelope, rules):
+    key, reported, queued = _layout(owner, envelope)
+    record = p._PROGRAM + key
+    fingerprint = p._digest(envelope)
+    turns = envelope['procurement_turns']
+    existing = turns[:len(reported) + int(queued)]
+
+    def snapshot(db):
+        return [_read_original(store, db, owner, key, t, i == len(reported)) for i, t in enumerate(existing)]
+
+    with store.connect() as db:
+        db.execute('BEGIN')
+        prior = store.runtime(db, record)
+        if prior:
+            return _attached(prior, owner, fingerprint)
+        originals = snapshot(db)
+
+    # The only external computation is a pure replay of each frozen instruction.
+    # The caller's cursor never supplies AI content or overrides saved results.
+    job = envelope['input']['content']
+    state = dict(id=envelope['program_id'], owner=owner, ref=envelope['product_ref'],
+                 origin=dict(source_job_id=job['jobId'], source_run_id=job['runId'],
+                             source_payload_hash=job['payloadHash']),
+                 procurement_turns=turns, client=envelope['client_conversation_id'],
+                 fairness=envelope['fairness'], token=secrets.token_hex(16), adopted_first=True,
+                 status='waiting' if queued else 'ready', turns=[], digest=fingerprint)
+    sources = p._sources(envelope['media'])
+    answers = []
+    descriptors = []
+    previous = None
+    for i, (turn, (old, stored_hash)) in enumerate(zip(existing, originals, strict=True)):
+        result = rules('next', p._evidence(store, state, envelope, list(answers), p._now()))
+        p._require(type(result) is dict and result.get('state') == 'next')
+        step = result.get('step')
+        expected = _inputs(envelope, turn, step, sources, previous)
+        actual = store.load_input(old['_input_ref'])
+        p._require(old.get('_product_work') == expected['product_work']
+                   and old.get('client_conversation_id') == state['client']
+                   and old.get('model') == expected['model']
+                   and old.get('request_parent_message_id', '') == expected.get('parent_message_id', '')
+                   and (i < len(reported) or not previous or all(old.get(k) == previous[k] for k in p._CURSOR))
+                   and _same_initial_request(actual, expected)
+                   and TextTaskService._submission_identity(owner, actual) == (turn['request_id'], stored_hash))
+        entry = dict(kind='text', rid=turn['request_id'], step=turn['step_id'], step_ref=turn['step_ref'],
+                     stage='procurement', client=state['client'], descriptor_digest=p._digest(step))
+        if i < len(reported):
+            _saved_ack(old, reported[i], entry, expected, previous)
+            answers.append(dict(stepId=entry['step'], descriptor=step, savedAt=entry['savedAt'], result=old['content']))
+        state['turns'].append(entry)
+        descriptors.append(step)
+        previous = old
+
+    state['input'] = store.save_input(envelope)
     try:
-        descriptor = store.save_input(step)
+        for entry, step in zip(state['turns'], descriptors, strict=True):
+            entry['descriptor'] = store.save_input(step)
         with store.transaction() as db:
             prior = store.runtime(db, record)
             if prior:
-                p._require(prior.get('owner') == owner and prior.get('digest') == fingerprint and prior.get('adopted_first') is True)
-                return p._view(prior)
+                return _attached(prior, owner, fingerprint)
+            # A claim, late result, transfer, control, or a different tail
+            # during calculation invalidates the whole comparison.
+            p._require(snapshot(db) == originals)
             parent = store.runtime(db, key)
-            old = store.read_receipt(db, 'text', owner, first['request_id'])
-            p._require(old and old.get('_source') == p._SOURCE and old.get('_product_work_key') == key)
-            # A recorded claim or send is never an authorization to retry,
-            # regardless of whether the original parent has since changed.
-            if _in_flight(old):
-                p._require(False, 'LISTING_PROGRAM_ORIGINAL_IN_FLIGHT')
-            p._require(parent and old and parent.get('key') == key and parent.get('owner') == owner
+            p._require(parent and parent.get('key') == key and parent.get('owner') == owner
                        and parent.get('source') == p._SOURCE
                        and ((parent.get('state') == 'active' and parent.get('slot_held') is True)
-                            or (parent.get('state') == 'queued' and parent.get('slot_held') is False
+                            or (not reported and parent.get('state') == 'queued' and parent.get('slot_held') is False
                                 and not admission_control(parent)['slot_held']))
                        and parent.get('outcome') is None
                        and parent.get('results_saved') is False and parent.get('cleanup_pending') is False
                        and not parent.get('archive_keys') and not parent.get('retired_sessions')
                        and parent.get('fairness') == envelope['fairness']
                        and admission_control(parent)['state'] == 'active'
+                       and ('admission_control' not in parent or parent['admission_control'] == admission_control(parent))
                        and not parent.get('_listing_program') and not parent.get('_listing_series')
                        and not store.runtime(db, _group_scope(owner, envelope['product_ref']))
-                       and store.runtime(db, _scope_key(first['request_id'])) is None
-                       and parent.get('members') == [{'kind': 'text', 'owner': owner,
-                           'request_id': first['request_id'], 'step_ref': first['step_ref']}]
-                       and old.get('_source') == p._SOURCE and old.get('_product_work_key') == key
-                       and old.get('_product_work') == work and not old.get('_listing_program'))
-            p._require(TextTaskService._queued_read_snapshot(old)
-                       and not old.get('_send_hold') and not old.get('upstream_submission_started')
-                       and not old.get('_text_account_handoff') and not old.get('_image_quota_failover')
-                       # request_message_id is assigned at queue time, before any upstream call.
-                       and old.get('request_message_id') == original.get('request_message_id')
-                       and old.get('_input_ref') == original.get('_input_ref')
-                       and not any(old.get(field) for field in ('content', 'result', '_upstream_terminal',
-                           '_original_result_observation', '_recovery_claimed_at')))
-            row = db.execute('SELECT request_hash FROM requests WHERE owner=? AND id=?',
-                             (owner, first['request_id'])).fetchone()
-            actual = store.load_input(old['_input_ref'])
-            p._require(_same_initial_request(actual, expected) and row and TextTaskService._submission_identity(owner, actual)
-                       == (first['request_id'], row[0]))
+                       and parent.get('members') == p._program_members(state))
             reservation = p._reservation(owner, envelope['product_ref'], envelope['program_id'])
-            for turn in envelope['procurement_turns'][1:]:
+            for turn in turns[len(existing):]:
                 rid = turn['request_id']
                 p._require(store.runtime(db, _scope_key(rid)) is None
                            and not db.execute('SELECT 1 FROM requests WHERE id=? LIMIT 1', (rid,)).fetchone())
                 store.set_runtime(db, _scope_key(rid), reservation)
-            job = envelope['input']['content']
-            entry = dict(kind='text', rid=first['request_id'], step=first['step_id'],
-                         step_ref=first['step_ref'], stage='procurement', client=envelope['client_conversation_id'],
-                         descriptor=descriptor, descriptor_digest=p._digest(step))
-            state = dict(id=envelope['program_id'], owner=owner, ref=envelope['product_ref'],
-                         origin=dict(source_job_id=job['jobId'], source_run_id=job['runId'],
-                                     source_payload_hash=job['payloadHash']),
-                         procurement_turns=envelope['procurement_turns'], client=envelope['client_conversation_id'],
-                         fairness=envelope['fairness'], token=secrets.token_hex(16), adopted_first=True, status='waiting',
-                         turns=[entry], input=name, digest=fingerprint)
-            parent['_listing_program'] = old['_listing_program'] = state['id']
+            parent['_listing_program'] = state['id']
             store.set_runtime(db, key, parent)
-            store.write_receipt(db, 'text', owner, first['request_id'], old)
-            store.set_runtime(db, record, state)
+            for old, _ in originals:
+                old['_listing_program'] = state['id']
+                store.write_receipt(db, 'text', owner, old['request_id'], old)
+            if queued:
+                store.set_runtime(db, record, state)
+            else:
+                p._notify(store, db, key, state, originals[-1][0]['provider_account_identity'])
         return p._view(state)
     finally:
-        p._clean(store, name, record, 'input')
-        if descriptor is not None:
-            p._clean(store, descriptor, record, 'descriptor')
+        p._clean(store, state['input'], record, 'input')
+        for entry in state['turns']:
+            if 'descriptor' in entry:
+                p._clean(store, entry['descriptor'], record, 'descriptor')

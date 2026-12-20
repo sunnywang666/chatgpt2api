@@ -97,8 +97,15 @@ def _finished(row, kind, key, state, entry):
             or row.get("_send_hold") or row.get("_recovery_paused")
             or not all(isinstance(row.get(k), str) and row[k].strip() for k in _CURSOR)):
         return False
-    return (_saved_current_session_result(row) and row.get("_upstream_terminal") is True if kind == "text"
-            else _saved_current_image_result(row))
+    if kind != "text":
+        return _saved_current_image_result(row)
+    # Older saved, acknowledged procurement turns predate the explicit
+    # terminal flag. Only the exact prefix checked in the adoption transaction
+    # can carry that exception. A new reply still needs a terminal marker.
+    historical = (state.get("adopted_first") is True and entry.get("legacy_ack") is True
+                  and entry.get("stage") == "procurement" and "_upstream_terminal" not in row
+                  and entry.get("proof") == _proof(row, kind))
+    return _saved_current_session_result(row) and (row.get("_upstream_terminal") is True or historical)
 
 
 def _proof(row, kind):
