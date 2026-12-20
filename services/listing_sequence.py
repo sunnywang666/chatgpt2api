@@ -147,11 +147,18 @@ def _group_scope(owner, ref):
 
 
 def _pending(store, db, owner, rid):
-    from services.original_procurement import _scope_key, live_ticket
+    from services.original_procurement import live_ticket
+    permit = _prepared_snapshot(store, db, owner, rid)
+    _require(live_ticket(store, permit))
+    return permit
+
+
+def _prepared_snapshot(store, db, owner, rid):
+    from services.original_procurement import _scope_key
     permit = store.runtime(db, _scope_key(rid))
     _require(permit and permit.get("state") == "prepared_series" and permit.get("owner") == owner
              and permit.get("request_id") == rid and permit.get("source") == _SOURCE
-             and not store.read_receipt(db, "text", owner, rid) and live_ticket(store, permit)
+             and not store.read_receipt(db, "text", owner, rid)
              and store.runtime(db, _group_scope(owner, permit["product_ref"])) == rid
              and all(store.runtime(db, _scope_key(item)) == _child(owner, rid)
                      for item, _ in permit["entries"][1:]))
@@ -226,7 +233,11 @@ def activate(service, owner, claim, source):
         if accepted:
             _require(accepted.get("_listing_activation") == claim and accepted.get("_source") == source)
             return service._public(accepted)
-        permit = _pending(service.store, db, owner, rid)
+        # Another activation can spend its ticket before its receipt commits.
+        # Use the database snapshot only for loading the frozen inputs. In the
+        # existing registration transaction attach() either returns that same
+        # receipt or requires the live ticket before inserting anything.
+        permit = _prepared_snapshot(service.store, db, owner, rid)
     _require(_stage_view(permit) == claim)
     try:
         turns = [service.store.load_input(name) for name in permit["inputs"]]

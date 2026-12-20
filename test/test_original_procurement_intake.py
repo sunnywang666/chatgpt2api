@@ -724,6 +724,42 @@ def test_restoring_prepared_input_cannot_activate_a_spent_original(runtime, http
     assert runtime[3].claim_next() is None
 
 
+def test_activation_sees_the_same_receipt_when_ticket_is_spent_before_commit(runtime, http, monkeypatch):
+    from threading import Event
+    from services import original_procurement
+    from services.listing_sequence import activate
+
+    proof = http.series({"turns": three_turns(), "prepare_only": True}).json()
+    service = runtime[4]
+    store = service.store
+    spent, observed = Event(), Event()
+    spend, lookup = original_procurement.spend_scope, store.runtime
+
+    def hold_commit(*args):
+        spend(*args)
+        spent.set()
+        assert observed.wait(5)
+
+    def observe_snapshot(db, name, default=None):
+        value = lookup(db, name, default)
+        if spent.is_set() and not observed.is_set() and name == original_procurement._scope_key(ORIGINAL):
+            assert value["state"] == "prepared_series"
+            assert not original_procurement.live_ticket(store, value)
+            observed.set()
+        return value
+
+    monkeypatch.setattr(original_procurement, "spend_scope", hold_commit)
+    monkeypatch.setattr(store, "runtime", observe_snapshot)
+    with ThreadPoolExecutor(2) as threads:
+        first = threads.submit(activate, service, OWNER, proof, SOURCE)
+        assert spent.wait(5)
+        other = threads.submit(activate, service, OWNER, proof, SOURCE)
+        assert first.result()["request_id"] == other.result()["request_id"] == ORIGINAL
+    assert observed.is_set()
+    assert runtime[3].claim_next().request_id == ORIGINAL
+    assert runtime[3].claim_next() is None
+
+
 def test_only_one_activation_can_consume_a_prepared_group(runtime, http):
     from services.listing_sequence import activate
     turns = three_turns()
