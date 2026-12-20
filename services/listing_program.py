@@ -72,6 +72,39 @@ def _turn_ids(entry):
     return entry.get("quota_ids") or [entry["rid"]]
 
 
+_MISSING_DECISION = "DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID"
+_CLARIFY = "source-facts:clarify"
+
+
+def _all_original_batches(state):
+    reserved, actual = state["procurement_turns"], state["turns"]
+    return (bool(reserved) and len(actual) >= len(reserved) and
+            all(entry["stage"] == "procurement" and entry["kind"] == "text"
+                and entry["rid"] == slot["request_id"] and entry["step"] == slot["step_id"]
+                and entry["step_ref"] == slot["step_ref"]
+                for entry, slot in zip(actual, reserved)))
+
+
+def _original_block(state):
+    return (state and state.get("status") == "blocked" and state.get("code") == _MISSING_DECISION
+            and "market" not in state and "previous_procurement" not in state
+            and len(state["turns"]) == len(state["procurement_turns"]) and _all_original_batches(state))
+
+
+def incomplete_procurement_keys(store):
+    # One initial look at previously saved, unanswered decisions. These are
+    # not a retry queue. The rule reads the original before any admission.
+    with store.connect() as db:
+        return [name[len(_PROGRAM):] for name, in db.execute(
+            "SELECT t.name FROM task_runtime t JOIN task_runtime p ON p.name=substr(t.name,?) "
+            "WHERE t.name GLOB 'listing_program:*' AND json_extract(t.value,'$.status')='blocked' "
+            "AND json_extract(t.value,'$.code')=? "
+            "AND json_array_length(t.value,'$.turns')=json_array_length(t.value,'$.procurement_turns') "
+            "AND json_extract(p.value,'$.state')='active' "
+            "AND coalesce(json_extract(p.value,'$.admission_control.state'),'active')='active' "
+            "ORDER BY t.rowid DESC", (len(_PROGRAM) + 1, _MISSING_DECISION))]
+
+
 def _current(store, db, key, state, *, reservation_account=None):
     """Recheck ownership on both sides of any slow, read-only computation."""
     if not state or state.get("status") != "ready":
@@ -199,6 +232,13 @@ def on_saved(db, kind, owner, rid, row, store=None):
     from services.task_store import TaskStore
     key = row["_product_work_key"]
     state = TaskStore.runtime(db, _PROGRAM + key)
+    if _original_block(state) and state["owner"] == owner and rid in _turn_ids(state["turns"][-1]):
+        # The normal admission resume notifies this exact committed tail.
+        # Keep the old outcome in place until the follow-up actually registers.
+        if db.listing_probe_keys is None:
+            db.listing_probe_keys = set()
+        db.listing_probe_keys.add(key)
+        return
     if (not state or state["status"] != "waiting" or state["owner"] != owner
             or not state["turns"]):
         return
@@ -275,8 +315,14 @@ def register_member(store, db, key, parent, member, row):
         store.set_runtime(db, _PROGRAM + key, state)
         return
     _require(token is not None and token["key"] == key and state == token["state"])
-    _require(_current(store, db, key, state))
     entry = token["entry"]
+    if _original_block(state):
+        _require(entry["stage"] == "diagnose" and entry["step"] == _CLARIFY and entry["kind"] == "text")
+        # Retain the previous decision and every original ID. This change
+        # commits together with the ordinary, same-conversation text member.
+        state["previous_procurement"] = {k: state.pop(k) for k in ("code", "evaluated_at", "output", "output_digest")}
+        state["status"] = "ready"
+    _require(_current(store, db, key, state))
     _require(member == dict(kind=entry["kind"], owner=state["owner"], request_id=entry["rid"],
                             step_ref=entry["step_ref"]))
     _require(parent["key"] == key and parent["owner"] == state["owner"]
@@ -648,7 +694,7 @@ def _clean(store, name, record, field):
     # Never remove a retained original when a commit acknowledgement was lost.
     with store.connect() as db:
         saved = store.runtime(db, record) or {}
-    if saved.get(field) != name and not any(
+    if saved.get(field) != name and saved.get("previous_procurement", {}).get(field) != name and not any(
             name in (turn.get("descriptor"), turn.get("rendered")) for turn in saved.get("turns", [])):
         (store.input_dir / name).unlink(missing_ok=True)
 
@@ -864,6 +910,9 @@ def _submit(text, images, key, state, step, sources, envelope, cursor):
     check_request(step["prompt"])
     position = len(state["turns"])
     turns = state["procurement_turns"]
+    if step["stepId"] == _CLARIFY:
+        _require(position == len(turns) and _all_original_batches(state) and step["stage"] == "diagnose"
+                 and not media and cursor and "market" not in state)
     if position < len(turns):
         reserved = turns[position]
         _require(step["stage"] == "procurement" and step["stepId"] == reserved["step_id"])
@@ -885,7 +934,8 @@ def _submit(text, images, key, state, step, sources, envelope, cursor):
             content = _prompt_parts(step["prompt"], media)
             body = dict(client_request_id=rid, client_conversation_id=client, **cursor,
                         model=(envelope["copy_model"] if step["stage"] in ("attributes", "copy", "category")
-                               else "gpt-5-6-instant" if step["stage"] == "diagnose" else envelope["text_model"]),
+                               else "gpt-5-6-instant" if step["stage"] == "diagnose" and step["stepId"] != _CLARIFY
+                               else envelope["text_model"]),
                         thinking_effort=(envelope["copy_effort"] if step["stage"] in ("attributes", "copy", "category")
                                          else "standard"),
                         product_work=work,
@@ -947,8 +997,10 @@ class MarketUnavailable(Exception):
 def _record_market(store, key, state, body, rules):
     # The original procurement answers must be complete. Revalidation in the
     # local reader derives a bounded set of exact SKUs; it never accepts URLs.
-    _require("market" not in state and len(state["turns"]) == len(state["procurement_turns"])
-             and state["turns"] and all(t["stage"] == "procurement" for t in state["turns"]))
+    extra = state["turns"][len(state["procurement_turns"]):]
+    _require("market" not in state and _all_original_batches(state) and
+             (not extra or len(extra) == 1 and extra[0]["kind"] == "text"
+              and extra[0]["stage"] == "diagnose" and extra[0]["step"] == _CLARIFY))
     with store.connect() as db:
         db.execute("BEGIN")
         _require(store.runtime(db, _PROGRAM + key) == state and _current(store, db, key, state))
@@ -986,15 +1038,19 @@ def advance_one(text, images, key, rules):
         db.execute("BEGIN")
         state = store.runtime(db, _PROGRAM + key)
         finish_only = state and state["status"] in ("completed", "skipped")
+        review = _original_block(state)
         if finish_only:
             if not store.runtime(db, _READY + key):
                 return False
-        elif _current(store, db, key, state):
+        elif _current(store, db, key, {**state, "status": "ready"} if review else state):
             rows = _verify_chain(store, db, key, state)
         else:
             return False
     if finish_only:
         return _archive_saved(text, images, state)
+    if review:
+        prior = store.load_input(state["output"])
+        _require(prior == {"state": "blocked", "code": _MISSING_DECISION} and _digest(prior) == state["output_digest"])
     envelope = store.load_input(state["input"])
     _require(_digest(envelope) == state["digest"] and envelope["product_ref"] == state["ref"]
              and envelope["program_id"] == state["id"])
@@ -1004,6 +1060,11 @@ def advance_one(text, images, key, rules):
     body = _evidence(store, state, envelope, receipts, now)
     result = rules("next", body)
     _require(type(result) is dict)
+    if review:
+        step = result.get("step")
+        if (result.get("state") != "next" or type(step) is not dict or step.get("stage") != "diagnose"
+                or step.get("stepId") != _CLARIFY or step.get("images") != []):
+            return False
     if result.get("state") == "market_required":
         result, now = _record_market(store, key, state, body, rules)
     if result.get("state") == "next":
@@ -1192,6 +1253,7 @@ class ListingExecutor:
 
     def run(self):
         admission = self.text.admission
+        outstanding = None
         while not admission._stop.is_set():
             self.signal.clear()
             try:
@@ -1199,7 +1261,9 @@ class ListingExecutor:
                 waiting = waiting_text_keys(self.text.store)
                 with self.text.store._local_order.condition:
                     results = set(self.text.store._local_order.listing_result_keys)
-                keys = list(dict.fromkeys([*ready, *results, *waiting]))
+                if outstanding is None:
+                    outstanding = incomplete_procurement_keys(self.text.store)
+                keys = list(dict.fromkeys([*ready, *results, *outstanding[-1:], *waiting]))
             except (ValueError, OSError, sqlite3.Error):
                 admission._stop.wait(1.0)
                 continue
@@ -1213,11 +1277,15 @@ class ListingExecutor:
                             and not (key in self._waiting_probe and (key in ready or key in results))):
                         continue
                     self._running.add(key)
-                    if not admission._start_worker("listing-result", self.process, key):
+                    probe = key in results or bool(outstanding and outstanding[-1] == key)
+                    callback = self._process_probe if probe else self.process
+                    if not admission._start_worker("listing-result", callback, key):
                         self._running.discard(key)
                         return
                     # The calculator is running again; reserve its handoff
                     # before another admission can observe the old backoff.
+                    if outstanding and outstanding[-1] == key:
+                        outstanding.pop()
                     self._retry.pop(key, None)
                     self._waiting_probe.discard(key)
                     with self.text.store._local_order.condition:
@@ -1225,8 +1293,12 @@ class ListingExecutor:
             # Also discover commits made by a different service process.
             self.signal.wait(1.0)
 
-    def process(self, key):
+    def _process_probe(self, key):
+        self.process(key, probe=True)
+
+    def process(self, key, *, probe=False):
         admission = self.text.admission
+        defer_probe = False
         delay = 0
         waiting_probe = False
         try:
@@ -1244,8 +1316,16 @@ class ListingExecutor:
             # upstream submission here. Do not log payloads or supplier data.
             delay = 5
             self._errors[key] = type(exc).__name__
+            # The original outcome has no ready marker. Keep only this
+            # read notification across transient SQLite/socket failures.
+            defer_probe = probe and (isinstance(exc, (sqlite3.OperationalError, ConnectionError, TimeoutError,
+                                                      http.client.HTTPException))
+                                     or getattr(exc, "code", None) == "LISTING_CALCULATOR_UNAVAILABLE")
         finally:
             with admission._worker_lock:
+                if defer_probe:
+                    with self.text.store._local_order.condition:
+                        self.text.store._local_order.listing_result_keys.add(key)
                 if delay:
                     self._retry[key] = time.monotonic() + delay
                     if waiting_probe:
@@ -1282,7 +1362,10 @@ class _PrivateRulesConnection(http.client.HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout)
-        self.sock.connect(_SOCKET)
+        try:
+            self.sock.connect(_SOCKET)
+        except FileNotFoundError as exc:
+            raise ConnectionError("LISTING_CALCULATOR_UNAVAILABLE") from exc
 
 
 def local_rules(action, payload):
