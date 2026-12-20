@@ -186,18 +186,92 @@ def _active_parent(store, db, parents, key, program_id):
     return None
 
 
-def owns_program_place(store, db, parents, kind, owner, rid, row):
-    """Only the current member of an admitted program owns its account place."""
+def _program_member(store, db, parents, kind, owner, rid, row):
     key, program_id = row.get("_product_work_key"), row.get("_listing_program")
     if (not program_id or not key or row.get("_source") != _SOURCE
             or row.get("_send_hold") or row.get("_recovery_paused")):
-        return False
+        return None
     parent = _active_parent(store, db, parents, key, program_id)
-    if not parent or parent.get("owner") != owner or not admission_control(parent)["slot_held"]:
-        return False
+    if not parent or parent.get("owner") != owner:
+        return None
     tail = (parent.get("members") or [{}])[-1]
-    return (tail.get("kind") == kind and tail.get("request_id") == rid and tail.get("owner") == owner
-            and tail.get("step_ref") == (row.get("_product_work") or {}).get("step_ref"))
+    if (tail.get("kind") == kind and tail.get("request_id") == rid and tail.get("owner") == owner
+            and tail.get("step_ref") == (row.get("_product_work") or {}).get("step_ref")):
+        return parent
+    return None
+
+
+def owns_program_place(store, db, parents, kind, owner, rid, row):
+    """Only the current member of an admitted program owns its account place."""
+    parent = _program_member(store, db, parents, kind, owner, rid, row)
+    return bool(parent and admission_control(parent)["slot_held"])
+
+
+# Same finite intervals as the existing procurement original-GET sequence.
+# The account pool owns the next step of a program, so no client queues a
+# dependent request or checks the stopped original on its behalf.
+_ORIGINAL_CHECK_MINUTES = (5, 30, 120, 480)
+
+
+def due_program_original(store, db, owner, rid, row, now):
+    """Return the next exact original lookup, never a generation or a new session."""
+    from services.pool_admission import unknown_text_result
+    from services.product_work import current_product_session
+    from services.text_task_service import TextTaskService
+
+    ended = row.get("_attempt_finished_at")
+    if (not row.get("_listing_program") or row.get("request_id") != rid
+            or row.get("_attempt_reason") not in TextTaskService._BOUNDED_RECOVERY_STOPS.values()
+            or row.get("upstream_outcome") != "unknown" or not unknown_text_result(row)
+            or row.get("_submission_started") is not True or row.get("_route", "chat") != "chat"
+            or any(row.get(k) for k in ("_upstream_terminal", "_completion", "_completion_of",
+                    "_dependent_original_read", "_work_key", "_forward_protocol", "_executing",
+                    "_claim_id", "_recovery_paused", "_send_hold", "_archived_account_exit"))
+            or not all(isinstance(row.get(k), str) and row[k].strip() for k in (
+                "client_conversation_id", "provider_account_identity", "provider_binding_id",
+                "conversation_id", "request_message_id", "_product_work_key"))
+            or type(ended) not in (int, float) or not 0 < ended <= now
+            or not TextTaskService._recovery_due(row, now)):
+        return None
+    prior = row.get("_listing_original_read", {"checks": 0, "at": ended})
+    if not isinstance(prior, dict):
+        return None
+    count, at = prior.get("checks"), prior.get("at")
+    if (type(count) is not int or not 0 <= count < len(_ORIGINAL_CHECK_MINUTES)
+            or type(at) not in (int, float) or not 0 < at <= now):
+        return None
+    due = max(ended, at) + _ORIGINAL_CHECK_MINUTES[count] * 60
+    if due > now:
+        return None
+    key = row["_product_work_key"]
+    # An original GET does not occupy a sending place. On resume the parent
+    # is active before its next queued generation can compete for a slot.
+    parent = _program_member(store, db, None, "text", owner, rid, row)
+    if not parent or not current_product_session(parent, row):
+        return None
+    state = store.runtime(db, _PROGRAM + key)
+    if (not state or state.get("id") != row["_listing_program"] or state.get("owner") != owner
+            or state.get("status") != "waiting" or not state.get("turns")):
+        return None
+    tail = state["turns"][-1]
+    ids = _turn_ids(tail)
+    if (tail.get("kind") != "text" or not isinstance(ids, list) or not ids
+            or ids[0] != tail.get("rid") or ids[-1] != rid or len(set(ids)) != len(ids)
+            or tail.get("step_ref") != row["_product_work"]["step_ref"]):
+        return None
+    client = tail.get("client", state.get("client"))
+    if len(ids) > 1:
+        # Read only the physical request sent after the handoff. The original
+        # cancelled requests have no answer. The full chain is checked by
+        # _turn_result before the next step, as on a normal successful send.
+        from services.text_account_handoff import FIELD, QUEUED_MODE, client_conversation_id
+        marker = row.get(FIELD) or {}
+        client = client_conversation_id(ids[-2], rid)
+        if (marker.get("mode") != QUEUED_MODE or marker.get("original_request_id") != ids[-2]
+                or marker.get("child_request_id") != rid or marker.get("child_client_conversation_id") != client
+                or marker.get("target_account_identity") != row["provider_account_identity"]):
+            return None
+    return (count + 1, due) if client == row["client_conversation_id"] else None
 
 
 def continuation_places(store, db, parents, deferred):

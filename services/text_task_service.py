@@ -2452,6 +2452,13 @@ class TextTaskService:
                 updated["recovery_next_at"] = None
             dependent = current.get("_dependent_original_read")
             dependent_read = isinstance(dependent, dict) and dependent.get("claim_id") == claim_id
+            lookup = current.get("_listing_original_read")
+            program_read = isinstance(lookup, dict) and lookup.get("claim_id") == claim_id
+            if program_read and updated.get("upstream_outcome") == "unknown":
+                # Preserve a longer Retry-After, but do not re-open foreground
+                # execution or revert to the ordinary continuous scan.
+                updated.update(_attempt_finished_at=current["_attempt_finished_at"],
+                               _attempt_reason=current["_attempt_reason"])
             if dependent_read and updated.get("upstream_outcome") == "unknown":
                 # This one dependent-triggered GET must not restart the old
                 # automatic read loop even if it observed a running branch.
@@ -2459,7 +2466,8 @@ class TextTaskService:
                                _attempt_reason=dependent["attempt_reason"], recovery_next_at=None)
             # Empty-response recovery is part of the original logical task.
             # A dependent-triggered observational read never creates a child.
-            if (not dependent_read and getattr(self.admission, "generation_completion", None) is not None and not updated.get("_completion_of")
+            if (not dependent_read and not program_read and getattr(self.admission, "generation_completion", None) is not None
+                    and not updated.get("_completion_of")
                     and not updated.get("_completion") and self._verified_retryable_empty(updated)
                     and not updated.get("_recovery_suppressed")):
                 updated["_completion"] = {"state": "checking_original", "started_at": now,
@@ -2974,6 +2982,10 @@ class TextTaskService:
             row = db.execute("SELECT receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             if row:
                 previous = json.loads(row[0])
+                listing_check = None
+                if _scheduled_recovery and previous.get("_listing_program") and previous.get("_attempt_finished_at"):
+                    from services.listing_program import due_program_original
+                    listing_check = due_program_original(self.store, db, owner, request_id, previous, now)
                 if _dependent_waiting_id is not None:
                     from services.pool_admission import dependent_waiting_child
                     if dependent_waiting_child(self.store, db, owner, previous, now, _dependent_waiting_id) != _dependent_waiting_id:
@@ -3041,7 +3053,7 @@ class TextTaskService:
                          or previous.get("_attempt_reason") == TextRecoveryReason.REQUEST_PARENT_MISMATCH.value)
                     and not previous.get("_completion") and not previous.get("_completion_of")
                 )
-                ended_recheck = completion_recheck or no_final_recheck
+                ended_recheck = completion_recheck or no_final_recheck or listing_check is not None
                 if _explicit_ended_recheck and self._stale_copy_cursor(previous):
                     stale_copy_scope = self._stale_copy_scope(db, owner, request_id, previous)
                 if (previous.get("_recovery_suppressed") is not True
@@ -3074,6 +3086,11 @@ class TextTaskService:
                         ),
                         "updated_at": now,
                     }
+                    if listing_check:
+                        # Count only a paced, claimed lookup, in its existing transaction.
+                        recovery_claim[1]["_listing_original_read"] = {
+                            "checks": listing_check[0], "at": now, "claim_id": claim_id,
+                        }
                     if _dependent_waiting_id is not None:
                         recovery_claim[1]["_dependent_original_read"] = {
                             "waiting_request_id": _dependent_waiting_id,

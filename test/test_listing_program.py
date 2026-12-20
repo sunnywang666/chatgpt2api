@@ -460,7 +460,7 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
         assert any(chat == "retired-child-chat" for _, chat in archived)
 
 
-def recover_program_answer(runtime, claim):
+def interrupted_program_answer(runtime, claim):
     """One real send path, a dropped stream, then only the original branch GET."""
     from unittest.mock import Mock
     from services.conversation_binding_service import ConversationBindingService
@@ -487,10 +487,18 @@ def recover_program_answer(runtime, claim):
     assert not program.ready_keys(runtime[2])
     backend = Mock()
     doc = document(original)
+    doc["mapping"][original["request_message_id"]]["parent"] = (
+        original.get("request_parent_message_id") or original["parent_message_id"])
     doc["mapping"][doc["current_node"]]["message"]["content"]["parts"] = ['{"received":true}']
     text.recovery_reader = lambda receipt: ConversationBindingService._read_text_request_result(
         backend, receipt, document=doc,
     )
+    return sent, backend, doc
+
+
+def recover_program_answer(runtime, claim):
+    sent, backend, doc = interrupted_program_answer(runtime, claim)
+    clock, _, _, _, text, _ = runtime
     result = text.read(OWNER, claim.request_id)
     assert result["status"] == "succeeded" and result["content"] == '{"received":true}'
     assert sent == [claim.request_id] and not backend.session.post.called
@@ -1411,7 +1419,9 @@ def test_listing_image_without_confirmed_unpaused_quota_never_rotates(runtime, r
 
 
 @pytest.mark.parametrize("second_exhaustion", [False, True])
-def test_listing_bound_text_quota_should_progress_without_client_handoff(runtime, monkeypatch, second_exhaustion):
+@pytest.mark.parametrize("late", [False, True], ids=["direct", "late-original"])
+@pytest.mark.usefixtures("program_clocks")
+def test_listing_bound_text_quota_should_progress_without_client_handoff(runtime, monkeypatch, second_exhaustion, late):
     import time
     from datetime import datetime, timezone
     clock, accounts, store, pool, text, images = runtime
@@ -1509,7 +1519,33 @@ def test_listing_bound_text_quota_should_progress_without_client_handoff(runtime
     assert child and child.request_id != PRIOR
     if second_exhaustion:
         assert child.request_id != first_child
-    series_answer(runtime, child)
+    if late:
+        old, sent, backend = stop_claimed_program_text(runtime, child)
+        clock.now += 300
+        # A changed handoff must not make the never-sent predecessor readable.
+        handoff = old["_text_account_handoff"]
+        update_receipt(runtime, "text", OWNER, child.request_id,
+                       _text_account_handoff={**handoff, "original_request_id": "different"})
+        pool.recover_one()
+        assert "_listing_original_read" not in row(runtime, "text", OWNER, child.request_id)
+        update_receipt(runtime, "text", OWNER, child.request_id, _text_account_handoff=handoff)
+        pool.recover_one()
+        recovered = row(runtime, "text", OWNER, child.request_id)
+        assert recovered["status"] == "succeeded", (recovered.get("recovery_reason"), recovered.get("error_code"))
+        assert old["request_message_id"] == recovered["request_message_id"]
+        assert not backend.session.post.called and sent == [child.request_id]
+        assert row(runtime, "text", OWNER, PRIOR)["status"] == "cancelled"
+        pool.pacing = lambda _, now: {"next_at": now}
+        pool.register("text", lambda *args: pytest.fail("original must never be replayed"))
+        clock.now += 5
+        # Refresh the synthetic capacity observation after the five-minute
+        # lookup interval. Keep both accounts' reported limits unchanged.
+        for i in (0, 1):
+            accounts.update_account(f"fixture-token-{i}", {
+                "capacity_observed_at": datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
+                "capacity_used_since_observation": False}, quiet=True)
+    else:
+        series_answer(runtime, child)
     # Recreated executor must consume the committed child result promptly;
     # there is no workbench poll or manual recovery call.
     with store._local_order.condition:
@@ -2859,3 +2895,271 @@ def test_listing_media_local_references_reject_invalid_sources_without_changing_
     monkeypatch.setattr(task_store, "LISTING_STREAM_LIMIT", len(parent["data"]) * 3 - 1)
     with pytest.raises(ValueError):
         read(plan)
+
+
+@pytest.fixture
+def program_clocks(monkeypatch, tmp_path):
+    # These tests use real account pacing. The fixture accounts share names
+    # with other pool tests that use a synthetic clock.
+    from services import account_request_pacing
+    monkeypatch.setattr(account_request_pacing, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(account_request_pacing, "_clocks", {})
+
+
+def stopped_program_turn(runtime, *, reason="ORIGINAL_RESULT_NO_FINAL", status="failed", step=0):
+    begin(runtime)
+    for _ in range(step):
+        current = next_turn(runtime)
+        (image_answer if current.kind == "image" else series_answer)(runtime, current)
+    return stop_claimed_program_text(runtime, next_turn(runtime), reason=reason, status=status)
+
+
+def stop_claimed_program_text(runtime, claim, *, reason="ORIGINAL_RESULT_NO_FINAL", status="failed"):
+    sent, backend, _ = interrupted_program_answer(runtime, claim)
+    clock, _, _, pool, text, _ = runtime
+    pool.recoveries["text"] = lambda owner, rid: text.read(owner, rid, _scheduled_recovery=True)
+    pool.pacing = None
+    old = row(runtime, "text", OWNER, claim.request_id)
+    update_receipt(runtime, "text", OWNER, claim.request_id, status=status,
+                   error_code="CONVERSATION_OUTCOME_UNKNOWN" if status == "unknown" else "RESULT_UNRECOVERABLE",
+                   upstream_outcome="unknown", _attempt_finished_at=clock.now, _attempt_reason=reason,
+                   recovery_reason="REQUEST_RESULT_NOT_FOUND", _turn_reserved=False, _executing=False,
+                   _claim_id=None, _claim_until=None, recovery_next_at=None)
+    assert sent == [claim.request_id]
+    return old, sent, backend
+
+
+@pytest.mark.parametrize("reason,status,step", [
+    ("ORIGINAL_RESULT_NO_FINAL", "unknown", 0),
+    ("ORIGINAL_REQUEST_MESSAGE_NOT_FOUND", "failed", 0),
+    ("ORIGINAL_RESULT_INCOMPLETE", "unknown", 0),
+    ("ORIGINAL_RESULT_NO_FINAL", "failed", 0),
+])
+@pytest.mark.usefixtures("program_clocks")
+def test_program_late_original_answer_advances_without_client_or_replay(runtime, reason, status, step):
+    original, sent, backend = stopped_program_turn(runtime, reason=reason, status=status, step=step)
+    clock, _, store, pool, text, _ = runtime
+    rid = original["request_id"]
+    clock.now += 299
+    pool.recover_one()
+    assert row(runtime, "text", OWNER, rid)["status"] == status
+    assert not program.ready_keys(store)
+    clock.now += 1
+    assert text.read(OWNER, rid)["status"] == status
+    pool.recover_one()
+    final = row(runtime, "text", OWNER, rid)
+    assert final["status"] == "succeeded", final.get("_attempt_reason")
+    assert final["content"] == '{"received":true}'
+    assert final["request_message_id"] == original["request_message_id"]
+    assert final["provider_account_identity"] == original["provider_account_identity"]
+    assert not final.get("_completion") and not backend.session.post.called
+    assert program.ready_keys(store) == [original["_product_work_key"]]
+    clock.now += 5
+    pool.pacing = lambda _, now: {"next_at": now}
+    assert next_turn(runtime).request_id == PRIOR
+    pool.recover_one()
+    assert pool.claim_next() is None
+    assert sent == [rid]
+
+
+@pytest.mark.usefixtures("program_clocks")
+def test_program_late_original_checks_are_finite_and_survive_restart(runtime):
+    from test.test_pool_admission import build
+    from services.text_task_service import TextTaskService
+    original, sent, _ = stopped_program_turn(runtime)
+    clock, _, store, _, _, _ = runtime
+    reads = []
+    def read(receipt):
+        reads.append((receipt["request_id"], clock.now))
+        return {"status": "unknown"}
+
+    for i, minutes in enumerate([5, 30, 120, 480]):
+        _, _, pool = build(store.path.parent, clock)
+        text = TextTaskService(store.path, admission=pool, clock=clock, recovery_reader=read)
+        pool.pacing = None
+        pool.recoveries["text"] = lambda owner, rid: text.read(owner, rid, _scheduled_recovery=True)
+        clock.now += minutes * 60 - 1
+        pool.recover_one()
+        assert len(reads) == i
+        clock.now += 1
+        pool.recover_one()
+        assert len(reads) == i+1
+        pool.recover_one()
+        assert len(reads) == i+1
+        assert not program.ready_keys(store)
+    clock.now += 7 * 86400
+    pool.recover_one()
+    assert [item for item, _ in reads] == [ORIGINAL]*4
+    result = row(runtime, "text", OWNER, ORIGINAL)
+    assert result["_attempt_finished_at"] and result["upstream_outcome"] == "unknown"
+    assert not result.get("_completion") and not result.get("_turn_reserved")
+    assert sent == [ORIGINAL] and row(runtime, "text", OWNER, PRIOR) is None
+
+
+
+@pytest.mark.parametrize("step", [1, 2, 3, 4, 6], ids=["procurement-tail", "gallery", "attributes", "copy", "image-review"])
+@pytest.mark.usefixtures("program_clocks")
+def test_program_late_original_keeps_the_precise_step_and_conversation(runtime, step):
+    original, sent, backend = stopped_program_turn(runtime, step=step)
+    clock, _, store, pool, text, _ = runtime
+    rid = original["request_id"]
+    assert rid != ORIGINAL
+    clock.now += 300
+    pool.recover_one()
+    saved = row(runtime, "text", OWNER, rid)
+    assert saved["status"] == "succeeded", (saved.get("recovery_reason"), saved.get("error_code"))
+    for key in ("_listing_program", "_product_work", "provider_account_identity", "client_conversation_id",
+                "provider_binding_id", "conversation_id", "request_message_id"):
+        assert saved[key] == original[key]
+    assert program.ready_keys(store) == [original["_product_work_key"]]
+    clock.now += 5
+    pool.pacing = lambda _, now: {"next_at": now}
+    actual = next_turn(runtime)
+    if step == len(STEPS)-1:
+        assert actual is None
+        assert program.certificate(store, OWNER, PRODUCT)["state"] == "completed"
+    else:
+        assert actual and actual.request_id != rid
+        assert actual.kind == ("image" if STEPS[step+1] == "image" else "text")
+    assert sent == [rid] and not backend.session.post.called
+
+
+@pytest.mark.parametrize("change", [
+    "pause", "step", "session", "other-owner", "deferred", "lease", "terminal", "completion",
+    "recovery-stopped", "held", "prior-dependent", "not-sent", "missing-original", "corrupt-budget",
+])
+@pytest.mark.usefixtures("program_clocks")
+def test_program_late_original_rechecks_at_claim_and_never_uses_another_turn(runtime, monkeypatch, change):
+    from test.test_original_procurement_intake import _series_controls
+    original, sent, _ = stopped_program_turn(runtime)
+    clock, _, store, pool, text, _ = runtime
+    clock.now += 301
+    calls = []
+    reader = text.recovery_reader
+    text.recovery_reader = lambda request: calls.append(request["request_id"]) or reader(request)
+    permits = []
+    def acquire(*a, **kw):
+        permits.append(kw["require_text_reservation"])
+        key = original["_product_work_key"]
+        if change == "pause":
+            service, user = _series_controls(runtime)
+            service.admission_control(user, PRODUCT, True, 0)
+        elif change in ("other-owner", "step", "session"):
+            with store.transaction() as db:
+                if change == "session":
+                    parent = store.runtime(db, key)
+                    parent["active_session"] = {"provider_account_identity": "different"}
+                    store.set_runtime(db, key, parent)
+                else:
+                    state = store.runtime(db, program._PROGRAM + key)
+                    if change == "other-owner":
+                        state["owner"] = "different"
+                    else:
+                        state["turns"][-1]["step_ref"] = "different"
+                    store.set_runtime(db, program._PROGRAM + key, state)
+        else:
+            update_receipt(runtime, "text", OWNER, ORIGINAL, **{
+                "lease": dict(recovery_claim_id="parallel", recovery_lease_until=clock.now+10),
+                "deferred": dict(recovery_next_at=clock.now+60),
+                "terminal": dict(_upstream_terminal=True),
+                "completion": dict(_completion={"state": "started"}),
+                "recovery-stopped": dict(_recovery_suppressed=True),
+                "held": dict(_send_hold=True),
+                "prior-dependent": dict(_dependent_original_read={"waiting_request_id": "other"}),
+                "not-sent": dict(_submission_started=False),
+                "missing-original": dict(conversation_id=None),
+                "corrupt-budget": dict(_listing_original_read={"checks": True, "at": 1.}),
+            }[change])
+        return None, lambda: None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "_acquire_original_read", acquire)
+        pool.recover_one()
+    after = row(runtime, "text", OWNER, ORIGINAL)
+    assert permits == [True] and not calls and sent == [ORIGINAL]
+    assert change == "corrupt-budget" or "_listing_original_read" not in after
+    assert not program.ready_keys(store) and row(runtime, "text", OWNER, PRIOR) is None
+    if change == "pause":
+        service, user = _series_controls(runtime)
+        ver = service.get_admission(user, PRODUCT)["admission_control"]["version"]
+        service.admission_control(user, PRODUCT, False, ver)
+        pool.recover_one()
+        assert calls == [ORIGINAL] and program.ready_keys(store) == [original["_product_work_key"]]
+
+
+@pytest.mark.usefixtures("program_clocks")
+def test_program_late_original_account_pacing_and_parallel_reader_use_one_lookup(runtime, monkeypatch):
+    import threading
+    original, sent, _ = stopped_program_turn(runtime)
+    clock, _, store, pool, text, _ = runtime
+    clock.now += 300
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    reader = text.recovery_reader
+    def hold(receipt):
+        calls.append(receipt["request_id"])
+        entered.set()
+        assert release.wait(5)
+        return reader(receipt)
+    text.recovery_reader = hold
+    with monkeypatch.context() as patch:
+        patch.setattr("services.account_request_pacing.reserve_account_original_read", lambda *a, **kw: False)
+        pool.recover_one()
+        assert not calls and "_listing_original_read" not in row(runtime, "text", OWNER, ORIGINAL)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        task = executor.submit(pool.recover_one)
+        try:
+            assert entered.wait(3)
+            executor.submit(pool.recover_one).result(timeout=3)
+            assert not program.ready_keys(store)
+            assert len(calls) == 1
+        finally:
+            release.set()
+        task.result(timeout=3)
+    final = row(runtime, "text", OWNER, ORIGINAL)
+    assert calls == sent == [ORIGINAL] and final["_listing_original_read"]["checks"] == 1
+    assert program.ready_keys(store) == [original["_product_work_key"]]
+
+
+@pytest.mark.usefixtures("program_clocks")
+def test_program_late_original_real_background_read_honours_backoff_and_commits_once(runtime, monkeypatch):
+    import threading
+
+    original, sent, backend = stopped_program_turn(runtime)
+    clock, _, store, pool, text, _ = runtime
+    done, reads = threading.Event(), []
+    reader = text.recovery_reader
+    text.recovery_reader = lambda receipt: reads.append(receipt["request_message_id"]) or reader(receipt)
+    run = pool._run_original_read
+    def marked(*args):
+        try:
+            return run(*args)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(pool, "_run_original_read", marked)
+    update_receipt(runtime, "text", OWNER, ORIGINAL, recovery_next_at=clock.now+3700, recovery_retry_after_seconds=3700)
+    clock.now += 3699
+    pool.recover_one(background=True)
+    assert not reads and "_listing_original_read" not in row(runtime, "text", OWNER, ORIGINAL)
+    clock.now += 1
+    pool.recover_one(background=True)
+    assert done.wait(3)
+    pool.recover_one(background=True)
+    assert reads == [original["request_message_id"]] and sent == [ORIGINAL]
+    assert not backend.session.post.called
+    assert program.ready_keys(store) == [original["_product_work_key"]]
+
+
+@pytest.mark.usefixtures("program_clocks")
+def test_program_late_original_changed_answer_parent_cannot_resume(runtime):
+    original, sent, _ = stopped_program_turn(runtime)
+    clock, _, store, pool, text, _ = runtime
+    update_receipt(runtime, "text", OWNER, ORIGINAL, request_parent_message_id="other-parent")
+    clock.now += 300
+    pool.recover_one()
+    bad = row(runtime, "text", OWNER, ORIGINAL)
+    assert bad["recovery_reason"] == "REQUEST_PARENT_MISMATCH"
+    assert bad["status"] != "succeeded" and not bad.get("_completion")
+    assert sent == [ORIGINAL] and original["request_id"] == ORIGINAL
+    assert not program.ready_keys(store) and row(runtime, "text", OWNER, PRIOR) is None
