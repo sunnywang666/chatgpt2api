@@ -595,3 +595,168 @@ def test_fresh_tail_is_used_and_rechecked_without_rewriting_original(task, bound
 def test_no_final_two_processes_keep_one_successor_and_one_claim(task):
     from test.test_explicit_unknown_successor import test_two_processes_cannot_register_two_successors_and_only_one_can_claim
     test_two_processes_cannot_register_two_successors_and_only_one_can_claim(no_final(task))
+
+
+@pytest.mark.parametrize("mode", ["no_final", "incomplete"])
+@pytest.mark.parametrize("inject_busy", [False, True])
+def test_no_final_real_binding_attachment_guard(task, bound_chat, monkeypatch, inject_busy, mode):
+    import services.conversation_binding_service as binding
+    import base64
+    from services.account_request_pacing import AccountRequestClock
+    from services.config import config
+    from services.openai_backend_api import OpenAIBackendAPI
+    from services.pool_admission import AccountAuthorityBusy
+    from services.protocol.conversation import conversation_events
+    from test.test_image_thread_continuity import SOURCE
+    from test.test_incomplete_compact_successor import install_incomplete
+    from test.test_combined_copy_derivation import branch, legacy_prompt
+    from services.combined_copy_derivation import MODEL, EFFORT
+
+    if mode == "no_final":
+        h = no_final(task)
+        # Synthetic retained input itself contains the image attachment.
+        old = row(h.service)
+        body = h.service.store.load_input(old["_input_ref"])
+        body["messages"] = [{"role": "user", "content": [{"type": "image", "data": SOURCE, "mime": "image/png"}]}]
+        ref = h.service.store.save_input(body)
+        _, digest = h.service._submission_identity("owner", body)
+        with h.service.store.transaction() as db:
+            old = h.service.store.read_receipt(db, "text", "owner", "old")
+            old["_input_ref"] = ref
+            h.service.store.write_receipt(db, "text", "owner", "old", old)
+            db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?", (digest, "owner", "old"))
+        h.old = row(h.service)
+        h.body = body
+        bound_chat.document = graph(h)
+        expected_tail = "tool"
+    else:
+        input_body = {
+            "model": MODEL,
+            "thinking_effort": EFFORT,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": legacy_prompt([branch(0), branch(1)])},
+                        {"type": "text", "text": '{"image_ref":"source-a"}'},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64," + base64.b64encode(SOURCE).decode()},
+                        },
+                    ],
+                }
+            ],
+        }
+        h = install_incomplete(task, input_body=input_body)
+        bound_chat.document = h.document
+        expected_tail = "active"
+    h.service.submit("owner", h.envelope)
+    h.service.runner = bound_chat.service.complete_text
+    bound_chat.document["is_archived"] = False
+    bound_chat.accounts.get_bound_text_access_token.return_value = "fixture"
+    clock = AccountRequestClock("synthetic-nofinal")
+    for name in ("account_request_interval_secs", "account_message_interval_secs"):
+        monkeypatch.setattr(type(config), name, property(lambda _: 0))
+    monkeypatch.setattr(h.admission, "_prepare_firstsend_model_capability", lambda _ctx: None)
+    monkeypatch.setattr(h.admission, "wait_capacity", lambda *_: None)
+    uploads, outbound, sent, guard_rows = [], [], [], []
+    real_guard = h.admission._before_send_guard
+
+    def guard(ctx, *, send_call_started=False):
+        r = ctx.receipt()
+        guard_rows.append(
+            {
+                k: r.get(k)
+                for k in (
+                    "parent_message_id",
+                    "request_parent_message_id",
+                    "_submission_parent_message_id",
+                    "_submission_started",
+                )
+            }
+        )
+        if inject_busy and len(guard_rows) == 1:
+            raise AccountAuthorityBusy("account authority busy")
+        return real_guard(ctx, send_call_started=send_call_started)
+
+    monkeypatch.setattr(h.admission, "_before_send_guard", guard)
+
+    class Backend:
+        base_url = "https://chatgpt.com"
+        _conversation_payload = OpenAIBackendAPI._conversation_payload
+        _api_messages_to_conversation_messages = OpenAIBackendAPI._api_messages_to_conversation_messages
+        _normalize_thinking_effort = staticmethod(OpenAIBackendAPI._normalize_thinking_effort)
+        stream_conversation = OpenAIBackendAPI.stream_conversation
+
+        def __init__(self, access_token):
+            assert access_token == "fixture"
+            self.access_token = access_token
+            self.session = SimpleNamespace(post=self.post)
+
+        def close(self):
+            pass
+
+        def _bootstrap(self):
+            pass
+
+        def _get_chat_requirements(self):
+            return None
+
+        def _chat_target(self):
+            return "/backend-api/conversation", "UTC"
+
+        def _conversation_headers(self, *_args):
+            return {}
+
+        def _get_conversation(self, chat, **_kwargs):
+            assert chat == "original-chat"
+            return deepcopy(bound_chat.document)
+
+        def _upload_image(self, *_args):
+            uploads.append(True)
+            return {
+                "file_id": "synthetic",
+                "width": 3,
+                "height": 4,
+                "file_size": len(SOURCE),
+                "mime_type": "image/png",
+                "file_name": "fixture.png",
+            }
+
+        def post(self, url, **kwargs):
+            outbound.append(json.loads(kwargs["data"]))
+
+            def transport(*_args, **_kwargs):
+                sent.append(True)
+                raise RuntimeError("synthetic transport reached; no network")
+
+            return clock.request(
+                transport,
+                "POST",
+                url,
+                _account_prepared_authority=("original-account", "physical", "fixture", "web"),
+                **kwargs,
+            )
+
+    monkeypatch.setattr(binding, "OpenAIBackendAPI", Backend)
+    monkeypatch.setattr(binding, "conversation_events", conversation_events)
+    ctx = h.admission.claim_next()
+    assert ctx and ctx.request_id == "successor"
+    h.admission.execute(ctx)
+    result = row(h.service, "successor")
+    assert len(uploads) == 1 and len(outbound) == 1 and guard_rows
+    assert outbound[0]["parent_message_id"] == expected_tail
+    assert outbound[0]["messages"][0]["id"] == result["request_message_id"]
+    assert guard_rows[0]["request_parent_message_id"] == expected_tail
+    assert guard_rows[0]["_submission_parent_message_id"] == "previous-answer"
+    assert guard_rows[0]["_submission_parent_message_id"] != expected_tail
+    assert guard_rows[0]["_submission_started"] is False
+    assert len(guard_rows) == (2 if inject_busy else 1) and len(sent) == 1
+    assert all(
+        r["request_parent_message_id"] == expected_tail
+        and not r["_submission_started"]
+        and r["_submission_parent_message_id"] == "previous-answer"
+        for r in guard_rows
+    )
+    assert result["_submission_parent_message_id"] == "previous-answer"
+    assert result["request_parent_message_id"] == expected_tail

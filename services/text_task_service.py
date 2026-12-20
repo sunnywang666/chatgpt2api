@@ -7890,6 +7890,16 @@ class TextTaskService:
                     or preserve_submission_parent) and not missing_attempt:
                 # The immutable predecessor link keeps its submitted root;
                 # request_parent_message_id records the actual fresh tool tail.
+                ctx = current_request.get()
+                if (claim and ctx is not None and ctx.claim == claim and ctx.request_id == request_id
+                        and ctx.owner == owner and cursor.get("_submission_parent_message_id")
+                        and cursor.get("request_parent_message_id")):
+                    # Only this in-memory call may use its freshly verified tail.
+                    # Never replace the predecessor's original submission root.
+                    ctx._prepared_preserved_cursor = (
+                        claim, receipt.get("request_message_id"), receipt.get("conversation_id"),
+                        receipt.get("_submission_parent_message_id"), cursor["request_parent_message_id"],
+                        cursor["_submission_parent_message_id"])
                 cursor = {k: v for k, v in cursor.items() if k != "_submission_parent_message_id"}
             self._update(owner, request_id, **cursor)
         if body.get("_forward"):

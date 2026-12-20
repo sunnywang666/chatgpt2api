@@ -6,9 +6,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from services.account_request_pacing import AccountRequestClock
 from services.config import config
 from services.request_context import executing
+from services.openai_backend_api import OpenAIBackendAPI as _PreparedActualBackend
+from test import test_image_thread_continuity as _prepared_images
+
+prepared_authority_runtime = _prepared_images.runtime
+_PREPARED_SOURCE = _prepared_images.SOURCE
 
 
 class Response:
@@ -2991,3 +2998,723 @@ def test_manual_read_fifo_ticket_survives_credited_wait_and_hard_failure_cleans_
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# Prepared authority contention: retain only this original in-memory payload.
+def _authority_case(r, monkeypatch, *, failure="once", change=None, history=False):
+    from services.pool_admission import AccountAuthorityBusy
+    from services.text_task_service import TextTaskService
+
+    text = TextTaskService(r.store.path, runner=lambda *_a, **_kw: None, admission=r.admission, clock=lambda: 1000.0)
+    r.admission.register("text", lambda *_args: None)
+    messages = [{"role": "user", "content": [{"type": "image", "data": _PREPARED_SOURCE, "mime": "image/png"}]}]
+    if history:
+        messages[:0] = [
+            {"role": "user", "content": "previous turn"},
+            {"role": "assistant", "content": "previous answer"},
+        ]
+    text.submit(
+        "fixture-owner",
+        {
+            "client_request_id": "authority-original",
+            "client_conversation_id": "fixture-client",
+            "model": "fixture-text",
+            "messages": messages,
+        },
+    )
+
+    def read_text(rid):
+        with r.store.connect() as db:
+            return r.store.read_receipt(db, "text", "fixture-owner", rid)
+
+    r.read = read_text
+    ctx = r.admission.claim_next()
+    assert ctx
+    with r.store.connect() as db:
+        input_hash = db.execute(
+            "SELECT request_hash FROM requests WHERE owner=? AND id=?", (ctx.owner, ctx.request_id)
+        ).fetchone()[0]
+    ctx._prepared_input_identity = (input_hash, r.read("authority-original")["_input_ref"])
+    mid = "fixture-original-message"
+    conversation = "fixture-conversation"
+    parent = "fixture-parent"
+    r.admission.update_claim(
+        ctx,
+        request_message_id=mid,
+        conversation_id=conversation,
+        parent_message_id=parent,
+        request_parent_message_id=parent,
+        _submission_parent_message_id=parent,
+        provider_binding_id="binding-0",
+        client_conversation_id="fixture-client",
+    )
+    clock = AccountRequestClock("fixture-authority")
+    for name in ("account_request_interval_secs", "account_message_interval_secs"):
+        monkeypatch.setattr(type(config), name, property(lambda _: 0))
+    monkeypatch.setattr(ctx, "image_capability_refresh", lambda: None)
+    original_guard = r.admission._before_send_guard
+    calls = []
+    waits = []
+    sent = []
+    uploads = []
+
+    def guard(context, *, send_call_started=False):
+        calls.append(context.claim)
+        if failure == "always" or len(calls) == 1:
+            raise AccountAuthorityBusy("account authority busy")
+        return original_guard(context, send_call_started=send_call_started)
+
+    monkeypatch.setattr(r.admission, "_before_send_guard", guard)
+
+    def wait(_generation, _timeout):
+        assert clock.turn_lock.acquire(blocking=False)
+        clock.turn_lock.release()
+        assert clock.lock.acquire(blocking=False)
+        clock.lock.release()
+        waits.append(True)
+        if change:
+            change(r, ctx)
+
+    monkeypatch.setattr(r.admission, "wait_capacity", wait)
+    backend = _PreparedActualBackend.__new__(_PreparedActualBackend)
+    backend.access_token = "fixture-token"
+    backend.text_request_message_id = mid
+
+    def upload(*_args):
+        uploads.append(True)
+        return {
+            "file_id": "fixture",
+            "width": 3,
+            "height": 4,
+            "file_size": len(_PREPARED_SOURCE),
+            "mime_type": "image/png",
+            "file_name": "f.png",
+        }
+
+    backend._upload_image = upload
+    messages = backend._api_messages_to_conversation_messages(
+        [{"role": "user", "content": [{"type": "image", "data": _PREPARED_SOURCE, "mime": "image/png"}]}]
+    )
+    payload = {"action": "next", "messages": messages, "conversation_id": conversation, "parent_message_id": parent}
+    authority = ("account-0", "fixture-upstream", "fixture-token", "web")
+
+    def send(*a, **kw):
+        sent.append(json.loads(kw["data"]))
+        return Response()
+
+    return ctx, clock, payload, authority, send, calls, waits, sent, uploads
+
+
+def test_prepared_authority_transient_busy_reuses_one_upload(prepared_authority_runtime, monkeypatch):
+    r = prepared_authority_runtime
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(r, monkeypatch)
+    with executing(ctx):
+        response = clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            data=json.dumps(payload),
+            _account_prepared_authority=authority,
+        )
+    response.close()
+    assert len(uploads) == len(sent) == len(waits) == 1 and len(calls) == 2
+    assert sent[0] == payload and ctx.receipt()["_submission_started"] is True
+    assert not hasattr(ctx, "_prepared_authority_fence")
+
+
+def test_prepared_authority_persistent_busy_returns_original_unsent(prepared_authority_runtime, monkeypatch):
+    from services.pool_admission import AccountAuthorityBusy
+
+    r = prepared_authority_runtime
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(
+        r, monkeypatch, failure="always"
+    )
+    with executing(ctx), pytest.raises(AccountAuthorityBusy):
+        clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            data=json.dumps(payload),
+            _account_prepared_authority=authority,
+        )
+    row = r.read("authority-original")
+    assert len(calls) == 3 and len(waits) == 2 and not sent and len(uploads) == 1
+    assert (
+        row["status"] == "queued"
+        and not row["_submission_started"]
+        and row["waiting"]["reasons"] == ["account_authority_busy"]
+    )
+    assert not hasattr(ctx, "_prepared_authority_fence")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "pause",
+        "identity",
+        "token",
+        "binding",
+        "disabled",
+        "account_id",
+        "parent",
+        "request_parent",
+        "submission_parent",
+        "input",
+        "input_hash",
+        "model",
+        "cancelled",
+        "expired",
+        "unknown",
+        "sent",
+        "stop",
+    ],
+)
+def test_prepared_authority_rechecks_changes_before_transport(prepared_authority_runtime, monkeypatch, change):
+    from services.request_context import AdmissionLost
+
+    r = prepared_authority_runtime
+
+    def mutate(r, ctx):
+        if change == "stop":
+            r.admission._stop.set()
+            return
+        if change == "input_hash":
+            with r.store.transaction() as db:
+                db.execute(
+                    "UPDATE requests SET request_hash=? WHERE owner=? AND id=?",
+                    ("different-hash", ctx.owner, ctx.request_id),
+                )
+            return
+        if change == "token":
+            rows = r.admission._rows
+            monkeypatch.setattr(
+                r.admission, "_rows", lambda: [dict(a, access_token="different-token") for a in rows()]
+            )
+            return
+        if change in ("identity", "binding", "disabled", "account_id"):
+            updates = {
+                "identity": {"provider_account_identity": "different"},
+                "binding": {"conversation_binding_ids": ["different-binding"]},
+                "disabled": {"status": "禁用"},
+                "account_id": {"account_id": "different-account"},
+            }
+            r.admission.accounts.update_account("fixture-token", updates[change], quiet=True)
+            return
+        fields = {
+            "pause": {"_send_hold": True},
+            "parent": {"parent_message_id": "different-parent"},
+            "request_parent": {"request_parent_message_id": "different-parent"},
+            "submission_parent": {"_submission_parent_message_id": "different-parent"},
+            "input": {"_input_ref": "different-input"},
+            "model": {"model": "different-model"},
+            "cancelled": {"status": "cancelled"},
+            "expired": {"_claim_until": 999},
+            "unknown": {"upstream_outcome": "unknown", "upstream_submission_started": True},
+            "sent": {"_submission_started": True},
+        }
+        r.admission.update_claim(ctx, **fields[change])
+
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(r, monkeypatch, change=mutate)
+    preflights = []
+    with executing(ctx), pytest.raises(AdmissionLost):
+        clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            data=json.dumps(payload),
+            _account_prepared_authority=authority,
+            _account_request_preflight=lambda _read: preflights.append(True),
+        )
+    assert not sent and len(uploads) == 1
+    if change in (
+        "identity",
+        "token",
+        "binding",
+        "disabled",
+        "account_id",
+        "pause",
+        "cancelled",
+        "unknown",
+        "sent",
+        "expired",
+    ):
+        assert preflights == [True]
+
+
+def test_prepared_authority_unrelated_snapshot_change_reloads_and_rechecks(prepared_authority_runtime, monkeypatch):
+    r = prepared_authority_runtime
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(r, monkeypatch)
+    # Exercise the real final guard, including its whole-account snapshot comparison.
+    original_guard = type(r.admission)._before_send_guard.__get__(r.admission)
+    monkeypatch.setattr(r.admission, "_before_send_guard", original_guard)
+    compare = r.admission._same_account_authority
+    comparisons = []
+
+    def changed_once(old, new):
+        comparisons.append((len(old), len(new)))
+        return False if len(comparisons) == 1 else compare(old, new)
+
+    monkeypatch.setattr(r.admission, "_same_account_authority", changed_once)
+    with executing(ctx):
+        response = clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            data=json.dumps(payload),
+            _account_prepared_authority=authority,
+        )
+    response.close()
+    assert len(comparisons) == 2 and len(uploads) == len(sent) == len(waits) == 1
+    assert ctx.receipt()["_submission_started"] is True
+
+
+def test_prepared_authority_without_identity_keeps_original_behavior(prepared_authority_runtime, monkeypatch):
+    from services.request_context import AdmissionLost
+
+    r = prepared_authority_runtime
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(
+        r, monkeypatch, failure="always"
+    )
+    with executing(ctx), pytest.raises(AdmissionLost):
+        clock.request(send, "POST", "https://fixture.invalid/backend-api/conversation", data=json.dumps(payload))
+    assert len(calls) == 1 and not waits and not sent
+
+
+def test_prepared_authority_respects_earlier_outer_deadline(prepared_authority_runtime, monkeypatch):
+    from services.account_request_pacing import AccountRequestDeadlineExceeded
+
+    r = prepared_authority_runtime
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(
+        r, monkeypatch, failure="always"
+    )
+
+    def slow_wait(*args):
+        time.sleep(0.04)
+
+    monkeypatch.setattr(r.admission, "wait_capacity", slow_wait)
+    with executing(ctx), pytest.raises(AccountRequestDeadlineExceeded):
+        clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            data=json.dumps(payload),
+            _account_prepared_authority=authority,
+            _account_request_deadline_monotonic=time.monotonic() + 0.01,
+        )
+    assert not sent and len(uploads) == 1
+
+
+def test_prepared_authority_total_budget_stops_retries(prepared_authority_runtime, monkeypatch):
+    from services.pool_admission import AccountAuthorityBusy
+
+    r = prepared_authority_runtime
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(
+        r, monkeypatch, failure="always"
+    )
+    actual = time.monotonic
+    offset = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: actual() + offset[0])
+
+    def exhaust(*args):
+        offset[0] = 31.0
+
+    monkeypatch.setattr(r.admission, "wait_capacity", exhaust)
+    with executing(ctx), pytest.raises(AccountAuthorityBusy):
+        clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            data=json.dumps(payload),
+            _account_prepared_authority=authority,
+        )
+    assert len(calls) == 1 and not sent and len(uploads) == 1
+    assert r.read("authority-original")["waiting"]["reasons"] == ["account_authority_busy"]
+
+
+def test_prepared_authority_multi_send_is_not_deferred(prepared_authority_runtime, monkeypatch):
+    from services.request_context import AdmissionLost
+
+    r = prepared_authority_runtime
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(
+        r, monkeypatch, failure="always"
+    )
+    r.admission.update_claim(ctx, _expected_sends=2)
+    with executing(ctx), pytest.raises(AdmissionLost):
+        clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            data=json.dumps(payload),
+            _account_prepared_authority=authority,
+        )
+    assert len(calls) == 1 and not waits and not sent
+
+
+def test_prepared_authority_lost_heartbeat_never_reaches_second_preflight(prepared_authority_runtime, monkeypatch):
+    from services.request_context import AdmissionLost
+
+    r = prepared_authority_runtime
+
+    def lost(r, ctx):
+        ctx._preparation_until = (999, time.monotonic() - 1)
+        ctx._renewal_ended.set()
+
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(r, monkeypatch, change=lost)
+    preflights = []
+    with executing(ctx), pytest.raises(AdmissionLost):
+        clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            data=json.dumps(payload),
+            _account_prepared_authority=authority,
+            _account_request_preflight=lambda _read: preflights.append(True),
+        )
+    assert preflights == [True] and not sent and len(uploads) == 1
+
+
+def test_prepared_authority_settings_lock_respects_remaining_budget(
+    prepared_authority_runtime, monkeypatch, tmp_path
+):
+    import fcntl
+    from services.pool_admission import AccountAuthorityBusy
+
+    admission = prepared_authority_runtime.admission
+    monkeypatch.setattr(admission, "settings", None)
+    monkeypatch.setattr(config, "_resource_path", tmp_path / "resources.json")
+    with (tmp_path / "resources.lock").open("a+b") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started = time.monotonic()
+        with pytest.raises(AccountAuthorityBusy), admission._settings_guard(deadline=started + 0.03):
+            pytest.fail("exclusive settings lock must prevent entry")
+        assert time.monotonic() - started < 0.5
+        fcntl.flock(held, fcntl.LOCK_UN)
+    with admission._settings_guard(deadline=time.monotonic() + 0.5):
+        pass
+
+
+def test_prepared_authority_product_pause_blocks_retry_preflight(prepared_authority_runtime, monkeypatch):
+    from services.request_context import AdmissionLost
+
+    r = prepared_authority_runtime
+
+    def pause(r, _ctx):
+        with r.admission.store.transaction() as db:
+            r.admission.store.set_runtime(
+                db,
+                "product-work-fixture",
+                {"admission_control": {"state": "paused", "version": 1, "slot_held": False}},
+            )
+
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(r, monkeypatch, change=pause)
+    r.admission.update_claim(ctx, _product_work_key="product-work-fixture")
+    preflights = []
+    with executing(ctx), pytest.raises(AdmissionLost):
+        clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            data=json.dumps(payload),
+            _account_prepared_authority=authority,
+            _account_request_preflight=lambda _read: preflights.append(True),
+        )
+    assert preflights == [True] and not sent and len(uploads) == 1
+
+
+@pytest.mark.parametrize("mode", ["first", "verified_tail", "history"])
+def test_prepared_authority_actual_text_stream_cursor_paths(prepared_authority_runtime, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    r = prepared_authority_runtime
+    ctx, clock, _payload, authority, _send, calls, waits, sent, uploads = _authority_case(
+        r, monkeypatch, history=mode == "history"
+    )
+    uploads.clear()
+    if mode == "first":
+        r.admission.update_claim(ctx, conversation_id="", parent_message_id="")
+        conversation, actual_root = "", ""
+    else:
+        r.admission.update_claim(ctx, conversation_id="fixture-conversation", parent_message_id="old-frozen-root")
+        conversation, actual_root = "fixture-conversation", "verified-new-tail"
+    backend = _PreparedActualBackend.__new__(_PreparedActualBackend)
+    backend.access_token = "fixture-token"
+    backend.base_url = "https://chatgpt.com"
+    backend.text_request_message_id = "fixture-original-message"
+    backend.text_cursor_callback = lambda fields: r.admission.update_claim(ctx, **fields)
+    backend._bootstrap = lambda: None
+    backend._get_chat_requirements = lambda: None
+    backend._chat_target = lambda: ("/backend-api/conversation", "UTC")
+    backend._conversation_headers = lambda *_args: {}
+
+    def upload(*_args):
+        uploads.append(True)
+        return {
+            "file_id": "fixture",
+            "width": 3,
+            "height": 4,
+            "file_size": len(_PREPARED_SOURCE),
+            "mime_type": "image/png",
+            "file_name": "f.png",
+        }
+
+    backend._upload_image = upload
+
+    def transport(_method, _url, **kw):
+        sent.append(json.loads(kw["data"]))
+        return Response()
+
+    backend.session = SimpleNamespace(
+        post=lambda url, **kw: clock.request(transport, "POST", url, _account_prepared_authority=authority, **kw)
+    )
+
+    class ReachedStream(Exception):
+        pass
+
+    def stop_after_transport(*_args, **_kwargs):
+        raise ReachedStream()
+
+    backend._iter_sse_payloads_capped = stop_after_transport
+
+    def real_execution(_context, body):
+        with pytest.raises(ReachedStream):
+            next(
+                backend.stream_conversation(
+                    messages=body["messages"],
+                    model="fixture-text",
+                    conversation_id=conversation,
+                    parent_message_id=actual_root,
+                )
+            )
+
+    r.admission.register("text", real_execution)
+    monkeypatch.setattr(r.admission, "_prepare_firstsend_model_capability", lambda _context: None)
+    del ctx._prepared_input_identity  # execute must establish it from the retained input.
+    r.admission.execute(ctx)
+    assert len(uploads) == len(sent) == len(waits) == 1 and len(calls) == 2
+    receipt = r.read("authority-original")
+    assert receipt["_submission_parent_message_id"] == sent[0]["parent_message_id"]
+    assert sent[0]["messages"][-1]["id"] == receipt["request_message_id"]
+    if mode == "history":
+        assert len(sent[0]["messages"]) == 3
+        assert receipt["request_parent_message_id"] == sent[0]["messages"][-2]["id"] != actual_root
+    else:
+        assert receipt["request_parent_message_id"] == sent[0]["parent_message_id"]
+    if mode == "first":
+        assert (
+            "conversation_id" not in sent[0]
+            and not receipt.get("conversation_id")
+            and not receipt.get("parent_message_id")
+        )
+    else:
+        assert sent[0]["conversation_id"] == conversation and receipt["parent_message_id"] == "old-frozen-root"
+        assert sent[0]["parent_message_id"] == "verified-new-tail"
+
+
+def test_prepared_authority_stop_wakes_actual_capacity_wait(prepared_authority_runtime, monkeypatch):
+    from services.request_context import AdmissionLost
+
+    r = prepared_authority_runtime
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(
+        r, monkeypatch, failure="always"
+    )
+    reached = threading.Event()
+    errors = []
+    actual_wait = type(r.admission).wait_capacity.__get__(r.admission)
+
+    def wait(generation, timeout):
+        reached.set()
+        actual_wait(generation, timeout)
+
+    monkeypatch.setattr(r.admission, "wait_capacity", wait)
+
+    def run():
+        try:
+            with executing(ctx):
+                clock.request(
+                    send,
+                    "POST",
+                    "https://fixture.invalid/backend-api/conversation",
+                    data=json.dumps(payload),
+                    _account_prepared_authority=authority,
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert reached.wait(2)
+    started = time.monotonic()
+    r.admission.stop(timeout=0)
+    thread.join(1)
+    assert not thread.is_alive() and time.monotonic() - started < 1
+    assert len(calls) == 1 and not sent and len(uploads) == 1 and len(errors) == 1
+    assert isinstance(errors[0], AdmissionLost) or type(errors[0]).__name__ == "BackgroundReadStopped"
+
+
+def test_prepared_authority_image_receipt_keeps_original_rejection(prepared_authority_runtime, monkeypatch):
+    from services.pool_admission import AccountAuthorityBusy
+    from services.request_context import AdmissionLost
+
+    r = prepared_authority_runtime
+    r.submit("image-original", thread=None)
+    ctx = r.admission.claim_next()
+    r.admission.update_claim(
+        ctx,
+        request_message_id="fixture-message",
+        conversation_id="fixture-conversation",
+        parent_message_id="fixture-parent",
+        request_parent_message_id="fixture-parent",
+        _submission_parent_message_id="fixture-parent",
+        provider_binding_id="binding-0",
+        client_conversation_id="fixture-client",
+    )
+    calls = []
+
+    def guard(*_args, **_kwargs):
+        calls.append(True)
+        raise AccountAuthorityBusy("account authority busy")
+
+    monkeypatch.setattr(r.admission, "_before_send_guard", guard)
+    with executing(ctx), pytest.raises(AdmissionLost) as exc:
+        ctx.before_send_with_marker(
+            defer_prepared_capacity=True,
+            prepared_message_id="fixture-message",
+            prepared_authority=("account-0", "fixture-upstream", "fixture-token", "web"),
+            prepared_cursor=("fixture-conversation", "fixture-parent", "fixture-parent"),
+        )
+    assert not isinstance(
+        exc.value,
+        __import__("services.pool_admission", fromlist=["PreparedAuthorityDeferred"]).PreparedAuthorityDeferred,
+    )
+    assert calls == [True] and not hasattr(ctx, "_prepared_authority_fence")
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["missing_root", "wrong_root", "different_conversation", "multiple_messages", "missing_binding", "mutable_json"],
+)
+def test_prepared_authority_unproven_actual_root_does_not_defer(prepared_authority_runtime, monkeypatch, change):
+    from services.request_context import AdmissionLost
+
+    r = prepared_authority_runtime
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(
+        r, monkeypatch, failure="always"
+    )
+    if change == "missing_root":
+        r.admission.update_claim(ctx, _submission_parent_message_id="")
+    if change == "wrong_root":
+        r.admission.update_claim(ctx, _submission_parent_message_id="another-root")
+    if change == "different_conversation":
+        payload["conversation_id"] = "another-conversation"
+    if change == "multiple_messages":
+        payload["messages"].insert(0, dict(payload["messages"][0], id="other"))
+    if change == "missing_binding":
+        r.admission.update_claim(ctx, provider_binding_id="")
+    kwargs = {"json": payload} if change == "mutable_json" else {"data": json.dumps(payload)}
+    with executing(ctx), pytest.raises(AdmissionLost):
+        clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            _account_prepared_authority=authority,
+            **kwargs,
+        )
+    assert len(calls) == 1 and not waits and not sent and len(uploads) == 1
+
+
+@pytest.mark.parametrize("state", ["missing", "closing", "unheld", "paused", "other_owner"])
+def test_prepared_authority_invalid_product_parent_stops_before_retry_preflight(
+    prepared_authority_runtime, monkeypatch, state
+):
+    from services.request_context import AdmissionLost
+
+    r = prepared_authority_runtime
+
+    def mutate(r, ctx):
+        if state == "missing":
+            return
+        control = {"state": "active", "version": 1, "slot_held": True}
+        parent = {
+            "key": "product-work-fixture",
+            "owner": ctx.owner,
+            "source": None,
+            "state": "active",
+            "slot_held": True,
+            "admission_control": control,
+        }
+        if state == "closing":
+            parent["state"] = "closing"
+        if state == "unheld":
+            parent["slot_held"] = False
+        if state == "paused":
+            control["state"] = "paused"
+        if state == "other_owner":
+            parent["owner"] = "another-owner"
+        with r.store.transaction() as db:
+            r.store.set_runtime(db, "product-work-fixture", parent)
+
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(r, monkeypatch, change=mutate)
+    r.admission.update_claim(ctx, _product_work_key="product-work-fixture")
+    preflights = []
+    with executing(ctx), pytest.raises(AdmissionLost):
+        clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            data=json.dumps(payload),
+            _account_prepared_authority=authority,
+            _account_request_preflight=lambda _read: preflights.append(True),
+        )
+    assert preflights == [True] and not sent and len(uploads) == 1
+
+
+@pytest.mark.parametrize("change", ["no_verified_execution", "changed_hash_before_guard"])
+def test_prepared_authority_requires_original_verified_execution(prepared_authority_runtime, monkeypatch, change):
+    from services.request_context import AdmissionLost
+
+    r = prepared_authority_runtime
+    ctx, clock, payload, authority, send, calls, waits, sent, uploads = _authority_case(
+        r, monkeypatch, failure="always"
+    )
+    if change == "no_verified_execution":
+        del ctx._prepared_input_identity
+    else:
+        with r.store.transaction() as db:
+            db.execute(
+                "UPDATE requests SET request_hash=? WHERE owner=? AND id=?", ("new-hash", ctx.owner, ctx.request_id)
+            )
+    with executing(ctx), pytest.raises(AdmissionLost):
+        clock.request(
+            send,
+            "POST",
+            "https://fixture.invalid/backend-api/conversation",
+            data=json.dumps(payload),
+            _account_prepared_authority=authority,
+        )
+    assert len(calls) == 1 and not waits and not sent
+
+
+def test_prepared_authority_snapshot_releases_reader_before_waiting_for_durable_requeue(
+    prepared_authority_runtime, monkeypatch
+):
+    from services.pool_admission import AccountAuthorityBusy
+
+    r = prepared_authority_runtime
+    ctx, _, _, _, _, _, _, sent, _ = _authority_case(r, monkeypatch)
+    reject = r.admission._reject_before_send
+    release_attempt = []
+    with r.store.connect() as other:
+        other.execute("BEGIN EXCLUSIVE")
+
+        def requeue(context, error):
+            release_attempt.append(time.monotonic())
+            other.rollback()  # Release the competing writer only after the read gave up.
+            reject(context, error)
+
+        monkeypatch.setattr(r.admission, "_reject_before_send", requeue)
+        started = time.monotonic()
+        ctx._prepared_authority_deadline = started + 0.04
+        with pytest.raises(AccountAuthorityBusy), r.admission._prepared_read(ctx) as db:
+            db.execute("SELECT id FROM requests LIMIT 1").fetchone()
+    assert len(release_attempt) == 1 and release_attempt[0] - started < 0.8
+    assert not sent and r.read(ctx.request_id)["status"] == "queued"

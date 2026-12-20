@@ -604,14 +604,22 @@ class ConfigStore:
             return result
 
     @contextmanager
-    def resource_settings_guard(self):
+    def resource_settings_guard(self, *, wait_if_busy=None):
         """Keep a claim/send check ordered with a settings revision change."""
         # Shared readers must remain concurrent. The file lock prevents a
         # revision change; the in-process lock belongs only to short reads/writes.
         # Holding it across yield serializes unrelated claim/capability reads.
         self._resource_path.parent.mkdir(parents=True, exist_ok=True)
         with self._resource_path.with_suffix(".lock").open("a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH)
+            if wait_if_busy is None:
+                fcntl.flock(lock, fcntl.LOCK_SH)
+            else:
+                while True:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        wait_if_busy()
             try:
                 yield
             finally:
