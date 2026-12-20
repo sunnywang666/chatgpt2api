@@ -703,3 +703,83 @@ def test_public_scan_metadata_is_derived_and_allowlisted():
     assert 'recovery_last_read_error' not in projected
     assert 'recovery_scan_progress' not in projected
     assert 'DO_NOT_STORE' not in json.dumps(projected)
+
+
+@pytest.mark.parametrize("listed,winner", [(1, "new"), (1, "old-0"), (0, "old-0"), (1, "both")])
+def test_drift_shorter_head_finishes_after_cooled_originals(tmp_path, clock, listed, winner):
+    row, backend = receipt(), Backend([])
+    _drift_after_local_wait(clock, row, backend)
+    for failure in row[SCAN]["failed_reads"].values():
+        failure["next_at"] = clock.wall + 600
+    # Recent-list membership and direct access are independent. The old
+    # candidates remain readable even though none is on the new short page.
+    backend._list_recent_conversations = mock.Mock(return_value=[{"id": "new"}] * listed)
+    backend.rows = {f"old-{i}": document(f"old-{i}", not i and winner in {"old-0", "both"})
+                    for i in range(20)}
+    backend.rows["new"] = document("new", winner in {"new", "both"})
+    backend.calls.clear()
+    error = scan_error(backend, row)
+    assert not error.conversation_id and len(row[SCAN]["failed_reads"]) == 20
+    assert [cid for cid, _ in backend.calls] == ["new"] * listed
+    assert TextTaskService._safe_recovery_scan(row[SCAN]) == row[SCAN]
+
+    service, queue, reader = stored_service(tmp_path, clock, backend)
+    service._update("owner", "original", **{SCAN: row[SCAN]})
+    for _ in range(6):
+        clock.advance(901)
+        service = TextTaskService(service.path, executor=queue, recovery_reader=reader, clock=lambda: clock.wall)
+        result = service.recover("owner", "original", True)
+        if result.get("recovery_error_code") == "CONVERSATION_BINDING_MISMATCH" or result["status"] == "succeeded":
+            break
+        assert result["status"] == "unknown" and not result.get("conversation_id")
+    if winner == "both":
+        assert result["status"] == "unknown" and not result.get("conversation_id")
+        assert result["recovery_error_code"] == "CONVERSATION_BINDING_MISMATCH"
+    else:
+        assert result["status"] == "succeeded" and result["content"] == "the original answer"
+        assert result["conversation_id"] == winner
+        assert {cid for cid, _ in backend.calls if cid.startswith("old-")} == {f"old-{i}" for i in range(20)}
+        assert backend.calls[-1][0] == winner
+    assert len(queue.calls) == 1
+
+
+@pytest.mark.parametrize("size", [20, 40])
+def test_exact_full_page_boundary_retains_the_checked_anchor_for_final_read(clock, size):
+    row = receipt()
+    backend = Backend((str(i), document(str(i), i == 0)) for i in range(size))
+    for _ in range(6):
+        try:
+            located, doc = Binding._locate_text_request_conversation(backend, row)
+            break
+        except ConversationBindingError as error:
+            assert error.recovery_reason == TextRecoveryReason.REQUEST_CONVERSATION_SCAN_INCOMPLETE.value
+            row[SCAN] = copy.deepcopy(error.recovery_scan)
+            assert TextTaskService._safe_recovery_scan(row[SCAN]) == row[SCAN]
+            assert Binding._validated_recovery_scan(row, Binding._recovery_scan_identity(row)) == row[SCAN]
+            clock.advance()
+    else:
+        pytest.fail("a stable exactly full result set must reach the final detail read")
+    assert located["conversation_id"] == "0" and doc == document("0", True)
+    assert row[SCAN]["coverage_complete"] and row[SCAN]["next_offset"] == size
+    assert row[SCAN]["page_anchor"]["offset"] == size - 20
+    assert [cid for cid, _ in backend.calls] == [str(i) for i in range(size)] + ["0"]
+
+def test_empty_moved_head_rechecks_the_list_if_a_matched_detail_is_lost(clock):
+    row, backend = receipt(), Backend([])
+    _drift_after_local_wait(clock, row, backend)
+    backend._list_recent_conversations = mock.Mock(return_value=[])
+    for i in range(20):
+        backend.rows[f"old-{i}"] = document(f"old-{i}", i == 0)
+    scan_error(backend, row)
+    assert row[SCAN]["restart_from_head"] and len(row[SCAN]["matches"]) == 1
+    backend.rows["old-0"] = http_error(429, 30)
+    error = scan_error(backend, row)
+    assert error.recovery_read_error["phase"] == "matched_conversation"
+    assert error.recovery_read_error["http_status"] == 429
+    assert TextTaskService._safe_recovery_scan(row[SCAN]) == row[SCAN]
+    assert Binding._validated_recovery_scan(row, Binding._recovery_scan_identity(row)) == row[SCAN]
+    backend._list_recent_conversations.return_value = [{"id": "other"}]
+    backend.rows["other"] = document("other", True)
+    clock.advance(31)
+    conflict = scan_error(backend, row)
+    assert conflict.code == "CONVERSATION_BINDING_MISMATCH" and not conflict.conversation_id

@@ -1601,10 +1601,10 @@ class ConversationBindingService:
 
             scan["conversation_ids"].extend(page_ids)
             scan["next_offset"] += len(raw_page_ids)
+            # An empty terminal page does not advance the offset. Its preceding
+            # full page was just revalidated and remains the offset's proof.
             if raw_page_ids:
                 scan["page_anchor"] = {"offset": page_offset, "ids": raw_page_ids}
-            else:
-                scan.pop("page_anchor", None)
             scan.pop("restart_from_head", None)
             dispatch_at = cls._receipt_dispatch_time(receipt)
             covered_by_time = (
@@ -1720,6 +1720,10 @@ class ConversationBindingService:
         # Use a fresh bounded window for the exact matched conversation. A full
         # account scan may already have consumed nearly all of the 20-second
         # budget, while the durable recovery claim lasts 60 seconds.
+        # A new empty head has no offset to certify. In that case the saved
+        # checkpoint still asks for a fresh head. Only after that list GET
+        # returns empty again with the same checked match may we read it.
+        scan = cls._scan_checkpoint(scan)
         if receipt.get(RECOVERY_CONVERSATION_SCAN_FIELD) != scan:
             raise cls._scan_incomplete(scan)
 
@@ -1943,6 +1947,14 @@ class ConversationBindingService:
         # to fit it or persist a cursor the two receipt readers will reject.
         if (scan and not scan.get("restart_from_head")
                 and scan["next_offset"] < len(scan["conversation_ids"])):
+            if (scan["coverage_complete"] and not scan.get("failed_reads")
+                    and scan["next_index"] == len(scan["conversation_ids"])
+                    and len(scan["matches"]) == 1):
+                # Completed nonmatches from an earlier head need not fit in
+                # the shorter page. Never discard a pending or failed detail.
+                scan = dict(scan, conversation_ids=[scan["matches"][0]["conversation_id"]], next_index=1)
+                if scan["next_offset"]:
+                    return scan
             scan = dict(scan, next_offset=0, coverage_complete=False, time_order_valid=False,
                         last_update_time=None, restart_from_head=True)
             scan.pop("page_anchor", None)
