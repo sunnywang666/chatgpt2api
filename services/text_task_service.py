@@ -3474,8 +3474,12 @@ class TextTaskService:
                         code, retry_after = self._recovery_failure(read_error)
                         if code == "UPSTREAM_OUTCOME_UNKNOWN":
                             code = "RECOVERY_READ_FAILED"
-                        error_evidence = (safe_recovery_read_error(getattr(read_error, "recovery_read_error", None))
-                                          or self._generic_recovery_read_error(read_error))
+                        product_read = (receipt.get("_source") == "internal:listing"
+                                        and bool(receipt.get("_product_work_key")))
+                        error_evidence = (
+                            safe_recovery_read_error(getattr(read_error, "recovery_read_error", None))
+                            or self._generic_recovery_read_error(read_error, exact_original_read=product_read)
+                        )
                     elif isinstance(recovered, dict) and recovered.get("status") in {"running", "unknown"}:
                         anchor, code, phase, reason = self._safe_recovery_result(recovered, receipt)
                     if code is not None:

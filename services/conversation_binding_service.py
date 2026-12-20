@@ -6,7 +6,7 @@ import math
 import re
 import time
 from copy import deepcopy
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, nullcontext
 from datetime import datetime
 from enum import Enum
 from typing import Any
@@ -3888,12 +3888,22 @@ class ConversationBindingService:
                     # identity, never a synthetic success.
                     failure_phase = "cursor_read"
                     try:
-                        recovered = self._read_text_request_result(backend, {
-                            "provider_binding_id": binding_id, "provider_account_identity": account_identity,
-                            "client_conversation_id": client_conversation_id, "conversation_id": exact_conversation_id,
-                            "request_message_id": exact_request_message_id,
-                            "request_parent_message_id": getattr(backend, "text_request_parent_message_id", ""),
-                        }, deadline_monotonic=time.monotonic() + self.RECOVERY_EXACT_READ_TIMEOUT_SECONDS)
+                        # A product already sent its turn. Keep its position for
+                        # this one exact read instead of timing out in the local
+                        # queue, then joining it again from background recovery.
+                        # The existing read budget credits only local pacing
+                        # (including read slots), never network or provider backoff.
+                        seconds = self.RECOVERY_EXACT_READ_TIMEOUT_SECONDS
+                        product = (body.get("product_work") is not None and exact_conversation_id
+                                   and exact_request_message_id and not body.get("_public_session_ref"))
+                        with (manual_conversation_read_budget(seconds, 120.0) if product else nullcontext()):
+                            deadline = operation_effective_deadline() if product else time.monotonic() + seconds
+                            recovered = self._read_text_request_result(backend, {
+                                "provider_binding_id": binding_id, "provider_account_identity": account_identity,
+                                "client_conversation_id": client_conversation_id, "conversation_id": exact_conversation_id,
+                                "request_message_id": exact_request_message_id,
+                                "request_parent_message_id": getattr(backend, "text_request_parent_message_id", ""),
+                            }, deadline_monotonic=deadline)
                     except Exception as exc:
                         # The model turn was sent. An unproven GET result must
                         # retain occupancy and original-request recovery, even

@@ -1779,6 +1779,103 @@ class ConversationContinuationPayloadTests(unittest.TestCase):
         self.assertIn("deadline_monotonic", FakeBackend.instances[0].get_calls[1][1])
         mark_used.assert_called_once_with("token-a")
 
+    def test_bound_product_waits_its_turn_for_one_exact_result_without_losing_the_original(self):
+        """Use the real exact reader and account pacer, but no network or live clock."""
+        from services.request_context import operation_deadline, operation_effective_deadline
+
+        for variant, floor, expected in (
+            ("product", 75., True), ("fifo", 75., True), ("at_limit", 179., True), ("too_late", 181., False),
+            ("outer_deadline", 75., False), ("cooldown", 75., False), ("ordinary", 75., False),
+        ):
+            with self.subTest(variant=variant):
+                now = [1000.]
+                clock = pacing.AccountRequestClock("original-turn")
+                sent, reads = [], []
+                backend = object.__new__(OpenAIBackendAPI)
+                backend.base_url = "https://provider.invalid"
+                backend.close = lambda: None
+                backend._headers = lambda *_args: {}
+                backend.access_token = "fake"
+                backend.text_request_message_id = "request-user"
+                backend.text_request_parent_message_id = "prior-parent"
+                def transport(method, url, **kw):
+                    self.assertEqual((method, url), ("GET", "https://provider.invalid/backend-api/conversation/chat"))
+                    # The session adapter consumes the connect timeout after the account clock.
+                    self.assertEqual(kw.pop("_account_request_connect_timeout_secs"), 10.)
+                    self.assertFalse(any(k.startswith("_account_") for k in kw))
+                    reads.append((now[0], kw["timeout"]))
+                    doc = {"conversation_id": "chat", "current_node": "prior-parent", "is_archived": False}
+                    if sent:
+                        doc.update(current_node="read-final", mapping={
+                            "request-user": {"parent": "prior-parent", "message": {
+                                "id": "request-user", "author": {"role": "user"}}},
+                            "read-final": {"parent": "request-user", "message": {
+                                "id": "read-final", "author": {"role": "assistant"},
+                                "status": "finished_successfully", "end_turn": True, "channel": "final",
+                                "content": {"content_type": "text", "parts": ["verified original"]}}},
+                        })
+                    return SimpleNamespace(status_code=200, headers={}, json=lambda: doc, close=lambda: None)
+
+                def stream(*_args, **_kw):
+                    self.assertEqual(operation_effective_deadline(), 1030. if variant == "outer_deadline" else None)
+                    sent.append(now[0])
+                    if variant == "cooldown":
+                        clock.cooldown_until = now[0] + floor
+                    elif variant == "fifo":
+                        clock.ordinary_read_queue = [{"owner": "earlier", "until": now[0] + floor}]
+                    else:
+                        clock.next_request = now[0] + floor
+                    yield {"type": "conversation.delta", "conversation_id": "chat", "delta": "incomplete stream"}
+
+                def advance(seconds):
+                    if variant == "fifo":
+                        self.assertEqual(clock.ordinary_read_queue[0]["owner"], "earlier")
+                        self.assertEqual(len(clock.ordinary_read_queue), 2)
+                    now[0] += seconds
+
+                backend.session = SimpleNamespace(get=lambda url, **kw: clock.request(transport, "GET", url, **kw))
+                body = {
+                    "provider_binding_id": "binding", "provider_account_identity": "account",
+                    "client_conversation_id": "client", "conversation_id": "chat", "parent_message_id": "prior-parent",
+                    "_request_message_id": "request-user", "messages": [{"role": "user", "content": "test"}],
+                }
+                if variant != "ordinary":
+                    body["product_work"] = {"product_ref": "product-1", "step_ref": "copy"}
+                with (
+                    mock.patch("services.conversation_binding_service.account_service.get_bound_account_identity",
+                               return_value="account"),
+                    mock.patch("services.conversation_binding_service.account_service.get_bound_text_access_token",
+                               return_value="fake"),
+                    mock.patch("services.conversation_binding_service.account_service.conversation_binding_lock",
+                               return_value=nullcontext()),
+                    mock.patch("services.conversation_binding_service.account_service.mark_text_used") as mark,
+                    mock.patch("services.conversation_binding_service.OpenAIBackendAPI", return_value=backend),
+                    mock.patch("services.conversation_binding_service.conversation_events", side_effect=stream),
+                    mock.patch.object(time, "monotonic", side_effect=lambda: now[0]),
+                    mock.patch.object(time, "sleep", side_effect=advance),
+                    mock.patch.object(type(pacing.config), "account_request_interval_secs", property(lambda _: 1.0)),
+                    operation_deadline(now[0] + 30.) if variant == "outer_deadline" else nullcontext(),
+                ):
+                    if expected:
+                        result = ConversationBindingService().complete_text(body)
+                        self.assertEqual(result["content"], "verified original")
+                        self.assertEqual(result["parent_message_id"], "read-final")
+                        self.assertEqual(reads[-1][0], 1000. + floor)
+                        self.assertLessEqual(reads[-1][1], min(60., 180. - floor))
+                        self.assertGreater(reads[-1][1], 0.)
+                        mark.assert_called_once()
+                    else:
+                        with self.assertRaises(ConversationBindingError) as captured:
+                            ConversationBindingService().complete_text(body)
+                        self.assertEqual(captured.exception.code, "CONVERSATION_OUTCOME_UNKNOWN")
+                        self.assertEqual(captured.exception.original_failure_phase, "cursor_read")
+                        self.assertEqual(captured.exception._verified_sender_read[1:3], ("request-user", "prior-parent"))
+                        mark.assert_not_called()
+                self.assertIsNone(operation_effective_deadline())
+                self.assertEqual(sent, [1000.])
+                self.assertEqual(len(reads), 2 if expected else 1)
+                self.assertFalse(clock.ordinary_read_queue)
+
     def test_product_work_thinking_or_empty_stream_never_becomes_success(self) -> None:
         def document_for(kind: str) -> dict:
             if kind == "thinking":
