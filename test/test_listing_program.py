@@ -2185,6 +2185,67 @@ def test_low_space_observes_full_starts_behind_a_continuation_and_pacing():
     assert not _full_program_queue(free, choose_next(free, 100.), 100.)
 
 
+def test_critical_input_disk_defers_prefetch_across_idle_planning_and_resumes_old_turns(runtime, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+
+    pool = one_slot(runtime)
+    floor = 8 * 1024**3
+    free = floor - 1
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=free))
+    assert pool._prefetch_observation is None
+    assert pool.defer_listing_prefetch() is True
+    free = floor
+    assert pool.defer_listing_prefetch() is False
+
+    # A missed planning interval must not enable speculative uploads. It
+    # cannot stop an already accepted product or replay the first answer.
+    begin(runtime)
+    first = next_turn(runtime)
+    assert first and first.request_id == ORIGINAL
+    observed = pool._prefetch_observation
+    pool._prefetch_observation = (observed[0] - 61, *observed[1:])
+    free -= 1
+    assert pool.defer_listing_prefetch() is True
+    series_answer(runtime, first)
+    assert next_turn(runtime).request_id == PRIOR
+    assert pool.defer_listing_prefetch() is True
+    free = floor
+    assert pool.defer_listing_prefetch() is False
+
+
+def test_low_space_accounts_for_the_place_claimed_before_the_next_scan(runtime, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+    from test.test_product_work_admission import finish
+    from test.test_product_fairness import submit
+    pool = one_slot(runtime)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=11 * 1024**3))
+    old = {"product_ref": "old-a", "step_ref": "first", "fairness": dict(FAIR)}
+    submit(runtime, "other", owner=OWNER, meta=old)
+    accepted = pool.claim_next()
+    assert accepted and accepted.request_id == "other"
+    finish(runtime, "text", OWNER, accepted.request_id)
+    submit(runtime, "competing", owner=OWNER, meta={**old, "step_ref": "copy"})
+    begin(runtime)
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "_reserve_dispatch", lambda *args, **kwargs: None)
+        assert pool.claim_next() is None
+        assert pool.defer_listing_prefetch() is False
+    claim = pool.claim_next()
+    assert claim and claim.request_id == "competing"
+    # The only free place just went to another request. Do not require a
+    # second (unsuccessful) poll for the outstanding start to become visible.
+    assert pool.defer_listing_prefetch() is True
+    finish(runtime, "text", OWNER, "competing")
+    runtime[0].now += 5
+    first = pool.claim_next()
+    assert first and first.request_id == ORIGINAL
+    assert pool.defer_listing_prefetch() is False
+
+
 def test_low_space_defers_only_prefetch_while_first_turns_are_waiting(runtime, monkeypatch):
     import shutil
     from types import SimpleNamespace
