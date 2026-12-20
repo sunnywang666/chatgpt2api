@@ -246,6 +246,89 @@ def test_scan_failure_retains_only_safe_account_read_stage(clock):
     assert 'DO_NOT_STORE' not in json.dumps(row[SCAN])
 
 
+def _drift_after_local_wait(clock, row, backend):
+    cause = TimeoutError('did not reach the detail endpoint')
+    cause._account_read_diagnostic = {
+        'read_stage': 'account_wait', 'local_wait_secs': 2.5,
+        'transport_elapsed_secs': 0.0, 'elapsed_secs': 2.5,
+    }
+    backend.rows = {f'old-{i}': cause for i in range(20)}
+    scan_error(backend, row)
+    assert len(row[SCAN]['failed_reads']) == 20
+    backend.rows = {'new': document('new'), **backend.rows}
+    clock.advance(31)
+    scan_error(backend, row)
+    assert row[SCAN]['restart_from_head'] is True
+    assert row[SCAN]['next_offset'] == row[SCAN]['next_index'] == 0
+    assert row[SCAN]['matches'] == []
+
+
+def test_drift_retries_locally_blocked_details_before_another_list_timeout(clock):
+    row, backend = receipt(), Backend([])
+    _drift_after_local_wait(clock, row, backend)
+    original_list = backend._list_recent_conversations
+    backend._list_recent_conversations = mock.Mock(side_effect=TimeoutError('busy list'))
+    backend.rows['old-0'] = document('old-0', True)
+    backend.calls.clear()
+    error = scan_error(backend, row)
+    assert [cid for cid, _ in backend.calls] == [f'old-{i}' for i in range(20)]
+    backend._list_recent_conversations.assert_not_called()
+    assert error.recovery_reason == TextRecoveryReason.REQUEST_CONVERSATION_SCAN_INCOMPLETE.value
+    assert not error.conversation_id and row[SCAN]['coverage_complete'] is False
+    assert row[SCAN]['matches'] == [{'conversation_id': 'old-0', 'request_parent_message_id': 'original-parent'}]
+    assert len(row[SCAN]['failed_reads']) == 19
+    assert TextTaskService._safe_recovery_scan(row[SCAN]) == row[SCAN]
+
+    # Finishing those 19 reads cannot by itself prove unique coverage.
+    backend._list_recent_conversations = original_list
+    for i in range(1, 20):
+        backend.rows[f'old-{i}'] = document(f'old-{i}')
+    clock.advance(61)
+    scan_error(backend, row)
+    assert not row[SCAN].get('failed_reads') and row[SCAN]['coverage_complete'] is False
+    for _ in range(5):
+        if row[SCAN]['coverage_complete']:
+            break
+        assert not scan_error(backend, row).conversation_id
+    located, doc = Binding._locate_text_request_conversation(backend, row)
+    assert located['conversation_id'] == 'old-0'
+    assert Binding._read_text_request_result(backend, located, document=doc)['content'] == 'the original answer'
+
+
+def test_drift_does_not_drop_cooled_candidates_when_the_new_head_is_disjoint(clock):
+    row, backend = receipt(), Backend([])
+    _drift_after_local_wait(clock, row, backend)
+    for failure in row[SCAN]['failed_reads'].values():
+        failure['next_at'] = clock.wall + 600
+    old = copy.deepcopy(row[SCAN]['failed_reads'])
+    def slow(_):
+        clock.advance(20)
+        return document('now-0')
+    backend.rows = {f'now-{i}': document(f'now-{i}') for i in range(20)}
+    backend.rows['now-0'] = slow
+    backend.calls.clear()
+    error = scan_error(backend, row)
+    assert row[SCAN]['failed_reads'] == old
+    assert not any(cid.startswith('old-') for cid, _ in backend.calls)
+    assert not error.conversation_id and not row[SCAN]['coverage_complete']
+    assert TextTaskService._safe_recovery_scan(row[SCAN]) == row[SCAN]
+    assert Binding._validated_recovery_scan(row, Binding._recovery_scan_identity(row)) == row[SCAN]
+    assert 'now-1' in row[SCAN]['conversation_ids']
+
+
+def test_drift_detail_429_stops_before_next_candidate_or_list(clock):
+    row, backend = receipt(), Backend([])
+    _drift_after_local_wait(clock, row, backend)
+    pages = list(backend.pages)
+    backend.rows['old-0'] = http_error(429, retry=97)
+    backend.calls.clear()
+    error = scan_error(backend, row)
+    assert TextTaskService._recovery_failure(error) == ('RECOVERY_RATE_LIMITED', 97)
+    assert backend.pages == pages
+    assert [cid for cid, _ in backend.calls] == ['old-0']
+    assert not error.conversation_id and len(row[SCAN]['failed_reads']) == 20
+
+
 def test_all_failed_windows_stay_bounded_and_never_report_no_match(clock):
     row = receipt()
     backend = Backend([(f'bad-{i}', http_error(404)) for i in range(121)])
@@ -480,6 +563,48 @@ def stored_service(tmp_path, clock, backend):
     service._update('owner', 'original', **{k: v for k, v in receipt().items() if k != 'request_id'}, status='unknown',
                     error_code='CONVERSATION_OUTCOME_UNKNOWN', upstream_outcome='unknown')
     return service, queue, reader
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_restart_from_moved_head_checks_the_remainder_before_accepting_an_old_answer(tmp_path, clock, conflict):
+    row, backend = receipt(), Backend([])
+    _drift_after_local_wait(clock, row, backend)
+    service, queue, reader = stored_service(tmp_path, clock, backend)
+    service._update("owner", "original", **{SCAN: row[SCAN]})
+    with service._db() as db:
+        original_hash = db.execute("SELECT request_hash FROM requests").fetchone()[0]
+
+    # Only a single old candidate can be inspected before this read deadline.
+    def late_detail(timeout):
+        clock.tick += timeout
+        return document("old-0", True)
+    backend.rows["old-0"] = late_detail
+    backend.rows["new"] = document("new", conflict)
+    backend.calls.clear()
+    first = service.recover("owner", "original", True)
+    assert first["status"] == "unknown" and first["recovery_no_result_reads"] == 0
+    assert first["recovery_scan_progress"]["matches"] == 1
+    assert first["recovery_scan_progress"]["window_pending"] == 19
+    assert [cid for cid, _ in backend.calls] == ["old-0"]
+    for i in range(20):
+        backend.rows[f"old-{i}"] = document(f"old-{i}", i == 0)
+    restarted = TextTaskService(service.path, executor=queue, recovery_reader=reader, clock=lambda: clock.wall)
+    for _ in range(6):
+        clock.advance(901)
+        result = restarted.recover("owner", "original", True)
+        if result.get("recovery_error_code") == "CONVERSATION_BINDING_MISMATCH" or result["status"] == "succeeded":
+            break
+        assert result["status"] == "unknown" and not result.get("conversation_id")
+    if conflict:
+        assert result["status"] == "unknown" and not result.get("conversation_id")
+        assert result["recovery_error_code"] == "CONVERSATION_BINDING_MISMATCH"
+    else:
+        assert result["status"] == "succeeded" and result["content"] == "the original answer"
+        assert result["conversation_id"] == "old-0"
+    assert "new" in [cid for cid, _ in backend.calls]
+    with restarted._db() as db:
+        assert db.execute("SELECT request_hash FROM requests").fetchall() == [(original_hash,)]
+    assert len(queue.calls) == 1  # Only the fixture's original placeholder.
 
 
 def test_sqlite_restart_retains_provisional_match_errors_and_original_input_identity(tmp_path, clock):

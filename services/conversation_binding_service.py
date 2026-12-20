@@ -1502,6 +1502,16 @@ class ConversationBindingService:
             if pending and any(conversation_id not in failed_reads
                                for conversation_id in pending):
                 break
+            # After head drift there is no offset to defend. A fresh list can
+            # use up the whole read window before a single known detail GET
+            # reaches the account. Give due local waits their original turn
+            # first. This pass cannot certify coverage or a unique match.
+            if scan.get("restart_from_head") and any(
+                failure["error"].get("read_stage") == "account_wait"
+                and failure["next_at"] <= time.time()
+                for failure in failed_reads.values()
+            ):
+                break
             # Bound each persisted candidate window, then inspect it before
             # continuing from the accumulated upstream offset in another
             # recovery round. This keeps the receipt small without turning the
@@ -1689,8 +1699,9 @@ class ConversationBindingService:
             first = min(failed_reads.values(), key=lambda row: row["next_at"])
             failure = last_failure or ConversationBindingError(
                 "candidate reads remain unresolved", code=first["code"],
-                recovery_scan=scan, recovery_read_error=first["error"],
+                recovery_read_error=first["error"],
             )
+            failure.recovery_scan = cls._scan_checkpoint(scan)
             failure.retry_after = max(1, math.ceil(first["next_at"] - time.time()))
             raise failure
         if not matches:
@@ -1925,12 +1936,25 @@ class ConversationBindingService:
         }
 
     @staticmethod
+    def _scan_checkpoint(scan: dict[str, Any] | None) -> dict[str, Any] | None:
+        # A moved head can be disjoint from the previous pending details.
+        # Their union may exceed the number of entries seen in the *new*
+        # list. Keep all detail evidence, but never advance a list offset
+        # to fit it or persist a cursor the two receipt readers will reject.
+        if (scan and not scan.get("restart_from_head")
+                and scan["next_offset"] < len(scan["conversation_ids"])):
+            scan = dict(scan, next_offset=0, coverage_complete=False, time_order_valid=False,
+                        last_update_time=None, restart_from_head=True)
+            scan.pop("page_anchor", None)
+        return scan
+
+    @staticmethod
     def _scan_incomplete(scan: dict[str, Any] | None = None) -> ConversationBindingError:
         return ConversationBindingError(
             "bounded recent conversation scan is incomplete",
             code="CONVERSATION_OUTCOME_UNKNOWN",
             recovery_reason=TextRecoveryReason.REQUEST_CONVERSATION_SCAN_INCOMPLETE.value,
-            recovery_scan=scan,
+            recovery_scan=ConversationBindingService._scan_checkpoint(scan),
         )
 
     @staticmethod
@@ -1961,7 +1985,7 @@ class ConversationBindingService:
         return ConversationBindingError(
             "bounded recent conversation read failed",
             code=code if code in _READ_CODES else "RECOVERY_READ_FAILED",
-            recovery_scan=scan,
+            recovery_scan=ConversationBindingService._scan_checkpoint(scan),
             recovery_read_error=safe_evidence,
         )
 
