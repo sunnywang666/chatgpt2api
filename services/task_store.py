@@ -189,6 +189,15 @@ def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
     requires an expired lease, explicit preparation failure and no send/output
     evidence. Neither UNKNOWN nor a mere not_submitted label is sufficient.
     """
+    if receipt.get("_turn_reserved") is not True or not proven_unsent_image_failure(
+            receipt, now, exiting_claim=exiting_claim):
+        return False
+    receipt["_turn_reserved"] = False
+    return True
+
+
+def proven_unsent_image_failure(receipt, now, *, exiting_claim=None):
+    """Read the durable pre-send evidence, also after its reservation was released."""
     failure = receipt.get("last_recovery_failure")
     claim = receipt.get("_claim_id")
     if (receipt.get("status") != "error" or receipt.get("error_code") != "RESULT_UNRECOVERABLE"
@@ -196,7 +205,7 @@ def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
             or receipt.get("_submission_started") is not False
             or receipt.get("upstream_submission_started") is not False
             or receipt.get("upstream_unfinished") is not False
-            or receipt.get("_executing") is not False or receipt.get("_turn_reserved") is not True
+            or receipt.get("_executing") is not False
             or receipt.get("recovery_retryable") is not True
             or not isinstance(claim, str) or not claim.strip()
             or not isinstance(failure, dict) or failure.get("type") != "ImageGenerationError"
@@ -216,10 +225,7 @@ def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
         if ((key == "_claim_until" or lease is not None)
                 and (type(lease) not in {int, float} or not math.isfinite(lease) or not 0 <= lease <= now)):
             return False
-    if not image_failure_has_no_send_evidence(receipt):
-        return False
-    receipt["_turn_reserved"] = False
-    return True
+    return image_failure_has_no_send_evidence(receipt)
 
 
 def image_failure_has_no_send_evidence(receipt):

@@ -288,8 +288,12 @@ def register_member(store, db, key, parent, member, row):
 
 
 def _program_members(state):
-    return [dict(kind=entry["kind"], owner=state["owner"], request_id=rid, step_ref=entry["step_ref"])
-            for entry in state["turns"] for rid in _turn_ids(entry)]
+    members = []
+    for entry in state["turns"]:
+        members.extend(entry.get("prior_image_members", []))
+        members.extend(dict(kind=entry["kind"], owner=state["owner"], request_id=rid, step_ref=entry["step_ref"])
+                       for rid in _turn_ids(entry))
+    return members
 
 
 def _turn_result(store, db, key, state, entry):

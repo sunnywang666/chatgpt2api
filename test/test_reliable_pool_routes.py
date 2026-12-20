@@ -842,7 +842,15 @@ def test_legacy_multi_image_slots_cannot_escape_claim_or_redraw_a_slot(runtime, 
             ctx.before_send()
         sent.append(index)
         return [ImageOutput(kind="result", model=req.model, index=index, total=total, data=[{"url": "https://image.example/" + str(index)}])]
+    # This test exercises the two durable slots without fetching a tokenizer vocabulary.
+    counted = []
+    def count_prompt(prompt, model):
+        counted.append((prompt, model))
+        return 1
+    monkeypatch.setattr("services.protocol.conversation.count_text_tokens", count_prompt)
     monkeypatch.setattr("services.protocol.conversation._generate_single_image", generate)
     with executing(ctx):
         assert [item.index for item in stream_image_outputs_with_pool(ConversationRequest(prompt="test", model="gpt-image-2", n=2))] == [1, 2]
     assert sent == [1, 2]
+    assert counted == [("test", "gpt-image-2")]
+    assert ctx.receipt()["_image_recovery"]["input_text_tokens"] == 1
