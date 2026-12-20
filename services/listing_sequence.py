@@ -181,7 +181,7 @@ def prepare(service, owner, turns, source):
     refs = []
     try:
         for turn in turns:
-            refs.append(store.save_input(turn))
+            refs.append(store.save_input(turn, listing_turn=True))
         with store.transaction() as db:
             if store.runtime(db, _scope_key(rid)) is not None:
                 existing = _pending(store, db, owner, rid)
@@ -258,7 +258,7 @@ def submit(service, owner, turns, source):
     refs = []
     try:
         for body in turns[1:]:
-            refs.append(service.store.save_input(body))
+            refs.append(service.store.save_input(body, listing_turn=True))
         with locking_product_conversations([first]):
             return service._submit_prepared(owner, first, source=source, _series=(entries, refs))
     finally:

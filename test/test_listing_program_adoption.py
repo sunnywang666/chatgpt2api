@@ -1359,3 +1359,235 @@ def test_failed_private_input_write_leaves_no_new_partial_copy(runtime, monkeypa
         assert other.read_bytes() == b"later file"
     else:
         assert not added
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+def test_large_listing_writes_are_readable_after_restart_without_image_reencoding(runtime, monkeypatch, adopt):
+    import base64
+    import gzip
+    import hashlib
+    import random
+
+    from services.receipt_inputs import text_request_hash
+    from services.task_store import TaskStore
+    from test.test_listing_program import MEDIA, next_turn
+
+    store = runtime[2]
+    plan = deepcopy(PLAN)
+    first = plan["media"][0]
+    data = random.Random(794).randbytes(320 * 1024)
+    first.update(data="data:image/jpeg;base64," + base64.b64encode(data).decode(),
+                 sha256=hashlib.sha256(data).hexdigest())
+    monkeypatch.setitem(MEDIA, "sha256", first["sha256"])
+    plan["media"].append({**first, "sourceImageRef": "other-original"})
+    if adopt:
+        original = setup_original(runtime, plan, unclaimed=True)
+        result = adoption.adopt(store, OWNER, plan, rules)
+    else:
+        result = p.prepare(store, OWNER, plan)
+    reopened = TaskStore(store.path)
+    with reopened.connect() as db:
+        state = reopened.runtime(db, p._PROGRAM + p._name(OWNER, PRODUCT))
+    filename = state["input"]
+    stored = (store.input_dir / filename).read_bytes()
+    assert stored.startswith(b"\x1f\x8b")
+    assert gzip.decompress(stored).count(first["data"].encode()) == 1
+    assert len(stored) < len(first["data"]) * .85
+    assert reopened.load_input(filename) == plan
+    if not adopt:
+        assert p.prepare(reopened, OWNER, plan) == result
+        p.activate(reopened, OWNER, PRODUCT, ORIGINAL, result["activation_id"])
+        assert next_turn(runtime).request_id == ORIGINAL
+    else:
+        assert adoption.adopt(reopened, OWNER, plan, rules) == result
+    with reopened.connect() as db:
+        saved = reopened.read_receipt(db, "text", OWNER, ORIGINAL)
+        digest, = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                             (OWNER, ORIGINAL)).fetchone()
+    name = saved["_input_ref"]
+    assert (store.input_dir / name).read_bytes().startswith(b"\x1f\x8b")
+    body = reopened.load_input(name)
+    assert text_request_hash(body) == digest
+    if adopt:
+        assert body == original
+    # Other callers keep their existing storage format even with the same inputs.
+    standalone = store.save_input(body)
+    assert not (store.input_dir / standalone).read_bytes().startswith(b"\x1f\x8b")
+
+
+def test_large_private_json_over_the_reader_limit_stays_readable_in_the_old_format(runtime, monkeypatch):
+    from services import task_store
+
+    store = runtime[2]
+    body = deepcopy(PLAN)
+    body["media"][0]["data"] = "data:image/jpeg;base64," + "YQ==" * 100000
+    monkeypatch.setattr(task_store, "LISTING_STREAM_LIMIT", 1000)
+    name = store.save_input(body, listing_media=True)
+    assert (store.input_dir / name).read_bytes().startswith(b'["dict"')
+    assert store.load_input(name) == body
+
+
+def _original_large_inputs(runtime, monkeypatch):
+    """Create the previous plain-JSON layout through real intake and adoption."""
+    import base64
+    import hashlib
+    import random
+    from services import task_store
+    from test.test_listing_program import MEDIA
+
+    plan = deepcopy(PLAN)
+    first = plan["media"][0]
+    data = random.Random(796).randbytes(280 * 1024)
+    first.update(data="data:image/jpeg;base64," + base64.b64encode(data).decode(),
+                 sha256=hashlib.sha256(data).hexdigest())
+    store = runtime[2]
+    with monkeypatch.context() as plain:
+        plain.setitem(MEDIA, "sha256", first["sha256"])
+        plain.setattr(task_store, "_picture_chars", lambda _body: 0)
+        body = setup_original(runtime, plan, unclaimed=True)
+        adoption.adopt(store, OWNER, plan, rules)
+    with store.connect() as db:
+        state = store.runtime(db, p._PROGRAM + p._name(OWNER, PRODUCT))
+        row = store.read_receipt(db, "text", OWNER, ORIGINAL)
+    return {"plan": (state["input"], plan), "text": (row["_input_ref"], body)}
+
+
+def test_compact_existing_inputs_leaves_the_original_requests_and_every_byte_in_place(runtime, monkeypatch):
+    import gzip
+    import os
+    from scripts.compact_listing_inputs import compact
+    from services.task_store import TaskStore
+
+    store = runtime[2]
+    inputs = _original_large_inputs(runtime, monkeypatch)
+    other = store.save_input(inputs["text"][1])
+    before = {f: f.read_bytes() for f in store.input_dir.iterdir()}
+    db_bytes = store.path.read_bytes()
+    for kind, (name, body) in inputs.items():
+        file = store.input_dir / name
+        old = file.stat()
+        assert before[file].startswith(b'["dict"')
+        dry = compact(store.path, kind=kind, count=1)
+        assert dry["eligible"] == dry["inspected"] == 1
+        assert dry["possible_bytes"] > 0 and not dry["end"]
+        assert file.read_bytes() == before[file]
+        assert file.stat().st_ino == old.st_ino
+        # A reader which opened the old file before publication must also
+        # finish reading its exact original bytes.
+        with file.open("rb") as reader:
+            done = compact(store.path, kind=kind, count=1, apply=True)
+            assert reader.read() == before[file]
+        new = file.stat()
+        assert done["compacted"] == 1
+        assert done["file_bytes_saved"] == dry["possible_bytes"] == old.st_size - new.st_size
+        assert new.st_mtime_ns == old.st_mtime_ns and new.st_mode == old.st_mode
+        assert new.st_uid == old.st_uid and new.st_gid == old.st_gid and new.st_nlink == 1
+        assert gzip.decompress(file.read_bytes()) == before[file]
+        assert TaskStore(store.path).load_input(name) == body
+        again = compact(store.path, kind=kind, apply=True)
+        assert again["compressed"] == 1 and again["file_bytes_saved"] == 0
+        assert file.stat().st_ino == new.st_ino
+        assert compact(store.path, kind=kind, after=done["through"])["inspected"] == 0
+    assert set(before) == set(store.input_dir.iterdir())
+    assert (store.input_dir / other).read_bytes() == before[store.input_dir / other]
+    assert store.path.read_bytes() == db_bytes
+    assert os.path.isfile(store.path)
+
+
+@pytest.mark.parametrize("change", ["different_receipt", "different_file", "space", "locked", "hardlink", "symlink", "bad_digest"])
+def test_existing_input_compaction_never_substitutes_a_file_or_reissues_work(runtime, monkeypatch, change):
+    import os
+    import json
+    from contextlib import nullcontext
+    from scripts import compact_listing_inputs as ops
+
+    store = runtime[2]
+    name, body = _original_large_inputs(runtime, monkeypatch)["text"]
+    file = store.input_dir / name
+    old = file.read_bytes()
+    other = store.input_dir / store.save_input(body)
+    prev = ops._publish
+    calls = []
+    def update_row():
+        with store.transaction() as db:
+            if change == "bad_digest":
+                db.execute("UPDATE requests SET request_hash='changed' WHERE owner=? AND id=?", (OWNER, ORIGINAL))
+            else:
+                row = store.read_receipt(db, "text", OWNER, ORIGINAL)
+                row["_input_ref"] = other.name
+                db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?", (json.dumps(row), OWNER, ORIGINAL))
+
+    def intercept(*args):
+        calls.append(True)
+        if change == "different_receipt":
+            update_row()
+        if change == "different_file":
+            os.replace(other, file)
+        if change == "space":
+            raise OSError(28, "disk full")
+        return prev(*args)
+    monkeypatch.setattr(ops, "_publish", intercept)
+    if change == "hardlink":
+        os.link(file, store.input_dir / "other")
+    if change == "symlink":
+        file.unlink()
+        file.symlink_to(other)
+    if change == "bad_digest":
+        update_row()
+    with (store.input_directory() if change == "locked" else nullcontext()):
+        with pytest.raises((OSError, ValueError)):
+            ops.compact(store.path, kind="text", apply=True)
+    assert bool(calls) == (change in {"different_receipt", "different_file", "space", "locked"})
+    assert file.read_bytes() == old
+    assert not any(f.name.endswith(".partial") for f in store.input_dir.iterdir())
+    with store.connect() as db:
+        saved = store.read_receipt(db, "text", OWNER, ORIGINAL)
+        assert saved["_input_ref"] == (other.name if change == "different_receipt" else name)
+        assert db.execute("SELECT count(*) FROM requests").fetchone() == (1,)
+
+
+def test_cold_volume_restores_prepared_program_before_any_turn_exists(runtime, tmp_path, monkeypatch):
+    import base64
+    import hashlib
+    import random
+    import sqlite3
+    import tarfile
+    from services.task_store import TaskStore
+    from test.test_listing_program import MEDIA
+
+    source = runtime[2]
+    plan = deepcopy(PLAN)
+    photo = plan["media"][0]
+    raw = random.Random(797).randbytes(288 * 1024)
+    photo.update(data="data:image/jpeg;base64," + base64.b64encode(raw).decode(),
+                 sha256=hashlib.sha256(raw).hexdigest())
+    monkeypatch.setitem(MEDIA, "sha256", photo["sha256"])
+    plan["media"].append({**photo, "sourceImageRef": "second-photo-label"})
+    prepared = p.prepare(source, OWNER, plan)
+    key = p._PROGRAM + p._name(OWNER, PRODUCT)
+    snapshot = tmp_path / "snapshot.sqlite3"
+    with source.connect() as db, sqlite3.connect(snapshot) as saved:
+        assert not list(source.receipts(db))
+        state = source.runtime(db, key)
+        db.backup(saved)
+    original = (source.input_dir / state["input"]).read_bytes()
+    assert original.startswith(b"\x1f\x8b")
+    # A cold volume backup includes the input directory independently of
+    # request rows. A prepared program does not yet have a request receipt.
+    bundle = tmp_path / "volume.tar.gz"
+    with tarfile.open(bundle, "w:gz") as archive:
+        archive.add(snapshot, arcname=source.path.name)
+        archive.add(source.input_dir, arcname=source.input_dir.name)
+    target = tmp_path / "restore"
+    with tarfile.open(bundle, "r:gz") as archive:
+        archive.extractall(target, filter="data")
+    reopened = TaskStore(target / source.path.name)
+    with reopened.connect() as db:
+        assert reopened.runtime(db, key) == state
+        assert not list(reopened.receipts(db))
+    assert (reopened.input_dir / state["input"]).read_bytes() == original
+    assert reopened.load_input(state["input"]) == plan
+    assert p.prepare(reopened, OWNER, plan) == prepared
+    assert not p.ready_keys(reopened)
+    assert p.activate(reopened, OWNER, PRODUCT, ORIGINAL, prepared["activation_id"])["state"] == "ready"
+    assert not p.ready_keys(source)

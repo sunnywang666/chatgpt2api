@@ -4393,3 +4393,110 @@ def test_two_pool_workers_observing_the_same_retired_turn_cannot_create_an_extra
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
         assert store.read_receipt(db, "text", "owner", "old")["status"] == "cancelled"
         assert store.read_receipt(db, "text", "owner", child["request_id"])["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("name", ["content.copy", "gallery.review", "content.attributes",
+                                  "procurement.source-facts", "generic.recovery"])
+@pytest.mark.parametrize("returned_before_send", [False, True])
+def test_retired_child_starts_its_fresh_conversation_at_the_pre_send_boundary(
+        h, monkeypatch, name, returned_before_send):
+    """Exercise the binding service and its real transport callback, not a mock runner."""
+    from services import conversation_binding_service as binding, listing_program as program
+
+    service, store, target, _, _ = h
+    _queued_at_exit(h, name, "before")
+    with store.connect() as db:
+        key = store.read_receipt(db, "text", "owner", "old")["_product_work_key"]
+    worker = program.ListingExecutor(service, None, lambda *_: pytest.fail("unexpected recipe"))
+    service.admission.listing_executor = worker
+    worker.process(key)
+    assert not worker._errors
+    child = service.read_account_handoff("owner", "old", source="internal:listing")["existing"]
+    assert child["status"] == "queued" and child["target_account_ref"] == target
+    calls = []
+
+    class Backend:
+        def __init__(self, **kwargs):
+            pass
+
+        def close(self):
+            pass
+
+        def _get_conversation(self, conversation_id, **kwargs):
+            calls.append(("read", conversation_id))
+            raise OSError("new conversation has no upstream document")
+
+    def transport(backend, **kwargs):
+        assert not kwargs["conversation_id"] and not kwargs["parent_message_id"]
+        preflight = getattr(backend, "text_pre_send_check", None)
+        if preflight is not None:
+            preflight(None)
+        current_request.get().before_send()
+        calls.append(("send", backend.text_request_message_id))
+        yield {"type": "conversation.delta", "conversation_id": "new-chat", "text": "new answer"}
+
+    def confirmed(backend, body, **kw):
+        return {**kw, "parent_message_id": "new-answer"}
+
+    monkeypatch.setattr(account_service, "get_bound_account_identity", lambda _: "new-account")
+    monkeypatch.setattr(account_service, "get_bound_text_access_token", lambda *a, **kw: "new-token")
+    monkeypatch.setattr(account_service, "mark_text_used", lambda *_: None)
+    monkeypatch.setattr(binding, "OpenAIBackendAPI", Backend)
+    monkeypatch.setattr(binding, "conversation_events", transport)
+    monkeypatch.setattr(binding.conversation_binding_service, "_product_work_stream_terminal_result", confirmed)
+    if returned_before_send:
+        # An older worker already attempted the same registration. Simulate
+        # its actual failure before calling the transport, not a second child.
+        def old_preparation(body, on_cursor):
+            raise ConversationBindingError("no upstream document", code="CHAT_SUPERSEDE_READ_UNAVAILABLE")
+
+        service.runner = old_preparation
+        prior = service.admission.claim_next()
+        assert prior and prior.request_id == child["request_id"]
+        service.admission.execute(prior)
+        with store.connect() as db:
+            returned = store.read_receipt(db, "text", "owner", child["request_id"])
+        assert returned["status"] == "queued" and returned["_submission_started"] is False
+        assert returned["error_code"] == "CHAT_SUPERSEDE_READ_UNAVAILABLE"
+        service.clock.now += service.RECOVERY_BASE_BACKOFF_SECONDS + 1
+    service.runner = binding.conversation_binding_service.complete_text
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == child["request_id"]
+    service.admission.execute(claim)
+    with store.connect() as db:
+        old = store.read_receipt(db, "text", "owner", "old")
+        new = store.read_receipt(db, "text", "owner", child["request_id"])
+    assert old["status"] == "cancelled" and not old["_submission_started"]
+    assert calls == [("send", new["request_message_id"])], (calls, new.get("error_code"))
+    assert new["status"] == "succeeded" and new["conversation_id"] == "new-chat"
+    assert new["_supersedes_request_id"] == "old" and new["_product_work_key"] == key
+    assert not service.admission.claim_next()
+
+
+def test_queued_transfer_distributes_stably_without_changing_the_eligible_accounts(h, monkeypatch):
+    service, store, target, _, _ = h
+    _queued_at_exit(h, "content.copy", "before")
+    candidates = [{"target_account_ref": ref, "eligibility": "eligible", "observed_at": 10}
+                  for ref in ["a", target, "c", "d"]]
+    monkeypatch.setattr(account_service, "text_successor_targets", lambda *_: list(candidates))
+    offers = [service.read_account_handoff("owner", "old", source="internal:listing", for_submission=True)
+              for _ in range(2)]
+    assert offers[0]["mode"] == "queued_unsent" and not offers[0]["existing"]
+    index = int(offers[0]["original_input_hash"][:8], 16) % len(candidates)
+    assert offers[0]["targets"] == offers[1]["targets"] == candidates[index:] + candidates[:index]
+    assert candidates[0]["target_account_ref"] == "a"
+    assert offers[0]["targets"][0]["target_account_ref"] != target
+    # A previously selected eligible account remains valid even if it is not
+    # the advertised first choice. A saved registration still takes precedence.
+    supplied = {"client_request_id": "chosen", "original_input_hash": offers[0]["original_input_hash"],
+                "target_account_ref": target, "messages": [], "context_refs": [],
+                "product_work": offers[0]["product_work"], "mode": "queued_unsent",
+                "expected_product_work_version": offers[0]["expected_product_work_version"]}
+    _, messages = service.queued_handoff_messages("owner", "old", supplied, source="internal:listing")
+    service.submit_account_handoff("owner", "old", supplied, source="internal:listing", filtered_messages=messages)
+    candidates.reverse()
+    seen = service.read_account_handoff("owner", "old", source="internal:listing")
+    assert not seen["targets"] and seen["existing"]["request_id"] == "chosen"
+    assert seen["existing"]["target_account_ref"] == target
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
