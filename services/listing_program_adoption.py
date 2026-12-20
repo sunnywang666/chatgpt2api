@@ -49,6 +49,109 @@ def _in_flight(old):
             '_recovery_claim_id', '_recovery_claim_until', '_last_sent_sequence')))
 
 
+def _prepared_turns(envelope):
+    """Real previously issued requests, never a recipe for sending replacements."""
+    source = envelope['input'].get('procurement')
+    if not isinstance(source, dict) or 'preparedContent' not in source:
+        return []
+    prepared = source['preparedContent']
+    p._require(isinstance(prepared, dict) and prepared.get('sourceRequestId') == envelope['program_id']
+               and prepared.get('sourceAssessment') is False
+               and p._id(prepared.get('preparationId'))
+               and p._id(prepared.get('contentJobId'))
+               and prepared['contentJobId'] != envelope['input']['content']['jobId']
+               and isinstance(prepared.get('contentPayloadHash'), str)
+               and re.fullmatch('[a-f0-9]{64}', prepared['contentPayloadHash'])
+               and isinstance(prepared.get('saleComposition'), list) and prepared['saleComposition']
+               and isinstance(prepared.get('steps'), list) and 1 <= len(prepared['steps']) <= 64
+               and len(envelope['procurement_turns']) == 1 and 'original_series_activation' not in envelope)
+    names = {'gallery': 'gallery.review', 'attributes': 'content.attributes', 'copy': 'content.copy'}
+    seen = {envelope['program_id']}
+    originals = []
+    previous = None
+    for i, item in enumerate(prepared['steps'], 1):
+        p._require(isinstance(item, dict) and p._id(item.get('requestId')) and item['requestId'] not in seen
+                   and isinstance(item.get('stage'), str) and item['stage'] in names)
+        stage, rid = item['stage'], item['requestId']
+        p._require((previous in (None, 'gallery') and stage in ('gallery', 'attributes'))
+                   or (previous == 'attributes' and stage == 'copy'))
+        originals.append(dict(request_id=rid, step_id=f'prepared-{i}', stage=stage,
+                              step_ref=f'direct-listing.{names[stage]}:{rid}'))
+        seen.add(rid)
+        previous = stage
+    return originals
+
+
+def _prepared_gallery(item, parts, sources):
+    # Workbench sent resized JPEG previews, so the preview digest and the
+    # original full-resolution digest are two different pieces of evidence.
+    # Recheck the exact image labels and both byte identities in request order.
+    images, primary = item.get('images'), item.get('primaryImageRefs')
+    p._require(type(images) is list and 1 <= len(images) <= 6
+               and type(primary) is list and all(isinstance(r, str) and r for r in primary)
+               and len(primary) == len(set(primary)) and type(parts) is list)
+    refs = []
+    for image in images:
+        p._require(type(image) is dict and set(image) == {'sourceImageRef', 'url', 'sha256'}
+                   and all(isinstance(v, str) and v for v in image.values()))
+        ref = image['sourceImageRef']
+        source = sources.get((ref, image['url']))
+        p._require(source and source[0] == image['sha256'] and ref not in refs)
+        refs.append(ref)
+    p._require(all(sum(key[0] == ref for key in sources) == 1 for ref in primary + refs))
+    labels = [('primary_image_ref', ref) for ref in primary] + [('image_ref', ref) for ref in refs]
+    markers, previews, categories = [], [], []
+    pending = False
+    for part in parts:
+        p._require(type(part) is dict and part.get('type') in ('text', 'image_url'))
+        if part['type'] == 'image_url':
+            p._require(pending and type(part.get('image_url')) is dict)
+            try:
+                _, data = p._picture(part['image_url'].get('url'))
+            except ValueError:
+                p._require(False)
+            previews.append(p._hash(data))
+            pending = False
+            continue
+        p._require(not pending and isinstance(part.get('text'), str))
+        obj = _object(part['text'])
+        if 'preselected_category' in obj:
+            categories.append(obj['preselected_category'])
+        for name in ('primary_image_ref', 'image_ref'):
+            if name in obj:
+                p._require(set(obj) == {name})
+                markers.append((name, obj[name]))
+                pending = name == 'image_ref' or obj[name] not in refs
+    p._require(not pending and markers == labels and previews == item.get('previewSha256')
+               and categories == ([item['preselectedCategory']] if 'preselectedCategory' in item else []))
+
+
+def _prepared_original(envelope, turn, step, actual, previous, sources, position):
+    # Older prompts differ from those for a new program. Bind the actual,
+    # immutable submitted body and its database hash. The rules service only
+    # names an existing turn, and cannot replace its messages or submit it.
+    stage = turn.get('stage', 'procurement')
+    p._require(step == dict(stage=stage, stepId=turn['step_id'], originalRequestId=turn['request_id'])
+               and isinstance(actual, dict)
+               and actual.get('client_request_id') == turn['request_id']
+               and actual.get('client_conversation_id') == envelope['client_conversation_id']
+               and actual.get('product_work') == normalize_product_work(dict(product_ref=envelope['product_ref'],
+                   step_ref=turn['step_ref'], fairness=envelope['fairness']))
+               and actual.get('model') == envelope['copy_model' if stage in ('attributes', 'copy') else 'text_model']
+               and actual.get('thinking_effort', 'standard') == (
+                   envelope['copy_effort'] if stage in ('attributes', 'copy') else 'standard')
+               and all(actual.get(k) == previous[k] if previous else actual.get(k) in (None, '') for k in p._CURSOR)
+               and isinstance(actual.get('messages'), list) and len(actual['messages']) == 1
+               and isinstance(actual['messages'][0], dict) and actual['messages'][0].get('role') == 'user'
+               and actual['messages'][0].get('content')
+               and not any(actual.get(k) for k in ('supersedes_request_id', 'retry_unsent_request_id',
+                                                     'completion_of', 'account_handoff')))
+    if stage == 'gallery':
+        item = envelope['input']['procurement']['preparedContent']['steps'][position - 1]
+        _prepared_gallery(item, actual['messages'][0]['content'], sources)
+    return actual
+
+
 def _layout(owner, envelope):
     p._require(type(envelope) is dict)
     body = dict(envelope)
@@ -56,9 +159,16 @@ def _layout(owner, envelope):
         token = body.pop('original_series_activation')
         p._require(type(token) is str and re.fullmatch('[a-f0-9]{32}', token))
     if 'original_prefix' not in body:
-        return p._validate(owner, body), [], True
+        key = p._validate(owner, body)
+        p._require(not _prepared_turns(body))
+        return key, [], True
     prefix = body.pop('original_prefix')
     key = p._validate(owner, body)
+    prepared = _prepared_turns(envelope)
+    if prepared:
+        p._require(type(prefix) is dict and set(prefix) == {'receipts', 'queued'} and prefix['queued'] is True
+                   and type(prefix['receipts']) is list and len(prefix['receipts']) == len(prepared))
+        return key, prefix['receipts'], True
     p._require(type(prefix) is dict and set(prefix) == {'receipts', 'queued'}
                and type(prefix['queued']) is bool and type(prefix['receipts']) is list
                and 0 < len(prefix['receipts']) <= len(body['procurement_turns']))
@@ -84,12 +194,12 @@ def _inputs(envelope, turn, step, sources, previous):
             **({k: previous[k] for k in p._CURSOR} if previous else {})}
 
 
-def _saved_reply(row, reported, entry, expected, prior, *, final):
-    # Older acknowledgement records predate the terminal flag. A final
-    # purchase answer must have independent evidence that the turn ended.
+def _saved_reply(row, reported, entry, expected, prior, *, final, prepared=False):
+    # A settled Content continuation also proves that the previous exact
+    # answer was used as a parent. A standalone final still needs its marker.
     p._require(_saved_current_session_result(row)
                and procurement_acknowledged(row['content']) is not final
-               and row.get('_upstream_terminal', not final) is True
+               and row.get('_upstream_terminal', prepared or not final) is True
                and row.get('_executing') is False and row.get('_turn_reserved') is False
                and not row.get('error_code') and not row.get('_original_result_observation')
                and all(isinstance(row.get(k), str) and row[k].strip() for k in p._CURSOR))
@@ -106,7 +216,7 @@ def _saved_reply(row, reported, entry, expected, prior, *, final):
     entry.update(savedAt=datetime.fromtimestamp(stamp, timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
                  proof=p._proof(row, 'text'))
     if '_upstream_terminal' not in row:
-        entry['legacy_ack'] = True
+        entry['legacy_parent' if prepared else 'legacy_ack'] = True
 
 
 def _read_original(store, db, owner, key, turn, pending, *, series=None):
@@ -202,6 +312,18 @@ def original_group_turn(store, state, envelope, position, body):
             **{k: body[k] for k in p._CURSOR}}
 
 
+def _matches_request_parent(old, expected, first_saved):
+    parent = old.get('request_parent_message_id', '')
+    if parent == expected.get('parent_message_id', ''):
+        return True
+    # For a new conversation the provider generates a UUID when constructing
+    # the upstream POST. Only the stored first reply can prove such a root.
+    # A queued request or any continuation must keep the exact submitted cursor.
+    return (first_saved and not any(expected.get(k) for k in p._CURSOR)
+            and p._id(parent) and parent == old.get('_submission_parent_message_id')
+            and parent not in (old.get('parent_message_id'), old.get('request_message_id')))
+
+
 def _attached(prior, owner, digest):
     p._require(prior.get('owner') == owner and prior.get('digest') == digest and prior.get('adopted_first') is True)
     return p._view(prior)
@@ -213,7 +335,8 @@ def adopt(store, owner, envelope, rules):
     record = p._PROGRAM + key
     fingerprint = p._digest(envelope)
     turns = envelope['procurement_turns']
-    existing = turns[:len(reported) + int(queued)]
+    prepared = _prepared_turns(envelope)
+    existing = (turns + prepared)[:len(reported) + int(queued)]
 
     series = envelope['program_id'] if 'original_series_activation' in envelope else None
 
@@ -252,19 +375,25 @@ def adopt(store, owner, envelope, rules):
         result = rules('next', p._evidence(store, state, envelope, list(answers), p._now()))
         p._require(type(result) is dict and result.get('state') == 'next')
         step = result.get('step')
-        expected = _inputs(envelope, turn, step, sources, previous)
         actual = store.load_input(old['_input_ref'])
+        expected = (_prepared_original(envelope, turn, step, actual, previous, sources, i) if prepared
+                    else _inputs(envelope, turn, step, sources, previous))
         p._require(old.get('_product_work') == expected['product_work']
                    and old.get('client_conversation_id') == state['client']
                    and old.get('model') == expected['model']
-                   and old.get('request_parent_message_id', '') == expected.get('parent_message_id', '')
+                   and _matches_request_parent(old, expected, i == 0 and bool(reported))
                    and (i < len(reported) or not previous or all(old.get(k) == previous[k] for k in p._CURSOR))
-                   and _same_initial_request(actual, expected)
+                   and (prepared or _same_initial_request(actual, expected))
                    and TextTaskService._submission_identity(owner, actual) == (turn['request_id'], stored_hash))
         entry = dict(kind='text', rid=turn['request_id'], step=turn['step_id'], step_ref=turn['step_ref'],
-                     stage='procurement', client=state['client'], descriptor_digest=p._digest(step))
+                     stage=turn.get('stage', 'procurement'), client=state['client'], descriptor_digest=p._digest(step))
+        if prepared:
+            entry['prepared_input_hash'] = stored_hash
         if i < len(reported):
-            _saved_reply(old, reported[i], entry, expected, previous, final=i + 1 == len(turns))
+            _saved_reply(old, reported[i], entry, expected, previous, final=bool(prepared) or i + 1 == len(turns),
+                         prepared=bool(prepared))
+            if i == 0 and old.get('request_parent_message_id'):
+                outputs.add(old['request_parent_message_id'])
             p._require(old['parent_message_id'] not in outputs)
             outputs.add(old['parent_message_id'])
             answers.append(dict(stepId=entry['step'], descriptor=step, savedAt=entry['savedAt'], result=old['content']))

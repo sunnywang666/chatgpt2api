@@ -102,9 +102,13 @@ def _finished(row, kind, key, state, entry):
     # Older saved, acknowledged procurement turns predate the explicit
     # terminal flag. Only the exact prefix checked in the adoption transaction
     # can carry that exception. A new reply still needs a terminal marker.
-    historical = (state.get("adopted_first") is True and entry.get("legacy_ack") is True
-                  and entry.get("stage") == "procurement" and "_upstream_terminal" not in row
-                  and entry.get("proof") == _proof(row, kind))
+    legacy_ack = entry.get("legacy_ack") is True and entry.get("stage") == "procurement"
+    # A prepared legacy parent was also matched to the immutable cursor
+    # in a following original. No later program step inherits this fact.
+    legacy_parent = (entry.get("legacy_parent") is True and entry.get("stage") in
+                     ("procurement", "gallery", "attributes") and bool(entry.get("prepared_input_hash")))
+    historical = (state.get("adopted_first") is True and (legacy_ack or legacy_parent)
+                  and "_upstream_terminal" not in row and entry.get("proof") == _proof(row, kind))
     return _saved_current_session_result(row) and (row.get("_upstream_terminal") is True or historical)
 
 
@@ -440,10 +444,24 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
     for entry, row in zip(prior["turns"], rows, strict=True):
         descriptor = store.load_input(entry["descriptor"])
         _require(_digest(descriptor) == entry["descriptor_digest"])
-        parts = [{"type":"text", "text": descriptor["prompt"]}]
-        for label, mime, data in _attachments(descriptor, sources):
-            parts.extend([{"type":"text", "text":label}, {"type":"image_url", "image_url":{
-                "url":"data:" + mime + ";base64," + base64.b64encode(data).decode()}}])
+        if "prepared_input_hash" in entry:
+            # An adopted message uses its original prompt and attachments.
+            # A compact receipt identifying it is not a prompt template.
+            original = store.read_receipt(db, "text", owner, entry["rid"])
+            _require(original and original.get("_product_work_key") == key
+                     and descriptor.get("originalRequestId") == entry["rid"]
+                     and original.get("_listing_program") == state["id"])
+            from services.receipt_inputs import text_request_hash
+            body = store.load_input(original["_input_ref"])
+            _require(text_request_hash(body) == entry["prepared_input_hash"]
+                     and body["client_request_id"] == entry["rid"]
+                     and len(body["messages"]) == 1 and body["messages"][0]["role"] == "user")
+            parts = body["messages"][0]["content"]
+        else:
+            parts = [{"type":"text", "text": descriptor["prompt"]}]
+            for label, mime, data in _attachments(descriptor, sources):
+                parts.extend([{"type":"text", "text":label}, {"type":"image_url", "image_url":{
+                    "url":"data:" + mime + ";base64," + base64.b64encode(data).decode()}}])
         if entry["kind"] == "image":
             from services.image_thread import saved_image_bytes
             original = saved_image_bytes(row)
@@ -571,6 +589,8 @@ def require_registration(permit, owner, rid):
 def prepare(store, owner, envelope):
     """Freeze without starting a turn. Repeated delivery can only read the same plan."""
     key = _validate(owner, envelope)
+    source = envelope["input"].get("procurement")
+    _require(not isinstance(source, dict) or "preparedContent" not in source)
     from services.listing_sequence import _group_scope
     from services.original_procurement import _scope_key
     fingerprint = _digest(envelope)
