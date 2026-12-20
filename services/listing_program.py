@@ -1046,16 +1046,16 @@ def advance_one(text, images, key, rules):
 def ready_keys(store):
     # Keep the durable answer while paused. A standing marker would otherwise
     # bypass the executor's wait on every scan, including its own wakeups.
-    # A first turn has no parent yet. Saved archive work is independent.
+    # A first turn has no parent yet. Closing a saved result also needs
+    # active admission, even when a restart intervenes before the close.
     with store.connect() as db:
         return [name[len(_READY):] for name, in db.execute(
             "SELECT m.name FROM task_runtime m "
             "JOIN task_runtime s ON s.name=?1 || substr(m.name,?2) "
             "LEFT JOIN task_runtime p ON p.name=substr(m.name,?2) "
             "WHERE m.name GLOB 'listing_advance:*' "
-            "AND (json_extract(s.value,'$.status') IN ('completed','skipped') OR ("
-            "json_extract(s.value,'$.status')='ready' AND "
-            "coalesce(json_extract(p.value,'$.admission_control.state'),'active')='active')) "
+            "AND json_extract(s.value,'$.status') IN ('ready','completed','skipped') "
+            "AND coalesce(json_extract(p.value,'$.admission_control.state'),'active')='active' "
             "ORDER BY (json_extract(m.value,'$.tail') IS NULL),m.rowid",
             (_PROGRAM, len(_READY) + 1))]
 

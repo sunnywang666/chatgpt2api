@@ -789,6 +789,49 @@ def test_crash_after_persist_retries_only_close_on_the_same_owner_and_terminal_t
     assert program.certificate(store, OWNER, PRODUCT) == saved
 
 
+@pytest.mark.parametrize("outcome", ["completed", "skipped"])
+def test_paused_saved_result_only_schedules_its_original_archive_on_resume(runtime, monkeypatch, outcome):
+    from test.test_original_procurement_intake import _series_controls
+
+    _, _, store, pool, text, images = runtime
+    service, identity = _series_controls(runtime)
+    if outcome == "completed":
+        key = _finish_original_program(runtime)
+        decide = rules
+    else:
+        begin(runtime)
+        series_answer(runtime, next_turn(runtime))
+        key, = program.ready_keys(store)
+        def decide(*_):
+            return {"state": "skipped", "code": "FIXTURE_STOP"}
+
+    def interrupted(*_):
+        raise OSError("archive not started")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(program, "_archive_saved", interrupted)
+        with pytest.raises(OSError, match="archive not started"):
+            program.advance_one(text, images, key, decide)
+    assert program.ready_keys(store) == [key]
+    saved = program.certificate(store, OWNER, PRODUCT)
+    assert saved["state"] == outcome
+    paused = service.admission_control(identity, PRODUCT, True, 0)["admission_control"]
+    assert paused["state"] == "paused"
+    assert not program.ready_keys(store)
+    assert not service.get(identity, PRODUCT)["archive"]["pending"]
+    assert not pool.claim_next()
+
+    service.admission_control(identity, PRODUCT, False, paused["version"])
+    assert program.ready_keys(store) == [key]
+    def no_new_work(*_):
+        pytest.fail("an answered product must not run its rules again")
+    assert program.advance_one(text, images, key, no_new_work)
+    assert not program.ready_keys(store)
+    assert not program.advance_one(text, images, key, no_new_work)
+    assert service.get(identity, PRODUCT)["archive"]["pending"] == 1
+    assert program.certificate(store, OWNER, PRODUCT) == saved
+
+
 @pytest.mark.parametrize("answered", [False, True])
 def test_paused_program_leaves_the_scheduler_until_the_same_product_resumes(runtime, monkeypatch, answered):
     from test.test_original_procurement_intake import _series_controls
