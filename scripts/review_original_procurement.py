@@ -94,7 +94,38 @@ def _receipt_row(db, kind, owner, rid):
     return db.execute("SELECT NULL,receipt FROM image_requests WHERE task_key=?", (owner + ":" + rid,)).fetchone()
 
 
-def _retained_inputs(store, db, series, reservations, files, first_ms, canonical, tracked, refs, clients, steps):
+def _validated_turn_hash(turn):
+    """Stream the same canonical JSON as text_request_hash after _validate.
+
+    Only image URLs in the single ordered message are elided from the small
+    JSON buffer. They contain plain ASCII data URLs. A matching field in
+    unrelated metadata or a value requiring escaping uses the normal encoder.
+    """
+    from services.receipt_inputs import text_request_bytes, text_request_hash
+
+    message, = turn["messages"]
+    content = list(message["content"])
+    urls = []
+    for index in range(2, len(content), 2):
+        url = content[index]["image_url"]["url"]
+        if not (url.isascii() and url.isprintable()) or '"' in url or "\\" in url:
+            return text_request_hash(turn)
+        urls.append(url)
+        content[index] = {**content[index], "image_url": {"url": None}}
+    pieces = text_request_bytes({**turn, "messages": [{**message, "content": content}]}).split(b'"url":null')
+    if len(pieces) != len(urls) + 1:
+        return text_request_hash(turn)
+    digest = hashlib.sha256(pieces[0])
+    for url, tail in zip(urls, pieces[1:]):
+        digest.update(b'"url":"')
+        digest.update(url.encode("ascii"))
+        digest.update(b'"')
+        digest.update(tail)
+    return digest.hexdigest()
+
+
+def _retained_inputs(store, db, series, reservations, files, first_ms, canonical, tracked, refs, clients, steps,
+                     *, media):
     """Resolve *additional* private inputs through their durable owners.
 
     A pending template is not a receipt or a sequence anchor. Only accept it
@@ -114,10 +145,23 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
         _require(owner and isinstance(request_id, str) and request_id == request_id.strip() and 0 < len(request_id) <= 200)
         return request_id, text_request_hash(body)
 
-    def load(name):
+    # Supplier turns can each contain a full batch of inline images. Decode
+    # those packed JSON documents from bytes once, keeping the same private
+    # file checks, unpacker, validation and canonical request hashes.
+    def read_turn(handle):
+        from pydantic_core import from_json
+        return from_json(handle.buffer.read(), allow_inf_nan=False, cache_strings="keys")
+
+    def reserve(name):
         _require(name in files and name not in canonical and name not in owned and files[name][-1] == 1)
         owned.add(name)
-        value = store.load_input(name)
+        return name
+
+    def load(name):
+        return read_input(reserve(name))
+
+    def read_input(name, *, turn=False):
+        value = store.load_input(name, read_json=read_turn) if turn else store.load_input(name)
         _require(type(value) is dict)
         payload = value.get("payload", {})
         for content in (value, payload):
@@ -151,9 +195,6 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
         _require(child["_listing_first"] == rid and type(child["_listing_index"]) is int
                  and child["_listing_index"] == index and child["_listing_more"] is (index + 1 < len(entries))
                  and child["_product_work_key"] == key and child["_input_ref"] in canonical)
-        body = store.load_input(child["_input_ref"])
-        _require(submission_identity(owner, body) == (child_id, committed["text", owner, child_id][0])
-                 and body["product_work"] == child["_product_work"])
         prior_id = entries[index - 1][0]
         alias = child.get("_listing_replacement")
         if alias:
@@ -166,27 +207,44 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
         previous = original_row(owner, prior_id)
         _require(listing_sequence._ready(previous) and previous["_listing_first"] == rid
                  and previous["_listing_index"] == index - 1 and type(previous["_listing_index"]) is int
-                 and previous["_product_work_key"] == key and previous.get("_listing_replacement") == alias
-                 and all(isinstance(body[k], str) and body[k].strip() and body[k] == previous[k] for k in _CURSOR))
+                 and previous["_product_work_key"] == key and previous.get("_listing_replacement") == alias)
         head = original_row(owner, rid)
         plan = {"owner": owner, "first": rid, "index": index - 1, "key": key}
-        _require(body["client_conversation_id"] == listing_sequence._current_session(store, db, plan, head, previous))
-        return listing_sequence.used_template(body, head["client_conversation_id"], frozen_hash)
+        client = listing_sequence._current_session(store, db, plan, head, previous)
+        return (child["_input_ref"], child_id, committed["text", owner, child_id][0], child["_product_work"],
+                {k: previous[k] for k in _CURSOR}, client, head["client_conversation_id"], frozen_hash)
 
-    def check_series(owner, entries, turns, ref):
-        listing_sequence._validate(owner, turns, _SOURCE)
-        _require(ref not in refs and ref == turns[0]["product_work"]["product_ref"]
-                 and entries == [list(submission_identity(owner, turn)) for turn in turns]
-                 and all(turn["client_request_id"] not in tracked and turn["product_work"]["step_ref"] not in steps
-                         for turn in turns))
+    def read_used(owner, record):
+        name, child_id, digest, work, cursor, client, initial_client, frozen_hash = record
+        body = store.load_input(name, read_json=read_turn)
+        _require(submission_identity(owner, body) == (child_id, digest) and body["product_work"] == work
+                 and all(isinstance(body[k], str) and body[k].strip() and body[k] == v for k, v in cursor.items())
+                 and body["client_conversation_id"] == client)
+        return listing_sequence.used_template(body, initial_client, frozen_hash)
+
+    def check_series(owner, entries, ref, head, templates):
+        def turns():
+            if head is not None:
+                yield store.load_input(head, read_json=read_turn)
+            for template in templates:
+                yield read_input(template, turn=True) if isinstance(template, str) else read_used(owner, template)
+
+        def match(index, turn):
+            rid = turn["client_request_id"]
+            _require(ref == turn["product_work"]["product_ref"] and rid not in tracked
+                     and turn["product_work"]["step_ref"] not in steps
+                     and entries[index - 1] == [rid, _validated_turn_hash(turn)])
+
+        _require(ref not in refs)
+        listing_sequence._validate_turns(owner, turns(), _SOURCE, len(entries), match)
 
     for (owner, rid), (head, entries, inputs, ref) in series.items():
         _require(head in canonical and head in files and entries[0][0] == rid)
         _require(len(entries) == len(inputs) + 1 and len(set(inputs)) == len(inputs))
-        turns = [store.load_input(head)]
-        for index, filename in enumerate(inputs, 1):
-            turns.append(load(filename) if filename in files else used_template(owner, rid, entries, index, ref))
-        check_series(owner, entries, turns, ref)
+        templates = [reserve(name) if name in files else used_template(owner, rid, entries, index, ref)
+                     for index, name in enumerate(inputs, 1)]
+        names = [head, *(item if isinstance(item, str) else item[0] for item in templates)]
+        media[owner, rid] = (check_series, (owner, entries, ref, head, templates), [files[key] for key in names])
 
     # These reservations can own a second file even after their child was
     # committed. Verify the precise source and bytes of the extra input.
@@ -260,6 +318,15 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
                              and child["_image_quota_failover"] == payload["_image_quota_failover"]
                              and ("quota_history" not in state or state.get("registered_id") == child_id))
 
+    def check_program(owner, name, raw):
+        state = json.loads(raw)
+        body = read_input(state["input"])
+        _require(name == program._PROGRAM + _layout(owner, body)[0] and program._digest(body) == state["digest"]
+                 and state["ref"] == body["product_ref"] and state["client"] == body["client_conversation_id"]
+                 and state["id"] == body["program_id"] and state["fairness"] == body["fairness"]
+                 and state["procurement_turns"] == body["procurement_turns"]
+                 and all(t["request_id"] not in tracked and t["step_ref"] not in steps for t in body["procurement_turns"]))
+
     for name, raw in db.execute("""SELECT name,value FROM task_runtime WHERE name GLOB 'listing_program:*'
         OR (name GLOB 'original_procurement:*' AND json_extract(value,'$.state')='prepared_series')"""):
         state = json.loads(raw)
@@ -270,15 +337,12 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
             rid = state["request_id"]
             _require(name == _scope_key(rid) and state["source"] == _SOURCE and state["entries"][0][0] == rid
                      and store.runtime(db, listing_sequence._group_scope(owner, ref)) == rid)
-            check_series(owner, state["entries"], [load(key) for key in state["inputs"]], ref)
+            templates = [reserve(key) for key in state["inputs"]]
+            media[name] = (check_series, (owner, state["entries"], ref, None, templates), [files[key] for key in templates])
             continue
 
-        body = load(state["input"])
-        _require(name == program._PROGRAM + _layout(owner, body)[0] and program._digest(body) == state["digest"]
-                 and state["ref"] == body["product_ref"] and state["client"] == body["client_conversation_id"]
-                 and state["id"] == body["program_id"] and state["fairness"] == body["fairness"]
-                 and state["procurement_turns"] == body["procurement_turns"]
-                 and all(t["request_id"] not in tracked and t["step_ref"] not in steps for t in body["procurement_turns"]))
+        filename = reserve(state["input"])
+        media[name] = (check_program, (owner, name, raw), [files[filename]])
         for field in ("market", "output"):
             if field in state:
                 _require(program._digest(load(state[field])) == state[field + "_digest"])
@@ -346,7 +410,7 @@ def _series_link(receipt):
             receipt["_product_work"]["product_ref"])
 
 
-def _ledger(store, db, owner, items, review):
+def _ledger(store, db, owner, items, review, media):
     # Check the authoritative posting order across both media types. A new
     # unrelated receipt after a restore cannot re-create the reviewed range.
     first = min(row["prepared_at_ms"] for row in items)
@@ -399,7 +463,7 @@ def _ledger(store, db, owner, items, review):
     _require(canonical <= files.keys())
     try:
         auxiliary, records, committed = _retained_inputs(store, db, series, reservations, files, first, canonical,
-                                                          tracked, refs, clients, steps)
+                                                          tracked, refs, clients, steps, media=media)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, WorkLifecycleError):
         _require(False)
     # Even an unlinked file may still identify the original. A newer orphan
@@ -431,11 +495,32 @@ def review_intake(path, envelope, *, apply=False):
     _require(path.is_file() and not path.is_symlink())
     store = TaskStore(path)
     uri = path.resolve().as_uri()
-    with closing(sqlite3.connect(uri+"?mode=ro", uri=True, timeout=5)) as db:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("BEGIN")
-        evidence, anchor, active, images, files, records, series, committed = _ledger(store, db, owner, items, seen)
-        proposed = [review_scope(store, db, owner, item, anchor) for item in items]
+    # The pool also uses SQLite in rollback-journal mode. A reader that
+    # decodes all frozen images in a transaction blocks ordinary commits.
+    # Collect owners and references together, then close the snapshot before
+    # doing media IO. Refresh the ledger after this pass, reusing only checks
+    # for identical inputs of this same call (including their file stats).
+    checked = {}
+    for snapshot in range(3):
+        media = {}
+        with closing(sqlite3.connect(uri+"?mode=ro", uri=True, timeout=5)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            evidence, anchor, active, images, files, records, series, committed = _ledger(
+                store, db, owner, items, seen, media)
+            pending = {key: task for key, task in media.items() if checked.get(key) != task[1:]}
+            if not pending:
+                proposed = [review_scope(store, db, owner, item, anchor) for item in items]
+                break
+        # At most one catch-up for groups added during the initial scan.
+        # Never issue approval from the snapshot preceding a media read.
+        _require(snapshot < 2)
+        try:
+            for key, (validate, args, stats) in pending.items():
+                validate(*args)
+                checked[key] = (args, stats)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, WorkLifecycleError):
+            _require(False)
     if not apply:
         return {"state": "inspected", "count": len(items), "review": evidence}
     with ExitStack() as rollback, closing(sqlite3.connect(uri+"?mode=rw", uri=True, timeout=5)) as db:

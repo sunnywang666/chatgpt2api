@@ -451,6 +451,47 @@ class TextTaskTests(unittest.TestCase):
         self.assertIsNone(content)
         self.assertFalse(ready)
 
+    def test_product_sender_keeps_the_same_read_timing_without_another_observation(self):
+        for phase in ("account_wait", "transport_started"):
+            with self.subTest(phase=phase):
+                service = TextTaskService(self.path, executor=self.queue)
+                service.submit("owner", {**self.body, "client_request_id": phase})
+                with service.store.transaction() as db:
+                    row = service.store.read_receipt(db, "text", "owner", phase)
+                    row.update(status="running", _source="internal:listing", _product_work_key="test-product",
+                               _submission_started=True, provider_binding_id="binding",
+                               provider_account_identity="account", conversation_id="chat",
+                               request_parent_message_id="prior-parent")
+                    db.execute("UPDATE requests SET receipt=? WHERE owner=? AND id=?",
+                               (json.dumps(row), "owner", phase))
+                err = TimeoutError("private timeout detail")
+                err._account_read_diagnostic = {
+                    "read_stage": phase, "local_wait_secs": 74., "elapsed_secs": 75.,
+                    "transport_elapsed_secs": 1. if phase == "transport_started" else None,
+                    "private_field": "not retained",
+                }
+                error = ConversationBindingError(
+                    "could not verify response", code="CONVERSATION_OUTCOME_UNKNOWN",
+                    provider_binding_id="binding", provider_account_identity="account",
+                    conversation_id="chat", original_failure_phase="cursor_read")
+                error._verified_sender_read = (
+                    _VERIFIED_SENDER_READ, row["request_message_id"], "prior-parent", None, err)
+                service._update("owner", phase, sender_verified_incomplete=error,
+                                status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN")
+                with service.store.connect() as db:
+                    result = service.store.read_receipt(db, "text", "owner", phase)
+                self.assertEqual(result["status"], "unknown")
+                self.assertTrue(result["_submission_started"])
+                self.assertEqual(result["recovery_attempt"], 1)
+                self.assertEqual(result["recovery_last_read_error"], {
+                    "phase": "conversation_detail", "category": "timeout", "http_status": None,
+                    "retry_after_seconds": None, "candidate_ref": None, "read_stage": phase,
+                    "local_wait_secs": 74., "elapsed_secs": 75.,
+                    "transport_elapsed_secs": 1. if phase == "transport_started" else None,
+                })
+                self.assertNotIn("private timeout detail", json.dumps(result))
+                self.assertNotIn("not retained", json.dumps(result))
+
     def test_forged_or_mismatched_sender_read_marker_is_not_persisted(self):
         for kind in ("forged", "wrong-request", "wrong-parent"):
             with self.subTest(kind=kind):

@@ -13,6 +13,10 @@ from typing import Any
 
 
 def text_request_hash(body: dict) -> str:
+    return hashlib.sha256(text_request_bytes(body)).hexdigest()
+
+
+def text_request_bytes(body: dict) -> bytes:
     def immutable(value):
         # Public multimodal requests are validated into bytes before they
         # reach the durable service. Hash the bytes without storing another
@@ -29,10 +33,7 @@ def text_request_hash(body: dict) -> str:
             return [immutable(item) for item in value]
         return value
 
-    request_hash = hashlib.sha256(
-        json.dumps(immutable(body), sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    return request_hash
+    return json.dumps(immutable(body), sort_keys=True, separators=(",", ":")).encode()
 
 
 TURN_END_EVIDENCE_FIELD = "_turn_end_evidence"

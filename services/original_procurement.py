@@ -71,7 +71,7 @@ def _validate_turn(body, request_id, previous_id, source, *, planned_batch=None)
             _require(set(piece) == {"type", "image_url"} and piece["type"] == "image_url"
                      and isinstance(piece["image_url"], dict) and set(piece["image_url"]) == {"url"}
                      and isinstance(piece["image_url"]["url"], str)
-                     and re.match(r"^data:image/[a-zA-Z0-9.+-]+;base64,.+", piece["image_url"]["url"]))
+                     and re.match(r"^data:image/[a-zA-Z0-9.+-]+;base64,.", piece["image_url"]["url"]))
     return match
 
 
@@ -79,22 +79,28 @@ def _scope_key(rid):
     return "original_procurement:" + rid
 
 
-def _input_identity(body):
-    # Match the original Workbench image digests, without storing another
-    # copy of prompts, image data, conversations or account identities.
-    import base64
-    import hashlib
+def _input_images(body):
+    import pybase64
 
     content = body["messages"][0]["content"]
-    images = []
     for label, image in zip(content[1::2], content[2::2]):
         header, encoded = image["image_url"]["url"].split(",", 1)
         try:
-            value = base64.b64decode(encoded, validate=True)
+            value = pybase64.b64decode(encoded, validate=True)
         except ValueError:
             _require(False)
         _require(value)
-        images.append([label["text"], header[5:-7], hashlib.sha256(value).hexdigest()])
+        yield label["text"], header[5:-7], value
+
+
+def _input_identity(body):
+    # Match the original Workbench image digests, without storing another
+    # copy of prompts, image data, conversations or account identities.
+    import hashlib
+
+    content = body["messages"][0]["content"]
+    images = [[label, mime, hashlib.sha256(value).hexdigest()]
+              for label, mime, value in _input_images(body)]
     return {
         "request_id": body["client_request_id"], "client": body["client_conversation_id"],
         "work": body["product_work"], "model": body["model"],

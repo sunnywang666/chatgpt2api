@@ -1096,7 +1096,7 @@ class TaskStore:
             os.fsync(directory)
         return name
 
-    def load_input(self, name):
+    def load_input(self, name, *, read_json=json.load):
         if (not isinstance(name, str) or len(name) != 37 or not name.endswith(".json")
                 or any(c not in "0123456789abcdef" for c in name[:-5]) or self.input_dir.is_symlink()):
             raise ValueError("invalid private input reference")
@@ -1105,7 +1105,7 @@ class TaskStore:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
                 raise ValueError("private input permissions are invalid")
-            return _unpack(json.load(handle))
+            return _unpack(read_json(handle))
 
     def create_output(self):
         # Same private directory and durability boundary as accepted inputs.
