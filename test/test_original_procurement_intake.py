@@ -1270,7 +1270,39 @@ def test_frozen_inputs_do_not_hide_originals_or_mismatched_files(runtime, kind, 
         assert store.runtime(db, scope) == before
 
 
-@pytest.mark.parametrize("stage", ["prepared", "committed", "changed", "wrong-id"])
+def _reject_contradictory_child(store, selection, kind, owner, rid, state, child, monkeypatch, fault):
+    import scripts.review_original_procurement as review
+    from services.original_procurement import _scope_key
+    from services.work_lifecycle import WorkLifecycleError
+
+    def damage(db):
+        if fault == "canonical-alias":
+            root = store.read_receipt(db, kind, owner, rid)
+            (store.input_dir / root["_completion"]["prepared_input"]).unlink()
+            root["_completion"]["prepared_input"] = child["_input_ref"]
+            store.write_receipt(db, kind, owner, rid, root)
+        else:
+            child["_completion_of"] = "unrelated-receipt"
+            store.write_receipt(db, kind, owner, state["replacement_id"], child)
+
+    if fault == "changed-after-scan":
+        arm = review.arm_scope
+        def change(s, db, permit):
+            ticket = arm(s, db, permit)
+            damage(db)
+            return ticket
+        monkeypatch.setattr(review, "arm_scope", change)
+    else:
+        with store.transaction() as db:
+            damage(db)
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review.review_intake(store.path, selection, apply=True)
+    with store.connect() as db:
+        assert store.runtime(db, _scope_key(selection["candidates"][0]["request_id"])) is None
+
+
+@pytest.mark.parametrize("stage", ["prepared", "committed", "changed", "wrong-id",
+                                   "other-root", "changed-after-scan", "canonical-alias"])
 def test_review_separates_text_completion_from_missing_procurement(completion_fixture, monkeypatch, stage):
     from scripts.review_original_procurement import review_intake
     from services.work_lifecycle import WorkLifecycleError
@@ -1285,11 +1317,14 @@ def test_review_separates_text_completion_from_missing_procurement(completion_fi
             start(service)
     state = row(service)["_completion"]
     body = store.load_input(state["prepared_input"])
-    if stage == "committed":
+    if stage in ("committed", "other-root", "changed-after-scan", "canonical-alias"):
         admission.clock.now += 31
         start(service)
         child = row(service, request_id=state["replacement_id"])
         assert child["_input_ref"] != state["prepared_input"] and store.load_input(child["_input_ref"]) == body
+        if stage != "committed":
+            _reject_contradictory_child(store, selection, "text", "owner", "old-0", state, child, monkeypatch, stage)
+            return
     if stage in ("changed", "wrong-id"):
         if stage == "changed":
             body["messages"][0]["content"] += " altered"
@@ -1307,7 +1342,8 @@ def test_review_separates_text_completion_from_missing_procurement(completion_fi
     assert review_intake(store.path, selection, apply=True)["state"] == "reviewed"
 
 
-@pytest.mark.parametrize("stage", ["prepared", "committed", "changed", "wrong-owner"])
+@pytest.mark.parametrize("stage", ["prepared", "committed", "changed", "wrong-owner",
+                                   "other-root", "changed-after-scan", "canonical-alias"])
 def test_review_separates_image_quota_completion_from_missing_procurement(tmp_path, monkeypatch, stage):
     from scripts.review_original_procurement import review_intake
     from services.work_lifecycle import WorkLifecycleError
@@ -1324,11 +1360,14 @@ def test_review_separates_image_quota_completion_from_missing_procurement(tmp_pa
         root = store.read_receipt(db, "image", "admin", "legacy-2344")
     state = root["_completion"]
     body = store.load_input(state["prepared_input"])
-    if stage == "committed":
+    if stage in ("committed", "other-root", "changed-after-scan", "canonical-alias"):
         service.quota_failover(admin, "legacy-2344", continue_on_quota=True)
         with store.connect() as db:
             child = store.read_receipt(db, "image", "admin", state["replacement_id"])
         assert child["_input_ref"] != state["prepared_input"] and store.load_input(child["_input_ref"]) == body
+        if stage != "committed":
+            _reject_contradictory_child(store, selection, "image", "admin", "legacy-2344", state, child, monkeypatch, stage)
+            return
     if stage in ("changed", "wrong-owner"):
         if stage == "changed":
             body["payload"]["prompt"] = "different"

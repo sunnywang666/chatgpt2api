@@ -197,7 +197,8 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
     # committed. Verify the precise source and bytes of the extra input.
     # The fact that a receipt mentions a filename is not sufficient.
     for kind, owner, rid, slot, name in reservations:
-        if name not in files or name in canonical or files[name][-2] < first_ms * 1_000_000:
+        _require(name not in canonical)
+        if name not in files or files[name][-2] < first_ms * 1_000_000:
             continue
         from services.generation_completion import GenerationCompletionService
         from services.image_task_service import _request_hash
@@ -242,6 +243,28 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
                 kind, rid, root, child_id, original,
                 retryable_empty=kind == "text" and TextTaskService._verified_retryable_empty(root))
         _require(prepared == expected)
+        if not retired:
+            # Registration writes a second, canonical input. If there is a
+            # child, prove that this reservation belongs to that exact row.
+            # Recheck its presence and raw receipt at the write boundary too.
+            identity = kind, owner, child_id
+            row = committed[identity] = _receipt_row(db, *identity)
+            if row is None:
+                _require("registered_id" not in state and state.get("selected_id") != child_id)
+                continue
+            child = json.loads(row[1])
+            _require(child.get("_completion_of") == rid and child["_input_ref"] in canonical
+                     and store.load_input(child["_input_ref"]) == prepared)
+            if kind == "text":
+                _require(child["request_id"] == child_id
+                         and TextTaskService._submission_identity(owner, prepared) == (child_id, row[0]))
+            else:
+                _require(child["id"] == child_id and child["owner_id"] == owner
+                         and child["request_hash"] == _request_hash(prepared["mode"], payload))
+                if state.get("quota_failover"):
+                    _require(image_quota_successor.registration_successor(root, child, for_result=True)
+                             and child["_image_quota_failover"] == payload["_image_quota_failover"]
+                             and ("quota_history" not in state or state.get("registered_id") == child_id))
 
     for name, raw in db.execute("""SELECT name,value FROM task_runtime WHERE name GLOB 'listing_program:*'
         OR (name GLOB 'original_procurement:*' AND json_extract(value,'$.state')='prepared_series')"""):
