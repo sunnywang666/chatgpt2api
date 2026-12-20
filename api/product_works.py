@@ -113,6 +113,7 @@ def capability_payload(request, authorization, observation=None):
             protocol["product_program"] = "wb-ozon-v1"
             protocol["product_program_prefix"] = True
             protocol["product_program_series"] = True
+            protocol["product_program_saved_procurement"] = True
         if getattr(request, "query_params", {}).get("protocol_only") == "true":
             return protocol
         observed_read = getattr(service, "observe_product_capacity_limit", None)

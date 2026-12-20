@@ -61,8 +61,10 @@ def _layout(owner, envelope):
     key = p._validate(owner, body)
     p._require(type(prefix) is dict and set(prefix) == {'receipts', 'queued'}
                and type(prefix['queued']) is bool and type(prefix['receipts']) is list
-               and 0 < len(prefix['receipts']) < len(body['procurement_turns']))
-    p._require('original_series_activation' not in envelope or prefix['queued'])
+               and 0 < len(prefix['receipts']) <= len(body['procurement_turns']))
+    complete = len(prefix['receipts']) == len(body['procurement_turns'])
+    p._require(not (complete and prefix['queued']))
+    p._require('original_series_activation' not in envelope or prefix['queued'] or complete)
     return key, prefix['receipts'], prefix['queued']
 
 
@@ -82,9 +84,12 @@ def _inputs(envelope, turn, step, sources, previous):
             **({k: previous[k] for k in p._CURSOR} if previous else {})}
 
 
-def _saved_ack(row, reported, entry, expected, prior):
-    p._require(_saved_current_session_result(row) and procurement_acknowledged(row['content'])
-               and row.get('_upstream_terminal', True) is True
+def _saved_reply(row, reported, entry, expected, prior, *, final):
+    # Older acknowledgement records predate the terminal flag. A final
+    # purchase answer must have independent evidence that the turn ended.
+    p._require(_saved_current_session_result(row)
+               and procurement_acknowledged(row['content']) is not final
+               and row.get('_upstream_terminal', not final) is True
                and row.get('_executing') is False and row.get('_turn_reserved') is False
                and not row.get('error_code') and not row.get('_original_result_observation')
                and all(isinstance(row.get(k), str) and row[k].strip() for k in p._CURSOR))
@@ -259,7 +264,7 @@ def adopt(store, owner, envelope, rules):
         entry = dict(kind='text', rid=turn['request_id'], step=turn['step_id'], step_ref=turn['step_ref'],
                      stage='procurement', client=state['client'], descriptor_digest=p._digest(step))
         if i < len(reported):
-            _saved_ack(old, reported[i], entry, expected, previous)
+            _saved_reply(old, reported[i], entry, expected, previous, final=i + 1 == len(turns))
             p._require(old['parent_message_id'] not in outputs)
             outputs.add(old['parent_message_id'])
             answers.append(dict(stepId=entry['step'], descriptor=step, savedAt=entry['savedAt'], result=old['content']))
