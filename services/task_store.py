@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 import fcntl
+import io
 import json
 import math
 import os
@@ -20,6 +21,7 @@ import time
 from time import monotonic as handoff_time
 import uuid
 import weakref
+import zlib
 
 
 class LocalWriterBusy(sqlite3.OperationalError):
@@ -668,6 +670,28 @@ def _pack_listing(body):
     return ["listing_media", _pack({**body, "media": media})]
 
 
+def _read_private_input(handle, read_json):
+    # Leave the existing plain JSON path and the operator's binary JSON
+    # reader intact. Check the complete gzip member before either reader
+    # sees it, including length, checksum, and any trailing bytes.
+    if handle.buffer.peek(2)[:2] != b"\x1f\x8b":
+        return read_json(handle)
+    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    with io.BytesIO() as plain:
+        try:
+            while block := handle.buffer.read(64 * 1024):
+                plain.write(inflater.decompress(block, LISTING_STREAM_LIMIT + 1 - plain.tell()))
+                if plain.tell() > LISTING_STREAM_LIMIT or inflater.unused_data:
+                    raise ValueError("invalid compressed private input")
+        except zlib.error as exc:
+            raise ValueError("invalid compressed private input") from exc
+        if not inflater.eof:
+            raise ValueError("incomplete compressed private input")
+        plain.seek(0)
+        with io.TextIOWrapper(plain, encoding="utf-8") as decoded:
+            return read_json(decoded)
+
+
 def _unpack_input(value):
     tag, data = value
     if tag != "listing_media":
@@ -1176,7 +1200,7 @@ class TaskStore:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
                 raise ValueError("private input permissions are invalid")
-            return _unpack_input(read_json(handle))
+            return _unpack_input(_read_private_input(handle, read_json))
 
     def create_output(self):
         # Same private directory and durability boundary as accepted inputs.

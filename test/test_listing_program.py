@@ -3163,3 +3163,67 @@ def test_program_late_original_changed_answer_parent_cannot_resume(runtime):
     assert bad["status"] != "succeeded" and not bad.get("_completion")
     assert sent == [ORIGINAL] and original["request_id"] == ORIGINAL
     assert not program.ready_keys(store) and row(runtime, "text", OWNER, PRIOR) is None
+
+
+@pytest.mark.parametrize("format", ["text", "plan", "compact"])
+def test_saved_input_reads_identically_after_lossless_compression(runtime, format):
+    import gzip
+    import json
+
+    from pydantic_core import from_json
+    from services.receipt_inputs import text_request_hash
+
+    store = runtime[2]
+    if format == "text":
+        body = {"messages":[{"role":"user","content":"商品图片 🎈 "+PLAN["media"][0]["data"]}],
+                "client_request_id":"old", "product_work":{"product_ref":PRODUCT}}
+        original_hash = text_request_hash(body)
+        name = store.save_input(body)
+    else:
+        body = deepcopy(PLAN)
+        if format == "compact":
+            body["media"].append({**body["media"][0], "sourceImageRef":"other"})
+        receipt = program.prepare(store, OWNER, body)
+        with store.connect() as db:
+            state = store.runtime(db, program._PROGRAM + program._name(OWNER, PRODUCT))
+        name = state["input"]
+        original_hash = state["digest"]
+    file = store.input_dir / name
+    original = file.read_bytes()
+    assert json.loads(original)[0] == ("listing_media" if format == "compact" else "dict")
+    file.write_bytes(gzip.compress(original, compresslevel=1, mtime=0))
+    actual = store.load_input(name)
+    assert store.load_input(name, read_json=lambda handle: from_json(handle.buffer.read())) == actual == body
+    if format == "text":
+        assert text_request_hash(actual) == original_hash
+    else:
+        assert program._digest(actual) == original_hash
+        assert program.prepare(store, OWNER, body) == receipt
+        assert program.activate(store, OWNER, PRODUCT, ORIGINAL, receipt["activation_id"])["state"] == "ready"
+        assert next_turn(runtime).request_id == ORIGINAL
+    assert gzip.decompress(file.read_bytes()) == original
+
+
+@pytest.mark.parametrize("damage", ["checksum", "short", "oversize", "trailing", "mode"])
+def test_compressed_private_input_validates_the_complete_file_before_use(runtime, monkeypatch, damage):
+    import gzip
+    from services import task_store
+
+    store = runtime[2]
+    name = store.save_input({"test": "x" * 4096})
+    path = store.input_dir / name
+    plain = path.read_bytes()
+    data = gzip.compress(plain, mtime=0)
+    if damage == "checksum":
+        data = data[:-8] + bytes([data[-8] ^ 1]) + data[-7:]
+    elif damage == "short":
+        data = data[:-1]
+    elif damage == "oversize":
+        monkeypatch.setattr(task_store, "LISTING_STREAM_LIMIT", len(plain) - 1)
+    elif damage == "trailing":
+        data += gzip.compress(b" ", mtime=0)
+    else:
+        path.chmod(0o644)
+    path.write_bytes(data)
+    with pytest.raises(ValueError):
+        store.load_input(name, read_json=lambda _: pytest.fail("invalid file reached the JSON reader"))
