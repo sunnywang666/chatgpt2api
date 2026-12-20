@@ -150,6 +150,8 @@ class WaitingRequest:
     # infers this from a workflow/fairness string supplied by another feature.
     product_lane: str | None = None
     send_count_valid: bool = True
+    # The durable product's arrival, independent of when its latest turn was queued.
+    product_created_at: float | None = None
 
     def __post_init__(self) -> None:
         for value in (self.source, self.route, self.model, self.operation):
@@ -162,7 +164,9 @@ class WaitingRequest:
         for value in (self.bound_account, self.order_group, self.fair_group, self.fair_subgroup):
             if value is not None:
                 _name(value)
-        if self.product_lane not in {None, 'new', 'continuation', 'program'}:
+        if self.product_created_at is not None:
+            _number(self.product_created_at)
+        if self.product_lane not in {None, 'new', 'continuation', 'program', 'program_start'}:
             raise InvalidSnapshot('invalid product lane')
         _unique_needs(self.needs)
 
@@ -420,7 +424,8 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
             _unique_needs(needs)
             blockers: set[str] = set()
             future_times: list[float] = []
-            if request.product_lane == "new" and offer.fresh_after is not None and offer.fresh_after > now:
+            if (request.product_lane in {"new", "program_start"} and offer.fresh_after is not None
+                    and offer.fresh_after > now):
                 blockers.add("product_continuation")
                 future_times.append(offer.fresh_after)
             reservations: list[tuple[str, float]] = []
@@ -485,8 +490,13 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
                     subgroups.setdefault(fairness_lane(request.fair_subgroup), []).append(request)
                 cursor = fairness_subgroup_key(source, grouped[lane][0].fair_group)
                 for subgroup in _rotate(list(subgroups), dict(snapshot.last_subgroup_by_group).get(cursor)):
-                    requests_in_group = sorted(subgroups[subgroup],
-                                               key=lambda r: (owner_position[r.ref.owner], r.sequence, r.ref))
+                    # Requeuing the next step must not move an older product to
+                    # the back of the same owner's queue. select_request still
+                    # skips an unready step and enforces original message order.
+                    requests_in_group = sorted(subgroups[subgroup], key=lambda r: (
+                        owner_position[r.ref.owner],
+                        r.product_created_at if r.product_created_at is not None else float("inf"),
+                        r.sequence, r.ref))
                     for request in requests_in_group:
                         dispatch = select_request(request)
                         if dispatch is not None:
@@ -497,7 +507,9 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
     # an independent chat can take the place. A blocked program never prevents
     # other work from using an available account. Preserve rotation per lane.
     programs = [request for request in pending if request.product_lane == 'program']
-    primary = [request for request in pending if request.product_lane in {None, 'continuation'}]
+    # A waiting whole product competes for a free place via the existing
+    # people/root/text/image rotation. Only its own admitted steps get priority.
+    primary = [request for request in pending if request.product_lane in {None, 'continuation', 'program_start'}]
     fresh_products = [request for request in pending if request.product_lane == 'new']
     dispatch = scan(programs)
     if dispatch is None:
