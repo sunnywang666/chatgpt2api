@@ -6649,6 +6649,15 @@ class TextTaskService:
                     raise ConversationBindingError("gallery changed", code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
         queued = bool(original.get("_queued_transfer"))
         blocked = queued and not migration_allowed(eligibility, non_text=False)
+        # When the local executor owns a retired turn, observers can still
+        # follow the recorded child, but need not pick an account or POST.
+        if (queued and not child and not for_submission and self.admission.listing_executor is not None
+                and original.get("_archived_account_exit") and not original.get("_legacy_retired_review")
+                and (not _parent.get("_listing_series") or _parent["_listing_series"] == original.get("_listing_first"))
+                and (not original.get("_listing_first") or original.get("_listing_index", 0) > 0)
+                and (original.get("_listing_program") or (not _parent.get("active_session")
+                     and "bound_account_unavailable" in ((original.get("waiting") or {}).get("reasons") or ())))):
+            blocked = True
         return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
                 **({"mode": "queued_unsent", "expected_product_work_version": _parent.get("version", 1)}
                    if queued else {}),

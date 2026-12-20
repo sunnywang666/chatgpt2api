@@ -4257,3 +4257,114 @@ def test_registered_last_image_review_keeps_both_retired_receipts(h, monkeypatch
         assert all(store.read_receipt(db, "text", "owner", rid)["status"] == "unknown"
                    for rid in ("first", "child"))
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
+
+
+@pytest.mark.parametrize("name", ["gallery.review", "content.attributes", "procurement.source-facts",
+                                  "content.copy", "generic.recovery"])
+def test_pool_moves_unsent_legacy_text_without_a_workbench_post(h, name):
+    from services import listing_program as program
+
+    service, store, target, _, _ = h
+    _queued_at_exit(h, name, "before")
+    with store.connect() as db:
+        original = store.read_receipt(db, "text", "owner", "old")
+    key = original["_product_work_key"]
+    assert program.waiting_text_keys(store) == [key]
+    # No workbench subscription, selection, registration or execution.
+    runner = program.ListingExecutor(service, None, lambda *_: pytest.fail("no new recipe"))
+    service.admission.listing_executor = runner
+    before = service.read_account_handoff("owner", "old", source="internal:listing")
+    assert before["original_status"] == "queued" and not before["targets"] and not before["existing"]
+    runner.process(key)
+    assert not runner._errors
+    offer = service.read_account_handoff("owner", "old", source="internal:listing")
+    assert offer["original_status"] == "cancelled" and offer["targets"] == []
+    child = offer["existing"]
+    assert child["target_account_ref"] == target and child["status"] == "queued"
+    assert child["request_id"] == program.retired_turn_id("old")
+    assert not program.waiting_text_keys(store)
+    runner.process(key)
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == child["request_id"]
+    service.admission.execute(claim)
+    runner.process(key)
+    assert not service.admission.claim_next()
+    with store.connect() as db:
+        old = store.read_receipt(db, "text", "owner", "old")
+        new = store.read_receipt(db, "text", "owner", child["request_id"])
+        assert not old["_submission_started"] and old["upstream_outcome"] == "not_sent"
+        assert new["status"] == "succeeded" and new["_product_work"] == original["_product_work"]
+        assert new["_supersedes_request_id"] == "old" and new["_product_work_key"] == key
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
+    assert service.read_account_handoff("owner", "old", source="internal:listing")["existing"]["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("change", ["no_archive", "disabled_only", "rejoin", "sending", "held",
+                                    "paused", "prior_reply_changed", "no_target", "stop"])
+def test_pool_does_not_override_an_unavailable_or_unproved_turn(h, change, monkeypatch):
+    from services import listing_program as program
+
+    service, store = h[:2]
+    _queued_bound(h, step="direct-listing.gallery.review:old")
+    accounts, disabled = _retire_archived(h, remove=change not in {"no_archive", "disabled_only"})
+    if change == "no_archive":
+        accounts.delete_accounts([disabled["access_token"]])
+    elif change == "rejoin":
+        peer = AccountService(accounts.storage)
+        with peer.admission_transaction():
+            peer._accounts[disabled["access_token"]] = {**disabled, "status": "正常"}
+            peer._save_accounts()
+    elif change == "no_target":
+        monkeypatch.setattr(account_service, "text_successor_targets", lambda *_: [])
+    elif change == "stop":
+        service.admission._stop.set()
+    with store.transaction() as db:
+        old = store.read_receipt(db, "text", "owner", "old")
+        key = old["_product_work_key"]
+        if change == "held":
+            old["_send_hold"] = True
+        elif change == "sending":
+            old["_submission_started"] = True
+        elif change == "paused":
+            parent = store.runtime(db, key)
+            parent["admission_control"] = {"state":"paused", "version":1, "slot_held":False}
+            store.set_runtime(db, key, parent)
+        elif change == "prior_reply_changed":
+            old["parent_message_id"] = "elsewhere"
+        store.write_receipt(db, "text", "owner", "old", old)
+    runner = program.ListingExecutor(service, None, lambda *_: pytest.fail("no new recipe"))
+    runner.process(key)
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "old") == old
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+
+
+def test_two_pool_workers_observing_the_same_retired_turn_cannot_create_an_extra_message(h, monkeypatch):
+    from services import listing_program as program
+    from threading import Barrier
+    service, store = h[:2]
+    _queued_at_exit(h, "content.copy", "before")
+    key, = program.waiting_text_keys(store)
+    one, two = [program.ListingExecutor(service, None, lambda *_: pytest.fail("no new recipe")) for _ in range(2)]
+    service.admission.listing_executor = one
+    gate = Barrier(2)
+    original = service.submit_account_handoff
+    def both_saw_the_old_turn(*args, **kwargs):
+        gate.wait(10)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(service, "submit_account_handoff", both_saw_the_old_turn)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = [workers.submit(runner.process, key) for runner in (one, two)]
+        for result in results:
+            result.result(timeout=15)
+    assert not gate.broken and not (one._errors and two._errors)
+    child = service.read_account_handoff("owner", "old", source="internal:listing")["existing"]
+    assert child["request_id"] == program.retired_turn_id("old")
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == child["request_id"]
+    service.admission.execute(claim)
+    assert not service.admission.claim_next()
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
+        assert store.read_receipt(db, "text", "owner", "old")["status"] == "cancelled"
+        assert store.read_receipt(db, "text", "owner", child["request_id"])["status"] == "succeeded"
