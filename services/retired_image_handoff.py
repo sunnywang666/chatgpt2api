@@ -131,7 +131,11 @@ def independent_main_image(body):
             "base_url", "provider_binding_id", "provider_account_identity", "client_conversation_id",
             "conversation_id", "parent_message_id", "retain_conversation", "upstream_model",
             "_product_work", "_requested_account_ref"}
-            or payload.get("base_url") not in (None, "") or payload.get("retain_conversation") is not True
+            # The internal image route freezes its own result URL using the
+            # Host header. Accept only the exact Compose service origin, with
+            # or without its default port, never an arbitrary caller URL.
+            or payload.get("base_url") not in (None, "", "http://content-account-pool", "http://content-account-pool:80")
+            or payload.get("retain_conversation") is not True
             or not isinstance(payload.get("response_format", "url"), str)
             or payload.get("response_format", "url") not in {"url", "b64_json"}):
         return False
@@ -205,8 +209,13 @@ def _review_image_chain_end(store, db, parent, image):
             if i < len(history):
                 if not _preserved_refusal(row, history[i], for_result=True):
                     return None
-            elif (not unsent_attempt(row) or row.get("error_code") != "COMPLETION_ORIGINAL_RECOVERED"):
-                return None
+            elif not (unsent_attempt(row) and row.get("error_code") == "COMPLETION_ORIGINAL_RECOVERED"):
+                # The selected older image may have arrived after the last
+                # child actually sent and definitively exhausted its quota.
+                # Only the exact saved refusal may retire that sent child.
+                if (row.get("upstream_submission_started") is not True
+                        or not _preserved_refusal(row, state["retired_refusal"], for_result=True)):
+                    return None
         return ids[-1]
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
         return None

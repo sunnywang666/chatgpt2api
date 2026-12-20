@@ -148,13 +148,42 @@ def test_distinct_steps_only_match_when_frozen_image_inputs_and_identity_match(c
             assert not preceding_unsent_image(Inputs(), parent, pairs[0][0], prior, *pairs[1], 20.0)
 
 
+def test_retired_image_uses_only_the_local_result_origin(monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import Request
+    from api import support
+    from services.retired_image_handoff import (
+        _ACCENT_REQUIREMENTS, _COUNT_REQUIREMENTS, _OUTPUT_REQUIREMENTS, _REQUIRED, independent_main_image,
+    )
+    monkeypatch.setattr(support, "config", SimpleNamespace(base_url=""))
+    prompt = {"task": "ecommerce_main_image", "title": "test", "facts": {},
+              "requirements": [*sorted(_REQUIRED), min(_OUTPUT_REQUIREMENTS),
+                               min(_COUNT_REQUIREMENTS), min(_ACCENT_REQUIREMENTS)]}
+    payload = {"prompt": json.dumps(prompt), "retain_conversation": True,
+               "images": [(b"ref", "source.png", "image/png")]}
+    original = {"mode": "edit", "payload": payload}
+    assert independent_main_image(original)
+    for host in (b"content-account-pool", b"content-account-pool:80"):
+        request = Request({"type": "http", "scheme": "http", "path": "/api/image-tasks",
+                           "headers": [(b"host", host)], "query_string": b""})
+        payload["base_url"] = support.resolve_image_base_url(request)
+        assert payload["base_url"] == "http://" + host.decode()
+        assert independent_main_image(original)
+    for invalid in ("http://content-account-pool.invalid", "https://content-account-pool",
+                    "http://content-account-pool@invalid", "http://content-account-pool:8080",
+                    "http://content-account-pool/", "http://content-account-pool?u=1",
+                    "http://content-account-pool#x", "http://content-account-pool\n", True, {}):
+        payload["base_url"] = invalid
+        assert not independent_main_image(original)
+
+
 @pytest.mark.parametrize("damage", [None, "paused", "original_sent", "old_sent", "old_live",
                                     "missing_text", "old_other_prompt", "original_hash", "old_hash", "old_step",
                                     "revision", "missing_media", "trailing_prompt", "unproved_history",
                                     "original_claim", "original_unknown", "original_pending", "original_hold",
                                     "original_binding", "original_requested_account", "duplicate_member", "context_changed",
                                     "foreign_endpoint", "unexpected_control", "unproved_message", "observed_asset"])
-@pytest.mark.parametrize("terminal", ["success", "unknown", "reserved-restart", "quota-resume", "expired-reserved", "missing-child", "stopped-resume", "refused-claim", "legacy-image-quota", "legacy-image-quota-review", "legacy-image-late-review", "legacy-image-late-review-twice", "legacy-image-paused-queued", "legacy-image-paused-sent", "legacy-image-restart", "legacy-image-wait", "legacy-image-child-unknown", "legacy-image-tamper", "legacy-image-reappear", "legacy-image-notsent", "legacy-image-notquota", "legacy-image-unknown", "legacy-image-paused", "legacy-image-stopped", "legacy-review-handoff", "legacy-review-format", "legacy-review-fair", "legacy-review-fair-mismatch", "legacy-review-http", "legacy-review-race", "legacy-review-paused", "legacy-review-after-pause", "legacy-review-submitted", "legacy-review-unknown", "legacy-review-target", "legacy-review-identity", "legacy-review-image", "legacy-review-lineage", "legacy-review-cursor", "legacy-review-copy", "legacy-review-copy-pre", "legacy-review-empty-ref", "legacy-review-injected", "legacy-review-root", "legacy-review-recover", "legacy-review-replay"])
+@pytest.mark.parametrize("terminal", ["success", "unknown", "reserved-restart", "quota-resume", "expired-reserved", "missing-child", "stopped-resume", "refused-claim", "legacy-image-quota", "legacy-image-quota-review", "legacy-image-late-review", "legacy-image-late-review-refused", "legacy-image-late-review-twice", "legacy-image-paused-queued", "legacy-image-paused-sent", "legacy-image-restart", "legacy-image-wait", "legacy-image-child-unknown", "legacy-image-tamper", "legacy-image-reappear", "legacy-image-notsent", "legacy-image-notquota", "legacy-image-unknown", "legacy-image-paused", "legacy-image-stopped", "legacy-review-handoff", "legacy-review-format", "legacy-review-fair", "legacy-review-fair-mismatch", "legacy-review-http", "legacy-review-race", "legacy-review-paused", "legacy-review-after-pause", "legacy-review-submitted", "legacy-review-unknown", "legacy-review-target", "legacy-review-identity", "legacy-review-image", "legacy-review-lineage", "legacy-review-cursor", "legacy-review-copy", "legacy-review-copy-pre", "legacy-review-empty-ref", "legacy-review-injected", "legacy-review-root", "legacy-review-recover", "legacy-review-replay"])
 def test_retired_image_source_requires_exact_original_and_proved_history(damage, terminal, monkeypatch, tmp_path):
     from contextlib import contextmanager
     import sqlite3
@@ -194,6 +223,9 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
                   "add smaller theme-adaptive foreground and midground accent elements for depth; they support rather than compete with the product"]}
     base = {"prompt": json.dumps(prompt), "model": "gpt-image-2", "retain_conversation": True,
             "parent_message_id": "answer-1", "images": [(b"synthetic", "source.png", "image/png")], **authority}
+    if terminal.startswith("legacy-"):
+        # The live internal route saves this even when the caller omitted it.
+        base["base_url"] = "http://content-account-pool"
     for index, rid in enumerate(("old", "queued")):
         step = "image-old" if index == 0 else "image-new"
         work = {"product_ref": "product", "step_ref": step, **({"fairness": fairness} if fairness else {})}
@@ -632,7 +664,7 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
                 quota_root = actual.read_receipt(tx, "image", owner, child["id"])
                 quota_state = quota_root.get("_completion") or {}
                 quota_id = quota_state.get("replacement_id")
-                if terminal not in {"legacy-image-quota", "legacy-image-quota-review", "legacy-image-late-review", "legacy-image-late-review-twice", "legacy-image-paused-queued", "legacy-image-paused-sent", "legacy-image-restart", "legacy-image-wait", "legacy-image-child-unknown", "legacy-image-tamper", "legacy-image-reappear"}:
+                if terminal not in {"legacy-image-quota", "legacy-image-quota-review", "legacy-image-late-review", "legacy-image-late-review-refused", "legacy-image-late-review-twice", "legacy-image-paused-queued", "legacy-image-paused-sent", "legacy-image-restart", "legacy-image-wait", "legacy-image-child-unknown", "legacy-image-tamper", "legacy-image-reappear"}:
                     assert not quota_id
                     return
                 assert quota_id and actual.read_receipt(tx, "image", owner, quota_id), quota_state
@@ -692,6 +724,15 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
                     "capacity_observed_at": datetime.fromtimestamp(pool.clock.now, timezone.utc).isoformat(),
                     "capacity_used_since_observation": False}, quiet=True)
             intermediate_id = None
+            if terminal == "legacy-image-late-review-refused":
+                second = pool.claim_next()
+                assert second and second.request_id == quota_id
+                pool.execute(second)
+                with actual.connect() as tx:
+                    refused = actual.read_receipt(tx, "image", owner, quota_id)
+                    assert refused["error_code"] == "NO_IMAGE_GENERATED"
+                    assert refused["_authoritative_failure_reason"] == "image_generation_quota_exhausted"
+                    assert refused["_submission_started"] is True and refused["upstream_submission_started"] is True
             if terminal == "legacy-image-late-review-twice":
                 with _accounts.admission_transaction():
                     _accounts._accounts["third-token"] = {"access_token": "third-token", "account_id": "third-account",
@@ -718,7 +759,11 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
                 for _ in range(3): completion.process_one()
                 with actual.connect() as tx:
                     assert actual.read_receipt(tx, "image", owner, child["id"])["_completion"]["selected_id"] == child["id"]
-                    assert actual.read_receipt(tx, "image", owner, quota_id)["error_code"] == "COMPLETION_ORIGINAL_RECOVERED"
+                    tail = actual.read_receipt(tx, "image", owner, quota_id)
+                    assert tail["error_code"] == ("NO_IMAGE_GENERATED" if terminal == "legacy-image-late-review-refused" else "COMPLETION_ORIGINAL_RECOVERED")
+                    if terminal == "legacy-image-late-review-refused":
+                        proof = actual.read_receipt(tx, "image", owner, child["id"])["_completion"]["retired_refusal"]
+                        assert proof["attempt_id"] == quota_id and proof["request_hash"] == tail["request_hash"]
             quota_claim = None if terminal.startswith("legacy-image-late-review") else pool.claim_next()
             assert terminal.startswith("legacy-image-late-review") or quota_claim and quota_claim.request_id == quota_id
             if terminal == "legacy-image-reappear":
@@ -735,9 +780,17 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
                 pool.update_claim(quota_claim, status="unknown", upstream_outcome="unknown", upstream_unfinished=True,
                                   _executing=False, _turn_reserved=False)
                 for _ in range(3): completion.process_one()
+                with actual.transaction() as tx:
+                    late = actual.read_receipt(tx, "image", owner, child["id"])
+                    late.update(status="success", data=[{"b64_json": "c2F2ZWQ="}], upstream_outcome="generated",
+                                upstream_unfinished=False, upstream_submission_started=True, binding_status="bound",
+                                result_file_ids=["late-image"], _executing=False, _turn_reserved=False)
+                    actual.write_receipt(tx, "image", owner, child["id"], late)
+                for _ in range(3): completion.process_one()
                 with actual.connect() as tx:
                     current_root = actual.read_receipt(tx, "image", owner, child["id"])
                     assert current_root["_completion"]["replacement_id"] == quota_id
+                    assert not current_root["_completion"].get("selected_id")
                     assert actual.read_receipt(tx, "image", owner, quota_id)["status"] == "unknown"
                 assert pool.claim_next() is None
                 return
@@ -815,9 +868,33 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
                 "product_work": {"product_ref": "product", "step_ref": "direct-listing.content.main-image-review:quota-review"}},
                 source="internal:listing")
             if terminal.startswith("legacy-image-late-review"):
-                from services.retired_image_handoff import legacy_review_context
+                from services.retired_image_handoff import legacy_review_context, _review_image_chain_end
                 with actual.transaction() as tx:
                     tail = actual.read_receipt(tx, "image", owner, quota_id)
+                    if terminal == "legacy-image-late-review-refused":
+                        selected_root = actual.read_receipt(tx, "image", owner, child["id"])
+                        work = actual.runtime(tx, key)
+                        assert _review_image_chain_end(actual, tx, work, selected_root) == quota_id
+                        for key_name, bad_value in (("attempt_id", "other-request"),
+                                                    ("request_hash", "other-hash"),
+                                                    ("attempt_authority", {"provider_account_identity": "other-account"}),
+                                                    ("exhausted_at", 0), ("restored_at", 999)):
+                            altered_root = copy.deepcopy(selected_root)
+                            altered_root["_completion"]["retired_refusal"][key_name] = bad_value
+                            assert _review_image_chain_end(actual, tx, work, altered_root) is None
+                        for field in ("provider_binding_id", "provider_account_identity", "client_conversation_id",
+                                      "conversation_id", "parent_message_id"):
+                            altered_root = copy.deepcopy(selected_root)
+                            altered_root["_completion"]["retired_refusal"]["attempt_authority"][field] = "other-value"
+                            assert _review_image_chain_end(actual, tx, work, altered_root) is None
+                        altered_root = copy.deepcopy(selected_root)
+                        del altered_root["_completion"]["retired_refusal"]
+                        assert _review_image_chain_end(actual, tx, work, altered_root) is None
+                        changed = copy.deepcopy(tail)
+                        changed["upstream_submission_started"] = False
+                        actual.write_receipt(tx, "image", owner, quota_id, changed)
+                        assert _review_image_chain_end(actual, tx, work, selected_root) is None
+                        actual.write_receipt(tx, "image", owner, quota_id, tail)
                     changed = copy.deepcopy(tail)
                     changed.update(status="unknown", upstream_outcome="unknown")
                     actual.write_receipt(tx, "image", owner, quota_id, changed)
@@ -910,7 +987,8 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
                 if closed["state"] == "completed": break
             assert closed["state"] == "completed"
             assert {conversation for _, conversation in archives} == ({"quota-refused-chat", "quota-review-new-chat", "quota-refused-" + intermediate_id}
-                if terminal == "legacy-image-late-review-twice" else {"quota-refused-chat", "quota-review-new-chat"}
+                if terminal == "legacy-image-late-review-twice" else {"quota-refused-chat", "quota-review-new-chat", "quota-refused-" + quota_id}
+                if terminal == "legacy-image-late-review-refused" else {"quota-refused-chat", "quota-review-new-chat"}
                 if terminal.startswith("legacy-image-late-review") else {"quota-refused-chat", "new-chat", "quota-review-new-chat"}
                 if terminal == "legacy-image-quota-review" else {"quota-refused-chat", "new-chat"})
             assert read_projection(actual, owner, source)["attempt_id"] == child["id"]
