@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from itertools import zip_longest
 import hashlib
 import http.client
 import os
@@ -1122,9 +1123,78 @@ def ready_keys(store):
             (_PROGRAM, len(_READY) + 1))]
 
 
+def retired_turn_id(original_id):
+    """Stable physical child. The logical work and original id stay unchanged."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "internal:listing/retired-text/" + original_id))
+
+
+def _legacy_retired_turn(store, db, key):
+    from services.account_exit import covered_by_archive
+    from services.text_account_handoff import review_handoff
+    from services.task_store import _send_hold_eligible
+
+    parent = store.runtime(db, key)
+    if (not parent or parent.get("key") != key or parent.get("source") != _SOURCE
+            or parent.get("state") not in ("active", "queued") or parent.get("_listing_program")
+            or parent.get("results_saved")
+            or admission_control(parent)["state"] != "active" or not parent.get("members")):
+        return None
+    tail = parent["members"][-1]
+    owner = parent["owner"]
+    if tail.get("kind") != "text" or tail.get("owner") != owner:
+        return None
+    old = store.read_receipt(db, "text", owner, tail["request_id"])
+    if (not old or old.get("_listing_program") or old.get("_text_account_handoff")
+            or old.get("_listing_first") and old.get("_listing_index") == 0
+            or parent.get("_listing_series") and parent["_listing_series"] != old.get("_listing_first")
+            or old.get("_source") != _SOURCE or old.get("_product_work_key") != key
+            or old.get("request_id") != tail["request_id"] or old.get("_send_hold") or old.get("_recovery_paused")
+            or old.get("status") != "queued" or not _send_hold_eligible(old)
+            or "bound_account_unavailable" not in ((old.get("waiting") or {}).get("reasons") or ())
+            or "earlier_group_request_unfinished" in ((old.get("waiting") or {}).get("reasons") or ())):
+        return None
+    if review_handoff(old):
+        # The review can be bound to the replacement image account. Its
+        # original copy and exact winner are checked before any handoff.
+        if not parent.get("active_session"):
+            return None
+        return owner, old
+    if parent.get("active_session") or not covered_by_archive(store, db, old, queued_owner=owner):
+        return None
+    return owner, old
+
+
+def _legacy_waits(db):
+    from services.account_exit import _key as archive_key
+    from services.text_account_handoff import review_handoff
+    from services.task_store import _CLAIM_METADATA, _CLAIM_STATUS
+
+    if not db.execute("SELECT 1 FROM task_runtime WHERE name GLOB 'archived-exit:*' LIMIT 1").fetchone():
+        return
+    # The existing covering index omits answers and media. Only look up the
+    # parent and the exact original on an archived, unavailable binding.
+    rows = db.execute(f"SELECT {_CLAIM_METADATA} FROM requests INDEXED BY requests_claim_receipt_projection "
+        f"WHERE {_CLAIM_STATUS}='queued' AND json_extract({_CLAIM_METADATA},'$._submission_started')=0 "
+        f"AND json_extract({_CLAIM_METADATA},'$._source')='internal:listing' "
+        f"AND json_extract({_CLAIM_METADATA},'$._listing_program') IS NULL "
+        f"AND EXISTS (SELECT 1 FROM json_each({_CLAIM_METADATA},'$.waiting.reasons') "
+        "WHERE value='bound_account_unavailable')")
+    for raw, in rows:
+        row = json.loads(raw)
+        key = row.get("_product_work_key")
+        if not key or not (review_handoff(row) or db.execute(
+                "SELECT 1 FROM task_runtime WHERE name=?", (archive_key(row),)).fetchone()):
+            continue
+        parent = db.execute("SELECT 1 FROM task_runtime WHERE name=? AND json_extract(value,'$.state') "
+            "IN ('active','queued') AND coalesce(json_extract(value,'$.admission_control.state'),'active')='active' "
+            "AND json_extract(value,'$.members[#-1].request_id')=?", (key, row.get("request_id"))).fetchone()
+        if parent:
+            yield key
+
+
 def waiting_text_keys(store):
     with store.connect() as db:
-        return [name[len(_PROGRAM):] for name, in db.execute(
+        return list(_legacy_waits(db)) + [name[len(_PROGRAM):] for name, in db.execute(
             "SELECT t.name FROM task_runtime t JOIN requests r "
             "ON r.owner=json_extract(t.value,'$.owner') AND r.id=coalesce("
             "json_extract(t.value,'$.turns[#-1].quota_ids[#-1]'),json_extract(t.value,'$.turns[#-1].rid')) "
@@ -1189,44 +1259,79 @@ def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
 
 
 def recover_waiting_text(text, key):
-    """Advance only a locally unsent program turn with proven account loss."""
+    """Move an unsent turn inside the pool. The caller never chooses an account."""
     store = text.store
-    with store.transaction() as db:
+    if text.admission._stop.is_set():
+        return False
+    with store.connect() as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
         state = store.runtime(db, _PROGRAM + key)
-        if not state or state.get("status") != "waiting" or not state.get("turns"):
-            return False
-        tail = state["turns"][-1]
-        if tail["kind"] != "text":
-            return False
-        ids = tail.get("quota_ids") or [tail["rid"]]
-        if len(ids) > 1:
-            child = store.read_receipt(db, "text", state["owner"], ids[-1])
-            if child:
-                on_saved(db, "text", state["owner"], ids[-1], child, store)
-            if (store.runtime(db, _PROGRAM + key) or {}).get("status") != "waiting":
+        if state is None:
+            pending = _legacy_retired_turn(store, db, key)
+            if not pending:
                 return False
-        old = store.read_receipt(db, "text", state["owner"], ids[-1])
-        if not old or old.get("status") != "queued" or old.get("_submission_started") is not False:
+            owner, old = pending
+        else:
+            if state.get("status") != "waiting" or not state.get("turns"):
+                return False
+            tail = state["turns"][-1]
+            if tail["kind"] != "text":
+                return False
+            ids = tail.get("quota_ids") or [tail["rid"]]
+            owner = state["owner"]
+            old = store.read_receipt(db, "text", owner, ids[-1])
+            from services.account_exit import _key as archive_key
+            archived = old and store.runtime(db, archive_key(old))
+    if state and len(ids) > 1 and old and old.get("status") == "succeeded":
+        with store.transaction() as db:
+            child = store.read_receipt(db, "text", owner, ids[-1])
+            if child and store.runtime(db, _PROGRAM + key) == state:
+                on_saved(db, "text", owner, ids[-1], child, store)
+        return False
+    if not old or old.get("status") != "queued" or old.get("_submission_started") is not False:
+        return False
+    from services.text_account_handoff import review_handoff
+    review = not state and review_handoff(old)
+    refs = []
+    if review:
+        from services.text_account_handoff import original_bound_model_eligibility
+        if original_bound_model_eligibility(old).get("reason") != "model_quota_exhausted":
             return False
-    offer = text.read_account_handoff(state["owner"], old["request_id"], source=_SOURCE, for_submission=True)
+        from services.retired_image_handoff import legacy_review_context
+        with store.connect() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            transfer = legacy_review_context(store, db, owner, old, store.runtime(db, key) or {}, text._now())
+        if not transfer:
+            return False
+        refs = transfer["context_refs"]
+    if state and not archived:
+        # The ordinary queue can have hundreds of healthy turns waiting
+        # for a slot. Never rebuild all their media to ask about a model.
+        from services.text_account_handoff import migration_allowed, original_bound_model_eligibility
+        if not migration_allowed(original_bound_model_eligibility(old), non_text=False):
+            return False
+    offer = text.read_account_handoff(owner, old["request_id"], source=_SOURCE, for_submission=True)
     eligibility = offer.get("original_bound_model_eligibility") or {}
     if (offer.get("mode") != "queued_unsent" or eligibility.get("state") != "blocked"
             or eligibility.get("reason") not in {"model_quota_exhausted", "model_not_listed", "account_retired"}
+            or not state and eligibility.get("reason") != ("model_quota_exhausted" if review else "account_retired")
             or not offer.get("targets")):
         return False
-    child = str(uuid.uuid5(uuid.UUID(state["id"]), "text-handoff/" + old["request_id"]))
+    child = (str(uuid.uuid5(uuid.UUID(state["id"]), "text-handoff/" + old["request_id"])) if state
+             else retired_turn_id(old["request_id"]))
     payload = {"client_request_id":child, "original_input_hash":offer["original_input_hash"],
-               "target_account_ref":offer["targets"][0]["target_account_ref"], "messages":[], "context_refs":[],
+               "target_account_ref":offer["targets"][0]["target_account_ref"], "messages":[], "context_refs":refs,
                "product_work":offer["product_work"], "mode":"queued_unsent",
                "expected_product_work_version":offer["expected_product_work_version"]}
     from services.content_filter import check_request, request_text
-    _, messages = text.queued_handoff_messages(state["owner"], old["request_id"], payload, source=_SOURCE)
+    _, messages = text.queued_handoff_messages(owner, old["request_id"], payload, source=_SOURCE)
     check_request(request_text(messages))
-    token = _registering.set({"handoff":True, "key":key, "state":state, "child":child})
+    token = _registering.set({"handoff":True, "key":key, "state":state, "child":child} if state else None)
     try:
         _require(not text.admission._stop.is_set())
-        text.submit_account_handoff(state["owner"], old["request_id"], payload, source=_SOURCE,
-                                    filtered_messages=messages)
+        text.submit_account_handoff(owner, old["request_id"], payload, source=_SOURCE, filtered_messages=messages)
     finally:
         _registering.reset(token)
     return True
@@ -1255,6 +1360,8 @@ class ListingExecutor:
         admission = self.text.admission
         outstanding = None
         rules_socket = None
+        last_ready = last_waiting = None
+        next_lane = 0
         while not admission._stop.is_set():
             self.signal.clear()
             try:
@@ -1281,11 +1388,28 @@ class ListingExecutor:
                     blocked = incomplete_procurement_keys(self.text.store)
                     outstanding = [*finishing.difference(blocked), *blocked]
                     rules_socket = current_socket
-                keys = list(dict.fromkeys([*ready, *results, *outstanding[-1:], *waiting]))
+                # A full cycle can outlast the retry delay. Start after the
+                # last item actually dispatched, including under ready traffic.
+                def rotate(items, last):
+                    pos = items.index(last) + 1 if last in items else 0
+                    return items[pos:] + items[:pos]
+                waiting = rotate(waiting, last_waiting)
+                ready = rotate(ready, last_ready)
+                # A completed reply, a restart check and a retired turn must
+                # still get a worker when ready work never empties. Alternate
+                # the first choice too, in case just one worker is free.
+                lanes = (ready, waiting, sorted(results), outstanding[-1:])
+                order = [(next_lane + i) % len(lanes) for i in range(len(lanes))]
+                keys = {}
+                for row in zip_longest(*(lanes[i] for i in order)):
+                    for lane, key in zip(order, row):
+                        if key is not None:
+                            keys.setdefault(key, lane)
+                first = True
             except (ValueError, OSError, sqlite3.Error):
                 admission._stop.wait(1.0)
                 continue
-            for key in keys:
+            for key, lane in keys.items():
                 if admission._stop.is_set():
                     return
                 with admission._worker_lock:
@@ -1300,6 +1424,13 @@ class ListingExecutor:
                     if not admission._start_worker("listing-result", callback, key):
                         self._running.discard(key)
                         return
+                    if first:
+                        next_lane = (lane + 1) % len(lanes)
+                        first = False
+                    if key in ready:
+                        last_ready = key
+                    elif key in waiting:
+                        last_waiting = key
                     # The calculator is running again; reserve its handoff
                     # before another admission can observe the old backoff.
                     if outstanding and outstanding[-1] == key:

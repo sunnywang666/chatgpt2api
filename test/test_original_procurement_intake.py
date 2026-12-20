@@ -976,6 +976,31 @@ def _retired_series(runtime, monkeypatch):
     return turns, request, history
 
 
+def test_pool_moves_a_queued_series_turn_and_runs_its_frozen_tail_without_workbench(runtime, monkeypatch):
+    from services import listing_program as program
+
+    turns, _, _ = _retired_series(runtime, monkeypatch)
+    _, _, store, pool, text, images = runtime
+    executor = pool.listing_executor = program.ListingExecutor(text, images, lambda *_: pytest.fail("no recipe needed"))
+    key, = program.waiting_text_keys(store)
+    assert not text.read_account_handoff(OWNER, PRIOR, source=SOURCE)["targets"]
+    executor.process(key)
+    old = read(runtime, "text", OWNER, PRIOR)
+    assert old["status"] == "cancelled" and old["_submission_started"] is False
+    job = pool.claim_next()
+    assert job and job.request_id == program.retired_turn_id(PRIOR)
+    child = read(runtime, "text", OWNER, job.request_id)
+    assert child["_listing_first"] == turns[0]["client_request_id"]
+    assert child["_listing_index"] == 1
+    cursor = series_answer(runtime, job)
+    last = pool.claim_next()
+    assert last and last.request_id == turns[-1]["client_request_id"]
+    result = read(runtime, "text", OWNER, last.request_id)
+    assert result["client_conversation_id"] == child["client_conversation_id"]
+    assert all(result.get(k) == value for k, value in cursor.items())
+    assert text.read_account_handoff(OWNER, PRIOR, source=SOURCE)["existing"]["request_id"] == job.request_id
+
+
 @pytest.mark.parametrize("damage", ["none", "original-sent", "old-key", "target", "wrong-series", "paused"])
 def test_series_archived_account_exit_before_middle_send_continues_frozen_tail(runtime, monkeypatch, damage):
     turns, request, history = _retired_series(runtime, monkeypatch)

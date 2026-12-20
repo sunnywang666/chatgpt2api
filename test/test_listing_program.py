@@ -2606,3 +2606,91 @@ def test_replacing_only_the_local_rules_revisits_an_existing_answer_once(runtime
             worker.join(3)
             pool._stop.clear()
             assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("ready_count", [0, 5])
+def test_slow_wait_scan_rotates_even_under_a_continuous_ready_queue(runtime, monkeypatch, ready_count):
+    _, _, _, pool, text, images = runtime
+    executor = program.ListingExecutor(text, images, rules)
+    waiting = [f"unavailable-{i}" for i in range(6)]
+    ready = [f"ready-{i}" for i in range(ready_count)]
+    calls, batches = [], []
+    monkeypatch.setattr(program, "waiting_text_keys", lambda _: waiting)
+    monkeypatch.setattr(program, "ready_keys", lambda _: ready)
+    def worker(kind, callback, key):
+        calls.append(key)
+        return True
+    def tick(_):
+        batches.append(list(executor._running))
+        assert len(executor._running) <= 4
+        # All four workers finish, and the scan takes longer than the
+        # backoff. Always starting from row one starves the last two.
+        executor._running.clear()
+        if len(batches) == 9:
+            pool._stop.set()
+    monkeypatch.setattr(pool, "_start_worker", worker)
+    monkeypatch.setattr(executor.signal, "wait", tick)
+    try:
+        executor.run()
+    finally:
+        pool._stop.clear()
+    assert set(waiting + ready).issubset(calls)
+    if ready_count:
+        assert all(any(k in ready for k in batch) for batch in batches)
+
+
+@pytest.mark.parametrize("free_workers", [1, 4])
+def test_results_and_restart_checks_are_not_stranded_behind_a_busy_queue(runtime, monkeypatch, free_workers):
+    _, _, store, pool, text, images = runtime
+    executor = program.ListingExecutor(text, images, rules)
+    waiting = ["waiting-" + str(i) for i in range(6)]
+    ready = ["ready-" + str(i) for i in range(6)]
+    results = {"saved-a", "saved-b"}
+    blocked = ["blocked-a", "blocked-b"]
+    store._local_order.listing_result_keys.update(results)
+    monkeypatch.setattr(program, "waiting_text_keys", lambda _: waiting)
+    monkeypatch.setattr(program, "ready_keys", lambda _: ready)
+    monkeypatch.setattr(program, "incomplete_procurement_keys", lambda _: list(blocked))
+    busy = {"slow-" + str(i) for i in range(4 - free_workers)}
+    executor._running.update(busy)
+    calls, probes = [], []
+    def worker(kind, callback, key):
+        calls.append(key)
+        if callback == executor._process_probe:
+            probes.append(key)
+        return True
+    def tick(_):
+        assert len(executor._running) <= 4
+        executor._running.intersection_update(busy)
+        if len(calls) >= 30:
+            pool._stop.set()
+    monkeypatch.setattr(pool, "_start_worker", worker)
+    monkeypatch.setattr(executor.signal, "wait", tick)
+    try:
+        executor.run()
+    finally:
+        pool._stop.clear()
+    assert set(ready + waiting).issubset(calls)
+    assert sorted(probes) == sorted([*blocked, *results])
+    assert not store._local_order.listing_result_keys
+
+
+def test_regular_bound_wait_does_not_decode_frozen_photos_or_take_a_writer(runtime, monkeypatch):
+    from services.account_service import account_service
+    from services.model_service import model_catalog_service
+
+    _, _, store, pool, text, images = runtime
+    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    begin(runtime)
+    first = next_turn(runtime)
+    series_answer(runtime, first)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    assert program.waiting_text_keys(store) == [key]
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", 1000., None))
+    def unexpected(*a, **kw):
+        pytest.fail("ordinary waiting needs only the current identity and model")
+    monkeypatch.setattr(text.store, "load_input", unexpected)
+    monkeypatch.setattr(text.store, "transaction", unexpected)
+    assert program.recover_waiting_text(text, key) is False

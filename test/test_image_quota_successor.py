@@ -177,6 +177,12 @@ def test_retired_image_uses_only_the_local_result_origin(monkeypatch):
         assert not independent_main_image(original)
 
 
+@pytest.mark.parametrize("mode", ["quota", "ready", "paused", "pending", "different-image"])
+def test_pool_owns_review_move_after_a_legacy_image(mode, monkeypatch, tmp_path):
+    test_retired_image_source_requires_exact_original_and_proved_history(
+        None, "legacy-review-pool-" + mode, monkeypatch, tmp_path)
+
+
 @pytest.mark.parametrize("damage", [None, "paused", "original_sent", "old_sent", "old_live",
                                     "missing_text", "old_other_prompt", "original_hash", "old_hash", "old_step",
                                     "revision", "missing_media", "trailing_prompt", "unproved_history",
@@ -1080,6 +1086,54 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
             retained = text_service.read_retained_input(owner, "review", source="internal:listing")
             assert retained["request_id"] == "review" and retained["input"]["parent_message_id"] == "new-answer"
             assert retained["input"]["messages"] == [{"role": "user", "content": review_content}]
+            if terminal.startswith("legacy-review-pool-"):
+                from services.listing_program import recover_waiting_text, retired_turn_id, waiting_text_keys
+                mode = terminal.removeprefix("legacy-review-pool-")
+                from services.listing_program import ListingExecutor
+                monkeypatch.setattr(pool, "listing_executor", ListingExecutor(text_service, None, None))
+                if mode == "ready":
+                    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+                with actual.transaction() as tx:
+                    image_before = actual.read_receipt(tx, "image", owner, child["id"])
+                    assert image_before["status"] == "success"
+                    original = actual.read_receipt(tx, "text", owner, "review")
+                    original["waiting"] = {"reasons": ["bound_account_unavailable"]}
+                    if mode == "pending":
+                        original["_submission_started"] = True
+                    actual.write_receipt(tx, "text", owner, "review", original)
+                    if mode == "paused":
+                        control = actual.runtime(tx, key)
+                        control["admission_control"]["state"] = "paused"
+                        actual.set_runtime(tx, key, control)
+                    if mode == "different-image":
+                        different = actual.read_receipt(tx, "image", owner, child["id"])
+                        different["_retired_image_handoff"]["original_id"] = "other-image"
+                        actual.write_receipt(tx, "image", owner, child["id"], different)
+                if mode == "quota":
+                    assert key in waiting_text_keys(actual)
+                    assert text_service.read_account_handoff(owner, "review", source="internal:listing")["targets"] == []
+                if mode in ("paused", "pending"):
+                    assert key not in waiting_text_keys(actual)
+                assert recover_waiting_text(text_service, key) is (mode == "quota")
+                assert not recover_waiting_text(text_service, key)
+                moved_id = retired_turn_id("review")
+                with actual.connect() as tx:
+                    fresh = actual.read_receipt(tx, "text", owner, "review")
+                    moved = actual.read_receipt(tx, "text", owner, moved_id)
+                    if mode != "quota":
+                        assert fresh["status"] == "queued" and moved is None
+                        return
+                    assert fresh["status"] == "cancelled"
+                    assert moved["_text_account_handoff"]["image_task_ids"] == [child["id"]]
+                    assert [r["request_id"] for r in moved["_text_account_handoff"]["context_refs"]] == ["text-1"]
+                    assert moved["_supersedes_request_id"] == "review"
+                review_claim = pool.claim_next()
+                assert review_claim and review_claim.request_id == moved_id
+                pool.execute(review_claim)
+                with actual.connect() as tx:
+                    assert actual.read_receipt(tx, "text", owner, moved_id)["status"] == "succeeded"
+                    assert actual.read_receipt(tx, "image", owner, child["id"]) == image_before
+                return
             if terminal in {"legacy-review-paused", "legacy-review-submitted", "legacy-review-unknown", "legacy-review-image", "legacy-review-lineage", "legacy-review-cursor", "legacy-review-root", "legacy-review-fair-mismatch"}:
                 from services.conversation_binding_service import ConversationBindingError
                 with actual.transaction() as tx:
