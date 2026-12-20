@@ -77,6 +77,8 @@ def _prepared_turns(envelope):
                    or (previous == 'attributes' and stage == 'copy')
                    or (previous == 'copy' and stage == 'image' and i == len(prepared['steps'])))
         physical = rid
+        if 'priorImageAttempts' in item:
+            p._require(stage == 'image' and type(item['priorImageAttempts']) is list and item['priorImageAttempts'])
         if stage == 'image':
             product = envelope['input']['content'].get('productId')
             media = item.get('images')
@@ -85,6 +87,13 @@ def _prepared_turns(envelope):
                        and isinstance(media[0].get('sourceImageRef'), str))
             suffix = p._hash(media[0]['sourceImageRef'].encode())[:32]
             physical = f"direct-listing:{prepared['contentJobId']}:{product}:{suffix}"
+            prior = item.get('priorImageAttempts', [])
+            p._require(len(prior) + len(prepared['steps']) <= 64)
+            for uid in prior:
+                p._require(p._id(uid) and uid != rid and uid not in seen)
+                seen.add(uid)
+            if prior:
+                physical += ':retry:' + str(len(prior) + 1)
             p._require(item.get('taskId') == physical)
         originals.append(dict(request_id=physical, step_id=f'prepared-{i}', stage=stage,
                               step_ref=f'direct-listing.{names[stage]}:{rid}'))
@@ -377,6 +386,39 @@ def _attached(prior, owner, digest):
     return p._view(prior)
 
 
+def _previous_edits(store, db, owner, envelope, prepared):
+    if not prepared or prepared[-1]['stage'] != 'image':
+        return []
+    item = envelope['input']['procurement']['preparedContent']['steps'][-1]
+    base = item['taskId'].split(':retry:')[0]
+    rows = []
+    for attempt, uid in enumerate(item.get('priorImageAttempts', ()), 1):
+        rid = base if attempt == 1 else base + ':retry:' + str(attempt)
+        member = dict(kind='image', owner=owner, request_id=rid, step_ref='direct-listing.content.image:' + uid)
+        rows.append((member, store.read_receipt(db, 'image', owner, rid)))
+    return rows
+
+
+def _check_edits(store, parent, earlier, turn, current, previous):
+    """Older local preparation failures never consumed a conversation turn."""
+    from services.product_work import _same_frozen_image_attempt_input
+    from services.task_store import proven_unsent_image_failure
+    member = dict(kind='image', owner=parent['owner'], request_id=turn['request_id'], step_ref=turn['step_ref'])
+    now = time.time()
+    sequence = previous.get('_sequence')
+    for old_member, old in earlier:
+        p._require(old and not old.get('_listing_program') and old.get('binding_status') == 'bound'
+                   and old.get('parent_message_id') == previous.get('parent_message_id')
+                   and type(sequence) is int and type(old.get('_sequence')) is int
+                   and type(current.get('_sequence')) is int and sequence < old['_sequence'] < current['_sequence']
+                   and old.get('_turn_reserved') is False and proven_unsent_image_failure(old, now)
+                   and (old.get('_upstream_call_count') is None or
+                        (type(old['_upstream_call_count']) is int and old['_upstream_call_count'] == 0))
+                   and not old.get('_retired_image_handoff') and not old.get('_image_quota_failover')
+                   and _same_frozen_image_attempt_input(store, parent, old_member, old, member, current))
+        sequence = old['_sequence']
+
+
 def adopt(store, owner, envelope, rules):
     from services.text_task_service import TextTaskService
     key, reported, queued = _layout(owner, envelope)
@@ -398,6 +440,9 @@ def adopt(store, owner, envelope, rules):
         if prior:
             return _attached(prior, owner, fingerprint)
         originals = snapshot(db)
+        earlier = _previous_edits(store, db, owner, envelope, prepared)
+        if earlier:
+            product = store.runtime(db, key)
     sources = p._sources(envelope['media'])
     if series:
         try:
@@ -426,9 +471,14 @@ def adopt(store, owner, envelope, rules):
         actual = store.load_input(old['_input_ref'])
         if turn.get('stage') == 'image':
             _prepared_image(envelope, turn, step, actual, previous, sources, old)
+            if earlier:
+                p._require(product and product.get('owner') == owner and product.get('key') == key)
+                _check_edits(store, product, earlier, turn, old, previous)
             state['turns'].append(dict(kind='image', rid=turn['request_id'], step=turn['step_id'],
                 stage='image', step_ref=turn['step_ref'], client=state['client'], descriptor_digest=p._digest(step),
                 prepared_input_hash=stored_hash))
+            if earlier:
+                state['turns'][-1]['prior_image_members'] = [member for member, _ in earlier]
             descriptors.append(step)
             continue
         expected = (_prepared_original(envelope, turn, step, actual, previous, sources, i) if prepared
@@ -468,6 +518,8 @@ def adopt(store, owner, envelope, rules):
             # during calculation invalidates the whole comparison.
             p._require(snapshot(db) == originals)
             parent = store.runtime(db, key)
+            if earlier:
+                p._require(parent == product and _previous_edits(store, db, owner, envelope, prepared) == earlier)
             p._require(parent and parent.get('key') == key and parent.get('owner') == owner
                        and parent.get('source') == p._SOURCE
                        and ((parent.get('state') == 'active' and parent.get('slot_held') is True)

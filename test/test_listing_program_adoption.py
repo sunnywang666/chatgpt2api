@@ -940,7 +940,7 @@ def test_prepared_content_requires_the_exact_contiguous_original(runtime, monkey
         assert not receipt(runtime, "text", OWNER, request).get("_listing_program")
 
 
-def prepared_picture(rt, monkeypatch, *, legacy=False):
+def prepared_picture(rt, monkeypatch, *, legacy=False, prior_edits=0):
     from uuid import uuid4
     from test.test_listing_program import IMAGE, MEDIA
     from test.test_original_procurement_intake import series_answer
@@ -959,16 +959,25 @@ def prepared_picture(rt, monkeypatch, *, legacy=False):
         requestId=ids[-1],model=row['model'],currentParentMessageId=before['parent_message_id']))
     item = plan['input']['procurement']['preparedContent']
     plan['input']['content']['productId'] = '123456789'
-    origin = str(uuid4())
     rid = 'direct-listing:' + item['contentJobId'] + ':123456789:' + p._hash(b'wb-1')[:32]
     prompt = '{"task":"ecommerce_main_image","title":"fixture"}'
+    from test.test_product_work import unsent_preparation_failure
+    initial = rid
+    earlier = []
+    for attempt in range(1, prior_edits + 2):
+        rid = initial if attempt == 1 else initial + ':retry:' + str(attempt)
+        origin = str(uuid4())
+        work = dict(product_ref=PRODUCT, step_ref='direct-listing.content.image:' + origin, fairness=plan['fairness'])
+        rt[5].submit_edit({'id':OWNER, 'role':'admin', '_trusted_source':'internal:listing', 'external_image_client':True},
+            client_task_id=rid, prompt=prompt, model=plan['image_model'], size=plan['image_size'], quality='high',
+            upstream_model=plan['image_conversation_model'], client_conversation_id=plan['client_conversation_id'],
+            retain_conversation=True, product_work=work, images=[(IMAGE,'source.png','image/png')], **before)
+        if attempt <= prior_edits:
+            earlier.append(origin)
+            update_receipt(rt, 'image', OWNER, rid, **{**unsent_preparation_failure(), '_turn_reserved': False})
     item['steps'].append(dict(stage='image', requestId=origin, taskId=rid,
-        promptSha256=p._hash(prompt.encode()), images=[deepcopy(MEDIA)], watermarkProfile='none'))
-    work = dict(product_ref=PRODUCT, step_ref='direct-listing.content.image:' + origin, fairness=plan['fairness'])
-    rt[5].submit_edit({'id':OWNER, 'role':'admin', '_trusted_source':'internal:listing', 'external_image_client':True},
-        client_task_id=rid, prompt=prompt, model=plan['image_model'], size=plan['image_size'], quality='high',
-        upstream_model=plan['image_conversation_model'], client_conversation_id=plan['client_conversation_id'],
-        retain_conversation=True, product_work=work, images=[(IMAGE,'source.png','image/png')], **before)
+        promptSha256=p._hash(prompt.encode()), images=[deepcopy(MEDIA)], watermarkProfile='none',
+        **({'priorImageAttempts': earlier} if earlier else {})))
 
     def engine(name, body):
         if name == 'image':
@@ -990,13 +999,16 @@ def prepared_picture(rt, monkeypatch, *, legacy=False):
     return plan,engine,rid
 
 
-@pytest.mark.parametrize('legacy', [False,True])
-def test_prepared_picture_keeps_first_queued_image_and_advances_review(runtime, monkeypatch, legacy):
+@pytest.mark.parametrize('legacy,prior_edits', [(False,0),(True,0),(True,1),(True,2),(True,3)])
+def test_prepared_picture_keeps_first_queued_image_and_advances_review(runtime, monkeypatch, legacy, prior_edits):
     from test.test_listing_program import image_answer
     from test.test_original_procurement_intake import series_answer
-    plan,engine,rid = prepared_picture(runtime,monkeypatch,legacy=legacy)
+    plan,engine,rid = prepared_picture(runtime,monkeypatch,legacy=legacy,prior_edits=prior_edits)
     store = runtime[2]
     before = receipt(runtime,'image',OWNER,rid)
+    base = rid.split(':retry:')[0]
+    earlier = {name:receipt(runtime,'image',OWNER,name) for name in
+               (base if i==1 else f'{base}:retry:{i}' for i in range(1, prior_edits+1))}
     view = adoption.adopt(store,OWNER,plan,engine)
     assert view == adoption.adopt(store,OWNER,plan,engine)
     assert view['steps'][-1] == dict(request_id=rid,kind='image',stage='image',step_id='prepared-4',saved=False)
@@ -1014,6 +1026,8 @@ def test_prepared_picture_keeps_first_queued_image_and_advances_review(runtime, 
     assert p.read(store,OWNER,PRODUCT)['state']=='completed'
     assert len(p.certificate(store,OWNER,PRODUCT)['steps'])==6
     assert p.asset_bytes(store,OWNER,PRODUCT,rid)==b'output'
+    for name, old in earlier.items():
+        assert receipt(runtime,'image',OWNER,name) == old
 
 
 @pytest.mark.parametrize('changed', ['sent', 'claim', 'output', 'finished', 'cursor', 'next_claim', 'different_task',
@@ -1060,4 +1074,56 @@ def test_queued_picture_does_not_move_a_different_or_started_request(runtime, mo
         adoption.adopt(store,OWNER,plan,engine)
     assert not receipt(runtime,'image',OWNER,rid).get('_listing_program')
     assert not receipt(runtime,'text',OWNER,ORIGINAL).get('_listing_program')
+    assert not p.ready_keys(store)
+
+
+@pytest.mark.parametrize('conflict', [
+    'send', 'submitted', 'pending', 'held', 'claim', 'running', 'phase', 'output', 'body',
+    'step', 'cursor', 'order', 'missing', 'not_image', 'duplicate', 'swapped', 'in_rules',
+])
+def test_prepared_picture_preserves_earlier_edits_without_ignoring_conflicting_evidence(
+        runtime, monkeypatch, conflict):
+    plan, engine, rid = prepared_picture(runtime, monkeypatch, legacy=True, prior_edits=2)
+    store = runtime[2]
+    first = rid.split(':retry:')[0]
+    steps = plan['input']['procurement']['preparedContent']['steps']
+    current = steps[-1]
+    before = receipt(runtime, 'image', OWNER, first)
+    changes = {
+        'send': {'_execution_timeline': [*before['_execution_timeline'], {'stage': 'send_call_started'}]},
+        'submitted': {'upstream_submission_started': True},
+        'pending': {'_pending_image_output': {'key': 'pending'}},
+        'held': {'_recovery_paused': True},
+        'claim': {'_claim_until': 9999999999},
+        'running': {'_executing': True},
+        'phase': {'last_recovery_failure': dict(before['last_recovery_failure'], phase='start_image_generation')},
+        'output': {'result_file_ids': ['completed']},
+        'body': {'request_hash': '1' * 64},
+        'step': {'_product_work': dict(before['_product_work'], step_ref='other')},
+        'cursor': {'parent_message_id': 'other'},
+        'order': {'_sequence': receipt(runtime, 'image', OWNER, rid)['_sequence']},
+    }
+    if conflict in changes:
+        update_receipt(runtime, 'image', OWNER, first, **changes[conflict])
+    elif conflict == 'not_image':
+        steps[0]['priorImageAttempts'] = current['priorImageAttempts']
+    elif conflict == 'missing':
+        current.pop('priorImageAttempts')
+    elif conflict == 'duplicate':
+        current['priorImageAttempts'][0] = steps[0]['requestId']
+    elif conflict == 'swapped':
+        current['priorImageAttempts'].reverse()
+
+    def checking(name, body):
+        if conflict == 'in_rules' and len(body.get('receipts', [])) == 3:
+            update_receipt(runtime, 'image', OWNER, first, _recovery_paused=True)
+        return engine(name, body)
+
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(store, OWNER, plan, checking)
+    if conflict == 'in_rules':
+        assert receipt(runtime, 'image', OWNER, first)['_recovery_paused'] is True
+    for name in [first, first + ':retry:2', rid]:
+        assert not receipt(runtime, 'image', OWNER, name).get('_listing_program')
+    assert not receipt(runtime, 'text', OWNER, ORIGINAL).get('_listing_program')
     assert not p.ready_keys(store)
