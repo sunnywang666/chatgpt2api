@@ -1422,9 +1422,16 @@ class GenerationCompletionService:
             raise CompletionError("COMPLETION_ORIGINAL_INPUT_UNAVAILABLE") from None
 
     def _prepare(self, db, kind, owner, request_id, root, replacement_id):
-        body = copy.deepcopy(self._load_verified_input(db, kind, owner, request_id, root))
+        original = self._load_verified_input(db, kind, owner, request_id, root)
+        return self.prepared_body(kind, request_id, root, replacement_id, original,
+                                  retryable_empty=kind == "text" and self.text._verified_retryable_empty(root))
+
+    @staticmethod
+    def prepared_body(kind, request_id, root, replacement_id, original, *, retryable_empty):
+        """The frozen replacement can also be verified without creating a service or submitting it."""
+        body = copy.deepcopy(original)
         if kind == "text":
-            if self.text._verified_retryable_empty(root):
+            if retryable_empty:
                 # Reuse the proven session/physical binding through the existing
                 # continuation validator. Do not reconstruct its prior context
                 # or allocate a second conversation work slot.
