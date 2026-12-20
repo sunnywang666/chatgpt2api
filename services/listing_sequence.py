@@ -271,11 +271,69 @@ def submit(service, owner, turns, source):
                 (service.store.input_dir / name).unlink(missing_ok=True)
 
 
+def listing_text_ended(row):
+    """A completed stream and an exact final from the original GET both end a turn."""
+    if "_upstream_terminal" in row:
+        return row["_upstream_terminal"] is True
+    # The bound result reader persists its branch proof, not a streaming
+    # marker. Never infer a final from status, a timeout or a partial answer.
+    if (row.get("_source") != _SOURCE or not row.get("_turn_end_evidence")
+            or row.get("status") != "succeeded" or row.get("upstream_outcome") != "completed"
+            or row.get("_executing") is not False or row.get("_turn_reserved") is not False
+            or row.get("_submission_started") is not True or row.get("upstream_unfinished")
+            or any(row.get(k) for k in ("_send_hold", "_recovery_paused", "_recovery_suppressed",
+                                         "recovery_claim_id", "_recovery_claim_id", "error_code", "manual_result"))
+            or row.get("parent_message_id") in (row.get("_submission_parent_message_id"),
+                                                 row.get("request_parent_message_id"))):
+        return False
+    from services.text_task_service import TextTaskService
+    verified, error, _, _ = TextTaskService._safe_recovery_result(row, row)
+    return not error and bool((verified or {}).get("_turn_end_evidence"))
+
+
+def recovered_answer_tails(store):
+    """Replay local result notifications missed by older readers, once at startup."""
+    # Start at *current* product tails, not the receipt or input history.
+    # Keep the scan read-only. The ordinary resume hook rechecks the exact
+    # member in its existing transaction and never submits a model request.
+    with store.connect(busy_timeout_secs=0.2) as db:
+        return db.execute(
+            "SELECT p.name, r.owner, r.id FROM task_runtime p JOIN requests r "
+            "ON r.owner=json_extract(p.value,'$.owner') "
+            "AND r.id=json_extract(p.value,'$.members[#-1].request_id') "
+            "WHERE p.name GLOB 'product_work:*' AND json_extract(p.value,'$.source')=? "
+            "AND json_extract(p.value,'$.state')='active' "
+            "AND coalesce(json_extract(p.value,'$.admission_control.state'),'active')='active' "
+            "AND json_extract(p.value,'$.members[#-1].kind')='text' "
+            "AND (json_extract(p.value,'$._listing_program') IS NOT NULL "
+            "OR json_extract(p.value,'$._listing_series') IS NOT NULL) "
+            "AND json_extract(r.receipt,'$._product_work_key')=p.name "
+            "AND json_extract(r.receipt,'$.status')='succeeded' "
+            "AND json_type(r.receipt,'$._turn_end_evidence')='object' "
+            "AND json_type(r.receipt,'$._upstream_terminal') IS NULL", (_SOURCE,)
+        ).fetchall()
+
+
+def restore_recovered_answer(store, candidate, stop):
+    import time
+    key, owner, rid = candidate
+    with store.transaction(busy_timeout_secs=0.05, writer_deadline=time.monotonic() + 0.05, cancelled=stop) as db:
+        parent = store.runtime(db, key)
+        if (not parent or parent.get("state") != "active" or parent.get("source") != _SOURCE
+                or parent.get("owner") != owner or parent.get("results_saved")
+                or not (parent.get("_listing_program") or parent.get("_listing_series"))
+                or admission_control(parent)["state"] != "active" or not parent.get("members")):
+            return
+        tail = parent["members"][-1]
+        if tail.get("kind") == "text" and tail.get("request_id") == rid:
+            store.signal_product_tail(db, parent)
+
+
 def _ready(current):
     if (current.get("status") != "succeeded" or current.get("_source") != _SOURCE
             or current.get("_executing") is not False or current.get("_turn_reserved") is not False
             or current.get("_send_hold") or current.get("_recovery_paused") or current.get("upstream_unfinished")
-            or current.get("_upstream_terminal") is not True or current.get("upstream_outcome") != "completed"
+            or not listing_text_ended(current) or current.get("upstream_outcome") != "completed"
             or current.get("_submission_started") is not True or current.get("_recovery_claim_id")
             or current.get("recovery_claim_id") or current.get("_listing_more") is not True):
         return False

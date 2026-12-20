@@ -117,7 +117,8 @@ def _finished(row, kind, key, state, entry):
                      ("procurement", "gallery", "attributes", "copy") and bool(entry.get("prepared_input_hash")))
     historical = (state.get("adopted_first") is True and (legacy_ack or legacy_parent)
                   and "_upstream_terminal" not in row and entry.get("proof") == _proof(row, kind))
-    return _saved_current_session_result(row) and (row.get("_upstream_terminal") is True or historical)
+    from services.listing_sequence import listing_text_ended
+    return _saved_current_session_result(row) and (listing_text_ended(row) or historical)
 
 
 def _proof(row, kind):
