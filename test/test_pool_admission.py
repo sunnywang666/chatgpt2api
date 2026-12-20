@@ -4469,6 +4469,44 @@ class AdmissionTests(unittest.TestCase):
         self.assertNotIn("saved-catalog-image", [rid for _, _, rid, _ in filtered[0]])
         self.assertEqual(self.read("image", "happy", "saved-catalog-image")["data"], data)
 
+    def test_claim_projection_upgrades_coalesced_keys_without_retyping_originals(self):
+        from services import task_store as storage
+
+        # Reopen the immediately preceding schema, including the two kinds
+        # of successor key present in the text index only.
+        with self.store.transaction() as db:
+            for i, key in enumerate((None, 17, "17", True, "1", "会话", "", 2.5, ["17"], {"id": 17})):
+                row = {"status": "unknown", "owner_id": "owner", "id": str(i),
+                       "conversation_id": key, "_supersedes_request_id": key,
+                       "_codex_fallback_of": key, "data": [{"b64_json": "x" * 8192}]}
+                encoded = json.dumps(row)
+                db.execute("INSERT INTO requests VALUES(?,?,?,?)", ("owner", str(i), "hash", encoded))
+                db.execute("INSERT INTO image_requests VALUES(?,?)", ("owner:" + str(i), encoded))
+            tables = ("requests", "image_requests")
+            before = {table: list(db.execute(f"SELECT * FROM {table} ORDER BY rowid")) for table in tables}
+            for table in tables:
+                index = f"{table}_claim_receipt_projection"
+                sql = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (index,)).fetchone()[0]
+                for current, key in ((storage._CLAIM_STATUS, "status"), (storage._CONVERSATION, "conversation_id"),
+                                     (storage._SUCCESSOR_PARENT, "_supersedes_request_id"),
+                                     (storage._SUCCESSOR_FALLBACK, "_codex_fallback_of")):
+                    sql = sql.replace(current, f"coalesce(json_extract(receipt,'$.{key}'),NULL)")
+                db.execute(f"DROP INDEX {index}")
+                db.execute(sql)
+
+        updated = TaskStore(self.store.path)
+        with updated.connect() as db:
+            for table in tables:
+                self.assertEqual(list(db.execute(f"SELECT * FROM {table} ORDER BY rowid")), before[table])
+            rows = updated.conversation_receipts(db, [{"conversation_id": "17"}])
+            self.assertEqual([(k, i) for k, _, i, _ in rows], [("text", "2"), ("image", "2")])
+            links = updated.text_successor_links(db)
+            self.assertEqual(links[("owner", "17")], {"2"})
+            self.assertEqual(links[("owner", "1")], {"4"})
+            self.assertEqual(links[("owner", "会话")], {"5"})
+            self.assertFalse(any(not isinstance(key[1], str) for key in links))
+            self.assertEqual(list(db.execute("PRAGMA integrity_check")), [("ok",)])
+
     def test_claim_projection_upgrades_legacy_indexes_without_changing_receipts(self):
         from services import task_store as storage
 
