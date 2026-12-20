@@ -1,4 +1,6 @@
 """Company listing only. No user supplied owner, endpoint, prompt or successor."""
+import json
+
 from fastapi import Header, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
@@ -7,6 +9,56 @@ from api.key_policy import require_image_policy
 from services import listing_program as program
 from services import listing_program_adoption
 from services.work_lifecycle import WorkLifecycleError
+
+
+# A single authenticated request. The first JSON line retains all original
+# fields in order, except that each image data URL stops at its MIME prefix.
+# The next lines supply its base64 strings in that same order. Nothing is
+# saved until the ordinary full-envelope and individual SHA checks succeed.
+_JSON_LIMIT = 96 * 1024 * 1024
+_STREAM_LIMIT = 256 * 1024 * 1024
+_IMAGE_LINE_LIMIT = 2 + 4 * ((20 * 1024 * 1024 + 2) // 3)
+
+
+async def _media_envelope(request):
+    raw = bytearray()
+    total = 0
+    body = None
+    index = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > _STREAM_LIMIT:
+            raise HTTPException(413, detail={"code": "LISTING_PROGRAM_TOO_LARGE"})
+        start = 0
+        while start < len(chunk):
+            end = chunk.find(b"\n", start)
+            stop = end if end >= 0 else len(chunk)
+            if len(raw) + stop - start > (_JSON_LIMIT if body is None else _IMAGE_LINE_LIMIT):
+                raise HTTPException(413, detail={"code": "LISTING_PROGRAM_TOO_LARGE"})
+            raw.extend(memoryview(chunk)[start:stop])
+            if end < 0:
+                break
+            if body is not None and (index >= len(body["media"]) or not raw.startswith(b'"')):
+                raise ValueError
+            line = await run_in_threadpool(json.loads, raw)
+            raw.clear()
+            if body is None:
+                if not isinstance(line, dict) or not isinstance(line.get("media"), list) or not line["media"]:
+                    raise ValueError
+                body = line
+            else:
+                if not isinstance(line, str) or not line:
+                    raise ValueError
+                image = body["media"][index]
+                if not isinstance(image, dict) or image.get("data") not in (
+                        "data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,"):
+                    raise ValueError
+                image["data"] += line
+                index += 1
+            start = end + 1
+    if raw or body is None or index != len(body["media"]):
+        raise ValueError
+    return body
 
 
 class ProductActivation(BaseModel):
@@ -35,13 +87,16 @@ def install_listing_routes(router, service, authenticate):
 
     async def envelope(request):
         # Parsing large images must not monopolize the HTTP event loop.
-        maximum = 96 * 1024 * 1024
+        if request.headers.get("content-type", "").partition(";")[0].strip().lower() == "application/x-ndjson":
+            try:
+                return await _media_envelope(request)
+            except (ValueError, RecursionError):
+                raise HTTPException(400, detail={"code": "LISTING_PROGRAM_INVALID"}) from None
         raw = bytearray()
         async for chunk in request.stream():
-            if len(raw) + len(chunk) > maximum:
+            if len(raw) + len(chunk) > _JSON_LIMIT:
                 raise HTTPException(413, detail={"code": "LISTING_PROGRAM_TOO_LARGE"})
             raw.extend(chunk)
-        import json
         try:
             body = await run_in_threadpool(json.loads, raw)
         except (ValueError, RecursionError):

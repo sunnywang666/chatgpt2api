@@ -46,6 +46,14 @@ def _id(value):
 
 
 def _digest(obj):
+    if isinstance(obj, dict) and "media" in obj:
+        # Preserve the existing canonical JSON, without holding the entire
+        # image set a second time as a Unicode string and as UTF-8 bytes.
+        digest = hashlib.sha256()
+        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
+        for part in encoder.iterencode(obj):
+            digest.update(part.encode())
+        return digest.hexdigest()
     data = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(data.encode()).hexdigest()
 
@@ -602,7 +610,9 @@ def prepare(store, owner, envelope):
     from services.original_procurement import _scope_key
     fingerprint = _digest(envelope)
     record = _PROGRAM + key
-    name = store.save_input(envelope)
+    # Keep the media-heavy file ASCII. A single emoji in the metadata would
+    # otherwise make Python's JSON reader allocate four bytes per base64 byte.
+    name = store.save_input(envelope, ensure_ascii=True)
     try:
         with store.transaction() as db:
             prior = store.runtime(db, record)

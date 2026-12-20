@@ -1086,6 +1086,7 @@ def test_protocol_only_negotiation_never_waits_for_account_capacity(monkeypatch)
         assert "product_program_saved_procurement" not in contract.json()
         assert "product_program_prepared_content" not in contract.json()
         assert "product_program_prepared_image" not in contract.json()
+        assert "product_program_media_stream" not in contract.json()
         assert calls == []
         assert client.get(path, headers=headers).json()["product_count_limit"] == 6
         assert calls == [1]
@@ -1096,6 +1097,7 @@ def test_protocol_only_negotiation_never_waits_for_account_capacity(monkeypatch)
         assert active.json()["product_program_saved_procurement"] is True
         assert active.json()["product_program_prepared_content"] is True
         assert active.json()["product_program_prepared_image"] is True
+        assert active.json()["product_program_media_stream"] is True
         assert active.json()["product_program_prefix"] is True
         assert active.json()["product_program_series"] is True
         assert calls == [1]

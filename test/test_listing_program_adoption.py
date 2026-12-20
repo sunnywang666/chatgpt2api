@@ -147,12 +147,11 @@ def test_claim_between_calculation_and_commit_refuses_without_modifying_original
         p.read(runtime[2], OWNER, PRODUCT)
 
 
-def test_adopt_route_uses_same_authentication_and_status_contract(runtime, monkeypatch):
+def _listing_client(runtime, monkeypatch):
     from fastapi import APIRouter, FastAPI, HTTPException
     from fastapi.testclient import TestClient
     from types import SimpleNamespace
     from api import listing_programs
-    setup_original(runtime)
     monkeypatch.setattr(listing_programs, 'require_image_policy', lambda identity, model: None)
     service = SimpleNamespace(store=runtime[2], admission=SimpleNamespace(
         listing_executor=SimpleNamespace(rules=rules)))
@@ -164,7 +163,101 @@ def test_adopt_route_uses_same_authentication_and_status_contract(runtime, monke
     listing_programs.install_listing_routes(router, service, authenticate)
     app = FastAPI()
     app.include_router(router)
-    with TestClient(app) as client:
+    return TestClient(app)
+
+
+def _media_lines(plan):
+    import json
+    header = deepcopy(plan)
+    rows = []
+    for image in header["media"]:
+        prefix, data = image["data"].split(",", 1)
+        image["data"] = prefix + ","
+        rows.append(data)
+    return [json.dumps(record, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+            for record in [header, *rows]]
+
+
+def test_product_media_lines_require_every_original_before_one_atomic_prepare(runtime, monkeypatch):
+    import base64
+    import hashlib
+    import json
+    from api import listing_programs as api
+
+    store = runtime[2]
+    variant = b"second image"
+    plan = deepcopy(PLAN)
+    one, = plan["media"]
+    plan["input"]["label"] = "资料\n🟡"
+    plan["media"] += [{**one, "sourceImageRef": "another-ref"},
+                      {"sourceImageRef": "supplier:two", "url": "https://example.invalid/two",
+                       "sha256": hashlib.sha256(variant).hexdigest(),
+                       "data": "data:image/jpeg;base64," + base64.b64encode(variant).decode()}]
+    header, first, same, other = _media_lines(plan)
+    raw = header + first + same + other
+    endpoint = "/api/product-programs/prepare"
+    headers = {"authorization": "internal", "content-type": "application/x-ndjson"}
+    with _listing_client(runtime, monkeypatch) as client:
+        assert client.post(endpoint, content=raw, headers={"content-type": headers["content-type"]}).status_code == 401
+        monkeypatch.setattr(api, "_JSON_LIMIT", len(header) - 1)
+        monkeypatch.setattr(api, "_STREAM_LIMIT", len(raw))
+        assert client.post(endpoint, json=plan, headers={"authorization": "internal"}).status_code == 413
+        for bad in [header, raw[:-1], header + first + other, header + b'1\n', b'null\n', b'[]\n',
+                    header + b'\n', header + b'""\n']:
+            assert client.post(endpoint, content=bad, headers=headers).status_code == 400
+        for bad in [header + other + same + first, header + first + other + same,
+                    header + b'"wrong image"\n' + same + other]:
+            assert client.post(endpoint, content=bad, headers=headers).status_code == 409
+        assert client.post(endpoint, content=raw + first, headers=headers).status_code == 413
+        with monkeypatch.context() as patch:
+            patch.setattr(api, "_STREAM_LIMIT", len(raw) + len(first))
+            assert client.post(endpoint, content=raw + first, headers=headers).status_code == 400
+            patch.setattr(api, "_IMAGE_LINE_LIMIT", len(first) - 2)
+            assert client.post(endpoint, content=raw, headers=headers).status_code == 413
+        assert client.get("/api/product-programs/" + PRODUCT, headers=headers).status_code == 404
+        assert not p.ready_keys(store)
+        result = client.post(endpoint, content=raw, headers=headers)
+        assert result.status_code == 200 and result.json()["state"] == "prepared"
+        assert not p.ready_keys(store)
+        assert client.post(endpoint, content=raw, headers=headers).json() == result.json()
+        monkeypatch.setattr(api, "_JSON_LIMIT", len(raw) * 2)
+        assert client.post(endpoint, json=plan, headers={"authorization": "internal"}).json() == result.json()
+        with store.connect() as db:
+            saved = store.runtime(db, p._PROGRAM + p._name(OWNER, PRODUCT))
+        assert (store.input_dir / saved["input"]).read_bytes().isascii()
+        assert store.load_input(saved["input"]) == plan
+        assert saved["digest"] == hashlib.sha256(json.dumps(
+            plan, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def test_product_media_lines_survive_arbitrary_transport_boundaries_and_adopt_once(runtime, monkeypatch):
+    import asyncio
+    from api import listing_programs as api
+    setup_original(runtime)
+    lines = _media_lines(PLAN)
+    packed = b"".join(lines)
+
+    class Fragments:
+        async def stream(self):
+            for byte in packed:
+                yield bytes([byte])
+            yield b""
+
+    assert asyncio.run(api._media_envelope(Fragments())) == PLAN
+    headers = {"authorization": "internal", "content-type": "application/x-ndjson; charset=utf-8"}
+    with _listing_client(runtime, monkeypatch) as client:
+        endpoint = "/api/product-programs/adopt"
+        response = client.post(endpoint, content=packed, headers=headers)
+        assert response.status_code == 200 and response.json()["state"] == "waiting"
+        assert client.post(endpoint, content=packed, headers=headers).json() == response.json()
+        assert client.post(endpoint, json=PLAN, headers={"authorization": "internal"}).json() == response.json()
+    assert runtime[3].claim_next().request_id == ORIGINAL
+    assert runtime[3].claim_next() is None
+
+
+def test_adopt_route_uses_same_authentication_and_status_contract(runtime, monkeypatch):
+    setup_original(runtime)
+    with _listing_client(runtime, monkeypatch) as client:
         assert client.post('/api/product-programs/adopt', json=PLAN).status_code == 401
         result = client.post('/api/product-programs/adopt', json=PLAN, headers={'authorization': 'internal'})
         assert result.status_code == 200 and result.json()['state'] == 'waiting'
