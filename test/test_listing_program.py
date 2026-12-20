@@ -2785,3 +2785,77 @@ def test_regular_bound_wait_does_not_decode_frozen_photos_or_take_a_writer(runti
     monkeypatch.setattr(text.store, "load_input", unexpected)
     monkeypatch.setattr(text.store, "transaction", unexpected)
     assert program.recover_waiting_text(text, key) is False
+
+
+def test_listing_media_file_restores_each_image_before_original_rules_and_hash_checks(runtime):
+    import json
+    from pydantic_core import from_json
+    from services.task_store import _pack
+
+    store = runtime[2]
+    plan = deepcopy(PLAN)
+    plan["input"]["label"] = "同一图片，不同规格 🎈"
+    first = plan["media"][0]
+    plan["media"].extend([{**first, "sourceImageRef": "wb-2"},
+                          {**first, "url": "https://example.invalid/other"}])
+    prepared = program.prepare(store, OWNER, plan)
+    key = program._PROGRAM + program._name(OWNER, PRODUCT)
+    with store.connect() as db:
+        state = store.runtime(db, key)
+    filename = state["input"]
+    path = store.input_dir / filename
+    assert store.load_input(filename) == plan
+    original_hash = program._digest(plan)
+    assert original_hash == state["digest"]
+
+    # A previous release must be able to read this standalone file after
+    # rollback. Simulate the writer without changing the normal write path.
+    stored = deepcopy(plan)
+    for img in stored["media"][1:]:
+        img["data"] = 0
+    path.write_text(json.dumps(["listing_media", _pack(stored)], ensure_ascii=True, separators=(",", ":")))
+    assert path.read_bytes().count(first["data"].encode()) == 1
+    assert path.read_bytes().isascii()
+    restored = store.load_input(filename)
+    assert restored == plan and program._digest(restored) == original_hash
+    assert restored["media"][0] is not restored["media"][1]
+    assert store.load_input(filename, read_json=lambda handle: from_json(handle.buffer.read())) == plan
+    assert program.prepare(store, OWNER, plan) == prepared
+    assert program.activate(store, OWNER, PRODUCT, ORIGINAL, prepared["activation_id"])["state"] == "ready"
+    assert next_turn(runtime).request_id == ORIGINAL
+
+
+def test_listing_media_local_references_reject_invalid_sources_without_changing_normal_inputs(runtime, monkeypatch):
+    import json
+    from services import task_store
+
+    store = runtime[2]
+    plan = deepcopy(PLAN)
+    parent = plan["media"][0]
+    plan["media"].extend([{**parent, "sourceImageRef": "wb-2", "data": 0},
+                          {**parent, "sourceImageRef": "wb-3", "data": 0}])
+    filename = store.save_input(plan)
+    assert store.load_input(filename) == plan  # Integers in ordinary JSON are literal.
+    path = store.input_dir / filename
+
+    def read(value):
+        path.write_text(json.dumps(["listing_media", task_store._pack(value)]))
+        return store.load_input(filename)
+
+    for bad in [True, False, 0.0, -1, 1, 2, 999, None, [], "other.json"]:
+        wrong = deepcopy(plan)
+        wrong["media"][1]["data"] = bad
+        with pytest.raises(ValueError):
+            read(wrong)
+    for index, field, value in [(2, "data", 1), (1, "sha256", "f" * 64), (0, "data", 0),
+                                (0, "data", "/tmp/x"), (1, "data", {})]:
+        wrong = deepcopy(plan)
+        wrong["media"][index][field] = value
+        with pytest.raises(ValueError):
+            read(wrong)
+    for invalid in [{}, None, {"media": plan["media"]}, {**plan, "media": [None]}]:
+        with pytest.raises(ValueError):
+            read(invalid)
+    monkeypatch.setattr(task_store, "LISTING_STREAM_LIMIT", len(parent["data"]) * 3 - 1)
+    with pytest.raises(ValueError):
+        read(plan)

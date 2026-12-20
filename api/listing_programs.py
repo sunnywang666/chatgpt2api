@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from api.key_policy import require_image_policy
 from services import listing_program as program
 from services import listing_program_adoption
+from services.task_store import LISTING_STREAM_LIMIT as _STREAM_LIMIT
 from services.work_lifecycle import WorkLifecycleError
 
 
@@ -16,7 +17,6 @@ from services.work_lifecycle import WorkLifecycleError
 # The next lines supply its base64 strings in that same order. Nothing is
 # saved until the ordinary full-envelope and individual SHA checks succeed.
 _JSON_LIMIT = 96 * 1024 * 1024
-_STREAM_LIMIT = 256 * 1024 * 1024
 _IMAGE_LINE_LIMIT = 2 + 4 * ((20 * 1024 * 1024 + 2) // 3)
 
 
