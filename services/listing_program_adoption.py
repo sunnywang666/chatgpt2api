@@ -102,8 +102,14 @@ def _read_original(store, db, owner, key, turn, pending):
                and old.get('_product_work_key') == key and not old.get('_listing_program')
                and not old.get('_listing_first') and not old.get('_send_hold') and not old.get('_recovery_paused')
                and not old.get('_text_account_handoff') and not old.get('_image_quota_failover')
-               and not old.get('_supersedes_request_id') and not old.get('_superseded_by_request_id')
-               and store.runtime(db, _scope_key(rid)) is None)
+               and not old.get('_supersedes_request_id') and not old.get('_superseded_by_request_id'))
+    permit = store.runtime(db, _scope_key(rid))
+    if permit is not None:
+        # Original intake spends this one-use permission in the same commit
+        # as the text receipt. It does not authorize another registration.
+        # Older tombstones omit the owner, so require the one physical row.
+        p._require(permit == {'state': 'consumed', 'request_id': rid}
+                   and db.execute('SELECT owner FROM requests WHERE id=? LIMIT 2', (rid,)).fetchall() == [(owner,)])
     if pending:
         if _in_flight(old):
             p._require(False, 'LISTING_PROGRAM_ORIGINAL_IN_FLIGHT')

@@ -1130,3 +1130,173 @@ def test_series_rejects_restored_template_with_insecure_permissions(runtime):
     finally:
         template.chmod(0o600)
     assert pool.claim_next().request_id == PRIOR
+
+
+def _other_review(runtime, *, conflicting=None):
+    """Review a missing request before an unrelated product starts using the same store."""
+    from scripts.review_original_procurement import review_intake
+    from services.original_procurement import _input_identity, request_proposal
+    body, _ = reviewed_selection(runtime)
+    for rid in ("earlier", "later"):
+        update_receipt(runtime, "text", OWNER, rid, status="cancelled")
+    turn = make_turn("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", ref="product-work-v1:" + "f" * 64)
+    turn["product_work"]["step_ref"] = FIELD.replace(JOB, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb") + "source-facts"
+    if conflicting == "request":
+        turn["client_request_id"] = PRIOR
+    if conflicting == "step":
+        turn["product_work"]["step_ref"] = FIELD + "source-facts"
+    if conflicting == "product":
+        turn = make_turn(turn["client_request_id"], ref=PRODUCT)
+        turn["product_work"]["step_ref"] = FIELD.replace(JOB, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb") + "source-facts"
+    item = request_proposal(_input_identity(turn), None, body["prepared_at_ms"])
+    selection = {"owner": OWNER, "candidates": [item]}
+    selection["review"] = review_intake(runtime[2].path, selection)["review"]
+    return selection
+
+
+@pytest.mark.parametrize("kind", ["staged", "registered", "activated", "program", "prefix", "completed"])
+def test_later_unrelated_frozen_inputs_are_not_orphans(runtime, kind):
+    from scripts.review_original_procurement import review_intake
+    from services import listing_program, listing_sequence, listing_program_adoption
+    from test.test_listing_program import PLAN
+    from test.test_listing_program_adoption import saved_prefix
+    selection = _other_review(runtime)
+    store, service = runtime[2], runtime[4]
+    if kind == "program":
+        listing_program.prepare(store, OWNER, PLAN)
+    elif kind == "completed":
+        from test.test_listing_program import _finish_original_program, rules
+        key = _finish_original_program(runtime)
+        assert listing_program.advance_one(service, runtime[5], key, rules)
+    elif kind == "prefix":
+        plan, engine = saved_prefix(runtime, count=1, queued=True)
+        listing_program_adoption.adopt(store, OWNER, plan, engine)
+    elif kind == "registered":
+        listing_sequence.submit(service, OWNER, three_turns(), SOURCE)
+    else:
+        staged = listing_sequence.prepare(service, OWNER, three_turns(), SOURCE)
+        if kind == "activated":
+            listing_sequence.activate(service, OWNER, staged, SOURCE)
+    assert review_intake(store.path, selection, apply=True) == {"state": "reviewed", "reviewed": selection["candidates"]}
+    assert not read(runtime, "text", OWNER, selection["candidates"][0]["request_id"])
+
+
+@pytest.mark.parametrize("kind", ["staged", "registered", "program"])
+@pytest.mark.parametrize("fault", ["request", "step", "product", "wrong-input", "unlinked", "missing"])
+def test_frozen_inputs_do_not_hide_originals_or_mismatched_files(runtime, kind, fault):
+    from scripts.review_original_procurement import review_intake
+    from services import listing_program, listing_sequence
+    from services.original_procurement import _scope_key
+    from services.work_lifecycle import WorkLifecycleError
+    from test.test_listing_program import PLAN
+    selection = _other_review(runtime, conflicting=fault)
+    store, service = runtime[2], runtime[4]
+    if kind == "program":
+        listing_program.prepare(store, OWNER, PLAN)
+        with store.connect() as db:
+            name = store.runtime(db, listing_program._PROGRAM + listing_program._name(OWNER, PRODUCT))["input"]
+    elif kind == "staged":
+        listing_sequence.prepare(service, OWNER, three_turns(), SOURCE)
+        with store.connect() as db:
+            name = store.runtime(db, _scope_key(ORIGINAL))["inputs"][1]
+    else:
+        listing_sequence.submit(service, OWNER, three_turns(), SOURCE)
+        name = read(runtime, "text", OWNER, ORIGINAL)["_listing_inputs"][0]
+    if fault == "wrong-input":
+        (store.input_dir / store.save_input(make_turn("other"))).replace(store.input_dir / name)
+    if fault == "unlinked":
+        store.save_input(make_turn("other"))
+    if fault == "missing":
+        (store.input_dir / name).unlink()
+    scope = _scope_key(selection["candidates"][0]["request_id"])
+    with store.connect() as db:
+        before = store.runtime(db, scope)
+        if fault == "request" and kind in ("staged", "program"):
+            assert before["state"] == ("series_child" if kind == "staged" else "program_turn")
+        else:
+            assert before is None
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review_intake(store.path, selection, apply=True)
+    with store.connect() as db:
+        assert store.runtime(db, scope) == before
+
+
+def test_original_review_detects_an_input_created_after_the_ledger_scan(runtime, monkeypatch):
+    import scripts.review_original_procurement as review
+    from services.work_lifecycle import WorkLifecycleError
+    _, selection = reviewed_selection(runtime)
+    store, original = runtime[2], review.review_scope
+    injected = []
+
+    def change(*args):
+        proposal = original(*args)
+        if not injected:
+            injected.append(store.save_input(make_turn()))
+        return proposal
+
+    monkeypatch.setattr(review, "review_scope", change)
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review.review_intake(store.path, selection, apply=True)
+    assert injected and not runtime[4].read_original_procurement(OWNER, ORIGINAL)
+
+
+def test_consumed_one_use_permission_preserves_the_admitted_request_in_the_program(runtime):
+    from services.listing_program import _sources
+    from services.listing_program_adoption import _inputs, adopt
+    from services.original_procurement import _scope_key
+    from test.test_listing_program import PLAN, rules
+    from scripts.review_original_procurement import review_intake
+    from services.original_procurement import _input_identity, request_proposal
+
+    store, service = runtime[2], runtime[4]
+    first, _ = reviewed_selection(runtime)
+    turn = _inputs(PLAN, PLAN["procurement_turns"][0], rules("next", {"receipts": []})["step"],
+                   _sources(PLAN["media"]), None)
+    item = request_proposal(_input_identity(turn), None, first["prepared_at_ms"])
+    envelope = {"owner": OWNER, "candidates": [item]}
+    envelope["review"] = review_intake(store.path, envelope)["review"]
+    review_intake(store.path, envelope, apply=True)
+    result = service.admit_original_procurement(OWNER, turn, source=SOURCE, previous_id=None,
+                                                prepared_at_ms=first["prepared_at_ms"])
+    assert result["status"] == "queued"
+    before = read(runtime, "text", OWNER, ORIGINAL)
+    assert not service.read_original_procurement(OWNER, ORIGINAL)
+    accepted = adopt(store, OWNER, PLAN, rules)
+    assert accepted["adopted_first"] is True and accepted["steps"][0]["request_id"] == ORIGINAL
+    assert read(runtime, "text", OWNER, ORIGINAL) == {**before, "_listing_program": ORIGINAL}
+    with store.connect() as db:
+        assert store.runtime(db, _scope_key(ORIGINAL)) == {"request_id": ORIGINAL, "state": "consumed"}
+        assert db.execute("SELECT count(*) FROM requests WHERE id=?", (ORIGINAL,)).fetchone() == (1,)
+
+
+def test_file_creation_cannot_cross_the_original_decision_commit(runtime, monkeypatch):
+    import threading
+    from contextlib import contextmanager
+    import scripts.review_original_procurement as review
+    from services.task_store import TaskStore
+
+    _, selected = reviewed_selection(runtime)
+    store = runtime[2]
+    reader = TaskStore(store.path)
+    gate = TaskStore.input_directory
+    started, entered = threading.Event(), threading.Event()
+
+    @contextmanager
+    def guard(self, **kwargs):
+        if self is reader:
+            started.set()
+        with gate(self, **kwargs) as directory:
+            if self is reader:
+                entered.set()
+            if kwargs.get("review"):
+                workers.append(executor.submit(reader.save_input, make_turn("concurrent")))
+                assert started.wait(3) and not entered.wait(0.05)
+            yield directory
+            if kwargs.get("review"):
+                assert not entered.is_set()
+
+    workers = []
+    monkeypatch.setattr(TaskStore, "input_directory", guard)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        assert review.review_intake(store.path, selected, apply=True)["state"] == "reviewed"
+        assert len(workers) == 1 and workers[0].result(timeout=3) and entered.is_set()

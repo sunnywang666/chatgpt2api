@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+import fcntl
 import json
 import math
 import os
@@ -1062,22 +1063,31 @@ class TaskStore:
         cls.set_runtime(db, "acceptance_sequence", value)
         return value
 
+    @contextmanager
+    def input_directory(self, *, review=False):
+        # Several writers create a file before acquiring their receipt
+        # transaction. Only an original-intake review needs exclusive access
+        # to this directory. It never waits for a writer holding a file.
+        directory = os.open(self.input_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(directory, (fcntl.LOCK_EX | fcntl.LOCK_NB) if review else fcntl.LOCK_SH)
+            yield directory
+        finally:
+            os.close(directory)
+
     def save_input(self, body):
         if self.input_dir.is_symlink():
             raise ValueError("private input directory is not a real directory")
         self.input_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.input_dir, 0o700)
         name = uuid.uuid4().hex + ".json"
-        fd = os.open(self.input_dir / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(_pack(body), handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        directory = os.open(self.input_dir, os.O_RDONLY)
-        try:
+        with self.input_directory() as directory:
+            fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(_pack(body), handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.fsync(directory)
-        finally:
-            os.close(directory)
         return name
 
     def load_input(self, name):

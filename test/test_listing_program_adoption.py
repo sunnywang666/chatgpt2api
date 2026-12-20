@@ -425,3 +425,35 @@ def test_prior_cursor_must_be_unique_and_belong_to_the_current_session(runtime, 
     with store.connect() as db:
         assert not store.runtime(db, key).get('_listing_program')
         assert not store.runtime(db, p._PROGRAM + key)
+
+
+@pytest.mark.parametrize("position", [0, 1])
+@pytest.mark.parametrize("state", ["consumed", "wrong-id", "ambiguous-owner", "pending", "extra-fields"])
+def test_only_an_exact_consumed_receipt_can_continue_a_reviewed_prefix(runtime, position, state):
+    from services.original_procurement import _scope_key
+    plan, engine = saved_prefix(runtime, count=1, queued=True)
+    store = runtime[2]
+    rid = plan["procurement_turns"][position]["request_id"]
+    status = dict(state="consumed", request_id=rid)
+    if state == "pending":
+        status["state"] = "reviewed"
+    if state == "wrong-id":
+        status["request_id"] = "other"
+    if state == "extra-fields":
+        status["ticket"] = "0" * 64
+    with store.transaction() as db:
+        store.set_runtime(db, _scope_key(rid), status)
+        if state == "ambiguous-owner":
+            db.execute("INSERT INTO requests SELECT 'other', id, request_hash, receipt FROM requests WHERE owner=? AND id=?",
+                       (OWNER, rid))
+    before = receipt(runtime, "text", OWNER, rid)
+    if state == "consumed":
+        result = adoption.adopt(store, OWNER, plan, engine)
+        assert result["adopted_first"] and result["steps"][position]["request_id"] == rid
+        assert receipt(runtime, "text", OWNER, rid) == {**before, "_listing_program": ORIGINAL}
+    else:
+        with pytest.raises(WorkLifecycleError):
+            adoption.adopt(store, OWNER, plan, engine)
+        assert receipt(runtime, "text", OWNER, rid) == before
+    with store.connect() as db:
+        assert store.runtime(db, _scope_key(rid)) == status

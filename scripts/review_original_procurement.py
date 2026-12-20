@@ -74,6 +74,93 @@ def _legacy_images(db):
     ).fetchall()
 
 
+def _inventory(folder):
+    # Only immutable JSON files can carry inputs. In-progress binary image
+    # outputs have no authority over the original text request.
+    found = {}
+    with os.scandir(folder) as files:
+        for file in files:
+            if file.name.endswith(".json"):
+                _require(file.is_file(follow_symlinks=False))
+                st = file.stat(follow_symlinks=False)
+                found[file.name] = (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_nlink)
+    return found
+
+
+def _retained_inputs(store, db, series, files, canonical, tracked, refs, clients, steps):
+    """Resolve *additional* private inputs through their durable owners.
+
+    A pending template is not a receipt or a sequence anchor. Only accept it
+    for a disjoint product after recomputing the original stored digest.
+    """
+    from services import listing_program as program, listing_sequence
+    from services.listing_program_adoption import _layout
+    from services.original_procurement import _scope_key
+    from services.text_task_service import TextTaskService
+
+    owned = set()
+    records = {}
+
+    def load(name):
+        _require(name in files and name not in canonical and name not in owned and files[name][-1] == 1)
+        owned.add(name)
+        value = store.load_input(name)
+        _require(type(value) is dict)
+        work = value.get("product_work") or {}
+        _require(value.get("client_request_id") not in tracked and value.get("client_conversation_id") not in clients
+                 and work.get("product_ref") not in refs and work.get("step_ref") not in steps)
+        return value
+
+    def check_series(owner, entries, turns, ref):
+        listing_sequence._validate(owner, turns, _SOURCE)
+        _require(ref not in refs and ref == turns[0]["product_work"]["product_ref"]
+                 and entries == [list(TextTaskService._submission_identity(owner, turn)) for turn in turns]
+                 and all(turn["client_request_id"] not in tracked and turn["product_work"]["step_ref"] not in steps
+                         for turn in turns))
+
+    for (owner, rid), (head, entries, inputs, ref) in series.items():
+        _require(head in canonical and head in files and entries[0][0] == rid)
+        check_series(owner, entries, [store.load_input(head)] + [load(name) for name in inputs], ref)
+
+    for name, raw in db.execute("""SELECT name,value FROM task_runtime WHERE name GLOB 'listing_program:*'
+        OR (name GLOB 'original_procurement:*' AND json_extract(value,'$.state')='prepared_series')"""):
+        state = json.loads(raw)
+        owner, ref = state["owner"], state.get("ref") or state.get("product_ref")
+        _require(owner and ref and ref not in refs)
+        records[name] = raw
+        if name.startswith("original_procurement:"):
+            rid = state["request_id"]
+            _require(name == _scope_key(rid) and state["source"] == _SOURCE and state["entries"][0][0] == rid
+                     and store.runtime(db, listing_sequence._group_scope(owner, ref)) == rid)
+            check_series(owner, state["entries"], [load(key) for key in state["inputs"]], ref)
+            continue
+
+        body = load(state["input"])
+        _require(name == program._PROGRAM + _layout(owner, body)[0] and program._digest(body) == state["digest"]
+                 and state["ref"] == body["product_ref"] and state["client"] == body["client_conversation_id"]
+                 and state["id"] == body["program_id"] and state["fairness"] == body["fairness"]
+                 and state["procurement_turns"] == body["procurement_turns"]
+                 and all(t["request_id"] not in tracked and t["step_ref"] not in steps for t in body["procurement_turns"]))
+        for field in ("market", "output"):
+            if field in state:
+                _require(program._digest(load(state[field])) == state[field + "_digest"])
+        for turn in state["turns"]:
+            descriptor = load(turn["descriptor"])
+            _require(turn["rid"] not in tracked and turn["step_ref"] not in steps and turn["client"] not in clients
+                     and program._digest(descriptor) == turn["descriptor_digest"]
+                     and descriptor["stepId"] == turn["step"] and descriptor["stage"] == turn["stage"])
+            if "rendered" in turn:
+                raw_image = load(turn["rendered"])
+                _require(turn["kind"] == "image" and set(raw_image) == {"data"}
+                         and program._hash(raw_image["data"]) == turn["rendered_sha256"])
+    return owned, records
+
+
+def _series_link(receipt):
+    return (receipt["_input_ref"], receipt["_listing_series"], receipt["_listing_inputs"],
+            receipt["_product_work"]["product_ref"])
+
+
 def _ledger(store, db, owner, items, review):
     # Check the authoritative posting order across both media types. A new
     # unrelated receipt after a restore cannot re-create the reviewed range.
@@ -86,7 +173,7 @@ def _ledger(store, db, owner, items, review):
     refs = {row["product_ref"] for row in items}
     steps = {row["step_ref"] for row in items}
     clients = {"direct-listing-product:" + ref for ref in refs}
-    canonical, order, lower, anchors = set(), {}, [], []
+    canonical, order, lower, anchors, series = set(), {}, [], [], {}
     org = items[0]["organization_id"]
     for kind, principal, rid, receipt in store._projected_receipts(db, "", ()):
         work = receipt.get("_product_work") or {}
@@ -98,6 +185,9 @@ def _ledger(store, db, owner, items, review):
         if key:
             _require(key not in canonical)
             canonical.add(key)
+        if "_listing_inputs" in receipt:
+            _require(kind == "text" and receipt.get("_source") == _SOURCE and receipt.get("_listing_first") == rid)
+            series[principal, rid] = _series_link(receipt)
         if type(seq) is not int:
             _require(seq is None and _predates_sequence(kind, when, first))
             continue
@@ -116,13 +206,16 @@ def _ledger(store, db, owner, items, review):
     _require(all(i in order and order[i][4] for i in range(start, active + 1)))
     folder = store.input_dir
     _require(folder.is_dir() and not folder.is_symlink())
-    files = {item.name: item for item in os.scandir(folder) if item.name.endswith(".json")}
-    _require(canonical <= files.keys() and all(e.is_file(follow_symlinks=False) for e in files.values()))
+    files = _inventory(folder)
+    _require(canonical <= files.keys())
+    try:
+        auxiliary, records = _retained_inputs(store, db, series, files, canonical, tracked, refs, clients, steps)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, WorkLifecycleError):
+        _require(False)
     # Even an unlinked file may still identify the original. A newer orphan
     # or an unreadable input requires separate reconciliation, never a replay.
-    for name in files.keys() - canonical:
-        stat = files[name].stat(follow_symlinks=False)
-        _require(stat.st_nlink == 1 and stat.st_mtime_ns < first * 1_000_000)
+    for name in files.keys() - canonical - auxiliary:
+        _require(files[name][-1] == 1 and files[name][-2] < first * 1_000_000)
         body = store.load_input(name)
         _require(isinstance(body, dict))
         work = body.get("product_work") or {}
@@ -136,7 +229,7 @@ def _ledger(store, db, owner, items, review):
                 "selection": _hash([owner, items])}
     if review is not None:
         _require(review == evidence)
-    return evidence, anchor, active, images
+    return evidence, anchor, active, images, files, records, series
 
 
 def review_intake(path, envelope, *, apply=False):
@@ -151,7 +244,7 @@ def review_intake(path, envelope, *, apply=False):
     with closing(sqlite3.connect(uri+"?mode=ro", uri=True, timeout=5)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        evidence, anchor, active, images = _ledger(store, db, owner, items, seen)
+        evidence, anchor, active, images, files, records, series = _ledger(store, db, owner, items, seen)
         proposed = [review_scope(store, db, owner, item, anchor) for item in items]
     if not apply:
         return {"state": "inspected", "count": len(items), "review": evidence}
@@ -163,8 +256,16 @@ def review_intake(path, envelope, *, apply=False):
             _require(not db.execute("SELECT 1 FROM requests WHERE id=? LIMIT 1", (item["request_id"],)).fetchone())
             ticket = arm_scope(store, db, permit)
             rollback.callback(ticket.unlink, missing_ok=True)
-        db.commit()
-        rollback.pop_all()
+        # A freeze can create a file before the SQLite transaction. Compare
+        # again after the proposals, without doing media IO under the writer.
+        for name, value in records.items():
+            _require(db.execute("SELECT value FROM task_runtime WHERE name=?", (name,)).fetchone() == (value,))
+        for (principal, rid), frozen in series.items():
+            _require(_series_link(store.read_receipt(db, "text", principal, rid)) == frozen)
+        with store.input_directory(review=True) as directory:
+            _require(_inventory(directory) == files)
+            db.commit()
+            rollback.pop_all()
     return {"state": "reviewed", "reviewed": items}
 
 
