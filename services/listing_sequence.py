@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 
-from services.original_procurement import _CURSOR, _SOURCE, _STEP, _input_identity, _validate_turn
+from services.original_procurement import _CURSOR, _SOURCE, _STEP, _input_images, _validate_turn
 from services.product_work import _key, admission_control, locking_product_conversations
 from services.work_lifecycle import WorkLifecycleError
 
@@ -34,8 +34,14 @@ def _object(text):
 
 
 def _validate(owner, turns, source):
-    _require(source == _SOURCE and isinstance(owner, str) and owner and type(turns) is list and len(turns) >= 2)
-    first = turns[0]
+    _require(type(turns) is list)
+    _validate_turns(owner, turns, source, len(turns))
+
+
+def _validate_turns(owner, turns, source, count, visit=None):
+    # Offline review supplies an iterator so even a long series only needs
+    # one image batch at a time. Submission still requires a concrete list.
+    _require(source == _SOURCE and isinstance(owner, str) and owner and count >= 2)
     prefix = None
     ids = set()
     labels = set()
@@ -46,9 +52,10 @@ def _validate(owner, turns, source):
         ids.add(rid)
         work = turn.get("product_work") or {}
         step = _STEP.fullmatch(work.get("step_ref", ""))
-        _require(step and step[2] == (None if index == len(turns) else str(index)))
+        _require(step and step[2] == (None if index == count else str(index)))
         if prefix is None:
             prefix = step[1]
+            first = {key: turn[key] for key in ("product_work", "client_conversation_id", "model")}
         _require(prefix == step[1] and work.get("product_ref") == first["product_work"]["product_ref"]
                  and work.get("fairness") == first["product_work"].get("fairness")
                  and turn.get("client_conversation_id") == first["client_conversation_id"]
@@ -57,9 +64,9 @@ def _validate(owner, turns, source):
         content = turn["messages"][0]["content"]
         prompt = _object(content[0]["text"])
         _require(len(content) <= 33 and type(prompt.get("batch")) is int and prompt["batch"] == index
-                 and type(prompt.get("batchCount")) is int and prompt["batchCount"] == len(turns))
-        _input_identity(turn)  # reject unreadable data URLs before accepting the first turn
-        refs = [label["text"] for label in content[1::2]]
+                 and type(prompt.get("batchCount")) is int and prompt["batchCount"] == count)
+        # Validate every image, without computing unused proposal digests.
+        refs = [label for label, _, _ in _input_images(turn)]
         _require(len(set(refs)) == len(refs) and not labels.intersection(refs))
         labels.update(refs)
         if prompt.get("task") == "direct_listing_procurement_fine_screen_batch":
@@ -71,7 +78,10 @@ def _validate(owner, turns, source):
                      and type(prompt.get("images")) is list and all(type(i) is dict for i in prompt["images"])
                      and [i.get("attachmentRef") for i in prompt["images"]] == refs)
             final_rule = "This is the last batch. Return the complete combined result described in the batch 1 instructions."
-        _require(prompt.get("responseRule") == (final_rule if index == len(turns) else _ACK))
+        _require(prompt.get("responseRule") == (final_rule if index == count else _ACK))
+        if visit is not None:
+            visit(index, turn)
+    _require(len(ids) == count)
 
 
 def used_template(body, client, frozen_hash):

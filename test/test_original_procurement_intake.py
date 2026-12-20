@@ -1155,6 +1155,116 @@ def _other_review(runtime, *, conflicting=None):
     return selection
 
 
+@pytest.mark.parametrize("kind", ["staged", "program", "used"])
+@pytest.mark.parametrize("grant", [False, True])
+def test_frozen_media_read_allows_a_concurrent_sqlite_commit(runtime, monkeypatch, kind, grant):
+    import sqlite3
+    from scripts.review_original_procurement import review_intake
+    from services import listing_program, listing_sequence
+    from services.original_procurement import _scope_key
+    from test.test_listing_program import PLAN
+
+    selected = _other_review(runtime)
+    store, service, pool = runtime[2], runtime[4], runtime[3]
+    if kind == "program":
+        listing_program.prepare(store, OWNER, PLAN)
+        with store.connect() as db:
+            filename = store.runtime(db, listing_program._PROGRAM + listing_program._name(OWNER, PRODUCT))["input"]
+    else:
+        staged = listing_sequence.prepare(service, OWNER, three_turns(), SOURCE)
+        if kind == "used":
+            listing_sequence.activate(service, OWNER, staged, SOURCE)
+            series_answer(runtime, pool.claim_next())
+            listing_sequence.advance(service)
+            filename = read(runtime, "text", OWNER, PRIOR)["_input_ref"]
+        else:
+            with store.connect() as db:
+                filename = store.runtime(db, _scope_key(ORIGINAL))["inputs"][1]
+    load = type(store).load_input
+    observed = []
+
+    def concurrent(self, name, **options):
+        if name == filename:
+            with sqlite3.connect(store.path, timeout=0) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                store.set_runtime(writer, "unrelated:read-progress", {"attempt": len(observed)})
+                writer.commit()
+            observed.append(name)
+        return load(self, name, **options)
+
+    monkeypatch.setattr(type(store), "load_input", concurrent)
+    assert review_intake(store.path, selected, apply=grant)["state"] == ("reviewed" if grant else "inspected")
+    assert observed == [filename]
+    assert not read(runtime, "text", OWNER, selected["candidates"][0]["request_id"])
+
+
+@pytest.mark.parametrize("extra", ["none", "metadata", "extra-null", "escaped", "tail"])
+def test_streamed_turn_matches_the_existing_canonical_encoder_without_changing_input(extra):
+    from copy import deepcopy
+    from scripts.review_original_procurement import _validated_turn_hash
+    from services.receipt_inputs import text_request_hash
+
+    turn = three_turns()[0]
+    content = turn["messages"][0]["content"]
+    content[0]["text"] += ' Пример 🎈\n"image_url":{"url":null}'
+    content.extend([{"type": "text", "text": "第二张"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,++8="}}])
+    if extra == "metadata":
+        turn["product_work"]["fairness"]["details"] = {"many": [None, 12.2, b"raw", "\u0000"]}
+    if extra == "extra-null":
+        turn["product_work"]["fairness"]["url"] = None
+    if extra == "escaped":
+        content[2]["image_url"]["url"] += '"\\\t'
+    if extra == "tail":
+        content[4]["image_url"]["url"] += "尾"
+    saved = deepcopy(turn)
+    assert _validated_turn_hash(turn) == text_request_hash(turn)
+    assert turn == saved
+
+
+@pytest.mark.parametrize("change", ["unrelated", "same-request", "replaced-input", "changed-series", "orphan"])
+@pytest.mark.parametrize("grant", [True, False])
+def test_review_refreshes_after_unrelated_work_without_rehashing_the_same_images(runtime, monkeypatch, change, grant):
+    import scripts.review_original_procurement as review
+    from services import listing_sequence
+    from services.work_lifecycle import WorkLifecycleError
+
+    selected = _other_review(runtime)
+    target = selected["candidates"][0]["request_id"]
+    store, service = runtime[2], runtime[4]
+    listing_sequence.submit(service, OWNER, three_turns(), SOURCE)
+    frozen = read(runtime, "text", OWNER, ORIGINAL)
+    canonical = review._validated_turn_hash
+    calls = []
+
+    def calculate(turn):
+        calls.append(turn["client_request_id"])
+        if len(calls) == 1:
+            marker = make_turn(target if change == "same-request" else "other-reading",
+                               ref="product-work-v1:" + "d" * 64)
+            marker["product_work"]["step_ref"] = "auxiliary"
+            service.submit(OWNER, marker, source=SOURCE)
+            if change == "replaced-input":
+                wrong = store.save_input(make_turn("other"))
+                (store.input_dir / wrong).replace(store.input_dir / frozen["_listing_inputs"][0])
+            if change == "changed-series":
+                frozen["_listing_series"][-1][1] = "f" * 64
+                update_receipt(runtime, "text", OWNER, ORIGINAL, _listing_series=frozen["_listing_series"])
+            if change == "orphan":
+                store.save_input(make_turn(target))
+        return canonical(turn)
+
+    monkeypatch.setattr(review, "_validated_turn_hash", calculate)
+    if change == "unrelated":
+        assert review.review_intake(store.path, selected, apply=grant)["state"] == ("reviewed" if grant else "inspected")
+        assert calls == [turn["client_request_id"] for turn in three_turns()]
+    else:
+        with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+            review.review_intake(store.path, selected, apply=grant)
+        assert not service.read_original_procurement(OWNER, target)
+    assert calls
+
+
 @pytest.mark.parametrize("change", ["same", "altered-image", "invalid-data", "not-private"])
 def test_original_review_reads_large_frozen_turns_without_changing_the_accepted_images(runtime, change):
     import base64
