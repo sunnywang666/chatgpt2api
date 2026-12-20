@@ -22,6 +22,50 @@ class CompletionError(WorkLifecycleError):
     pass
 
 
+def _returned_before_image_send(row, owner, rid, now):
+    """Identify an existing upload retry released before its first model call.
+
+    An older allocator changed not_submitted to not_sent on capacity loss,
+    then attributed the earlier failed upload to this still-unsent claim.
+    Read only the recorded release of this exact request. Never infer it
+    from an elapsed lease, a failed GET, or a generic upstream error.
+    """
+    import hashlib
+
+    if (row.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN" or row.get("status") != "error"
+            or row.get("upstream_outcome") != "unknown" or row.get("upstream_unfinished") is not True
+            or row.get("_submission_started") is not False or row.get("upstream_submission_started") is not False
+            or row.get("_executing") is not False or row.get("_claim_id") is not None
+            or type(row.get("_claim_until")) not in (int, float) or row["_claim_until"] != 0
+            or row.get("recovery_retryable") is not True or row.get("owner_id") != owner or row.get("id") != rid
+            or not isinstance(row.get("waiting"), dict) or row["waiting"].get("reasons") != ["original_send_unconfirmed"]
+            or any(row.get(k) for k in ("_send_hold", "_recovery_suppressed", "_recovery_paused",
+                                        "recovery_claim_id", "_recovery_claim_id", "_completion",
+                                        "_completion_of", "_forward_protocol", "_attempt_finished_at"))
+            or not recovery_lease_available(row, now)):
+        return False
+    events = row.get("_execution_timeline")
+    if not isinstance(events, list) or not events or not all(isinstance(e, dict) for e in events):
+        return False
+    last = events[-1]
+    request_ref = hashlib.sha256((owner + ":" + rid).encode()).hexdigest()[:24]
+    if (last.get("stage") != "pre_submit_failure" or last.get("phase") != "before_submit"
+            or last.get("error_type") != "AdmissionLost" or last.get("reason") != "chat_capacity_changed"
+            or last.get("request_ref") != request_ref):
+        return False
+    markers = [i for i, e in enumerate(events) if e.get("stage") == "not_submitted_retry_queued"]
+    if len(markers) != 1 or not 0 < markers[0] < len(events) - 2:
+        return False
+    i = markers[0]
+    failure = events[i].get("failure")
+    finish = events[i - 1]
+    return bool(isinstance(failure, dict) and failure == row.get("last_recovery_failure")
+                and failure.get("type") == "ImageGenerationError" and failure.get("phase") == "upload_image_reference"
+                and finish.get("stage") == "task_finished" and finish.get("task_status") == "failed"
+                and finish.get("request_ref") == request_ref
+                and all(e.get("stage") == "execution_claimed" for e in events[i + 1:-1]))
+
+
 def read_only_original_state(state):
     """The common no-successor boundary for a legacy original receipt."""
     return bool(
@@ -1854,9 +1898,12 @@ class GenerationCompletionService:
 
         marker = row.get("_retired_image_handoff")
         if (not isinstance(marker, dict) or row.get("_source") != "internal:listing"
-                or row.get("_turn_reserved") is not False or not proven_unsent_image_failure(row, now)
-                or any(event.get("stage") == "not_submitted_retry_queued"
-                       for event in row.get("_execution_timeline", []))):
+                or row.get("_turn_reserved") is not False):
+            return False
+        returned = _returned_before_image_send(row, owner, rid, now)
+        if not returned and (not proven_unsent_image_failure(row, now)
+                             or any(event.get("stage") == "not_submitted_retry_queued"
+                                    for event in row.get("_execution_timeline", []))):
             return False
         work = self.store.runtime(db, row.get("_product_work_key", ""))
         if (not work or work.get("state") != "active" or admission_control(work)["state"] != "active"
@@ -1870,7 +1917,12 @@ class GenerationCompletionService:
         # Reuse the registered input and ID. No completion child or quota
         # decision is created. Admission still checks the original at send.
         retry = copy.deepcopy(row)
-        self._queue_not_sent(retry, None, now, "image")
+        if returned:
+            # Restore the existing release. Do not spend another upload retry.
+            retry.update(status="queued", error_code=None, waiting=None, upstream_outcome="not_sent",
+                         upstream_unfinished=False, _ready_at=now)
+        else:
+            self._queue_not_sent(retry, None, now, "image")
         if original_send_uncertain("image", retry):
             return False
         self.store.write_receipt(db, "image", owner, rid, retry)

@@ -495,9 +495,10 @@ def _prior_unsent_finish(kind, receipt, timeline):
                      and handoff.get("mode") == "unavailable_new_session"
                      and receipt.get("upstream_outcome") == "not_sent")
     allowed = set()
+    # AdmissionLost releases an unsent claim as not_sent. The earlier
+    # upload failure is still before the recorded same-request retry.
     resumed_upload = (kind == "image" and receipt.get("_source") == "internal:listing"
-                      and isinstance(receipt.get("_retired_image_handoff"), dict)
-                      and receipt.get("upstream_outcome") == "not_submitted")
+                      and isinstance(receipt.get("_retired_image_handoff"), dict))
     if ((resumed_upload or isinstance(completion, dict) and completion.get("same_request_retry") is True)
             and receipt.get("upstream_submission_started") is False
             and receipt.get("upstream_outcome") in ("not_sent", "not_submitted")):
