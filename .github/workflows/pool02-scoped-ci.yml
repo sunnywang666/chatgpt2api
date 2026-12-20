@@ -119,6 +119,7 @@ on:
       - test/test_workflow_scheduling.py
       - test/test_background_original_reads.py
       - test/test_pool_admission.py
+      - test/test_reliable_pool_routes.py
       - test/test_text_task_service.py
       - test/test_adopted_gallery.py
       - test/test_raw_image_original_recovery.py
