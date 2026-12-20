@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 
 from services import listing_program as p
 from services.product_work import _saved_current_session_result, admission_control, current_product_session, normalize_product_work
-from services.text_task_service import TextTaskService
 from services.original_procurement import _scope_key
 from services.listing_sequence import _group_scope, _object, procurement_acknowledged
 
@@ -96,14 +95,21 @@ def _saved_ack(row, reported, entry, expected, prior):
 
 
 def _read_original(store, db, owner, key, turn, pending):
+    from services.text_task_service import TextTaskService
     rid = turn['request_id']
     old = store.read_receipt(db, 'text', owner, rid)
     p._require(old and old.get('request_id') == rid and old.get('_source') == p._SOURCE
                and old.get('_product_work_key') == key and not old.get('_listing_program')
                and not old.get('_listing_first') and not old.get('_send_hold') and not old.get('_recovery_paused')
                and not old.get('_text_account_handoff') and not old.get('_image_quota_failover')
-               and not old.get('_supersedes_request_id') and not old.get('_superseded_by_request_id')
-               and store.runtime(db, _scope_key(rid)) is None)
+               and not old.get('_supersedes_request_id') and not old.get('_superseded_by_request_id'))
+    permit = store.runtime(db, _scope_key(rid))
+    if permit is not None:
+        # Original intake spends this one-use permission in the same commit
+        # as the text receipt. It does not authorize another registration.
+        # Older tombstones omit the owner, so require the one physical row.
+        p._require(permit == {'state': 'consumed', 'request_id': rid}
+                   and db.execute('SELECT owner FROM requests WHERE id=? LIMIT 2', (rid,)).fetchall() == [(owner,)])
     if pending:
         if _in_flight(old):
             p._require(False, 'LISTING_PROGRAM_ORIGINAL_IN_FLIGHT')
@@ -121,6 +127,7 @@ def _attached(prior, owner, digest):
 
 
 def adopt(store, owner, envelope, rules):
+    from services.text_task_service import TextTaskService
     key, reported, queued = _layout(owner, envelope)
     record = p._PROGRAM + key
     fingerprint = p._digest(envelope)

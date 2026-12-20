@@ -105,6 +105,7 @@ on:
       - services/listing_program_adoption.py
       - scripts/review_original_procurement.py
       - services/content_filter.py
+      - services/receipt_inputs.py
       - services/task_store.py
       - services/text_task_service.py
       - services/public_chat_service.py

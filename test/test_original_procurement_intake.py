@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import api.ai as api
+from test.test_generation_completion import setup as completion_fixture
 from test.test_product_work_admission import runtime, receipt as read, update_receipt, finish, parent
 
 OWNER = "listing-owner"
@@ -1130,3 +1131,501 @@ def test_series_rejects_restored_template_with_insecure_permissions(runtime):
     finally:
         template.chmod(0o600)
     assert pool.claim_next().request_id == PRIOR
+
+
+def _other_review(runtime, *, conflicting=None):
+    """Review a missing request before an unrelated product starts using the same store."""
+    from scripts.review_original_procurement import review_intake
+    from services.original_procurement import _input_identity, request_proposal
+    body, _ = reviewed_selection(runtime)
+    for rid in ("earlier", "later"):
+        update_receipt(runtime, "text", OWNER, rid, status="cancelled")
+    turn = make_turn("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", ref="product-work-v1:" + "f" * 64)
+    turn["product_work"]["step_ref"] = FIELD.replace(JOB, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb") + "source-facts"
+    if conflicting == "request":
+        turn["client_request_id"] = PRIOR
+    if conflicting == "step":
+        turn["product_work"]["step_ref"] = FIELD + "source-facts"
+    if conflicting == "product":
+        turn = make_turn(turn["client_request_id"], ref=PRODUCT)
+        turn["product_work"]["step_ref"] = FIELD.replace(JOB, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb") + "source-facts"
+    item = request_proposal(_input_identity(turn), None, body["prepared_at_ms"])
+    selection = {"owner": OWNER, "candidates": [item]}
+    selection["review"] = review_intake(runtime[2].path, selection)["review"]
+    return selection
+
+
+@pytest.mark.parametrize("kind", ["staged", "registered", "activated", "program", "prefix", "completed"])
+def test_later_unrelated_frozen_inputs_are_not_orphans(runtime, kind):
+    from scripts.review_original_procurement import review_intake
+    from services import listing_program, listing_sequence, listing_program_adoption
+    from test.test_listing_program import PLAN
+    from test.test_listing_program_adoption import saved_prefix
+    selection = _other_review(runtime)
+    store, service = runtime[2], runtime[4]
+    if kind == "program":
+        listing_program.prepare(store, OWNER, PLAN)
+    elif kind == "completed":
+        from test.test_listing_program import _finish_original_program, rules
+        key = _finish_original_program(runtime)
+        assert listing_program.advance_one(service, runtime[5], key, rules)
+    elif kind == "prefix":
+        plan, engine = saved_prefix(runtime, count=1, queued=True)
+        listing_program_adoption.adopt(store, OWNER, plan, engine)
+    elif kind == "registered":
+        listing_sequence.submit(service, OWNER, three_turns(), SOURCE)
+    else:
+        staged = listing_sequence.prepare(service, OWNER, three_turns(), SOURCE)
+        if kind == "activated":
+            listing_sequence.activate(service, OWNER, staged, SOURCE)
+    assert review_intake(store.path, selection, apply=True) == {"state": "reviewed", "reviewed": selection["candidates"]}
+    assert not read(runtime, "text", OWNER, selection["candidates"][0]["request_id"])
+
+
+@pytest.mark.parametrize("fault", ["ok", "two", "absent", "owner", "index", "cursor", "step", "changed-file",
+                                   "late-change"])
+def test_original_review_follows_consumed_templates_only_by_their_exact_committed_turn(runtime, fault, monkeypatch):
+    from scripts import review_original_procurement as review
+    from services import listing_sequence
+    from services.work_lifecycle import WorkLifecycleError
+    selection = _other_review(runtime)
+    store, service, pool = runtime[2], runtime[4], runtime[3]
+    staged = listing_sequence.prepare(service, OWNER, three_turns(), SOURCE)
+    listing_sequence.activate(service, OWNER, staged, SOURCE)
+    templates = read(runtime, "text", OWNER, ORIGINAL)["_listing_inputs"]
+    series_answer(runtime, pool.claim_next())
+    listing_sequence.advance(service)
+    assert not (store.input_dir / templates[0]).exists()
+    second = read(runtime, "text", OWNER, PRIOR)
+    assert second["_listing_index"] == 1
+    if fault == "two":
+        series_answer(runtime, pool.claim_next())
+        listing_sequence.advance(service)
+        assert not (store.input_dir / templates[1]).exists()
+    if fault in ("ok", "two"):
+        assert review.review_intake(store.path, selection, apply=True)["state"] == "reviewed"
+        return
+    if fault == "absent":
+        (store.input_dir / templates[1]).unlink()
+    elif fault == "owner":
+        update_receipt(runtime, "text", OWNER, PRIOR, _listing_first="another-first")
+    elif fault == "index":
+        update_receipt(runtime, "text", OWNER, PRIOR, _listing_index=True)
+    elif fault == "cursor":
+        update_receipt(runtime, "text", OWNER, ORIGINAL, parent_message_id="other-response")
+    elif fault == "step":
+        update_receipt(runtime, "text", OWNER, PRIOR, _product_work={**second["_product_work"], "step_ref": "wrong"})
+    elif fault == "changed-file":
+        with store.connect() as db:
+            db.execute("UPDATE requests SET request_hash='stale' WHERE owner=? AND id=?", (OWNER, PRIOR))
+    else:
+        original = review.arm_scope
+        def change(store, db, permit):
+            ticket = original(store, db, permit)
+            db.execute("UPDATE requests SET request_hash='stale' WHERE owner=? AND id=?", (OWNER, PRIOR))
+            return ticket
+        monkeypatch.setattr(review, "arm_scope", change)
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review.review_intake(store.path, selection, apply=True)
+    assert not read(runtime, "text", OWNER, selection["candidates"][0]["request_id"])
+
+
+@pytest.mark.parametrize("kind", ["staged", "registered", "program"])
+@pytest.mark.parametrize("fault", ["request", "step", "product", "wrong-input", "unlinked", "missing"])
+def test_frozen_inputs_do_not_hide_originals_or_mismatched_files(runtime, kind, fault):
+    from scripts.review_original_procurement import review_intake
+    from services import listing_program, listing_sequence
+    from services.original_procurement import _scope_key
+    from services.work_lifecycle import WorkLifecycleError
+    from test.test_listing_program import PLAN
+    selection = _other_review(runtime, conflicting=fault)
+    store, service = runtime[2], runtime[4]
+    if kind == "program":
+        listing_program.prepare(store, OWNER, PLAN)
+        with store.connect() as db:
+            name = store.runtime(db, listing_program._PROGRAM + listing_program._name(OWNER, PRODUCT))["input"]
+    elif kind == "staged":
+        listing_sequence.prepare(service, OWNER, three_turns(), SOURCE)
+        with store.connect() as db:
+            name = store.runtime(db, _scope_key(ORIGINAL))["inputs"][1]
+    else:
+        listing_sequence.submit(service, OWNER, three_turns(), SOURCE)
+        name = read(runtime, "text", OWNER, ORIGINAL)["_listing_inputs"][0]
+    if fault == "wrong-input":
+        (store.input_dir / store.save_input(make_turn("other"))).replace(store.input_dir / name)
+    if fault == "unlinked":
+        store.save_input(make_turn("other"))
+    if fault == "missing":
+        (store.input_dir / name).unlink()
+    scope = _scope_key(selection["candidates"][0]["request_id"])
+    with store.connect() as db:
+        before = store.runtime(db, scope)
+        if fault == "request" and kind in ("staged", "program"):
+            assert before["state"] == ("series_child" if kind == "staged" else "program_turn")
+        else:
+            assert before is None
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review_intake(store.path, selection, apply=True)
+    with store.connect() as db:
+        assert store.runtime(db, scope) == before
+
+
+def _fresh_review(tmp_path, store, selection, *, apply=False):
+    """Run the installed command in a clean process, never using the live singletons from this test."""
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    import tempfile
+    env = {**os.environ, "HOME": str(tmp_path), "TMPDIR": tempfile.gettempdir(),
+           "PROVIDER_DATA_DIR": str(tmp_path / "unrelated-data")}
+    # Fail before any singleton could connect to an account, load storage
+    # configuration or start polling this database.
+    probe = """
+import runpy, sys
+for name in ("account_service", "image_task_service", "text_task_service", "config", "pool_admission"):
+    sys.modules["services." + name] = None
+runpy.run_module("scripts.review_original_procurement", run_name="__main__")
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", probe, "--database", str(store.path),
+                             *(["--apply"] if apply else [])],
+                            cwd=Path(__file__).resolve().parents[1], env=env, input=json.dumps(selection),
+                            text=True, capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stderr[-400:]
+    assert not (tmp_path / "unrelated-data").exists()
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("previous", [False, True])
+def test_review_is_a_single_json_result_and_never_boots_the_pool(runtime, http, monkeypatch, tmp_path, previous):
+    body, selection = reviewed_selection(runtime, previous=previous)
+    store, admission = runtime[2:4]
+    wake = Mock()
+    monkeypatch.setattr(admission, "wake", wake)
+    fresh = _fresh_review(tmp_path, store, {k: v for k, v in selection.items() if k != "review"})
+    assert fresh == {"state": "inspected", "count": 1, "review": selection["review"]}
+    assert http.get().status_code == 404
+    assert _fresh_review(tmp_path, store, selection, apply=True) == {
+        "state": "reviewed", "reviewed": selection["candidates"]}
+    assert http.get().json()["state"] == "reviewed"
+    assert read(runtime, "text", OWNER, ORIGINAL) is None
+    wake.assert_not_called()
+    assert http(body).status_code == 200
+    assert http.get().status_code == 404
+    assert wake.call_count == 1
+
+
+def _reject_contradictory_child(store, selection, kind, owner, rid, state, child, monkeypatch, fault):
+    import scripts.review_original_procurement as review
+    from services.original_procurement import _scope_key
+    from services.work_lifecycle import WorkLifecycleError
+
+    def damage(db):
+        if fault == "canonical-alias":
+            root = store.read_receipt(db, kind, owner, rid)
+            (store.input_dir / root["_completion"]["prepared_input"]).unlink()
+            root["_completion"]["prepared_input"] = child["_input_ref"]
+            store.write_receipt(db, kind, owner, rid, root)
+        else:
+            child["_completion_of"] = "unrelated-receipt"
+            store.write_receipt(db, kind, owner, state["replacement_id"], child)
+
+    if fault == "changed-after-scan":
+        arm = review.arm_scope
+        def change(s, db, permit):
+            ticket = arm(s, db, permit)
+            damage(db)
+            return ticket
+        monkeypatch.setattr(review, "arm_scope", change)
+    else:
+        with store.transaction() as db:
+            damage(db)
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review.review_intake(store.path, selection, apply=True)
+    with store.connect() as db:
+        assert store.runtime(db, _scope_key(selection["candidates"][0]["request_id"])) is None
+
+
+@pytest.mark.parametrize("stage", ["prepared", "committed", "changed", "wrong-id",
+                                   "other-root", "changed-after-scan", "canonical-alias"])
+def test_review_separates_text_completion_from_missing_procurement(completion_fixture, monkeypatch, stage):
+    from scripts.review_original_procurement import review_intake
+    from services.work_lifecycle import WorkLifecycleError
+    from test.test_generation_completion import start, row
+
+    service, admission, _ = completion_fixture
+    store = service.store
+    _, selection = reviewed_selection((admission.clock, None, store, admission, service.text, service.images))
+    with monkeypatch.context() as hold:
+        hold.setattr(service.text, "submit", Mock(side_effect=RuntimeError("registration interrupted")))
+        with pytest.raises(RuntimeError, match="registration interrupted"):
+            start(service)
+    state = row(service)["_completion"]
+    body = store.load_input(state["prepared_input"])
+    if stage in ("committed", "other-root", "changed-after-scan", "canonical-alias"):
+        admission.clock.now += 31
+        start(service)
+        child = row(service, request_id=state["replacement_id"])
+        assert child["_input_ref"] != state["prepared_input"] and store.load_input(child["_input_ref"]) == body
+        if stage != "committed":
+            _reject_contradictory_child(store, selection, "text", "owner", "old-0", state, child, monkeypatch, stage)
+            return
+    if stage in ("changed", "wrong-id"):
+        if stage == "changed":
+            body["messages"][0]["content"] += " altered"
+        else:
+            body["client_request_id"] = ORIGINAL
+        old = state["prepared_input"]
+        with store.transaction() as db:
+            receipt = store.read_receipt(db, "text", "owner", "old-0")
+            receipt["_completion"]["prepared_input"] = store.save_input(body)
+            store.write_receipt(db, "text", "owner", "old-0", receipt)
+        (store.input_dir / old).unlink()
+        with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+            review_intake(store.path, selection, apply=True)
+        return
+    assert review_intake(store.path, selection, apply=True)["state"] == "reviewed"
+
+
+@pytest.mark.parametrize("stage", ["prepared", "committed", "changed", "wrong-owner",
+                                   "other-root", "changed-after-scan", "canonical-alias"])
+def test_review_separates_image_quota_completion_from_missing_procurement(tmp_path, monkeypatch, stage):
+    from scripts.review_original_procurement import review_intake
+    from services.work_lifecycle import WorkLifecycleError
+    from test.test_image_quota_successor import _quota_fixture
+
+    text, admission, images, service, admin, *_ = _quota_fixture(tmp_path, monkeypatch, legacy_turns=0)
+    store = text.store
+    _, selection = reviewed_selection((admission.clock, None, store, admission, text, images))
+    with monkeypatch.context() as hold:
+        hold.setattr(images, "_submit", Mock(side_effect=RuntimeError("registration interrupted")))
+        with pytest.raises(RuntimeError, match="registration interrupted"):
+            service.quota_failover(admin, "legacy-2344", continue_on_quota=True)
+    with store.connect() as db:
+        root = store.read_receipt(db, "image", "admin", "legacy-2344")
+    state = root["_completion"]
+    body = store.load_input(state["prepared_input"])
+    if stage in ("committed", "other-root", "changed-after-scan", "canonical-alias"):
+        service.quota_failover(admin, "legacy-2344", continue_on_quota=True)
+        with store.connect() as db:
+            child = store.read_receipt(db, "image", "admin", state["replacement_id"])
+        assert child["_input_ref"] != state["prepared_input"] and store.load_input(child["_input_ref"]) == body
+        if stage != "committed":
+            _reject_contradictory_child(store, selection, "image", "admin", "legacy-2344", state, child, monkeypatch, stage)
+            return
+    if stage in ("changed", "wrong-owner"):
+        if stage == "changed":
+            body["payload"]["prompt"] = "different"
+        else:
+            body["identity"]["id"] = "other"
+        old = state["prepared_input"]
+        state["prepared_input"] = store.save_input(body)
+        with store.transaction() as db:
+            store.write_receipt(db, "image", "admin", "legacy-2344", root)
+        (store.input_dir / old).unlink()
+        with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+            review_intake(store.path, selection, apply=True)
+        return
+    assert review_intake(store.path, selection, apply=True)["state"] == "reviewed"
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_review_verifies_an_unrelated_same_chat_image_input(completion_fixture, registered, monkeypatch):
+    from scripts.review_original_procurement import review_intake
+    from test.test_generation_completion import _automatic_image, patch_row, row
+    service, admission, _ = completion_fixture
+    clock, store = admission.clock, service.store
+    rid = "image-generic"
+    _automatic_image(service, clock, rid, registered=False)
+    patch_row(service, "image", rid, status="error", error_code="RESULT_UNRECOVERABLE", upstream_outcome="failed",
+              upstream_unfinished=False, _executing=False, _turn_reserved=False, recovery_claim_id=None,
+              _completion_read_at=clock.now, _retry_cursor={"conversation_id": "original-image-generic",
+                  "request_message_id": "exact-image-generic", "retry_parent_message_id": "last-saved",
+                  "observed_at": clock.now},
+              _completion={"state": "checking_original", "started_at": clock.now - 2000,
+                           "allow_unconfirmed_retry": True, "max_extra_requests": 1, "next_at": 0})
+    _, selection = reviewed_selection((clock, None, store, admission, service.text, service.images))
+    with monkeypatch.context() as hold:
+        hold.setattr(service.images, "_submit", Mock(side_effect=RuntimeError("registration interrupted")))
+        with pytest.raises(RuntimeError, match="registration interrupted"):
+            service.advance("image", "owner", rid)
+    state = row(service, "image", rid)["_completion"]
+    if registered:
+        clock.now += 31
+        service.advance("image", "owner", rid)
+        assert row(service, "image", state["replacement_id"])["_input_ref"] != state["prepared_input"]
+    assert review_intake(store.path, selection, apply=True)["state"] == "reviewed"
+
+
+@pytest.mark.parametrize("change", ["none", "owner", "attempt", "hash", "prompt", "duplicate"])
+def test_review_matches_only_one_proven_previous_quota_input(tmp_path, monkeypatch, change):
+    import os
+    from scripts.review_original_procurement import review_intake
+    from services.work_lifecycle import WorkLifecycleError
+    from test.test_image_quota_successor import _rotation
+
+    service, admission, _, receipt, _, admin = _rotation(tmp_path, monkeypatch)
+    store = service.store
+    rt = (admission.clock, None, store, admission, service.text, service.images)
+    _, selection = reviewed_selection(rt)
+    for rid in ("earlier", "later"):
+        update_receipt(rt, "text", OWNER, rid, status="cancelled")
+    first = service.quota_failover(admin, "legacy-2344", continue_on_quota=True)["attempt_id"]
+    old_name = receipt("legacy-2344")["_completion"]["prepared_input"]
+    claim = admission.claim_next()
+    assert claim and claim.request_id == first
+    admission.execute(claim)
+    service.process_one()
+    assert receipt("legacy-2344")["_completion"]["prepared_input"] != old_name
+    body = store.load_input(old_name)
+    assert body == store.load_input(receipt(first)["_input_ref"])
+    marker = body["payload"]["_image_quota_failover"]
+    if change == "owner":
+        body["identity"]["id"] = "other-owner"
+    elif change == "attempt":
+        marker["replacement_id"] = "other-child"
+    elif change == "hash":
+        marker["original_request_hash"] = "0" * 64
+    elif change == "prompt":
+        body["payload"]["prompt"] = "modified"
+    if change != "none":
+        if change != "duplicate":
+            (store.input_dir / old_name).unlink()
+        store.save_input(body)
+    # The fixture's clock differs from the filesystem clock. All inputs
+    # must be rechecked even if the review began before the first refusal.
+    stamp = selection["candidates"][0]["prepared_at_ms"] / 1000 + 1
+    for path in store.input_dir.glob("*.json"):
+        os.utime(path, (stamp, stamp))
+    if change == "none":
+        assert _fresh_review(tmp_path, store, selection, apply=True)["state"] == "reviewed"
+    else:
+        with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+            review_intake(store.path, selection, apply=True)
+
+
+@pytest.mark.parametrize("damage", [None, "registered", "wrong-child", "id", "image", "product", "owner"])
+def test_review_checks_retired_image_preparation_against_the_canonical_source(runtime, damage):
+    from scripts.review_original_procurement import review_intake
+    from services.image_task_service import _request_hash
+    from services import retired_image_handoff as handoff
+    from services.work_lifecycle import WorkLifecycleError
+
+    store = runtime[2]
+    _, selection = reviewed_selection(runtime)
+    payload = {"prompt": "stored prompt", "_product_work": {
+        "product_ref": "product-work-v1:" + "d" * 64, "step_ref": "main-image"}}
+    if damage == "product":
+        payload["_product_work"]["product_ref"] = selection["candidates"][0]["product_ref"]
+    body = {"payload": payload, "identity": {"id": OWNER}, "mode": "generation"}
+    root = {"owner_id": OWNER, "id": "queued", "_source": SOURCE, "status": "queued",
+            "created_at": runtime[0].now, "_input_ref": store.save_input(body),
+            "request_hash": _request_hash(body["mode"], payload)}
+    prepared = handoff.prepared_body(body, root, "retired-image-" + "c" * 32)
+    if damage == "id":
+        prepared["payload"][handoff.FIELD]["original_id"] = "another"
+    if damage == "image":
+        prepared["payload"]["prompt"] = "changed"
+    if damage == "owner":
+        prepared["identity"]["id"] = "another"
+    root[handoff.ROOT_FIELD] = {**prepared["payload"][handoff.FIELD], "prepared_input": store.save_input(prepared)}
+    with store.transaction() as db:
+        root["_sequence"] = store.next_sequence(db)
+        if damage in ("registered", "wrong-child"):
+            root[handoff.ROOT_FIELD]["registered"] = True
+            marker = prepared["payload"][handoff.FIELD]
+            child_id = marker["attempt_id"]
+            stored = {**prepared, "mode": "edit"} if damage == "wrong-child" else prepared
+            child = {"owner_id": OWNER, "id": child_id, "_source": SOURCE, "status": "queued",
+                     "created_at": runtime[0].now, "_input_ref": store.save_input(stored),
+                     "request_hash": _request_hash(stored["mode"], stored["payload"]),
+                     handoff.FIELD: marker, "_sequence": store.next_sequence(db)}
+            store.write_receipt(db, "image", OWNER, child_id, child)
+        store.write_receipt(db, "image", OWNER, "queued", root)
+    if damage not in (None, "registered"):
+        with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+            review_intake(store.path, selection, apply=True)
+    else:
+        assert review_intake(store.path, selection, apply=True)["state"] == "reviewed"
+
+
+def test_original_review_detects_an_input_created_after_the_ledger_scan(runtime, monkeypatch):
+    import scripts.review_original_procurement as review
+    from services.work_lifecycle import WorkLifecycleError
+    _, selection = reviewed_selection(runtime)
+    store, original = runtime[2], review.review_scope
+    injected = []
+
+    def change(*args):
+        proposal = original(*args)
+        if not injected:
+            injected.append(store.save_input(make_turn()))
+        return proposal
+
+    monkeypatch.setattr(review, "review_scope", change)
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review.review_intake(store.path, selection, apply=True)
+    assert injected and not runtime[4].read_original_procurement(OWNER, ORIGINAL)
+
+
+def test_consumed_one_use_permission_preserves_the_admitted_request_in_the_program(runtime):
+    from services.listing_program import _sources
+    from services.listing_program_adoption import _inputs, adopt
+    from services.original_procurement import _scope_key
+    from test.test_listing_program import PLAN, rules
+    from scripts.review_original_procurement import review_intake
+    from services.original_procurement import _input_identity, request_proposal
+
+    store, service = runtime[2], runtime[4]
+    first, _ = reviewed_selection(runtime)
+    turn = _inputs(PLAN, PLAN["procurement_turns"][0], rules("next", {"receipts": []})["step"],
+                   _sources(PLAN["media"]), None)
+    item = request_proposal(_input_identity(turn), None, first["prepared_at_ms"])
+    envelope = {"owner": OWNER, "candidates": [item]}
+    envelope["review"] = review_intake(store.path, envelope)["review"]
+    review_intake(store.path, envelope, apply=True)
+    result = service.admit_original_procurement(OWNER, turn, source=SOURCE, previous_id=None,
+                                                prepared_at_ms=first["prepared_at_ms"])
+    assert result["status"] == "queued"
+    before = read(runtime, "text", OWNER, ORIGINAL)
+    assert not service.read_original_procurement(OWNER, ORIGINAL)
+    accepted = adopt(store, OWNER, PLAN, rules)
+    assert accepted["adopted_first"] is True and accepted["steps"][0]["request_id"] == ORIGINAL
+    assert read(runtime, "text", OWNER, ORIGINAL) == {**before, "_listing_program": ORIGINAL}
+    with store.connect() as db:
+        assert store.runtime(db, _scope_key(ORIGINAL)) == {"request_id": ORIGINAL, "state": "consumed"}
+        assert db.execute("SELECT count(*) FROM requests WHERE id=?", (ORIGINAL,)).fetchone() == (1,)
+
+
+def test_file_creation_cannot_cross_the_original_decision_commit(runtime, monkeypatch):
+    import threading
+    from contextlib import contextmanager
+    import scripts.review_original_procurement as review
+    from services.task_store import TaskStore
+
+    _, selected = reviewed_selection(runtime)
+    store = runtime[2]
+    reader = TaskStore(store.path)
+    gate = TaskStore.input_directory
+    started, entered = threading.Event(), threading.Event()
+
+    @contextmanager
+    def guard(self, **kwargs):
+        if self is reader:
+            started.set()
+        with gate(self, **kwargs) as directory:
+            if self is reader:
+                entered.set()
+            if kwargs.get("review"):
+                workers.append(executor.submit(reader.save_input, make_turn("concurrent")))
+                assert started.wait(3) and not entered.wait(0.05)
+            yield directory
+            if kwargs.get("review"):
+                assert not entered.is_set()
+
+    workers = []
+    monkeypatch.setattr(TaskStore, "input_directory", guard)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        assert review.review_intake(store.path, selected, apply=True)["state"] == "reviewed"
+        assert len(workers) == 1 and workers[0].result(timeout=3) and entered.is_set()

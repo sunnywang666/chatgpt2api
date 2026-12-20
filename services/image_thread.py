@@ -8,42 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 
 from services.openai_backend_api import OpenAIBackendAPI
+from services.receipt_inputs import ImageThreadError, _FIELDS, _id, input_fields
 
 PROTOCOL = "image-thread-v1"
-_FIELDS = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
-           "conversation_id", "parent_message_id")
-
-
-class ImageThreadError(ValueError):
-    def __init__(self, code: str, *, status: int = 409, submitted: bool = False):
-        super().__init__(code)
-        self.code, self.status = code, status
-        self.upstream_submitted = submitted
-
-
-def _id(value):
-    return isinstance(value, str) and value not in {".", ".."} and bool(re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", value))
-
-
-def input_fields(payload):
-    """Return only explicit new fields; absence preserves old immutable hashes."""
-    thread = payload.get("image_thread_id")
-    source = payload.get("edit_source_task_id")
-    index = payload.get("edit_source_index", 0)
-    if not thread and not source and index in (0, None):
-        return {}
-    if not _id(thread) or (source and not _id(source)):
-        raise ImageThreadError("IMAGE_THREAD_INPUT_INVALID", status=400)
-    if type(index) is not int or index < 0 or index >= 16 or (not source and index != 0):
-        raise ImageThreadError("IMAGE_THREAD_INPUT_INVALID", status=400)
-    if any(payload.get(key) for key in (*_FIELDS, "retain_conversation", "upstream_model")):
-        raise ImageThreadError("IMAGE_THREAD_CURSOR_FORBIDDEN", status=400)
-    if payload.get("model", "gpt-image-2") != "gpt-image-2" or int(payload.get("n") or 1) != 1:
-        raise ImageThreadError("IMAGE_THREAD_MODEL_UNSUPPORTED", status=400)
-    return {"image_thread_id": thread, **({"edit_source_task_id": source, "edit_source_index": index} if source else {})}
 
 
 def saved_image_bytes(task, index=0):

@@ -74,6 +74,288 @@ def _legacy_images(db):
     ).fetchall()
 
 
+def _inventory(folder):
+    # Only immutable JSON files can carry inputs. In-progress binary image
+    # outputs have no authority over the original text request.
+    found = {}
+    with os.scandir(folder) as files:
+        for file in files:
+            if file.name.endswith(".json"):
+                _require(file.is_file(follow_symlinks=False))
+                st = file.stat(follow_symlinks=False)
+                found[file.name] = (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_nlink)
+    return found
+
+
+def _receipt_row(db, kind, owner, rid):
+    if kind == "text":
+        return db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?", (owner, rid)).fetchone()
+    _require(kind == "image")
+    return db.execute("SELECT NULL,receipt FROM image_requests WHERE task_key=?", (owner + ":" + rid,)).fetchone()
+
+
+def _retained_inputs(store, db, series, reservations, files, first_ms, canonical, tracked, refs, clients, steps):
+    """Resolve *additional* private inputs through their durable owners.
+
+    A pending template is not a receipt or a sequence anchor. Only accept it
+    for a disjoint product after recomputing the original stored digest.
+    """
+    from services import listing_program as program, listing_sequence
+    from services.listing_program_adoption import _layout
+    from services.original_procurement import _scope_key
+    from services.receipt_inputs import text_request_hash, verified_retryable_empty, _request_hash
+
+    owned = set()
+    records = {}
+    committed = {}
+
+    def submission_identity(owner, body):
+        request_id = body.get("client_request_id")
+        _require(owner and isinstance(request_id, str) and request_id == request_id.strip() and 0 < len(request_id) <= 200)
+        return request_id, text_request_hash(body)
+
+    def load(name):
+        _require(name in files and name not in canonical and name not in owned and files[name][-1] == 1)
+        owned.add(name)
+        value = store.load_input(name)
+        _require(type(value) is dict)
+        payload = value.get("payload", {})
+        for content in (value, payload):
+            _require(isinstance(content, dict) and content.get("client_request_id") not in tracked
+                     and content.get("client_conversation_id") not in clients)
+            for field in ("product_work", "_product_work"):
+                work = content.get(field) or {}
+                _require(work.get("product_ref") not in refs and work.get("step_ref") not in steps)
+        return value
+
+    def snapshot(kind, owner, rid):
+        row = _receipt_row(db, kind, owner, rid)
+        _require(row and (kind == "image" or row[0]))
+        committed[kind, owner, rid] = row
+        return json.loads(row[1])
+
+    def original_row(owner, rid):
+        receipt = snapshot("text", owner, rid)
+        _require(receipt.get("_source") == _SOURCE and receipt.get("request_id") == rid)
+        return receipt
+
+    def used_template(owner, rid, entries, index, ref):
+        # advance() removes a template only after inserting the corresponding
+        # original with a cursor. Reconstruct that template from the committed
+        # input, never from the current model, another product or a retry.
+        from itertools import combinations
+        from services.original_procurement import _CURSOR
+        from services.product_work import _key
+        child_id, frozen_hash = entries[index]
+        child = original_row(owner, child_id)
+        key = _key(_SOURCE, owner, ref)
+        _require(child["_listing_first"] == rid and type(child["_listing_index"]) is int
+                 and child["_listing_index"] == index and child["_listing_more"] is (index + 1 < len(entries))
+                 and child["_product_work_key"] == key and child["_input_ref"] in canonical)
+        body = store.load_input(child["_input_ref"])
+        _require(submission_identity(owner, body) == (child_id, committed["text", owner, child_id][0])
+                 and body["product_work"] == child["_product_work"])
+        prior_id = entries[index - 1][0]
+        alias = child.get("_listing_replacement")
+        if alias:
+            changed = original_row(owner, alias)
+            at = changed["_listing_index"]
+            _require(type(at) is int and 0 < at < index)
+            original_row(owner, entries[at][0])
+            if at == index - 1:
+                prior_id = alias
+        previous = original_row(owner, prior_id)
+        _require(listing_sequence._ready(previous) and previous["_listing_first"] == rid
+                 and previous["_listing_index"] == index - 1 and type(previous["_listing_index"]) is int
+                 and previous["_product_work_key"] == key and previous.get("_listing_replacement") == alias
+                 and all(isinstance(body[k], str) and body[k].strip() and body[k] == previous[k] for k in _CURSOR))
+        head = original_row(owner, rid)
+        plan = {"owner": owner, "first": rid, "index": index - 1, "key": key}
+        _require(body["client_conversation_id"] == listing_sequence._current_session(store, db, plan, head, previous))
+        template = {k: v for k, v in body.items() if k not in _CURSOR}
+        template["client_conversation_id"] = head["client_conversation_id"]
+        # The input schema permits both absent and explicitly null cursor
+        # fields. Only the exact original hash can identify the encoding.
+        for count in range(len(_CURSOR) + 1):
+            for fields in combinations(_CURSOR, count):
+                value = {**template, **dict.fromkeys(fields)}
+                if submission_identity(owner, value)[1] == frozen_hash:
+                    return value
+        _require(False)
+
+    def check_series(owner, entries, turns, ref):
+        listing_sequence._validate(owner, turns, _SOURCE)
+        _require(ref not in refs and ref == turns[0]["product_work"]["product_ref"]
+                 and entries == [list(submission_identity(owner, turn)) for turn in turns]
+                 and all(turn["client_request_id"] not in tracked and turn["product_work"]["step_ref"] not in steps
+                         for turn in turns))
+
+    for (owner, rid), (head, entries, inputs, ref) in series.items():
+        _require(head in canonical and head in files and entries[0][0] == rid)
+        _require(len(entries) == len(inputs) + 1 and len(set(inputs)) == len(inputs))
+        turns = [store.load_input(head)]
+        for index, filename in enumerate(inputs, 1):
+            turns.append(load(filename) if filename in files else used_template(owner, rid, entries, index, ref))
+        check_series(owner, entries, turns, ref)
+
+    # These reservations can own a second file even after their child was
+    # committed. Verify the precise source and bytes of the extra input.
+    # The fact that a receipt mentions a filename is not sufficient.
+    for kind, owner, rid, slot, name in reservations:
+        _require(name not in canonical)
+        if name not in files or files[name][-2] < first_ms * 1_000_000:
+            continue
+        from services.generation_completion import GenerationCompletionService
+        from services import image_quota_successor, retired_image_handoff
+        root = snapshot(kind, owner, rid)
+        state = root[slot]
+        retired = slot == retired_image_handoff.ROOT_FIELD
+        child_id = state["attempt_id" if retired else "replacement_id"]
+        _require(isinstance(child_id, str) and child_id not in tracked and child_id != rid
+                 and re.fullmatch(("retired-image-" if retired else "completion-") + "[0-9a-f]{32}", child_id)
+                 and root["_input_ref"] in canonical and not root.get("_completion_of"))
+        original = store.load_input(root["_input_ref"])
+        prepared = load(name)
+        if kind == "image":
+            _require(root["owner_id"] == owner and original["identity"]["id"] == owner
+                     and root["id"] == rid and root["request_hash"] == _request_hash(original["mode"], original["payload"]))
+            original_payload, payload = original["payload"], prepared["payload"]
+        else:
+            _require(root["request_id"] == rid and submission_identity(owner, original)
+                     == (rid, committed[kind, owner, rid][0]))
+            original_payload, payload = original, prepared
+        for value in (original_payload, payload):
+            work = value.get("product_work") or {}
+            _require(value.get("client_request_id") not in tracked and value.get("client_conversation_id") not in clients
+                     and work.get("product_ref") not in refs and work.get("step_ref") not in steps)
+        if retired:
+            _require(kind == "image")
+            expected = retired_image_handoff.prepared_body(original, root, child_id)
+            marker = {**expected["payload"][retired_image_handoff.FIELD], "prepared_input": name}
+            if "registered" in state:
+                child = snapshot("image", owner, child_id)
+                _require(retired_image_handoff.registration_successor(root, child)
+                         and child["_input_ref"] in canonical and store.load_input(child["_input_ref"]) == prepared
+                         and child["request_hash"] == _request_hash(prepared["mode"], payload))
+                marker["registered"] = True
+            _require(state == marker)
+        elif state.get("quota_failover"):
+            _require(kind == "image" and state["quota_failover"] is True)
+            expected = {**original, "payload": image_quota_successor._payload(original_payload, root, child_id)}
+        else:
+            expected = GenerationCompletionService.prepared_body(
+                kind, rid, root, child_id, original,
+                retryable_empty=kind == "text" and verified_retryable_empty(root))
+        _require(prepared == expected)
+        if not retired:
+            # Registration writes a second, canonical input. If there is a
+            # child, prove that this reservation belongs to that exact row.
+            # Recheck its presence and raw receipt at the write boundary too.
+            identity = kind, owner, child_id
+            row = committed[identity] = _receipt_row(db, *identity)
+            if row is None:
+                _require("registered_id" not in state and state.get("selected_id") != child_id)
+                continue
+            child = json.loads(row[1])
+            _require(child.get("_completion_of") == rid and child["_input_ref"] in canonical
+                     and store.load_input(child["_input_ref"]) == prepared)
+            if kind == "text":
+                _require(child["request_id"] == child_id
+                         and submission_identity(owner, prepared) == (child_id, row[0]))
+            else:
+                _require(child["id"] == child_id and child["owner_id"] == owner
+                         and child["request_hash"] == _request_hash(prepared["mode"], payload))
+                if state.get("quota_failover"):
+                    _require(image_quota_successor.registration_successor(root, child, for_result=True)
+                             and child["_image_quota_failover"] == payload["_image_quota_failover"]
+                             and ("quota_history" not in state or state.get("registered_id") == child_id))
+
+    for name, raw in db.execute("""SELECT name,value FROM task_runtime WHERE name GLOB 'listing_program:*'
+        OR (name GLOB 'original_procurement:*' AND json_extract(value,'$.state')='prepared_series')"""):
+        state = json.loads(raw)
+        owner, ref = state["owner"], state.get("ref") or state.get("product_ref")
+        _require(owner and ref and ref not in refs)
+        records[name] = raw
+        if name.startswith("original_procurement:"):
+            rid = state["request_id"]
+            _require(name == _scope_key(rid) and state["source"] == _SOURCE and state["entries"][0][0] == rid
+                     and store.runtime(db, listing_sequence._group_scope(owner, ref)) == rid)
+            check_series(owner, state["entries"], [load(key) for key in state["inputs"]], ref)
+            continue
+
+        body = load(state["input"])
+        _require(name == program._PROGRAM + _layout(owner, body)[0] and program._digest(body) == state["digest"]
+                 and state["ref"] == body["product_ref"] and state["client"] == body["client_conversation_id"]
+                 and state["id"] == body["program_id"] and state["fairness"] == body["fairness"]
+                 and state["procurement_turns"] == body["procurement_turns"]
+                 and all(t["request_id"] not in tracked and t["step_ref"] not in steps for t in body["procurement_turns"]))
+        for field in ("market", "output"):
+            if field in state:
+                _require(program._digest(load(state[field])) == state[field + "_digest"])
+        for turn in state["turns"]:
+            descriptor = load(turn["descriptor"])
+            _require(turn["rid"] not in tracked and turn["step_ref"] not in steps and turn["client"] not in clients
+                     and program._digest(descriptor) == turn["descriptor_digest"]
+                     and descriptor["stepId"] == turn["step"] and descriptor["stage"] == turn["stage"])
+            if "rendered" in turn:
+                raw_image = load(turn["rendered"])
+                _require(turn["kind"] == "image" and set(raw_image) == {"data"}
+                         and program._hash(raw_image["data"]) == turn["rendered_sha256"])
+    def retired_input(owner, root, work, origin):
+        # This proves historical file ownership only. Asking whether a live
+        # account may switch would initialize the scheduler in a read-only CLI.
+        from services.account_exit import _key as archive_key
+        from services.retired_image_handoff import ROOT_FIELD, prepared_body, _child_identity
+        _require(snapshot("image", owner, origin["id"]) == origin and origin["owner_id"] == owner
+                 and origin["_input_ref"] in canonical and root["_input_ref"] in canonical
+                 and origin.get("_submission_started") is False and not origin.get("upstream_submission_started")
+                 and work["key"] == root["_product_work_key"] and origin["_sequence"] < root["_sequence"])
+        for key in (archive_key(origin), work["key"]):
+            raw = db.execute("SELECT value FROM task_runtime WHERE name=?", (key,)).fetchone()
+            _require(raw and raw[0])
+            records[key] = raw[0]
+        source = store.load_input(origin["_input_ref"])
+        stored = store.load_input(root["_input_ref"])
+        prepared = store.load_input(origin[ROOT_FIELD]["prepared_input"])
+        return (source["identity"]["id"] == owner and origin["request_hash"] == _request_hash(source["mode"], source["payload"])
+                and _child_identity(origin, root, prepared)
+                and stored == prepared == prepared_body(source, origin, root["id"]))
+
+    # A later quota refusal replaces the pointer on the root. The former
+    # template remains on disk. It can be associated only with the single
+    # canonical, refused child proven by the complete quota history.
+    old_children = set()
+    for name in files.keys() - canonical - owned:
+        if files[name][-2] < first_ms * 1_000_000:
+            continue
+        from services.image_quota_successor import _history_rows
+        body = load(name)
+        payload = body["payload"]
+        marker = payload["_image_quota_failover"]
+        owner, rid, child_id = body["identity"]["id"], marker["original_request_id"], marker["replacement_id"]
+        _require(all(isinstance(value, str) and value for value in (owner, rid, child_id))
+                 and (owner, child_id) not in old_children and rid not in tracked and child_id not in tracked)
+        root = snapshot("image", owner, rid)
+        state = root["_completion"]
+        _require(state.get("quota_history") and state["replacement_id"] != child_id)
+        previous = _history_rows(store, db, root, current=None, registering=not state.get("registered_id"),
+                                 for_result=True, verify_retired=lambda work, origin: retired_input(owner, root, work, origin))
+        _require(previous)
+        for row in previous:
+            _require(snapshot("image", owner, row["id"]) == row)
+        matches = [row for row in previous[1:] if row["id"] == child_id]
+        _require(len(matches) == 1 and matches[0].get("_image_quota_failover") == marker
+                 and matches[0]["_input_ref"] in canonical and store.load_input(matches[0]["_input_ref"]) == body)
+        old_children.add((owner, child_id))
+
+    return owned, records, committed
+
+
+def _series_link(receipt):
+    return (receipt["_input_ref"], receipt["_listing_series"], receipt["_listing_inputs"],
+            receipt["_product_work"]["product_ref"])
+
+
 def _ledger(store, db, owner, items, review):
     # Check the authoritative posting order across both media types. A new
     # unrelated receipt after a restore cannot re-create the reviewed range.
@@ -86,7 +368,7 @@ def _ledger(store, db, owner, items, review):
     refs = {row["product_ref"] for row in items}
     steps = {row["step_ref"] for row in items}
     clients = {"direct-listing-product:" + ref for ref in refs}
-    canonical, order, lower, anchors = set(), {}, [], []
+    canonical, order, lower, anchors, series, reservations = set(), {}, [], [], {}, []
     org = items[0]["organization_id"]
     for kind, principal, rid, receipt in store._projected_receipts(db, "", ()):
         work = receipt.get("_product_work") or {}
@@ -98,6 +380,13 @@ def _ledger(store, db, owner, items, review):
         if key:
             _require(key not in canonical)
             canonical.add(key)
+        for slot in ("_completion", "_retired_image_reservation"):
+            extra = (receipt.get(slot) or {}).get("prepared_input")
+            if extra:
+                reservations.append((kind, principal, rid, slot, extra))
+        if "_listing_inputs" in receipt:
+            _require(kind == "text" and receipt.get("_source") == _SOURCE and receipt.get("_listing_first") == rid)
+            series[principal, rid] = _series_link(receipt)
         if type(seq) is not int:
             _require(seq is None and _predates_sequence(kind, when, first))
             continue
@@ -116,13 +405,17 @@ def _ledger(store, db, owner, items, review):
     _require(all(i in order and order[i][4] for i in range(start, active + 1)))
     folder = store.input_dir
     _require(folder.is_dir() and not folder.is_symlink())
-    files = {item.name: item for item in os.scandir(folder) if item.name.endswith(".json")}
-    _require(canonical <= files.keys() and all(e.is_file(follow_symlinks=False) for e in files.values()))
+    files = _inventory(folder)
+    _require(canonical <= files.keys())
+    try:
+        auxiliary, records, committed = _retained_inputs(store, db, series, reservations, files, first, canonical,
+                                                          tracked, refs, clients, steps)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, WorkLifecycleError):
+        _require(False)
     # Even an unlinked file may still identify the original. A newer orphan
     # or an unreadable input requires separate reconciliation, never a replay.
-    for name in files.keys() - canonical:
-        stat = files[name].stat(follow_symlinks=False)
-        _require(stat.st_nlink == 1 and stat.st_mtime_ns < first * 1_000_000)
+    for name in files.keys() - canonical - auxiliary:
+        _require(files[name][-1] == 1 and files[name][-2] < first * 1_000_000)
         body = store.load_input(name)
         _require(isinstance(body, dict))
         work = body.get("product_work") or {}
@@ -136,7 +429,7 @@ def _ledger(store, db, owner, items, review):
                 "selection": _hash([owner, items])}
     if review is not None:
         _require(review == evidence)
-    return evidence, anchor, active, images
+    return evidence, anchor, active, images, files, records, series, committed
 
 
 def review_intake(path, envelope, *, apply=False):
@@ -151,7 +444,7 @@ def review_intake(path, envelope, *, apply=False):
     with closing(sqlite3.connect(uri+"?mode=ro", uri=True, timeout=5)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        evidence, anchor, active, images = _ledger(store, db, owner, items, seen)
+        evidence, anchor, active, images, files, records, series, committed = _ledger(store, db, owner, items, seen)
         proposed = [review_scope(store, db, owner, item, anchor) for item in items]
     if not apply:
         return {"state": "inspected", "count": len(items), "review": evidence}
@@ -163,8 +456,18 @@ def review_intake(path, envelope, *, apply=False):
             _require(not db.execute("SELECT 1 FROM requests WHERE id=? LIMIT 1", (item["request_id"],)).fetchone())
             ticket = arm_scope(store, db, permit)
             rollback.callback(ticket.unlink, missing_ok=True)
-        db.commit()
-        rollback.pop_all()
+        # A freeze can create a file before the SQLite transaction. Compare
+        # again after the proposals, without doing media IO under the writer.
+        for name, value in records.items():
+            _require(db.execute("SELECT value FROM task_runtime WHERE name=?", (name,)).fetchone() == (value,))
+        for identity, row in committed.items():
+            _require(_receipt_row(db, *identity) == row)
+        for (principal, rid), frozen in series.items():
+            _require(_series_link(store.read_receipt(db, "text", principal, rid)) == frozen)
+        with store.input_directory(review=True) as directory:
+            _require(_inventory(directory) == files)
+            db.commit()
+            rollback.pop_all()
     return {"state": "reviewed", "reviewed": items}
 
 

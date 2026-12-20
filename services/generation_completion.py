@@ -13,6 +13,7 @@ import math
 import time
 import uuid
 
+from services.receipt_inputs import verified_retryable_empty
 from services.task_store import image_poll_window, original_lookup_gap, recovery_lease_available, scheduling_time
 from services.work_lifecycle import WorkLifecycleError
 
@@ -316,8 +317,7 @@ def replacement_send_allowed(store, db, kind, owner, request_id, receipt):
     if state.get("conversation_mode") == "reconstructed":
         return False
     if kind == "text" and receipt.get("_terminal_empty_correction_of"):
-        from services.text_task_service import TextTaskService
-        proof = TextTaskService._verified_retryable_empty(root or {})
+        proof = verified_retryable_empty(root or {})
         if (not proof or receipt.get("_terminal_empty_correction_of") != root_id
                 or receipt.get("_previous_request_id") != root_id
                 or receipt.get("_submission_parent_message_id") != proof["retry_parent_message_id"]
@@ -1422,9 +1422,16 @@ class GenerationCompletionService:
             raise CompletionError("COMPLETION_ORIGINAL_INPUT_UNAVAILABLE") from None
 
     def _prepare(self, db, kind, owner, request_id, root, replacement_id):
-        body = copy.deepcopy(self._load_verified_input(db, kind, owner, request_id, root))
+        original = self._load_verified_input(db, kind, owner, request_id, root)
+        return self.prepared_body(kind, request_id, root, replacement_id, original,
+                                  retryable_empty=kind == "text" and self.text._verified_retryable_empty(root))
+
+    @staticmethod
+    def prepared_body(kind, request_id, root, replacement_id, original, *, retryable_empty):
+        """The frozen replacement can also be verified without creating a service or submitting it."""
+        body = copy.deepcopy(original)
         if kind == "text":
-            if self.text._verified_retryable_empty(root):
+            if retryable_empty:
                 # Reuse the proven session/physical binding through the existing
                 # continuation validator. Do not reconstruct its prior context
                 # or allocate a second conversation work slot.
@@ -1455,7 +1462,7 @@ class GenerationCompletionService:
         if not proof or root.get("recovery_requires_new_conversation"):
             raise CompletionError("COMPLETION_ORIGINAL_CURSOR_UNCONFIRMED")
         if proof.get("source") == "absent_image_thread_request":
-            from services.image_task_service import UNRECOVERABLE_QUALIFIED_READS
+            from services.receipt_inputs import UNRECOVERABLE_QUALIFIED_READS
             if (root.get("status") != "error" or root.get("error_code") != "RESULT_UNRECOVERABLE"
                     or root.get("upstream_outcome") != "unknown" or root.get("upstream_unfinished") is not False
                     or int(root.get("recovery_no_result_reads") or 0) < UNRECOVERABLE_QUALIFIED_READS
