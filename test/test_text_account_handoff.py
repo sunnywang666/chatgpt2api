@@ -3633,6 +3633,87 @@ def _queued_at_exit(h, name, timing, *, refused=False):
     return request, accounts, disabled
 
 
+
+def test_account_exit_replay_no_longer_parks_the_original_job(h, monkeypatch):
+    import asyncio
+    from contextlib import aclosing
+    from types import SimpleNamespace
+    from api import product_works as api
+
+    service, store = h[:2]
+    _queued_bound(h)
+    monkeypatch.setattr(api, "require_identity", lambda *a, **kw: {"id": "owner", "role": "admin"})
+
+    async def connected():
+        return False
+
+    async def events():
+        request = SimpleNamespace(headers={"x-workbench-consumer": "listing"}, state=SimpleNamespace(),
+                                  query_params={"include_waiting": "true"}, is_disconnected=connected)
+        def stream():
+            return aclosing(api.product_events(request, "auth", service, "owner", "internal:listing", "org"))
+
+        async with stream() as current:
+            assert "subscribed" in await anext(current)
+            assert '"waiting":true' in await anext(current)
+            assert "caught_up" in await anext(current)
+            _retire_archived(h)
+            with store.transaction() as db:
+                old = store.read_receipt(db, "text", "owner", "old")
+                store.write_receipt(db, "text", "owner", "old", old)
+            release = await asyncio.wait_for(anext(current), 2)
+            assert "product_wait" in release and '"request_id":"old"' in release
+            assert '"waiting":false' in release and "result_ready" not in release
+        async with stream() as resumed:
+            assert "subscribed" in await anext(resumed)
+            assert "caught_up" in await anext(resumed)
+
+    asyncio.run(events())
+
+
+def _wait_hint(store, rid="old"):
+    from api.product_works import _ready_turns
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    return _ready_turns(store, identity, "owner", "internal:listing", "org",
+                        [("text", rid)], include_waiting=True)
+
+
+@pytest.mark.parametrize("change", ["none", "no_archive", "program", "sending", "held", "paused"])
+def test_product_wait_reopens_only_legacy_queued_work_on_an_archived_binding(h, change):
+    service, store = h[:2]
+    _queued_bound(h, step="direct-listing.gallery.review:old")
+    waiting = {"kind": "text", "request_id": "old", "waiting": True}
+    assert _wait_hint(store) == [waiting]
+    if change == "no_archive":
+        accounts, disabled = _retire_archived(h, remove=False)
+        assert accounts.delete_accounts([disabled["access_token"]])["removed"] == 1
+    else:
+        _retire_archived(h)
+    with store.transaction() as db:
+        row = store.read_receipt(db, "text", "owner", "old")
+        if change == "program":
+            row["_listing_program"] = "pool-owned"
+        elif change == "sending":
+            row.update(status="running", _submission_started=True)
+        elif change == "held":
+            row["_send_hold"] = True
+        elif change == "paused":
+            parent = store.runtime(db, row["_product_work_key"])
+            parent["admission_control"] = {"state": "paused", "version": 1, "slot_held": False}
+            store.set_runtime(db, parent["key"], parent)
+        store.write_receipt(db, "text", "owner", "old", row)
+    if change in {"paused", "held"}:
+        assert not _wait_hint(store)
+    else:
+        assert _wait_hint(store) == [{**waiting, "waiting": change != "none"}]
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "old") == row
+        assert len(db.execute("SELECT id FROM requests WHERE owner='owner'").fetchall()) == 2
+    if change == "none":
+        offer = service.read_account_handoff("owner", "old", source="internal:listing")
+        assert offer["original_bound_model_eligibility"]["reason"] == "account_retired"
+
+
 @pytest.mark.parametrize("timing", ["before", "during", "after"])
 @pytest.mark.parametrize("name,refused", [
     ("procurement.source-facts", False), ("procurement.source-facts", True),
@@ -3642,6 +3723,7 @@ def _queued_at_exit(h, name, timing, *, refused=False):
 def test_explicit_archived_exit_continues_proven_steps_once(h, name, refused, timing):
     service, store, target, _, _ = h
     request, _, _ = _queued_at_exit(h, name, timing, refused=refused)
+    assert _wait_hint(store) == [{"kind": "text", "request_id": "old", "waiting": False}]
     source = "internal:listing"
     offer = service.read_account_handoff("owner", "old", source=source)
     assert offer["mode"] == "queued_unsent" and offer["original_bound_model_eligibility"]["reason"] == "account_retired"

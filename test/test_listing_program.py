@@ -2266,3 +2266,343 @@ def test_bound_legacy_product_keeps_its_place_across_root_rotation_only_while_re
         assert claim and claim.request_id == "old-third"
         series_answer(runtime, claim)
         assert pool.claim_next().request_id == ORIGINAL
+
+
+def _unfinished_judgment(runtime, code="DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID"):
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    series_answer(runtime, next_turn(runtime), "I received the last batch.")
+    store, _, text, images = runtime[2:]
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, lambda *_: {"state": "blocked", "code": code})
+    assert not program.ready_keys(store)
+    return key
+
+
+def _ask_missing_evidence(action, body):
+    assert action == "next"
+    assert [r["stepId"] for r in body["receipts"]] == ["source-facts-batch:1", "source-facts"]
+    assert body["receipts"][-1]["result"] == "I received the last batch."
+    return {"state": "next", "step": {"stage": "diagnose", "stepId": "source-facts:clarify",
+                                      "images": [], "prompt": "Return the missing judgments only."}}
+
+
+def test_missing_judgment_continues_original_chat_once_and_can_refresh_prices(runtime):
+    store, pool, text, images = runtime[2:]
+    key = _unfinished_judgment(runtime)
+    assert program.incomplete_procurement_keys(store) == [key]
+    original = row(runtime, "text", OWNER, PRIOR)
+    assert program.advance_one(text, images, key, _ask_missing_evidence)
+    assert not program.incomplete_procurement_keys(store)
+    assert not program.advance_one(text, images, key, _ask_missing_evidence)
+    claim = pool.claim_next()
+    assert claim and claim.request_id not in (PRIOR, ORIGINAL)
+    current = row(runtime, "text", OWNER, claim.request_id)
+    assert current["client_conversation_id"] == original["client_conversation_id"]
+    assert current["model"] == original["model"]
+    assert current["conversation_id"] == original["conversation_id"]
+    assert current["parent_message_id"] == original["parent_message_id"]
+    assert current["_product_work_key"] == key
+    series_answer(runtime, claim, '{"sourceFacts":{},"reviews":[]}')
+    assert not program.incomplete_procurement_keys(store)
+    calls = []
+
+    def observe(action, body):
+        assert [r["stepId"] for r in body["receipts"]] == ["source-facts-batch:1", "source-facts", "source-facts:clarify"]
+        assert body["receipts"][1]["result"] == original["content"]
+        calls.append(action)
+        if action == "market":
+            return {"state": "observed", "market": {"details": []}}
+        if "market" not in body:
+            return {"state": "market_required"}
+        return {"state": "next", "step": {"stage": "gallery", "stepId": "gallery",
+                                          "images": [MEDIA], "prompt": "View the original."}}
+
+    assert program.advance_one(text, images, key, observe)
+    assert calls == ["next", "market", "next"]
+    assert row(runtime, "text", OWNER, PRIOR) == original
+    next_claim = pool.claim_next()
+    assert next_claim and next_claim.request_id not in (ORIGINAL, PRIOR, claim.request_id)
+    with store.connect() as db:
+        state = store.runtime(db, program._PROGRAM + key)
+    assert [item["stage"] for item in state["turns"]] == ["procurement", "procurement", "diagnose", "gallery"]
+    assert store.load_input(state["previous_procurement"]["output"])["state"] == "blocked"
+    assert "code" not in program.read(store, OWNER, PRODUCT)
+
+
+@pytest.mark.parametrize("case", ["other", "pause", "still_blocked", "no_market", "other_step", "extra_image",
+                                  "changed_result", "pause_after_read", "wrong_output"])
+def test_a_saved_procurement_block_does_not_let_other_work_through(runtime, case):
+    from test.test_original_procurement_intake import _series_controls
+    key = (_unfinished_judgment(runtime, "NO_SOURCE") if case == "other" else _unfinished_judgment(runtime))
+    store, pool, text, images = runtime[2:]
+    service, identity = _series_controls(runtime)
+    if case == "pause":
+        service.admission_control(identity, PRODUCT, True, 0)
+    if case in ("other", "pause"):
+        assert not program.incomplete_procurement_keys(store)
+    if case == "wrong_output":
+        with store.transaction() as db:
+            state = store.runtime(db, program._PROGRAM + key)
+            state["output_digest"] = "e" * 64
+            store.set_runtime(db, program._PROGRAM + key, state)
+    seen = []
+
+    def test_rule(action, body):
+        assert action == "next"
+        seen.append(action)
+        if case == "no_market":
+            return {"state": "market_required"}
+        if case == "still_blocked":
+            return {"state": "blocked", "code": "DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID"}
+        result = _ask_missing_evidence(action, body)
+        if case == "other_step":
+            result["step"]["stepId"] = "gallery"
+        if case == "extra_image":
+            result["step"]["images"] = [MEDIA]
+        if case == "pause_after_read":
+            service.admission_control(identity, PRODUCT, True, 0)
+        if case == "changed_result":
+            update_receipt(runtime, "text", OWNER, ORIGINAL, content="different")
+        return result
+
+    try:
+        program.advance_one(text, images, key, test_rule)
+    except WorkLifecycleError:
+        assert case in ("wrong_output", "pause_after_read", "changed_result")
+    if case in ("other", "pause", "wrong_output"):
+        assert not seen
+    else:
+        assert seen == ["next"]
+    assert not program.ready_keys(store)
+    assert pool.claim_next() is None
+    view = program.read(store, OWNER, PRODUCT)
+    assert view["state"] == "blocked" and len(view["steps"]) == 2
+
+
+
+def test_old_clarification_is_recognized_by_unrelated_input_review(runtime):
+    from scripts.review_original_procurement import review_intake
+    from test.test_original_procurement_intake import _other_review
+    selection = _other_review(runtime)
+    key = _unfinished_judgment(runtime)
+    assert program.advance_one(runtime[4], runtime[5], key, _ask_missing_evidence)
+    assert review_intake(runtime[2].path, selection, apply=True) == {
+        "state": "reviewed", "reviewed": selection["candidates"]}
+
+
+def test_only_one_missing_judgment_is_sent_after_restart_even_if_answer_still_invalid(runtime):
+    import threading
+    saved = []
+    done = threading.Event()
+    store = runtime[2]
+
+    def engine(action, body):
+        if len(body["receipts"]) == 2:
+            return _ask_missing_evidence(action, body)
+        assert body["receipts"][-1]["stepId"] == "source-facts:clarify"
+        return {"state": "blocked", "code": "DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID"}
+
+    def respond(claim, body):
+        saved.append(claim.request_id)
+        series_answer(runtime, claim, "Still no judgment.")
+        done.set()
+
+    pool = one_slot(runtime, engine)
+    key = _unfinished_judgment(runtime)
+    pool.register("text", respond)
+    pool.start()
+    try:
+        assert done.wait(7), (saved, pool.listing_executor._errors)
+        for _ in range(150):
+            with store.connect() as db:
+                state = store.runtime(db, program._PROGRAM + key)
+            if state["status"] == "blocked" and len(state["turns"]) == 3:
+                break
+            threading.Event().wait(0.02)
+        else:
+            pytest.fail("the second invalid reply was not retained")
+    finally:
+        pool.stop(timeout=5)
+    assert saved == [state["turns"][-1]["rid"]]
+    assert saved[0] not in (ORIGINAL, PRIOR)
+    assert not program.incomplete_procurement_keys(store)
+    assert not program.ready_keys(store)
+    assert not program.advance_one(runtime[4], runtime[5], key, _ask_missing_evidence)
+
+
+@pytest.mark.parametrize("prior", ["paused", "timeout", "busy"])
+def test_original_question_survives_pause_or_transient_rule_read_without_resending(runtime, monkeypatch, prior):
+    import threading
+    import time
+    from test.test_original_procurement_intake import _series_controls
+
+    store, pool, text, images = runtime[2:]
+    key = _unfinished_judgment(runtime)
+    control, identity = _series_controls(runtime)
+    if prior == "paused":
+        version = control.admission_control(identity, PRODUCT, True, 0)["admission_control"]["version"]
+    observed, dispatched = [], []
+    startup = threading.Event()
+    before = program.incomplete_procurement_keys
+
+    def originals(backend):
+        keys = before(backend)
+        assert keys == ([] if prior == "paused" else [key])
+        startup.set()
+        return keys
+
+    def engine(action, body):
+        observed.append(action)
+        if len(observed) == 1 and prior != "paused":
+            if prior == "busy":
+                raise program.sqlite3.OperationalError("database is locked")
+            raise TimeoutError()
+        return _ask_missing_evidence(action, body)
+
+    monkeypatch.setattr(program, "incomplete_procurement_keys", originals)
+    executor = program.ListingExecutor(text, images, engine)
+    pool.listing_executor = executor
+    thread = threading.Thread(target=executor.run)
+    thread.start()
+    try:
+        assert startup.wait(2)
+        if prior == "paused":
+            assert not observed
+            control.admission_control(identity, PRODUCT, False, version)
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            with pool._worker_lock:
+                if key in executor._retry and not dispatched:
+                    assert 0 < executor._retry[key] - time.monotonic() <= 5
+                    dispatched.append(key)
+                    executor._retry[key] = 0
+                    executor.signal.set()
+            with store.connect() as db:
+                result = store.runtime(db, program._PROGRAM + key)
+            if result["status"] == "waiting":
+                break
+            time.sleep(.01)
+        assert result["status"] == "waiting", (observed, executor._errors)
+        assert [t["rid"] for t in result["turns"][:2]] == [ORIGINAL, PRIOR]
+        assert [t["step"] for t in result["turns"][2:]] == ["source-facts:clarify"]
+        assert observed == ["next"] * (1 if prior == "paused" else 2)
+    finally:
+        pool.stop(timeout=3)
+        thread.join(3)
+        assert not thread.is_alive()
+        pool._stop.clear()
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_replacing_only_the_local_rules_revisits_an_existing_answer_once(runtime, monkeypatch, overlap):
+    import json
+    import socket
+    import tempfile
+    import threading
+    import time
+    from pathlib import Path
+    from http.server import BaseHTTPRequestHandler
+    from socketserver import UnixStreamServer
+
+    store, pool, text, images = runtime[2:]
+    saving, release, rescanned = threading.Event(), threading.Event(), threading.Event()
+    if overlap:
+        begin(runtime)
+        series_answer(runtime, next_turn(runtime))
+        series_answer(runtime, next_turn(runtime), "I received the last batch.")
+        key, = program.ready_keys(store)
+        save = text.store.save_input
+        incomplete = program.incomplete_procurement_keys
+
+        def save_after_switch(value, **kwargs):
+            if value == {"state": "blocked", "code": program._MISSING_DECISION}:
+                saving.set()
+                assert release.wait(5)
+            return save(value, **kwargs)
+
+        def scan(backend):
+            keys = incomplete(backend)
+            if saving.is_set() and not release.is_set():
+                assert key not in keys
+                rescanned.set()
+            return keys
+
+        monkeypatch.setattr(text.store, "save_input", save_after_switch)
+        monkeypatch.setattr(program, "incomplete_procurement_keys", scan)
+    else:
+        key = _unfinished_judgment(runtime)
+    old = row(runtime, "text", OWNER, PRIOR)
+    seen = []
+    switched = threading.Event()
+    with tempfile.TemporaryDirectory(prefix="original-", dir="/tmp") as root:
+        path = str(Path(root, "rule.sock"))
+        monkeypatch.setattr(program, "_SOCKET", path)
+
+        class Rules(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                assert self.path == "/next"
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                response = _ask_missing_evidence("next", body)
+                seen.append(self.server.generation)
+                if self.server.generation == 1:
+                    response = {"state": "blocked", "code": program._MISSING_DECISION}
+                packet = json.dumps(response).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(packet)))
+                self.end_headers()
+                self.wfile.write(packet)
+                switched.set()
+
+        executor = program.ListingExecutor(text, images, program.local_rules)
+        pool.listing_executor = executor
+        worker = threading.Thread(target=executor.run)
+        try:
+            for generation in [1, 2]:
+                switched.clear()
+                with UnixStreamServer(path, Rules) as server:
+                    assert server.socket.family == socket.AF_UNIX
+                    server.generation = generation
+                    server.timeout = 3
+                    if generation == 1:
+                        worker.start()
+                    else:
+                        executor.signal.set()
+                        if overlap:
+                            assert rescanned.wait(2)
+                            release.set()
+                    server.handle_request()
+                    assert switched.is_set(), (seen, executor._errors)
+                    if overlap and generation == 1:
+                        assert saving.wait(2), (seen, executor._errors)
+                        Path(path).unlink()
+                        continue
+                    until = time.monotonic() + 2
+                    while time.monotonic() < until:
+                        with pool._worker_lock:
+                            if key not in executor._running:
+                                executor._retry.pop(key, None)
+                                break
+                        time.sleep(.01)
+                    with store.connect() as db:
+                        state = store.runtime(db, program._PROGRAM + key)
+                    if generation == 1:
+                        assert state["status"] == "blocked" and len(state["turns"]) == 2
+                        executor.signal.set()
+                        server.timeout = .1
+                        server.handle_request()
+                        assert seen == [1]
+                Path(path).unlink()
+            assert seen == [1, 2] and state["status"] == "waiting"
+            assert [entry["step"] for entry in state["turns"][2:]] == ["source-facts:clarify"]
+            assert row(runtime, "text", OWNER, PRIOR) == old
+            assert not program.incomplete_procurement_keys(store)
+        finally:
+            release.set()
+            pool.stop(timeout=3)
+            worker.join(3)
+            pool._stop.clear()
+            assert not worker.is_alive()

@@ -344,6 +344,16 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
 
         filename = reserve(state["input"])
         media[name] = (check_program, (owner, name, raw), [files[filename]])
+        if "previous_procurement" in state:
+            previous = state["previous_procurement"]
+            position = len(state["procurement_turns"])
+            _require(len(state["turns"]) > position and program._all_original_batches(state)
+                     and state["turns"][position]["step"] == program._CLARIFY
+                     and state["turns"][position]["stage"] == "diagnose"
+                     and previous["code"] == program._MISSING_DECISION)
+            prior = load(previous["output"])
+            _require(prior == {"state": "blocked", "code": previous["code"]}
+                     and program._digest(prior) == previous["output_digest"])
         for field in ("market", "output"):
             if field in state:
                 _require(program._digest(load(state[field])) == state[field + "_digest"])
