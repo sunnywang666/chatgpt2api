@@ -69,19 +69,19 @@ def _transport_snapshot(response):
     return result
 
 
-def _prepared_message_id(kwargs):
-    """Recognize only the constructed Chat payload carrying an uploaded file."""
+def _prepared_upload(kwargs):
+    """Identify a completed upload and both parents of its actual outbound user turn."""
     body = kwargs.get("json")
     if body is None and isinstance(kwargs.get("data"), (str, bytes)):
         try:
             body = json.loads(kwargs["data"])
         except (ValueError, TypeError):
-            return None
+            return None, None
     if not isinstance(body, dict) or body.get("action") != "next":
-        return None
+        return None, None
     messages = body.get("messages")
     if not isinstance(messages, list):
-        return None
+        return None, None
     for message in reversed(messages):
         if not isinstance(message, dict):
             continue
@@ -90,15 +90,25 @@ def _prepared_message_id(kwargs):
             continue
         content = message.get("content")
         parts = content.get("parts") if isinstance(content, dict) else None
-        if not isinstance(parts, list):
-            return None
-        if any(isinstance(part, dict) and part.get("content_type") == "image_asset_pointer"
-               and isinstance(part.get("asset_pointer"), str)
-               and part["asset_pointer"].startswith("file-service://")
-               and len(part["asset_pointer"]) > len("file-service://") for part in parts):
-            return message.get("id") if isinstance(message.get("id"), str) else None
-        return None
-    return None
+        if not isinstance(parts, list) or not isinstance(message.get("id"), str):
+            return None, None
+        if not any(isinstance(part, dict) and part.get("content_type") == "image_asset_pointer"
+                   and isinstance(part.get("asset_pointer"), str)
+                   and part["asset_pointer"].startswith("file-service://")
+                   and len(part["asset_pointer"]) > len("file-service://") for part in parts):
+            return None, None
+        conversation, root = body.get("conversation_id"), body.get("parent_message_id")
+        cursor = None
+        # A batched history is sent as one immutable body. Its last user
+        # replies to the preceding message, not directly to the POST root.
+        ids = [m.get("id") for m in messages if isinstance(m, dict)]
+        if (messages[-1] is message and len(ids) == len(messages)
+                and all(isinstance(i, str) and i for i in ids) and len(set(ids)) == len(ids)
+                and isinstance(root, str) and root and root not in ids
+                and (conversation is None or isinstance(conversation, str))):
+            cursor = (conversation or None, ids[-2] if len(ids) > 1 else root, root)
+        return message["id"], cursor
+    return None, None
 
 
 class ProcessMutex:
@@ -514,6 +524,7 @@ class AccountRequestClock:
         local_wait_reservation_deadline = kwargs.pop("_account_request_local_wait_reservation_deadline", None)
         before_send = kwargs.pop("_account_request_before_send", None)
         preflight = kwargs.pop("_account_request_preflight", None)
+        prepared_authority = kwargs.pop("_account_prepared_authority", None)
         transport_model = kwargs.pop("_account_request_model", None)
         if not isinstance(deadline_at, (int, float)) or isinstance(deadline_at, bool):
             deadline_at = None
@@ -856,7 +867,7 @@ class AccountRequestClock:
             with release_lock:
                 if turn_held:
                     turn_held = False
-                    if context is not None:
+                    if context is not None and not getattr(context, "_prepared_authority_rejected", False):
                         context.release_turn()
 
         def wait_for_send_edge(message):
@@ -980,11 +991,14 @@ class AccountRequestClock:
             marker_persisted = False
             post_guard_started = None
             try:
-                from services.pool_admission import PreparedCapacityDeferred
-                prepared_message_id = (_prepared_message_id(kwargs)
-                    if isinstance(context, ExecutionContext) and is_turn
-                    and path.endswith("/conversation") else None)
+                from services.pool_admission import PreparedAuthorityDeferred, PreparedCapacityDeferred
+                prepared_message_id, prepared_cursor = (None, None)
+                if isinstance(context, ExecutionContext) and is_turn and path.endswith("/conversation"):
+                    prepared_message_id, prepared_cursor = _prepared_upload(kwargs)
                 capacity_deadline = None
+                authority_deadline = None
+                authority_retries = 0
+                original_deadline = deadline_at
                 while True:
                     generation = context.admission.capacity_generation() if prepared_message_id else None
                     try:
@@ -992,6 +1006,9 @@ class AccountRequestClock:
                         self._expire_backoff()
                         wait_for_send_edge("account request deadline elapsed during cooldown wait")
                         check_stopped()
+                        if authority_deadline is not None:
+                            # Do not issue another preflight using a stale session.
+                            context.verify_prepared_authority()
                         refresh = (getattr(context, "image_capability_refresh", lambda: None)()
                                    if context is not None and is_turn else None)
                         if refresh is not None:
@@ -1051,8 +1068,20 @@ class AccountRequestClock:
                                 commit_marker = getattr(context, "before_send_with_marker", None)
                                 if callable(commit_marker):
                                     if prepared_message_id:
-                                        commit_marker(defer_prepared_capacity=True,
-                                                      prepared_message_id=prepared_message_id)
+                                        marker_options = dict(defer_prepared_capacity=True,
+                                                              prepared_message_id=prepared_message_id)
+                                        if (context.kind == "text" and prepared_authority and prepared_cursor
+                                                and kwargs.get("json") is None
+                                                and isinstance(kwargs.get("data"), (str, bytes))):
+                                            marker_options["prepared_authority"] = prepared_authority
+                                            marker_options["prepared_cursor"] = prepared_cursor
+                                            if authority_deadline is None:
+                                                # Include the first settings lock and the receipt snapshot.
+                                                # Capacity-only waits keep their own original deadline.
+                                                context._prepared_authority_deadline = min(
+                                                    limit for limit in (time.monotonic() + 30.0, original_deadline,
+                                                                        capacity_deadline) if limit is not None)
+                                        commit_marker(**marker_options)
                                     else:
                                         commit_marker()
                                     marker_persisted = True
@@ -1061,6 +1090,33 @@ class AccountRequestClock:
                             finally:
                                 local_seconds["send_guard_secs"] += max(0.0, time.monotonic() - started_guard)
                             post_guard_started = time.monotonic()
+                    except PreparedAuthorityDeferred:
+                        now = time.monotonic()
+                        if authority_deadline is None:
+                            authority_deadline = context._prepared_authority_deadline
+                        if authority_retries >= 2 or now >= authority_deadline:
+                            context.expire_prepared_authority()
+                        authority_retries += 1
+                        deadline_at = authority_deadline
+                        self.lock.release()
+                        clock_held = False
+                        release_pacing()
+                        context.admission.wait_capacity(generation, min(5.0, authority_deadline - now))
+                        try:
+                            acquire_with_budget(self.turn_lock)
+                            pacing_held = True
+                            acquire_with_budget(self.lock)
+                            clock_held = True
+                        except AccountRequestDeadlineExceeded:
+                            if (original_deadline is None or authority_deadline < original_deadline):
+                                context.expire_prepared_authority()
+                            raise
+                        continue
+                    except AccountRequestDeadlineExceeded:
+                        if (authority_deadline is not None and time.monotonic() >= authority_deadline
+                                and (original_deadline is None or authority_deadline < original_deadline)):
+                            context.expire_prepared_authority()
+                        raise
                     except PreparedCapacityDeferred:
                         if not prepared_message_id:
                             raise
@@ -1084,6 +1140,7 @@ class AccountRequestClock:
                         clock_held = True
                         continue
                     break
+                deadline_at = original_deadline
                 if preparing is None:
                     check_stopped()
                 if callable(before_send):
@@ -1352,6 +1409,10 @@ class AccountRequestClock:
             release_turn()
             raise
         finally:
+            if context is not None and is_turn:
+                for name in ("_prepared_authority_fence", "_prepared_authority_deadline", "_prepared_authority_rejected"):
+                    if hasattr(context, name):
+                        delattr(context, name)
             if not read_slot_transferred:
                 release_read_slot()
             if ordinary_owner and ordinary_registered:
@@ -1737,6 +1798,11 @@ def pace_account_session(session, account: dict, access_token: str) -> None:
             kwargs["timeout"] = (connect, timeout - connect)
         return _send_with_bounded_stream_close(session, raw_send, method, url, **kwargs)
 
+    # Bind this short-lived retry authority to the session at construction;
+    # never adopt a later mutation of the account object as this session's.
+    prepared_authority = (account.get("provider_account_identity"), account.get("account_id"),
+                          access_token, account.get("source_type"))
+
     def paced_request(method, url, **kwargs):
         # Object-storage downloads are not ChatGPT account API calls.
         if urlparse(str(url)).hostname != "chatgpt.com":
@@ -1755,7 +1821,7 @@ def pace_account_session(session, account: dict, access_token: str) -> None:
                 if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
                     kwargs["timeout"] = min(float(timeout), remaining)
             return send(method, url, **kwargs)
-        return clock.request(send, method, url,
+        return clock.request(send, method, url, _account_prepared_authority=prepared_authority,
                              _account_request_io_cleanup=close_read_transport, **kwargs)
 
     session.request = paced_request

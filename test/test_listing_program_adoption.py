@@ -1,0 +1,1063 @@
+from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from services import listing_program as p, listing_program_adoption as adoption
+from services.work_lifecycle import WorkLifecycleError
+from test.test_listing_program import PLAN, OWNER, ORIGINAL, PRODUCT, rules
+from test.test_product_work_admission import runtime, receipt, update_receipt
+
+
+def setup_original(rt, plan=PLAN, engine=rules, *, unclaimed=False):
+    step = engine('next', {'receipts': []})['step']
+    media = plan['media'][0]
+    body = {'client_request_id': ORIGINAL, 'client_conversation_id': plan['client_conversation_id'],
+            'model': plan['text_model'], 'thinking_effort': 'standard',
+            'product_work': {'product_ref': PRODUCT, 'step_ref': plan['procurement_turns'][0]['step_ref'],
+                             'fairness': plan['fairness']},
+            'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': step['prompt']},
+                {'type': 'text', 'text': media['sourceImageRef']},
+                {'type': 'image_url', 'image_url': {'url': media['data']}}]}]}
+    rt[4].submit(OWNER, body, source='internal:listing')
+    if unclaimed:
+        return body
+    with rt[2].transaction() as db:
+        row = rt[2].read_receipt(db, 'text', OWNER, ORIGINAL)
+        parent = rt[2].runtime(db, row['_product_work_key'])
+        parent.update(state='active', slot_held=True)
+        rt[2].set_runtime(db, parent['key'], parent)
+    return body
+
+
+def test_unclaimed_original_keeps_its_queue_position_without_claiming_a_slot(runtime):
+    setup_original(runtime, unclaimed=True)
+    row = receipt(runtime, 'text', OWNER, ORIGINAL)
+    with runtime[2].connect() as db:
+        before = runtime[2].runtime(db, row['_product_work_key'])
+    assert before['state'] == 'queued' and before['slot_held'] is False
+    adopted = adoption.adopt(runtime[2], OWNER, PLAN, rules)
+    assert adopted['steps'][0]['request_id'] == ORIGINAL
+    with runtime[2].connect() as db:
+        after = runtime[2].runtime(db, row['_product_work_key'])
+    assert after == {**before, '_listing_program': PLAN['program_id']}
+    assert runtime[3].claim_next().request_id == ORIGINAL
+
+
+def test_single_original_source_facts_is_adopted(runtime):
+    plan = deepcopy(PLAN)
+    plan['procurement_turns'] = [{**plan['procurement_turns'][0], 'step_id': 'source-facts',
+        'step_ref': plan['procurement_turns'][1]['step_ref']}]
+    def single_rules(name, body):
+        result = rules(name, body)
+        if not body['receipts']:
+            result['step']['stepId'] = 'source-facts'
+        return result
+    setup_original(runtime, plan, single_rules)
+    result = adoption.adopt(runtime[2], OWNER, plan, single_rules)
+    assert result['steps'][0]['step_id'] == 'source-facts'
+    assert runtime[3].claim_next().request_id == ORIGINAL
+
+
+def test_adopt_keeps_original_and_can_continue_from_its_saved_answer(runtime):
+    from test.test_original_procurement_intake import series_answer
+    setup_original(runtime)
+    before = receipt(runtime, 'text', OWNER, ORIGINAL)
+    adopted = adoption.adopt(runtime[2], OWNER, PLAN, rules)
+    assert adopted['adopted_first'] is True
+    assert adopted['state'] == 'waiting' and adopted['steps'][0]['request_id'] == ORIGINAL
+    assert adoption.adopt(runtime[2], OWNER, PLAN, rules) == adopted
+    after = receipt(runtime, 'text', OWNER, ORIGINAL)
+    assert {k: v for k, v in after.items() if k != '_listing_program'} == before
+    claim = runtime[3].claim_next()
+    assert claim and claim.request_id == ORIGINAL
+    series_answer(runtime, claim)
+    assert p.read(runtime[2], OWNER, PRODUCT)['state'] == 'ready'
+    assert p.advance_one(runtime[4], runtime[5], p._name(OWNER, PRODUCT), rules)
+    next_claim = runtime[3].claim_next()
+    assert next_claim and next_claim.request_id == PLAN['procurement_turns'][1]['request_id']
+
+
+@pytest.mark.parametrize('field,value', [('_claim_id', 'lease'), ('_claim_until', 1),
+    ('_claim_until', False), ('_claim_until', '0'), ('_claim_until', -1), ('_recovery_claim_until', 0),
+    ('_submission_started', True), ('send_count', 1), ('_upstream_call_count', 1), ('_executing', True), ('_turn_reserved', True)])
+def test_original_send_or_lease_is_distinct_refusal(runtime, field, value):
+    setup_original(runtime)
+    update_receipt(runtime, 'text', OWNER, ORIGINAL, **{field: value})
+    with pytest.raises(WorkLifecycleError) as error:
+        adoption.adopt(runtime[2], OWNER, PLAN, rules)
+    assert error.value.code == 'LISTING_PROGRAM_ORIGINAL_IN_FLIGHT'
+    with pytest.raises(WorkLifecycleError):
+        p.read(runtime[2], OWNER, PRODUCT)
+
+
+def test_changed_input_and_pause_fail_closed(runtime):
+    setup_original(runtime)
+    changed = deepcopy(PLAN)
+    changed['text_model'] = 'other-model'
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(runtime[2], OWNER, changed, rules)
+    with runtime[2].transaction() as db:
+        old = runtime[2].read_receipt(db, 'text', OWNER, ORIGINAL)
+        parent = runtime[2].runtime(db, old['_product_work_key'])
+        parent['admission_control'] = {'state': 'paused', 'version': 1, 'slot_held': False}
+        runtime[2].set_runtime(db, parent['key'], parent)
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(runtime[2], OWNER, PLAN, rules)
+
+
+def test_concurrent_same_plan_and_lost_reply_read_original(runtime):
+    setup_original(runtime)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: adoption.adopt(runtime[2], OWNER, PLAN, rules), range(2)))
+    assert results[0] == results[1] == p.read(runtime[2], OWNER, PRODUCT)
+    claim = runtime[3].claim_next()
+    assert claim.request_id == ORIGINAL
+    # A lost adoption reply is only a read once its transaction committed;
+    # it must not test the now-claimed original or register another request.
+    assert adoption.adopt(runtime[2], OWNER, PLAN, rules)['steps'][0]['request_id'] == ORIGINAL
+    changed = deepcopy(PLAN)
+    changed['input']['content']['runId'] = '00000000-0000-0000-0000-000000000000'
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(runtime[2], OWNER, changed, rules)
+    with runtime[2].connect() as db:
+        assert db.execute('SELECT count(*) FROM requests WHERE id=?', (ORIGINAL,)).fetchone()[0] == 1
+
+
+def test_first_round_must_be_recomputed_not_invented(runtime):
+    setup_original(runtime)
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(runtime[2], OWNER, PLAN, lambda *_: {'state': 'market_required'})
+    with pytest.raises(WorkLifecycleError):
+        p.read(runtime[2], OWNER, PRODUCT)
+
+
+def test_claim_between_calculation_and_commit_refuses_without_modifying_original(runtime):
+    setup_original(runtime)
+    def racing_rules(name, body):
+        result = rules(name, body)
+        claim = runtime[3].claim_next()
+        assert claim and claim.request_id == ORIGINAL
+        return result
+    with pytest.raises(WorkLifecycleError) as error:
+        adoption.adopt(runtime[2], OWNER, PLAN, racing_rules)
+    assert error.value.code == 'LISTING_PROGRAM_ORIGINAL_IN_FLIGHT'
+    assert '_listing_program' not in receipt(runtime, 'text', OWNER, ORIGINAL)
+    with pytest.raises(WorkLifecycleError):
+        p.read(runtime[2], OWNER, PRODUCT)
+
+
+def test_adopt_route_uses_same_authentication_and_status_contract(runtime, monkeypatch):
+    from fastapi import APIRouter, FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+    from types import SimpleNamespace
+    from api import listing_programs
+    setup_original(runtime)
+    monkeypatch.setattr(listing_programs, 'require_image_policy', lambda identity, model: None)
+    service = SimpleNamespace(store=runtime[2], admission=SimpleNamespace(
+        listing_executor=SimpleNamespace(rules=rules)))
+    def authenticate(request, authorization):
+        if authorization != 'internal':
+            raise HTTPException(401)
+        return {'id': OWNER}, None
+    router = APIRouter()
+    listing_programs.install_listing_routes(router, service, authenticate)
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        assert client.post('/api/product-programs/adopt', json=PLAN).status_code == 401
+        result = client.post('/api/product-programs/adopt', json=PLAN, headers={'authorization': 'internal'})
+        assert result.status_code == 200 and result.json()['state'] == 'waiting'
+        assert result.headers['cache-control'] == 'private, no-store'
+        assert client.get('/api/product-programs/' + PRODUCT, headers={'authorization': 'internal'}).json() == result.json()
+
+
+def test_adoption_matches_only_original_http_defaults_and_unique_prompt_keys():
+    expected = {'client_request_id': ORIGINAL, 'messages': [{'role': 'user', 'content': [
+        {'type': 'text', 'text': '{"keep":true,"part":{"one":1,"two":2}}'},
+        {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,QUJD'}}]}]}
+    actual = {**deepcopy(expected), 'image_model': 'gpt-image-2', 'provider_binding_id': None,
+              'provider_account_identity': None, 'conversation_id': None, 'parent_message_id': None}
+    actual['messages'][0]['content'][0]['text'] = '{"part":{"two":2,"one":1},"keep":true}'
+    assert adoption._same_initial_request(actual, expected)
+    assert not adoption._same_initial_request({**actual, 'conversation_id': 'unrelated'}, expected)
+    assert not adoption._same_initial_request({**actual, 'image_model': 'different'}, expected)
+    assert not adoption._same_initial_request({**actual, 'retry_unsent_request_id': ORIGINAL}, expected)
+    for changed in ('{"keep":true,"part":{"one":1,"two":3}}', '{"keep":1,"part":{"one":1,"two":2}}',
+                    '{"keep":true,"part":{"one":1,"two":2,"two":2}}'):
+        invalid = deepcopy(actual)
+        invalid['messages'][0]['content'][0]['text'] = changed
+        assert not adoption._same_initial_request(invalid, expected)
+    actual['messages'][0]['content'][1]['image_url']['url'] = 'data:image/png;base64,REVG'
+    assert not adoption._same_initial_request(actual, expected)
+
+
+def saved_prefix(rt, *, queued=False, count=1, legacy=False, extra=0):
+    from test.test_listing_program import procurement_turns
+    from test.test_original_procurement_intake import JOB, PRIOR, series_answer
+    from uuid import uuid4
+    plan = deepcopy(PLAN)
+    ids = [ORIGINAL] + [str(uuid4()) for _ in range(count + extra - 1)] + [PRIOR]
+    turns = plan['procurement_turns'] = procurement_turns(JOB, ids)
+
+    def engine(name, data):
+        i = len(data['receipts'])
+        if i >= len(turns):
+            assert i == len(turns)
+            return {'state': 'market_required'}
+        assert name == 'next'
+        assert all(step['stepId'] == turns[j]['step_id'] and step['result'] == '{"received":true}'
+                   and step['savedAt'].endswith('Z') for j, step in enumerate(data['receipts']))
+        return {'state': 'next', 'step': {'stage': 'procurement', 'stepId': turns[i]['step_id'],
+                'prompt': 'Frozen step ' + str(i),
+                'images': [{k: v for k, v in plan['media'][0].items() if k != 'data'}]}}
+
+    body = setup_original(rt, plan, engine, unclaimed=True)
+    saved = []
+    for i in range(count):
+        claim = rt[3].claim_next()
+        assert claim and claim.request_id == ids[i]
+        cursor = series_answer(rt, claim)
+        with rt[2].transaction() as db:
+            row = rt[2].read_receipt(db, 'text', OWNER, ids[i])
+            row['finished_at'] = 1700000010.0 + i
+            if i:
+                # Live execution records the cursor it submitted before saving the answer.
+                row['_submission_parent_message_id'] = row['request_parent_message_id']
+            if legacy:
+                row.pop('_upstream_terminal')
+            rt[2].write_receipt(db, 'text', OWNER, ids[i], row)
+        saved.append({'provider': 'company_pool', 'requestId': ids[i], 'model': plan['text_model'],
+                      'providerBindingId': cursor['provider_binding_id'],
+                      'providerAccountIdentity': cursor['provider_account_identity'],
+                      'clientConversationId': plan['client_conversation_id'],
+                      'providerConversationId': cursor['conversation_id'],
+                      'currentParentMessageId': cursor['parent_message_id']})
+        if queued or i+1 < count:
+            body = deepcopy(body)
+            body['client_request_id'] = ids[i+1]
+            body['product_work']['step_ref'] = turns[i+1]['step_ref']
+            body['messages'][0]['content'][0]['text'] = 'Frozen step ' + str(i+1)
+            body.update(**cursor, image_model='gpt-image-2')
+            rt[4].submit(OWNER, body, source='internal:listing')
+    plan['original_prefix'] = {'receipts': saved, 'queued': queued}
+    return plan, engine
+
+
+@pytest.mark.parametrize('queued', [False, True])
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('count', [1, 4])
+def test_adopt_saved_prefix_continues_only_the_first_outstanding_turn(runtime, queued, legacy, count):
+    from test.test_original_procurement_intake import series_answer
+    store = runtime[2]
+    plan, engine = saved_prefix(runtime, queued=queued, count=count, legacy=legacy, extra=1)
+    turns = plan['procurement_turns']
+    prior = [receipt(runtime, 'text', OWNER, t['request_id']) for t in turns[:count + int(queued)]]
+    adopted = adoption.adopt(store, OWNER, plan, engine)
+    assert adopted['state'] == ('waiting' if queued else 'ready')
+    assert [e['saved'] for e in adopted['steps']] == [True]*count + [False]*int(queued)
+    assert [e['request_id'] for e in adopted['steps']] == [row['request_id'] for row in prior]
+    for row in prior:
+        assert receipt(runtime, 'text', OWNER, row['request_id']) == {**row, '_listing_program': ORIGINAL}
+    key = p._name(OWNER, PRODUCT)
+    if not queued:
+        assert p.advance_one(runtime[4], runtime[5], key, engine)
+    current = runtime[3].claim_next()
+    assert current and current.request_id == turns[count]['request_id']
+    assert adoption.adopt(store, OWNER, plan, engine) == p.read(store, OWNER, PRODUCT)
+    series_answer(runtime, current)
+    assert p.advance_one(runtime[4], runtime[5], key, engine)
+    final = runtime[3].claim_next()
+    assert final and final.request_id == turns[-1]['request_id']
+    with store.connect() as db:
+        assert db.execute('SELECT count(*) FROM requests WHERE owner=?', (OWNER,)).fetchone() == (count + 2,)
+
+
+@pytest.mark.parametrize('conflict', [
+    'reported-id', 'reported-parent', 'reported-model', 'reported-owner', 'reported-conversation',
+    'reported-binding', 'wrong-order', 'not-ack', 'duplicate', 'explicit-false', 'paused', 'incomplete-pause', 'claim',
+    'missing-input', 'other-body', 'queued-missing', 'queued-extra', 'other-account', 'other-parent',
+    'active-recovery', 'unknown', 'reported-count', 'false-as-number', 'other-tail', 'missing-time',
+    'changed-while-reading', 'claimed-while-reading', 'prior-control', 'queued-prior-message'])
+def test_ambiguous_saved_prefix_never_attaches_or_reserves_new_turns(runtime, conflict):
+    from services.original_procurement import _scope_key
+    plan, engine = saved_prefix(runtime, count=2, queued=True, extra=1)
+    store = runtime[2]
+    prefix = plan['original_prefix']
+    ids = [turn['request_id'] for turn in plan['procurement_turns']]
+    key = p._name(OWNER, PRODUCT)
+    fields = {'reported-id': 'requestId', 'reported-parent': 'currentParentMessageId', 'reported-model': 'model',
+              'reported-owner': 'providerAccountIdentity', 'reported-conversation': 'providerConversationId',
+              'reported-binding': 'providerBindingId'}
+    if conflict in fields:
+        prefix['receipts'][0][fields[conflict]] = 'other'
+    elif conflict == 'wrong-order':
+        prefix['receipts'].reverse()
+    elif conflict == 'reported-count':
+        prefix['receipts'].append(prefix['receipts'][-1])
+    elif conflict == 'false-as-number':
+        prefix['queued'] = 1
+    elif conflict == 'queued-missing':
+        plan['procurement_turns'][2]['request_id'] = 'a0000000-0000-0000-0000-000000000000'
+    elif conflict == 'queued-extra':
+        prefix['queued'] = False
+    elif conflict in ('paused', 'incomplete-pause', 'other-tail'):
+        with store.transaction() as db:
+            parent = store.runtime(db, key)
+            if conflict in ('paused', 'incomplete-pause'):
+                parent.update(admission_control={'state': 'paused', 'version': 1})
+                if conflict == 'paused':
+                    parent['admission_control']['slot_held'] = False
+            else:
+                parent['members'].append(dict(parent['members'][0]))
+            store.set_runtime(db, key, parent)
+    elif conflict not in ('changed-while-reading', 'claimed-while-reading'):
+        i, change = {
+            'not-ack': (0, {'content': 'done'}),
+            'duplicate': (0, {'content': '{"received":false,"received":true}'}),
+            'explicit-false': (0, {'_upstream_terminal': False}),
+            'claim': (0, {'_executing': True}),
+            'other-body': (0, {'_input_ref': receipt(runtime, 'text', OWNER, ids[1])['_input_ref']}),
+            'missing-input': (0, {'_input_ref': None}),
+            'other-account': (1, {'provider_account_identity': 'unexpected'}),
+            'other-parent': (1, {'_submission_parent_message_id': 'wrong'}),
+            'active-recovery': (1, {'_recovery_claim_id': 'getting-result'}),
+            'unknown': (1, {'status': 'unknown'}),
+            'missing-time': (0, {'finished_at': None}),
+            'prior-control': (0, {'_recovery_paused': True}),
+            'queued-prior-message': (2, {'parent_message_id': 'changed'}),
+        }[conflict]
+        update_receipt(runtime, 'text', OWNER, ids[i], **change)
+
+    def compete(name, body):
+        if not body['receipts']:
+            if conflict == 'changed-while-reading':
+                update_receipt(runtime, 'text', OWNER, ids[0], content='changed')
+            if conflict == 'claimed-while-reading':
+                assert runtime[3].claim_next().request_id == ids[2]
+        return engine(name, body)
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(store, OWNER, plan, compete)
+    with store.connect() as db:
+        assert store.runtime(db, p._PROGRAM + key) is None
+        assert store.runtime(db, _scope_key(ids[-1])) is None
+        assert not store.runtime(db, key).get('_listing_program')
+        for rid in ids[:-1]:
+            assert not store.read_receipt(db, 'text', OWNER, rid).get('_listing_program')
+
+
+def test_simultaneous_prefix_attachment_reserves_only_one_continuation(runtime):
+    plan, engine = saved_prefix(runtime, count=2, legacy=True)
+    store = runtime[2]
+    key = p._name(OWNER, PRODUCT)
+    with ThreadPoolExecutor(2) as threads:
+        results = list(threads.map(lambda _: adoption.adopt(store, OWNER, plan, engine), range(2)))
+    assert results[0] == results[1] == p.read(store, OWNER, PRODUCT)
+    assert p.advance_one(runtime[4], runtime[5], key, engine)
+    assert not p.advance_one(runtime[4], runtime[5], key, engine)
+    assert runtime[3].claim_next().request_id == plan['procurement_turns'][-1]['request_id']
+    changed = deepcopy(plan)
+    changed['original_prefix']['queued'] = True
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(store, OWNER, changed, engine)
+    with store.connect() as db:
+        assert db.execute('SELECT count(*) FROM requests WHERE owner=?', (OWNER,)).fetchone() == (3,)
+
+
+def test_legacy_ack_only_applies_to_that_saved_reply(runtime):
+    plan, engine = saved_prefix(runtime, legacy=True, queued=True)
+    store = runtime[2]
+    adoption.adopt(store, OWNER, plan, engine)
+    with store.connect() as db:
+        key = p._name(OWNER, PRODUCT)
+        state = store.runtime(db, p._PROGRAM + key)
+        prior, = p._verify_chain(store, db, key, {**state, 'turns': state['turns'][:-1]})
+        assert '_upstream_terminal' not in prior
+        tail = state['turns'][-1]
+        altered = {**prior, '_product_work': {**prior['_product_work'], 'step_ref': tail['step_ref']}}
+        assert not p._finished(altered, 'text', key, state, tail)
+        assert not p._finished({**prior, '_upstream_terminal': False}, 'text', key, state, state['turns'][0])
+        assert not p._finished({**prior, 'content': 'changed'}, 'text', key, state, state['turns'][0])
+
+@pytest.mark.parametrize('queued', [True, False])
+@pytest.mark.parametrize('resumed', [True, False])
+def test_saved_legacy_product_must_actually_claim_before_owning_a_place(runtime, queued, resumed):
+    plan, engine = saved_prefix(runtime, queued=queued)
+    store = runtime[2]
+    key = p._name(OWNER, PRODUCT)
+    with store.transaction() as db:
+        parent = store.runtime(db, key)
+        parent['admission_control'] = {'state': 'active', 'version': 2 if resumed else 0, 'slot_held': not resumed}
+        store.set_runtime(db, key, parent)
+    adoption.adopt(store, OWNER, plan, engine)
+    with store.connect() as db:
+        assert p.continuation_places(store, db, None, set()) == {}
+    if not queued:
+        assert p.advance_one(runtime[4], runtime[5], key, engine)
+    rid = plan['procurement_turns'][-1]['request_id']
+    with store.connect() as db:
+        current = store.read_receipt(db, 'text', OWNER, rid)
+        assert not p.owns_program_place(store, db, None, 'text', OWNER, rid, current)
+    assert runtime[3].claim_next().request_id == rid
+    with store.connect() as db:
+        current = store.read_receipt(db, 'text', OWNER, rid)
+        assert p.owns_program_place(store, db, None, 'text', OWNER, rid, current)
+
+
+@pytest.mark.parametrize('conflict', ['cycle', 'client_conversation_id', 'provider_binding_id', 'provider_account_identity'])
+def test_prior_cursor_must_be_unique_and_belong_to_the_current_session(runtime, conflict):
+    plan, engine = saved_prefix(runtime, count=3)
+    store = runtime[2]
+    key = p._name(OWNER, PRODUCT)
+    saved = plan['original_prefix']['receipts']
+    if conflict == 'cycle':
+        old = saved[0]['currentParentMessageId']
+        saved[2]['currentParentMessageId'] = old
+        update_receipt(runtime, 'text', OWNER, saved[2]['requestId'], parent_message_id=old)
+    else:
+        with store.transaction() as db:
+            parent = store.runtime(db, key)
+            row = store.read_receipt(db, 'text', OWNER, ORIGINAL)
+            parent['active_session'] = {k: row[k] for k in ('provider_binding_id', 'provider_account_identity', 'client_conversation_id')}
+            parent['active_session'][conflict] = 'other'
+            store.set_runtime(db, key, parent)
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(store, OWNER, plan, engine)
+    with store.connect() as db:
+        assert not store.runtime(db, key).get('_listing_program')
+        assert not store.runtime(db, p._PROGRAM + key)
+
+
+@pytest.mark.parametrize("position", [0, 1])
+@pytest.mark.parametrize("state", ["consumed", "wrong-id", "ambiguous-owner", "pending", "extra-fields"])
+def test_only_an_exact_consumed_receipt_can_continue_a_reviewed_prefix(runtime, position, state):
+    from services.original_procurement import _scope_key
+    plan, engine = saved_prefix(runtime, count=1, queued=True)
+    store = runtime[2]
+    rid = plan["procurement_turns"][position]["request_id"]
+    status = dict(state="consumed", request_id=rid)
+    if state == "pending":
+        status["state"] = "reviewed"
+    if state == "wrong-id":
+        status["request_id"] = "other"
+    if state == "extra-fields":
+        status["ticket"] = "0" * 64
+    with store.transaction() as db:
+        store.set_runtime(db, _scope_key(rid), status)
+        if state == "ambiguous-owner":
+            db.execute("INSERT INTO requests SELECT 'other', id, request_hash, receipt FROM requests WHERE owner=? AND id=?",
+                       (OWNER, rid))
+    before = receipt(runtime, "text", OWNER, rid)
+    if state == "consumed":
+        result = adoption.adopt(store, OWNER, plan, engine)
+        assert result["adopted_first"] and result["steps"][position]["request_id"] == rid
+        assert receipt(runtime, "text", OWNER, rid) == {**before, "_listing_program": ORIGINAL}
+    else:
+        with pytest.raises(WorkLifecycleError):
+            adoption.adopt(store, OWNER, plan, engine)
+        assert receipt(runtime, "text", OWNER, rid) == before
+    with store.connect() as db:
+        assert store.runtime(db, _scope_key(rid)) == status
+
+
+def activated_group(rt, count, monkeypatch):
+    import tempfile
+    from services import listing_sequence as seq
+    from test.test_listing_program import MEDIA, procurement_turns
+    from test.test_original_procurement_intake import JOB, SOURCE, series_answer, three_turns
+    folder = rt[2].path.parent
+    monkeypatch.setattr(tempfile, "tempdir", str(folder.parent))
+    turns = three_turns()
+    plan = deepcopy(PLAN)
+    plan["media"] = []
+    ids = [t["client_request_id"] for t in turns]
+    steps = plan["procurement_turns"] = procurement_turns(JOB, ids)
+    for i, turn in enumerate(turns):
+        media = dict(PLAN["media"][0], sourceImageRef="source:" + str(i + 1), url=MEDIA["url"] + str(i))
+        plan["media"].append(media)
+        turn["messages"][0]["content"][2]["image_url"]["url"] = media["data"]
+    prepared = seq.prepare(rt[4], OWNER, turns, SOURCE)
+    seq.activate(rt[4], OWNER, prepared, SOURCE)
+    plan["original_series_activation"] = prepared["activation_id"]
+    prefix = []
+    for i in range(count):
+        claim = rt[3].claim_next()
+        assert claim.request_id == ids[i]
+        cursor = series_answer(rt, claim)
+        with rt[2].transaction() as db:
+            row = rt[2].read_receipt(db, "text", OWNER, ids[i])
+            row["finished_at"] = 1700000010.0 + i
+            row.update(_claim_id=None, _claim_until=0)
+            if i:
+                row["_submission_parent_message_id"] = row["request_parent_message_id"]
+            rt[2].write_receipt(db, "text", OWNER, ids[i], row)
+        prefix.append(dict(provider="company_pool", requestId=ids[i], model=plan["text_model"],
+                           providerBindingId=cursor["provider_binding_id"],
+                           providerAccountIdentity=cursor["provider_account_identity"],
+                           clientConversationId=plan["client_conversation_id"],
+                           providerConversationId=cursor["conversation_id"],
+                           currentParentMessageId=cursor["parent_message_id"]))
+        seq.advance(rt[4])
+        assert receipt(rt, "text", OWNER, ids[i + 1])["status"] == "queued"
+    if prefix:
+        plan["original_prefix"] = {"receipts": prefix, "queued": True}
+
+    def engine(name, body):
+        assert name == "next"
+        i = len(body["receipts"])
+        if i == len(turns):
+            return {"state": "next", "step": {"stepId": "gallery", "stage": "gallery",
+                    "prompt": "Choose gallery", "images": [MEDIA | {"sourceImageRef": "source:1", "url": MEDIA["url"]+"0"}]}}
+        step = steps[i]
+        return {"state": "next", "step": {
+            "stepId": step["step_id"], "stage": "procurement", "prompt": turns[i]["messages"][0]["content"][0]["text"],
+            "images": [{k: v for k, v in plan["media"][i].items() if k != "data"}]}}
+    return plan, engine, ids, prepared
+
+
+def answered_original(rt, mode, monkeypatch):
+    from test.test_original_procurement_intake import series_answer
+    if mode == "activated":
+        plan, engine, ids, _ = activated_group(rt, 2, monkeypatch)
+    elif mode == "legacy":
+        plan, original_engine = saved_prefix(rt, count=1, queued=True, legacy=True)
+        ids = [t["request_id"] for t in plan["procurement_turns"]]
+
+        def engine(name, body):
+            if len(body["receipts"]) < len(ids):
+                return original_engine(name, body)
+            assert [r["result"] for r in body["receipts"]] == ['{"received":true}', '{"ok":true}']
+            return {"state": "next", "step": {"stepId": "gallery", "stage": "gallery",
+                    "prompt": "Choose gallery", "images": [{k: v for k, v in plan["media"][0].items() if k != "data"}]}}
+    else:
+        plan = deepcopy(PLAN)
+        plan["procurement_turns"] = [dict(plan["procurement_turns"][1], request_id=ORIGINAL)]
+        ids = [ORIGINAL]
+
+        def engine(name, body):
+            if body["receipts"]:
+                assert len(body["receipts"]) == 1 and body["receipts"][0]["result"] == '{"ok":true}'
+                return {"state": "next", "step": {"stepId": "gallery", "stage": "gallery",
+                        "prompt": "Choose gallery", "images": [{k: v for k, v in plan["media"][0].items() if k != "data"}]}}
+            result = rules(name, body)
+            result["step"]["stepId"] = "source-facts"
+            return result
+        setup_original(rt, plan, engine)
+    claim = rt[3].claim_next()
+    assert claim and claim.request_id == ids[-1]
+    cursor = series_answer(rt, claim, '{"ok":true}')
+    with rt[2].transaction() as db:
+        row = rt[2].read_receipt(db, "text", OWNER, claim.request_id)
+        row.update(finished_at=1700000110., _claim_id=None, _claim_until=0)
+        if len(ids) > 1:
+            row["_submission_parent_message_id"] = row["request_parent_message_id"]
+        rt[2].write_receipt(db, "text", OWNER, claim.request_id, row)
+    prefix = plan.setdefault("original_prefix", {"receipts": []})
+    prefix["queued"] = False
+    prefix["receipts"].append(dict(provider="company_pool", requestId=ids[-1], model=plan["text_model"],
+         providerBindingId=cursor["provider_binding_id"], providerAccountIdentity=cursor["provider_account_identity"],
+         clientConversationId=plan["client_conversation_id"], providerConversationId=cursor["conversation_id"],
+         currentParentMessageId=cursor["parent_message_id"]))
+    return plan, engine, ids
+
+
+@pytest.mark.parametrize("mode", ["single", "legacy", "activated"])
+def test_saved_final_procurement_moves_to_gallery_without_rebuying_answers(runtime, mode, monkeypatch):
+    plan, engine, ids = answered_original(runtime, mode, monkeypatch)
+    store = runtime[2]
+    if mode == "activated":
+        # A terminal original can retain its old claim ID for attribution
+        # after the executor and its reservation have both been released.
+        update_receipt(runtime, "text", OWNER, ids[-1], _claim_id="retired", _claim_until=500)
+    originals = [receipt(runtime, "text", OWNER, rid) for rid in ids]
+    view = adoption.adopt(store, OWNER, plan, engine)
+    assert view["state"] == "ready" and view["adopted_first"] is True
+    assert [e["request_id"] for e in view["steps"] if e["saved"]] == ids
+    assert adoption.adopt(store, OWNER, plan, engine) == view
+    for before in originals:
+        assert receipt(runtime, "text", OWNER, before["request_id"]) == {**before, "_listing_program": ORIGINAL}
+    key, = p.ready_keys(store)
+    assert p.advance_one(runtime[4], runtime[5], key, engine)
+    next_turn = runtime[3].claim_next()
+    assert next_turn and next_turn.request_id not in ids
+    job = receipt(runtime, "text", OWNER, next_turn.request_id)
+    assert job["_product_work"]["step_ref"] == "gallery"
+    assert job["request_parent_message_id"] == originals[-1]["parent_message_id"]
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests WHERE owner=?", (OWNER,)).fetchone() == (len(ids) + 1,)
+
+
+@pytest.mark.parametrize("conflict", ["still-queued", "terminal-missing", "terminal-false", "ack-only", "recovered",
+                                       "wrong-reply", "wrong-parent", "wrong-chat", "status", "active-claim", "raced"])
+def test_saved_final_procurement_requires_the_current_proven_answer(runtime, conflict, monkeypatch):
+    plan, engine, ids = answered_original(runtime, "activated", monkeypatch)
+    store = runtime[2]
+    if conflict == "still-queued":
+        plan["original_prefix"]["queued"] = True
+    elif conflict == "wrong-reply":
+        plan["original_prefix"]["receipts"][-1]["currentParentMessageId"] = "other"
+    elif conflict == "raced":
+        def changed(name, body):
+            if not body["receipts"]:
+                update_receipt(runtime, "text", OWNER, ids[-1], content='{"changed":true}')
+            return original_engine(name, body)
+        original_engine, engine = engine, changed
+    else:
+        changes = {"terminal-false": {"_upstream_terminal": False}, "ack-only": {"content": '{"received":true}'},
+                   "recovered": {"_original_result_observation": {"pending": True}},
+                   "wrong-parent": {"_submission_parent_message_id": "wrong"}, "wrong-chat": {"conversation_id": "elsewhere"},
+                   "status": {"status": "unknown"}, "active-claim": {"_claim_id": "busy", "_claim_until": 500, "_executing": True}}
+        with store.transaction() as db:
+            row = store.read_receipt(db, "text", OWNER, ids[-1])
+            if conflict == "terminal-missing":
+                row.pop("_upstream_terminal")
+            else:
+                row.update(changes[conflict])
+            store.write_receipt(db, "text", OWNER, ids[-1], row)
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(store, OWNER, plan, engine)
+    with pytest.raises(WorkLifecycleError, match="LISTING_PROGRAM_NOT_FOUND"):
+        p.read(store, OWNER, PRODUCT)
+    assert not list(p.ready_keys(store))
+    assert all(not receipt(runtime, "text", OWNER, rid).get("_listing_program") for rid in ids)
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_activated_group_keeps_all_ids_and_advances_to_gallery_without_a_second_scheduler(runtime, count, monkeypatch):
+    from services import listing_sequence as seq
+    from services.original_procurement import _scope_key
+    from test.test_original_procurement_intake import SOURCE, series_answer
+    plan, engine, ids, ticket = activated_group(runtime, count, monkeypatch)
+    store = runtime[2]
+    before = receipt(runtime, "text", OWNER, ids[count])
+    first = adoption.adopt(store, OWNER, plan, engine)
+    assert first["state"] == "waiting" and first["adopted_first"]
+    assert first == adoption.adopt(store, OWNER, plan, engine)
+    assert seq.activate(runtime[4], OWNER, ticket, SOURCE)["request_id"] == ORIGINAL
+    assert receipt(runtime, "text", OWNER, ids[count]) == {**before, "_listing_program": ORIGINAL}
+    with store.connect() as db:
+        assert store.runtime(db, _scope_key(ORIGINAL))["state"] == "activated_series"
+        assert store.runtime(db, before["_product_work_key"]).get("_listing_series") is None
+        for rid in ids[count+1:]:
+            assert store.runtime(db, _scope_key(rid)) == p._reservation(OWNER, PRODUCT, ORIGINAL)
+    for i in range(count, 3):
+        claim = runtime[3].claim_next()
+        assert claim and claim.request_id == ids[i]
+        series_answer(runtime, claim, '{"received":true}' if i < 2 else '{"ok":true}')
+        with store.connect() as db:
+            assert not seq.ready_answers(db)
+        key, = p.ready_keys(store)
+        assert p.advance_one(runtime[4], runtime[5], key, engine)
+    gallery = runtime[3].claim_next()
+    assert gallery and gallery.request_id not in ids
+    assert receipt(runtime, "text", OWNER, gallery.request_id)["_product_work"]["step_ref"] == "gallery"
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests WHERE owner=?", (OWNER,)).fetchone() == (4,)
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_activated_group_after_a_real_known_unsent_release(runtime, monkeypatch, count):
+    plan, engine, ids, _ = activated_group(runtime, count, monkeypatch)
+    pool, store = runtime[3], runtime[2]
+    claim = pool.claim_next()
+    assert claim and claim.request_id == ids[count]
+    pool._reject_before_send(claim, RuntimeError("original Chat account capacity changed before send"))
+    released = receipt(runtime, "text", OWNER, ids[count])
+    assert released["status"] == "queued" and released["_claim_until"] == 0 and released["_claim_id"] is None
+    assert released["upstream_outcome"] == "not_sent" and not released.get("_submission_started")
+    assert adoption.adopt(store, OWNER, plan, engine)["adopted_first"]
+    assert receipt(runtime, "text", OWNER, ids[count]) == {**released, "_listing_program": ORIGINAL}
+    runtime[0].now += 5
+    assert pool.claim_next().request_id == ids[count]
+
+
+@pytest.mark.parametrize("conflict", [
+    "no-activation", "wrong-ticket", "wrong-product", "moved-id", "wrong-media", "gone-template",
+    "tampered-template", "foreign-child", "claim", "reserved", "competing-plan", "paused",
+    "wrong-parent", "wrong-index", "saved-changed", "different-cursor", "pending-not-observed",
+])
+def test_activated_group_refuses_unproved_or_changed_turns_atomically(runtime, monkeypatch, conflict):
+    from services.original_procurement import _scope_key
+    from services import listing_sequence as seq
+    store = runtime[2]
+    plan, engine, ids, _ = activated_group(runtime, 1, monkeypatch)
+    head = receipt(runtime, "text", OWNER, ids[0])
+    key = head["_product_work_key"]
+    if conflict == "no-activation":
+        del plan["original_series_activation"]
+    elif conflict == "wrong-ticket":
+        plan["original_series_activation"] = "0" * 32
+    elif conflict == "wrong-product":
+        plan["product_ref"] += "-other"
+    elif conflict == "moved-id":
+        plan["procurement_turns"][2]["request_id"] = "6e23fb3d-e284-4da7-b7aa-358a6a709718"
+    elif conflict == "wrong-media":
+        plan["media"][2]["sourceImageRef"] = "an-unrelated-attachment"
+    elif conflict in ("gone-template", "tampered-template"):
+        path = store.input_dir / head["_listing_inputs"][-1]
+        if conflict == "gone-template":
+            path.unlink()
+        else:
+            path.write_text("{}")
+    elif conflict == "wrong-index":
+        update_receipt(runtime, "text", OWNER, ids[1], _listing_index=2)
+    elif conflict == "different-cursor":
+        plan["original_prefix"]["receipts"][0]["currentParentMessageId"] += "-later"
+    elif conflict == "pending-not-observed":
+        plan["original_prefix"]["queued"] = False
+    elif conflict == "reserved":
+        update_receipt(runtime, "text", OWNER, ids[1], _turn_reserved=True)
+
+    def competing(name, data):
+        if not data["receipts"]:
+            if conflict == "claim":
+                assert runtime[3].claim_next().request_id == ids[1]
+            elif conflict == "saved-changed":
+                update_receipt(runtime, "text", OWNER, ids[0], content="a different answer")
+            elif conflict in ("foreign-child", "competing-plan", "paused", "wrong-parent"):
+                with store.transaction() as db:
+                    parent = store.runtime(db, key)
+                    if conflict == "foreign-child":
+                        store.set_runtime(db, _scope_key(ids[2]), seq._child("another-owner", ORIGINAL))
+                    elif conflict == "competing-plan":
+                        store.set_runtime(db, seq._PREFIX + key, {"first": ORIGINAL})
+                    elif conflict == "paused":
+                        parent.update(admission_control={"state": "paused", "version": 1, "slot_held": False})
+                    else:
+                        parent["_listing_series"] = ids[2]
+                    store.set_runtime(db, key, parent)
+        return engine(name, data)
+
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(store, OWNER, plan, competing)
+    with store.connect() as db:
+        assert store.runtime(db, p._PROGRAM + key) is None
+        assert not store.runtime(db, key).get("_listing_program")
+        assert store.runtime(db, _scope_key(ids[2])) == seq._child(
+            "another-owner" if conflict == "foreign-child" else OWNER, ORIGINAL)
+        assert store.runtime(db, _scope_key(ids[0]))["state"] == "activated_series"
+        assert db.execute("SELECT count(*) FROM requests WHERE owner=?", (OWNER,)).fetchone() == (2,)
+        for rid in ids[:2]:
+            assert not store.read_receipt(db, "text", OWNER, rid).get("_listing_program")
+
+
+def prepared_original(rt, monkeypatch, stages=("gallery",), *, legacy=False):
+    import json
+    from uuid import uuid4
+    from test.test_original_procurement_intake import series_answer
+    plan, _, ids = answered_original(rt, "single", monkeypatch)
+    first = ids[0]
+    plan["original_prefix"]["queued"] = True
+    origin = receipt(rt, "text", OWNER, first)
+    before = {k: origin[k] for k in p._CURSOR}
+    originals = []
+    info = dict(sourceRequestId=first, preparationId=str(uuid4()), contentJobId=str(uuid4()), sourceAssessment=False,
+                contentPayloadHash="d" * 64, saleComposition=[{"item": "fixture", "quantity": 1}], steps=originals)
+    plan["input"]["procurement"] = {"preparedContent": info}
+    if legacy:
+        plan.update(copy_model="gpt-5-6-thinking", copy_effort="high")
+        # The actual root POST carries a freshly generated parent even when
+        # the original client supplied no cursor. Subsequent turns are bound.
+        root = str(uuid4())
+        update_receipt(rt, "text", OWNER, first, request_parent_message_id=root, _submission_parent_message_id=root)
+    names = {"gallery": "gallery.review", "attributes": "content.attributes", "copy": "content.copy"}
+    for i, stage in enumerate(stages):
+        rid = str(uuid4())
+        ids.append(rid)
+        work = {"product_ref": PRODUCT, "step_ref": "direct-listing." + names[stage] + ":" + rid,
+                "fairness": plan["fairness"]}
+        body = {"client_request_id": rid, "client_conversation_id": plan["client_conversation_id"],
+                "model": plan["text_model"] if stage == "gallery" else plan["copy_model"],
+                "thinking_effort": "standard" if stage == "gallery" else plan["copy_effort"], "product_work": work, **before,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "Original " + stage}]}]}
+        originals.append({"requestId": rid, "stage": stage})
+        if stage == "gallery":
+            media = plan["media"][0]
+            originals[-1].update(images=[{k: v for k, v in media.items() if k != "data"}],
+                                 primaryImageRefs=[], previewSha256=[media["sha256"]])
+            body["messages"][0]["content"].extend([
+                {"type": "text", "text": json.dumps({"image_ref": media["sourceImageRef"]})},
+                {"type": "image_url", "image_url": {"url": media["data"]}},
+            ])
+        rt[4].submit(OWNER, body, source="internal:listing")
+        if i + 1 == len(stages):
+            break
+        claim = rt[3].claim_next()
+        assert claim and claim.request_id == rid
+        cursor = series_answer(rt, claim, '{"confirmed":true}')
+        if legacy:
+            cursor["parent_message_id"] = str(uuid4())
+        with rt[2].transaction() as db:
+            row = rt[2].read_receipt(db, "text", OWNER, rid)
+            row.update(finished_at=1700000115. + i, parent_message_id=cursor["parent_message_id"],
+                       _submission_parent_message_id=before["parent_message_id"],
+                       _claim_id=None, _claim_until=0)
+            rt[2].write_receipt(db, "text", OWNER, rid, row)
+        plan["original_prefix"]["receipts"].append(dict(plan["original_prefix"]["receipts"][0],
+            requestId=rid, model=body["model"], currentParentMessageId=cursor["parent_message_id"]))
+        before = cursor
+    if legacy:
+        with rt[2].transaction() as db:
+            for rid in ids[:-1]:
+                old = rt[2].read_receipt(db, "text", OWNER, rid)
+                old.pop("_upstream_terminal")
+                rt[2].write_receipt(db, "text", OWNER, rid, old)
+
+    def engine(name, body):
+        assert name == "next"
+        pos = len(body["receipts"])
+        if pos < len(ids):
+            return {"state": "next", "step": {"stepId": "source-facts" if not pos else "prepared-" + str(pos),
+                    "stage": "procurement" if not pos else stages[pos-1], "originalRequestId": ids[pos]}}
+        return {"state": "next", "step": {"stepId": "following-original", "stage": "attributes",
+                "prompt": "Continue this product", "images": []}}
+    return plan, engine, ids
+
+
+@pytest.mark.parametrize("stages", [("gallery",), ("gallery", "gallery"), ("gallery", "attributes"),
+                                    ("gallery", "gallery", "attributes", "copy")])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_prepared_content_keeps_its_queued_tail_and_every_previous_request(runtime, monkeypatch, stages, legacy):
+    from test.test_original_procurement_intake import series_answer
+    plan, engine, ids = prepared_original(runtime, monkeypatch, stages, legacy=legacy)
+    store = runtime[2]
+    originals = [receipt(runtime, "text", OWNER, rid) for rid in ids]
+    view = adoption.adopt(store, OWNER, plan, engine)
+    assert view == adoption.adopt(store, OWNER, plan, engine)
+    assert view["state"] == "waiting" and [s["stage"] for s in view["steps"]] == ["procurement", *stages]
+    assert [s["request_id"] for s in view["steps"]] == ids
+    for old in originals:
+        assert receipt(runtime, "text", OWNER, old["request_id"]) == {**old, "_listing_program": ORIGINAL}
+    claim = runtime[3].claim_next()
+    assert claim and claim.request_id == ids[-1]
+    cursor = series_answer(runtime, claim, '{"approved":true}')
+    key, = p.ready_keys(store)
+    assert p.advance_one(runtime[4], runtime[5], key, engine)
+    next_turn = runtime[3].claim_next()
+    assert next_turn and next_turn.request_id not in ids
+    assert receipt(runtime, "text", OWNER, next_turn.request_id)["request_parent_message_id"] == cursor["parent_message_id"]
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM requests WHERE owner=?", (OWNER,)).fetchone() == (len(ids)+1,)
+
+
+@pytest.mark.parametrize("conflict", ["unconfirmed", "synthetic-prepare", "missing-step", "different-order", "earlier-lease",
+                                       "reused-id", "other-product", "claim", "sent", "other-owner", "input", "chat",
+                                       "missing-cursor", "altered-reply", "missing-reply", "renamed-stage", "changed-model",
+                                       "race", "paused", "other-source", "preview", "media-ref", "original-sha", "primary", "original-terminal-false", "repeated-output", "interrupted",
+                                       "assessment-enabled", "different-root", "missing-root", "malformed-root",
+                                       "ambiguous-image-ref", "generated-root-cycle"])
+def test_prepared_content_requires_the_exact_contiguous_original(runtime, monkeypatch, conflict):
+    plan, engine, ids = prepared_original(runtime, monkeypatch, ("gallery", "attributes", "copy"), legacy=True)
+    prefix = plan["original_prefix"]
+    steps = plan["input"]["procurement"]["preparedContent"]["steps"]
+    store = runtime[2]
+    rid = ids[-1]
+    old = receipt(runtime, "text", OWNER, rid)
+    key = old["_product_work_key"]
+    if conflict == "synthetic-prepare":
+        del plan["original_prefix"]
+        with pytest.raises(WorkLifecycleError):
+            p.prepare(store, OWNER, plan)
+    elif conflict == "other-source":
+        plan["input"]["procurement"]["preparedContent"]["sourceRequestId"] = rid
+    elif conflict == "preview":
+        steps[0]["previewSha256"] = ["a" * 64]
+    elif conflict == "media-ref":
+        steps[0]["images"][0]["sourceImageRef"] = "other"
+    elif conflict == "original-sha":
+        steps[0]["images"][0]["sha256"] = "c" * 64
+    elif conflict == "primary":
+        steps[0]["primaryImageRefs"] = [steps[0]["images"][0]["sourceImageRef"]]
+    elif conflict == "unconfirmed":
+        prefix["queued"] = False
+    elif conflict == "missing-step":
+        steps.pop(0)
+        prefix["receipts"].pop(0)
+    elif conflict == "different-order":
+        steps[0], steps[1] = steps[1], steps[0]
+    elif conflict == "earlier-lease":
+        update_receipt(runtime, "text", OWNER, ids[1], _executing=True)
+    elif conflict == "reused-id":
+        steps[-1]["requestId"] = ids[1]
+    elif conflict == "other-product":
+        plan["product_ref"] = "product-work-v1:" + "5" * 64
+    elif conflict == "claim":
+        assert runtime[3].claim_next().request_id == rid
+    elif conflict == "sent":
+        update_receipt(runtime, "text", OWNER, rid, _submission_started=True)
+    elif conflict == "input":
+        update_receipt(runtime, "text", OWNER, rid, _input_ref=receipt(runtime, "text", OWNER, ids[-2])["_input_ref"])
+    elif conflict == "chat":
+        update_receipt(runtime, "text", OWNER, rid, conversation_id="different")
+    elif conflict == "missing-cursor":
+        del prefix["receipts"][0]["currentParentMessageId"]
+    elif conflict == "altered-reply":
+        prefix["receipts"][1]["currentParentMessageId"] = "different-message"
+    elif conflict == "missing-reply":
+        update_receipt(runtime, "text", OWNER, ids[0], content="")
+    elif conflict == "renamed-stage":
+        steps[1]["stage"] = "gallery"
+    elif conflict == "changed-model":
+        plan.update(copy_model="other-model", copy_effort="standard")
+    elif conflict == "race":
+        original_engine = engine
+        def engine(name, data):
+            if not data["receipts"]:
+                assert runtime[3].claim_next().request_id == rid
+            return original_engine(name, data)
+    elif conflict == "paused":
+        update_receipt(runtime, "text", OWNER, rid, _recovery_paused=True)
+    elif conflict == "generated-root-cycle":
+        root = prefix["receipts"][1]["currentParentMessageId"]
+        update_receipt(runtime, "text", OWNER, ids[0], request_parent_message_id=root, _submission_parent_message_id=root)
+    elif conflict == "ambiguous-image-ref":
+        plan["media"].append({**plan["media"][0], "url": "https://another.invalid/side.png"})
+        steps[0]["images"][0]["url"] = plan["media"][-1]["url"]
+    elif conflict == "assessment-enabled":
+        plan["input"]["procurement"]["preparedContent"]["sourceAssessment"] = True
+    elif conflict == "different-root":
+        update_receipt(runtime, "text", OWNER, ids[0], _submission_parent_message_id=ids[-1])
+    elif conflict == "missing-root":
+        update_receipt(runtime, "text", OWNER, ids[0], _submission_parent_message_id=None)
+    elif conflict == "malformed-root":
+        update_receipt(runtime, "text", OWNER, ids[0], request_parent_message_id="bad", _submission_parent_message_id="bad")
+    elif conflict == "original-terminal-false":
+        update_receipt(runtime, "text", OWNER, ids[0], _upstream_terminal=False)
+    elif conflict == "repeated-output":
+        cur = prefix["receipts"][0]["currentParentMessageId"]
+        update_receipt(runtime, "text", OWNER, ids[2], parent_message_id=cur)
+        prefix["receipts"][2]["currentParentMessageId"] = cur
+    elif conflict == "interrupted":
+        update_receipt(runtime, "text", OWNER, ids[0], upstream_unfinished=True)
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(store, "different" if conflict == "other-owner" else OWNER, plan, engine)
+    with store.connect() as db:
+        assert store.runtime(db, p._PROGRAM + key) is None
+        assert not store.runtime(db, key).get("_listing_program")
+        assert store.runtime(db, p._READY + key) is None
+        assert db.execute("SELECT count(*) FROM requests").fetchone() == (len(ids),)
+    for request in ids:
+        assert not receipt(runtime, "text", OWNER, request).get("_listing_program")
+
+
+def prepared_picture(rt, monkeypatch, *, legacy=False):
+    from uuid import uuid4
+    from test.test_listing_program import IMAGE, MEDIA
+    from test.test_original_procurement_intake import series_answer
+    plan, text_rules, ids = prepared_original(rt, monkeypatch, ('gallery', 'attributes', 'copy'), legacy=legacy)
+    claim = rt[3].claim_next()
+    assert claim and claim.request_id == ids[-1]
+    before = series_answer(rt, claim, '{"title":"saved copy"}')
+    with rt[2].transaction() as db:
+        row = rt[2].read_receipt(db, 'text', OWNER, ids[-1])
+        row.update(finished_at=1700000125., _submission_parent_message_id=row['request_parent_message_id'],
+                   _claim_id=None, _claim_until=0)
+        if legacy:
+            row.pop('_upstream_terminal')
+        rt[2].write_receipt(db, 'text', OWNER, ids[-1], row)
+    plan['original_prefix']['receipts'].append(dict(plan['original_prefix']['receipts'][0],
+        requestId=ids[-1],model=row['model'],currentParentMessageId=before['parent_message_id']))
+    item = plan['input']['procurement']['preparedContent']
+    plan['input']['content']['productId'] = '123456789'
+    origin = str(uuid4())
+    rid = 'direct-listing:' + item['contentJobId'] + ':123456789:' + p._hash(b'wb-1')[:32]
+    prompt = '{"task":"ecommerce_main_image","title":"fixture"}'
+    item['steps'].append(dict(stage='image', requestId=origin, taskId=rid,
+        promptSha256=p._hash(prompt.encode()), images=[deepcopy(MEDIA)], watermarkProfile='none'))
+    work = dict(product_ref=PRODUCT, step_ref='direct-listing.content.image:' + origin, fairness=plan['fairness'])
+    rt[5].submit_edit({'id':OWNER, 'role':'admin', '_trusted_source':'internal:listing', 'external_image_client':True},
+        client_task_id=rid, prompt=prompt, model=plan['image_model'], size=plan['image_size'], quality='high',
+        upstream_model=plan['image_conversation_model'], client_conversation_id=plan['client_conversation_id'],
+        retain_conversation=True, product_work=work, images=[(IMAGE,'source.png','image/png')], **before)
+
+    def engine(name, body):
+        if name == 'image':
+            return rules(name, body)
+        pos = len(body['receipts'])
+        if pos < len(ids):
+            return text_rules(name, body)
+        if pos == len(ids):
+            return {'state':'next', 'step':dict(stage='image', stepId='prepared-4', originalRequestId=rid,
+                             context=dict(sourceImageRef='wb-1',poolWatermarkProfile='none'))}
+        image = body['receipts'][4]
+        if pos == 5:
+            return {'state':'next','step':dict(stage='image_review',stepId='review',prompt='check saved image',
+                context=dict(generatedAssetReference=image['asset']['reference']),images=[])}
+        return {'state':'completed','material':{'content':{'images':[dict(
+            imageStepId=image['stepId'],reviewStepId='review', asset=image['asset'],review=dict(title_rendered=True,
+              product_matches_source=True,quantity_matches_sale_spec=True,aspect_ratio_3_4=True,
+              evidence='same product and reference image', rendered_title='fixture'))]}}}
+    return plan,engine,rid
+
+
+@pytest.mark.parametrize('legacy', [False,True])
+def test_prepared_picture_keeps_first_queued_image_and_advances_review(runtime, monkeypatch, legacy):
+    from test.test_listing_program import image_answer
+    from test.test_original_procurement_intake import series_answer
+    plan,engine,rid = prepared_picture(runtime,monkeypatch,legacy=legacy)
+    store = runtime[2]
+    before = receipt(runtime,'image',OWNER,rid)
+    view = adoption.adopt(store,OWNER,plan,engine)
+    assert view == adoption.adopt(store,OWNER,plan,engine)
+    assert view['steps'][-1] == dict(request_id=rid,kind='image',stage='image',step_id='prepared-4',saved=False)
+    assert receipt(runtime,'image',OWNER,rid)=={**before,'_listing_program':ORIGINAL}
+    claim = runtime[3].claim_next()
+    assert claim and claim.kind=='image' and claim.request_id==rid
+    image_answer(runtime,claim)
+    key, = p.ready_keys(store)
+    assert p.advance_one(runtime[4],runtime[5],key,engine)
+    check = runtime[3].claim_next()
+    assert check and check.kind=='text'
+    assert receipt(runtime,'text',OWNER,check.request_id)['request_parent_message_id']=='image-reply-'+rid
+    series_answer(runtime,check,'{"review":"ok"}')
+    assert p.advance_one(runtime[4],runtime[5],key,engine)
+    assert p.read(store,OWNER,PRODUCT)['state']=='completed'
+    assert len(p.certificate(store,OWNER,PRODUCT)['steps'])==6
+    assert p.asset_bytes(store,OWNER,PRODUCT,rid)==b'output'
+
+
+@pytest.mark.parametrize('changed', ['sent', 'claim', 'output', 'finished', 'cursor', 'next_claim', 'different_task',
+                                     'prompt', 'source', 'request', 'product', 'profile', 'duplicate', 'new_attempt'])
+def test_queued_picture_does_not_move_a_different_or_started_request(runtime, monkeypatch, changed):
+    from uuid import uuid4
+    plan,engine,rid = prepared_picture(runtime,monkeypatch)
+    store = runtime[2]
+    info = plan['input']['procurement']['preparedContent']
+    item = info['steps'][-1]
+    if changed == 'sent':
+        update_receipt(runtime,'image',OWNER,rid,upstream_submission_started=True)
+    if changed == 'claim':
+        assert runtime[3].claim_next().request_id == rid
+    if changed == 'output':
+        update_receipt(runtime,'image',OWNER,rid,data=[{'url':'existing-output'}])
+    if changed == 'finished':
+        update_receipt(runtime,'image',OWNER,rid,status='success')
+    if changed == 'cursor':
+        update_receipt(runtime,'image',OWNER,rid,parent_message_id='other')
+    if changed == 'next_claim':
+        old = engine
+        def engine(action,data):
+            if not data['receipts']:
+                assert runtime[3].claim_next().request_id == rid
+            return old(action,data)
+    if changed == 'different_task':
+        item['taskId'] = str(uuid4())
+    if changed == 'prompt':
+        item['promptSha256'] = '0'*64
+    if changed == 'source':
+        item['images'][0]['sha256'] = '1'*64
+    if changed == 'request':
+        item['requestId'] = str(uuid4())
+    if changed == 'product':
+        plan['input']['content']['productId'] = '123456780'
+    if changed == 'profile':
+        item['watermarkProfile'] = 'balloon'
+    if changed == 'duplicate':
+        info['steps'].append(deepcopy(item))
+    if changed == 'new_attempt':
+        item['taskId'] += ':retry:2'
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(store,OWNER,plan,engine)
+    assert not receipt(runtime,'image',OWNER,rid).get('_listing_program')
+    assert not receipt(runtime,'text',OWNER,ORIGINAL).get('_listing_program')
+    assert not p.ready_keys(store)

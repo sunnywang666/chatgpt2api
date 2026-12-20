@@ -1142,6 +1142,27 @@ class PreparedCapacityDeferred(AdmissionLost):
     """A single prepared request retains its claim while waiting."""
 
 
+class PreparedAuthorityDeferred(AccountAuthorityBusy):
+    """An exact, known-unsent prepared request can recheck busy authority."""
+
+
+_PREPARED_AUTHORITY_FIELDS = (
+    "provider_account_identity", "provider_binding_id", "client_conversation_id",
+    "conversation_id", "parent_message_id", "request_parent_message_id",
+    "_submission_parent_message_id", "_input_ref", "request_message_id",
+    "_product_work_key", "_product_work", "_source", "_account_resource", "_operation",
+    "_route", "model", "_requested_account_identity", "_requested_account_ref", "_send_sequence",
+)
+
+
+def _prepared_request_hash(db, context):
+    if context.kind != "text":
+        return None
+    row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                     (context.owner, context.request_id)).fetchone()
+    return row[0] if row and isinstance(row[0], str) and row[0] else None
+
+
 class ExecutionContext:
     def __init__(self, admission, kind, owner, request_id, claim, *, claimed_at=None):
         self.admission, self.kind, self.owner = admission, kind, owner
@@ -1220,11 +1241,13 @@ class ExecutionContext:
         self.admission.before_send(self)
         self._send_committed = True
 
-    def before_send_with_marker(self, *, defer_prepared_capacity=False, prepared_message_id=None):
+    def before_send_with_marker(self, *, defer_prepared_capacity=False, prepared_message_id=None,
+                                prepared_authority=None, prepared_cursor=None):
         """Commit the final send fence and its pre-transport intent together."""
         entry = self.admission.before_send(self, send_call_started=True,
                                            defer_prepared_capacity=defer_prepared_capacity,
-                                           prepared_message_id=prepared_message_id)
+                                           prepared_message_id=prepared_message_id,
+                                           prepared_authority=prepared_authority, prepared_cursor=prepared_cursor)
         self._send_committed = True
         if entry is not None:
             logger.info({"event": "pool_execution_stage", **entry})
@@ -1232,6 +1255,15 @@ class ExecutionContext:
 
     def expire_prepared_capacity(self):
         self.admission.before_send(self, force_prepared_timeout=True)
+
+    def expire_prepared_authority(self):
+        exc = AccountAuthorityBusy("account authority busy")
+        self.admission._reject_before_send(self, exc)
+        self._prepared_authority_rejected = True
+        raise exc
+
+    def verify_prepared_authority(self):
+        self.admission.verify_prepared_authority(self)
 
     def image_capability_refresh(self):
         return self.admission.image_capability_refresh(self)
@@ -1426,6 +1458,7 @@ class PoolAdmission:
         # account guard still decide every actual capacity reservation.
         self._checking_send = set()
         self._thread = None
+        self.listing_executor = None
         self._next_codex_probe = 0.0
         self._next_image_probe = 0.0
         self._quota_checks = {}
@@ -1480,11 +1513,15 @@ class PoolAdmission:
         with self._worker_lock:
             if self._thread is None:
                 self._thread = self._start_worker("original-task-admission", self._loop)
+                if self.listing_executor is not None:
+                    self._start_worker("listing-continuations", self.listing_executor.run)
 
     def stop(self, *, timeout=2.0):
         with self._worker_lock:
             self._stop.set()
             workers = tuple(self._workers)
+            if self.listing_executor is not None:
+                self.listing_executor.signal.set()
         self.wake()
         # Use one budget across all writers. A timed-out caller can join the
         # same workers later. Never detach their store or replace their claims.
@@ -2098,14 +2135,28 @@ class PoolAdmission:
         from services.config import config
         return config.resource_settings()
 
-    def _settings_guard(self):
+    def _settings_guard(self, *, deadline=None):
         if self.settings:
             provider = getattr(self.settings, "__self__", None)
         else:
             from services.config import config
             provider = config
         guard = getattr(provider, "resource_settings_guard", None)
-        return guard() if guard else nullcontext()
+        if not guard:
+            return nullcontext()
+        if deadline is None:
+            return guard()
+        from services.config import config
+        if provider is not config:
+            # Do not weaken an unknown adapter's existing locking contract.
+            raise AccountAuthorityBusy("account authority busy")
+
+        def wait_if_busy():
+            left = deadline - time.monotonic()
+            if left <= 0 or self._stop.wait(min(.05, left)):
+                raise AccountAuthorityBusy("account authority busy")
+
+        return guard(wait_if_busy=wait_if_busy)
 
     def _types(self, model):
         if self.model_types:
@@ -2229,12 +2280,90 @@ class PoolAdmission:
         finally:
             guard.release()
 
-    def _read_account_authority(self):
+    def _read_account_authority(self, *, max_wait_seconds=None):
         # Refresh and detach nested quotas and bindings without holding the
         # only receipt writer. Neither this snapshot nor a cached account
         # alone is authority to commit a claim or send.
-        with self._bounded_account_guard():
+        with self._bounded_account_guard(max_wait_seconds=max_wait_seconds):
             return copy.deepcopy(self._rows())
+
+    @contextmanager
+    def _prepared_read(self, context):
+        """The read must fit the send budget. Durable release can finish after it."""
+        deadline = getattr(context, "_prepared_authority_deadline", None)
+        remaining = 30.0 if deadline is None else min(30.0, deadline - time.monotonic())
+        if remaining <= 0:
+            context.expire_prepared_authority()
+        try:
+            with self.store.connect(busy_timeout_secs=remaining) as db:
+                db.execute("BEGIN")
+                yield db
+        except sqlite3.OperationalError as exc:
+            if not sqlite_writer_busy(exc):
+                raise
+            # Releasing a known-unsent receipt must happen outside the reader.
+            context.expire_prepared_authority()
+        if deadline is not None and time.monotonic() >= deadline:
+            context.expire_prepared_authority()
+
+    def verify_prepared_authority(self, context):
+        """Recheck the exact session before a retry can issue another preflight GET."""
+        fence = getattr(context, "_prepared_authority_fence", None)
+        deadline = getattr(context, "_prepared_authority_deadline", None)
+        if not fence or deadline is None:
+            raise AdmissionLost("original prepared account is unavailable")
+        context.check_preparation_owner()
+        with self._prepared_read(context) as db:
+            receipt = self.store.read_receipt(db, context.kind, context.owner, context.request_id) or {}
+            parent_valid = True
+            if "_product_work_key" in receipt or receipt.get("_product_work") is not None:
+                try:
+                    parent = product_work._attached(self.store, db, receipt)
+                    control = product_work.admission_control(parent) if parent else {}
+                    parent_valid = (isinstance(parent, dict)
+                                    and parent.get("key") == receipt.get("_product_work_key")
+                                    and parent.get("owner") == context.owner
+                                    and parent.get("state") == "active" and parent.get("slot_held") is True
+                                    and control.get("state") == "active" and control.get("slot_held") is True
+                                    and product_work.current_product_session(parent, receipt))
+                except (KeyError, TypeError, ValueError, product_work.WorkLifecycleError):
+                    parent_valid = False
+            from services.generation_completion import replacement_send_allowed
+            replacement_ok = replacement_send_allowed(self.store, db, context.kind, context.owner,
+                                                      context.request_id, receipt)
+            request_hash = _prepared_request_hash(db, context)
+        if (receipt.get("_claim_id") != context.claim or receipt.get("status") != "running"
+                or not _live_claim_deadline(receipt, float(self.clock())) or _send_held(receipt)
+                or original_send_uncertain(context.kind, receipt) or not replacement_ok
+                or tuple(receipt.get(k) for k in _PREPARED_AUTHORITY_FIELDS) != fence[1]
+                or request_hash != fence[2]
+                or not parent_valid):
+            error = AdmissionLost("original prepared request changed before send")
+            self._reject_before_send(context, error)
+            context._prepared_authority_rejected = True
+            raise error
+        left = deadline - time.monotonic()
+        if left <= 0:
+            context.expire_prepared_authority()
+        try:
+            with self._bounded_account_guard(max_wait_seconds=left):
+                expected_account, expected_receipt, _request_hash = fence
+                rows = [a for a in self._rows() if a.get("provider_account_identity") == expected_account[0]]
+                selected = rows[0] if len(rows) == 1 else None
+                current = ((selected.get("provider_account_identity"), selected.get("account_id"),
+                            selected.get("access_token"), selected.get("source_type")) if selected else None)
+                binding = expected_receipt[1]
+                if (current != expected_account or selected.get("managed_disabled")
+                        or selected.get("status") in {"禁用", "异常", "限流"}
+                        or (binding and self.accounts.get_bound_account_identity(binding) != expected_account[0])):
+                    raise AdmissionLost("original prepared account changed before send")
+        except AccountAuthorityBusy:
+            raise PreparedAuthorityDeferred("account authority busy") from None
+        except (AdmissionLost, RuntimeError) as exc:
+            error = AdmissionLost("original prepared account changed before send")
+            self._reject_before_send(context, error)
+            context._prepared_authority_rejected = True
+            raise error from None
 
     @staticmethod
     def _same_account_authority(planned, current):
@@ -2246,13 +2375,25 @@ class PoolAdmission:
     @contextmanager
     def _final_guard_transaction(self, context):
         """Time the existing writer boundary without persisting telemetry."""
-        with self._settings_guard():
-            accounts = self._read_account_authority()
+        deadline = getattr(context, "_prepared_authority_deadline", None)
+        with (self._settings_guard() if deadline is None else self._settings_guard(deadline=deadline)):
+            def remaining():
+                if deadline is None:
+                    return None
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise AccountAuthorityBusy("account authority busy")
+                return left
+            accounts = (self._read_account_authority() if deadline is None else
+                        self._read_account_authority(max_wait_seconds=remaining()))
             writer_requested_at = time.monotonic()
             writer_acquired_at = None
             record = getattr(context, "record_attempt_timing", None)
             try:
-                with ExitStack() as final_guard, self.store.transaction() as db:
+                transaction_options = ({"writer_deadline": deadline, "cancelled": self._stop,
+                                        "busy_timeout_secs": max(.001, min(30.0, remaining()))}
+                                       if deadline is not None else {})
+                with ExitStack() as final_guard, self.store.transaction(**transaction_options) as db:
                     writer_acquired_at = time.monotonic()
                     if callable(record):
                         try:
@@ -2463,6 +2604,10 @@ class PoolAdmission:
         product_works = product_state or {}
         product_handoffs = (self.store.product_handoffs(product_works, now)
                     if db is not None and not capacity_only and not dashboard else {})
+        program_places = {}
+        if self.listing_executor is not None and db is not None:
+            from services.listing_program import continuation_places, owns_program_place
+            program_places = continuation_places(self.store, db, product_state, self.listing_executor.deferred())
         if inspected_series is not None:
             from services.listing_sequence import protect_just_committed
             if protect_just_committed(db, product_works, inspected_series, product_handoffs, now):
@@ -2765,6 +2910,24 @@ class PoolAdmission:
             # never prove a live send or allow speculative setup overlap.
             deadline = scheduling_time(r.get("_claim_until")) if status == "running" else None
             live_claim = deadline is not None and deadline > now
+            # Program setup, the committed model turn and a live local save
+            # share one place across text and image. The final send guard
+            # counts its own reservation as a turn, never also as setup.
+            # A ready successor already competes in the program lane in a
+            # normal claim. A send-only snapshot does not run that choice.
+            # Keep its place until a claim takes over or the planner records
+            # an actual wait. Paused or released parents cannot hold a turn.
+            queued_successor = (capacity_only and not dashboard and status == "queued"
+                                and r.get("_submission_started") is False and not r.get("waiting")
+                                and not r.get("_claim_id"))
+            program_local = (r.get("_listing_program") and self.listing_executor is not None
+                             and db is not None and r.get("provider_account_identity")
+                             and (queued_successor or (live_claim and (_preparing_chat(r)
+                                  or (r.get("_claim_id") and r.get("_executing") is True
+                                      and r.get("_submission_started") is True and r.get("_upstream_terminal") is True))))
+                             and owns_program_place(self.store, db, product_state, kind, owner, request_id, r))
+            if program_local:
+                program_places[r["_product_work_key"]] = r["provider_account_identity"]
             if status == "running" and r.get("_executing") and (live_claim or deadline is None and r.get("_claim_id")):
                 active_bytes += int(r.get("_input_bytes") or 0)
                 if kind == "image" or r.get("_operation") == "image":
@@ -2774,7 +2937,7 @@ class PoolAdmission:
                     if (r.get("_submission_started") is True and r.get("_upstream_terminal") is True
                             and r.get("_turn_reserved") is False):
                         finishing_text += 1
-            if resource and (not capacity_only or dashboard) and _preparing_chat(r):
+            if resource and not program_local and (not capacity_only or dashboard) and _preparing_chat(r):
                 family = "image" if kind == "image" or r.get("_operation") == "image" else "text"
                 preparing[family, resource] = preparing.get((family, resource), 0) + 1
                 # Setup can legitimately overlap across transports, but both
@@ -2872,6 +3035,9 @@ class PoolAdmission:
                 elif valid_parent and parent.get("state") == "active":
                     product_fair_group = "product-continuation"
                     product_lane = "continuation"
+                    if (self.listing_executor is not None and db is not None and r.get("_listing_program")
+                            and owns_program_place(self.store, db, product_state, kind, owner, request_id, r)):
+                        product_lane = "program"
                 elif valid_parent and parent.get("state") == "queued" and parent.get("slot_held") is False:
                     product_fair_group = "product-new"
                     product_lane = "new"
@@ -2993,6 +3159,9 @@ class PoolAdmission:
             plan = self.accounts._normalize_account_type(account.get("type"))
             image_slots = image_capacity(account, settings)
             turn_key, image_key = "chat_turn:" + key, "image:" + key
+            if program_places:
+                occupied[turn_key] = occupied.get(turn_key, 0) + sum(
+                    reserved == identity for reserved in program_places.values())
             # Account activity and send pacing are separate controls. The
             # default remains one active Chat turn per account; a validated
             # setting may raise it without changing the 10/60s pacing clocks.
@@ -3726,6 +3895,10 @@ class PoolAdmission:
                     self._codex_probe_index = (start + scanned) % len(candidates)
         planning_rows = self._read_account_authority()
         with self._settings_guard(), ExitStack() as final_account_guard, self.store.transaction() as db:
+            # Discovery and the writer wait may outlive stop(). Don't replan
+            # a claim returned by the drain or overwrite its original reason.
+            if self._stop.is_set():
+                return ()
             now = float(self.clock())
             # Keep completed result bodies out of the writer-held claim path.
             # claim_receipts rehydrates only active/linked dependencies; public
@@ -3763,6 +3936,12 @@ class PoolAdmission:
             late_saved_children = {(kind, owner, request_id)
                 for kind, owner, request_id, receipt in receipts
                 if receipt.get("status") == "queued" and bounded_original_saved(kind, owner, receipt)}
+            # The retired-account reservation keeps the original queued for
+            # truthful reads, but that original no longer owns a new send.
+            retired_image_originals = {(kind, owner, request_id)
+                for kind, owner, request_id, receipt in receipts
+                if kind == "image" and receipt.get("_retired_image_reservation")}
+            excluded_originals = late_saved_children | retired_image_originals
             # ReceiptProjection lazily loads completed bodies on mutation/copy.
             # Only queued Codex rows are changed by affinity planning; keep
             # every other detached projection intact and lazy.
@@ -3772,7 +3951,7 @@ class PoolAdmission:
                  if receipt.get("_route") == "codex" and receipt.get("status") == "queued"
                  else receipt)
                 for kind, owner, request_id, receipt in receipts
-                if (kind, owner, request_id) not in late_saved_children
+                if (kind, owner, request_id) not in excluded_originals
             ]
             if self.codex is not None:
                 self._reconcile_queued_codex_bindings(planning_rows, planning_receipts)
@@ -3794,7 +3973,9 @@ class PoolAdmission:
             selection = choose_next(snapshot, now)
             from services.quota_wait import depleted_checks
             quota_checks, quota_waits, quota_exclusive = depleted_checks(snapshot, planning_rows, now)
-            product_work.release_quota_waits(self.store, db, product_state, receipts, quota_waits)
+            from services.listing_program import additional_quota_checks
+            additional_quota_checks(self.store, db, snapshot, planning_rows, planning_receipts, quota_checks, now)
+            product_work.release_quota_waits(self.store, db, product_state, receipts, quota_waits, now=now)
             waiting_active_work_counts = workflow_scheduling.active_work_counts(planning_receipts)
             for deferred in selection.deferred:
                 r = self.store.read_receipt(db, deferred.ref.kind, deferred.ref.owner, deferred.ref.request_id)
@@ -4181,8 +4362,16 @@ class PoolAdmission:
         return run
 
     def before_send(self, context, *, send_call_started=False, defer_prepared_capacity=False,
-                    prepared_message_id=None, force_prepared_timeout=False):
+                    prepared_message_id=None, prepared_authority=None, prepared_cursor=None,
+                    force_prepared_timeout=False):
         while True:
+            fields = _PREPARED_AUTHORITY_FIELDS
+            prepared_before = None
+            if context.kind == "text" and prepared_message_id and prepared_authority and prepared_cursor:
+                with self._prepared_read(context) as db:
+                    current = self.store.read_receipt(db, context.kind, context.owner, context.request_id) or {}
+                    prepared_hash = _prepared_request_hash(db, context)
+                prepared_before = tuple(current.get(k) for k in fields)
             try:
                 if self._stop.is_set():
                     raise AdmissionLost("PROVIDER_STOPPING")
@@ -4204,6 +4393,44 @@ class PoolAdmission:
                     raise AdmissionLost("WAIT_DEADLINE_EXCEEDED")
                 return guarded
             except AdmissionLost as exc:
+                if (isinstance(exc, AccountAuthorityBusy) and context.kind == "text" and prepared_message_id
+                        and isinstance(prepared_authority, tuple) and len(prepared_authority) == 4
+                        and all(isinstance(prepared_authority[i], str) and prepared_authority[i]
+                                for i in (0, 2)) and context.is_preparing()
+                        and isinstance(prepared_cursor, tuple) and len(prepared_cursor) == 3
+                        and (prepared_cursor[0] is None or
+                             (isinstance(prepared_cursor[0], str) and prepared_cursor[0]))
+                        and all(isinstance(v, str) and v for v in prepared_cursor[1:])):
+                    with self._prepared_read(context) as db:
+                        r = self.store.read_receipt(db, context.kind, context.owner, context.request_id) or {}
+                        request_hash = _prepared_request_hash(db, context)
+                    root = r.get("_submission_parent_message_id")
+                    preserved = (context.claim, prepared_message_id, prepared_cursor[0], root,
+                                 prepared_cursor[1], prepared_cursor[2])
+                    if (r.get("_claim_id") == context.claim and r.get("status") == "running"
+                            and _live_claim_deadline(r, float(self.clock())) and not _send_held(r)
+                            and not original_send_uncertain(context.kind, r)
+                            and r.get("request_message_id") == prepared_message_id
+                            and r.get("provider_account_identity") == prepared_authority[0]
+                            and (r.get("conversation_id") or None) == prepared_cursor[0]
+                            and (prepared_cursor[0] is not None or not r.get("parent_message_id"))
+                            and r.get("request_parent_message_id") == prepared_cursor[1]
+                            and isinstance(root, str) and root
+                            and (root == prepared_cursor[2] or
+                                 (prepared_cursor[0] and
+                                  getattr(context, "_prepared_preserved_cursor", None) == preserved))
+                            and all(isinstance(r.get(k), str) and r.get(k) for k in
+                                    ("provider_binding_id", "client_conversation_id", "_input_ref"))
+                            and request_hash and request_hash == prepared_hash
+                            and getattr(context, "_prepared_input_identity", None) == (request_hash, r.get("_input_ref"))
+                            and tuple(r.get(k) for k in fields) == prepared_before
+                            and expected_send_count(r) == 1 and r.get("_route", "chat") == "chat"
+                            and r.get("_operation", "text") == "text"):
+                        fence = (prepared_authority, tuple(r.get(k) for k in fields), request_hash)
+                        prior = getattr(context, "_prepared_authority_fence", fence)
+                        if prior == fence:
+                            context._prepared_authority_fence = fence
+                            raise PreparedAuthorityDeferred("account authority busy") from None
                 if defer_prepared_capacity and isinstance(exc, PreparedCapacityBusy):
                     with self.store.connect() as db:
                         r = self.store.read_receipt(db, context.kind, context.owner, context.request_id) or {}
@@ -4348,6 +4575,8 @@ class PoolAdmission:
                     raise AdmissionLost("original send or result already recorded")
             if _send_held(r):
                 raise AdmissionLost("original task send hold is active")
+            if context.kind == "image" and r.get("_retired_image_reservation"):
+                raise AdmissionLost("retired image original cannot be sent")
             expected_original = getattr(context, "expected_advanced_original", None)
             expected_advanced_session = getattr(context, "expected_advanced_session", False)
             if (expected_original is not None
@@ -4366,6 +4595,26 @@ class PoolAdmission:
             if not replacement_send_allowed(self.store, db, context.kind, context.owner, context.request_id, r):
                 raise AdmissionLost("completion original changed before send")
             if context.kind == "image":
+                if r.get("_image_quota_failover") and r.get("_completion_of"):
+                    from services.account_exit import archived_exit
+                    quota_root = self.store.read_receipt(db, "image", context.owner, r["_completion_of"])
+                    retired = (quota_root or {}).get("_retired_image_handoff")
+                    if retired is not None:
+                        origin = self.store.read_receipt(db, "image", context.owner, retired.get("original_id")) if isinstance(retired, dict) else None
+                        if not origin or not archived_exit(self.store, db, origin, commit=final_guard, queued_owner=context.owner):
+                            raise AdmissionLost("retired quota origin returned before send")
+                if r.get("_retired_image_handoff") is not None:
+                    from services.account_exit import archived_exit
+                    from services.retired_image_handoff import switch_ready
+                    marker = r["_retired_image_handoff"]
+                    original = self.store.read_receipt(db, "image", context.owner, marker.get("original_id")) if isinstance(marker, dict) else None
+                    parent = self.store.runtime(db, (original or {}).get("_product_work_key", ""))
+                    if (not parent or not switch_ready(self.store, db, parent, r, now)
+                            or not r.get("provider_account_identity") or not r.get("provider_binding_id")
+                            or r["provider_account_identity"] == original.get("provider_account_identity")
+                            or r["provider_binding_id"] == original.get("provider_binding_id")
+                            or not archived_exit(self.store, db, original, commit=final_guard, queued_owner=context.owner)):
+                        raise AdmissionLost("retired image authority changed before send")
                 if r.get("_confirmed_terminal_successor") is not None:
                     from services.confirmed_terminal_attempt import validate_image_receipt
                     validate_image_receipt(self.store, db, context.owner, r, now)
@@ -4609,12 +4858,33 @@ class PoolAdmission:
                     turn = next((s for s in snapshot.resources if s.key == "chat_turn:" + str(selected_key)), None)
                     if turn is None or turn.occupied is None or turn.occupied > turn.capacity:
                         snapshot = turn_snapshot(*guard_rows())
-            final_guard.enter_context(self._bounded_account_guard(loaded=True))
+            authority_deadline = getattr(context, "_prepared_authority_deadline", None)
+            remaining_authority = (None if authority_deadline is None else
+                                   max(0.0, authority_deadline - time.monotonic()))
+            if remaining_authority is not None and remaining_authority <= 0:
+                raise AccountAuthorityBusy("account authority busy")
+            final_guard.enter_context(self._bounded_account_guard(loaded=True, max_wait_seconds=remaining_authority))
             current_rows = self._rows()
             if not self._same_account_authority(accounts, current_rows):
                 raise AccountAuthorityBusy("account authority busy")
             selected_rows = [a for a in current_rows if a.get("provider_account_identity") == r.get("provider_account_identity")]
             selected = selected_rows[0] if len(selected_rows) == 1 else None
+            prepared_fence = getattr(context, "_prepared_authority_fence", None)
+            if prepared_fence is not None:
+                fields = _PREPARED_AUTHORITY_FIELDS
+                expected_account, expected_receipt, expected_hash = prepared_fence
+                current_account = (selected.get("provider_account_identity"), selected.get("account_id"),
+                                   selected.get("access_token"), selected.get("source_type")) if selected else None
+                if (current_account != expected_account or tuple(r.get(k) for k in fields) != expected_receipt
+                        or _prepared_request_hash(db, context) != expected_hash):
+                    raise AdmissionLost("original prepared account changed before send")
+                if r.get("provider_binding_id"):
+                    try:
+                        bound_identity = self.accounts.get_bound_account_identity(r["provider_binding_id"])
+                    except RuntimeError:
+                        raise AdmissionLost("original prepared binding changed before send") from None
+                    if bound_identity != r.get("provider_account_identity"):
+                        raise AdmissionLost("original prepared binding changed before send")
             if requested and selected is not None and context.kind == "text" and r.get("_operation", "text") != "image" and r.get("_route", "chat") == "chat":
                 if (selected_route is None
                         or self.accounts._normalize_account_type(selected.get("type")) not in getattr(selected_route, "account_types", selected_route)
@@ -4853,6 +5123,9 @@ class PoolAdmission:
         return heart
 
     def execute(self, context):
+        context._prepared_preserved_cursor = None
+        if hasattr(context, "_prepared_input_identity"):
+            del context._prepared_input_identity
         if self._stop.is_set():
             self._reject_before_send(context, AdmissionLost("PROVIDER_STOPPING"))
             return
@@ -4883,6 +5156,9 @@ class PoolAdmission:
                                   error_code="TASK_INPUT_UNAVAILABLE", _turn_reserved=False, upstream_unfinished=False)
                 return
             if context.kind == "text":
+                # Local to this execution, after the retained input was hashed.
+                # A later database hash alone cannot identify what was prepared.
+                context._prepared_input_identity = (expected_hash, r.get("_input_ref"))
                 # Keep the retained original and its request hash intact.  The
                 # closed compactor returns an execution-only copy, after the
                 # immutable-input check and before the existing send guard.
@@ -4985,6 +5261,37 @@ class PoolAdmission:
             if self._stop.is_set():
                 self._reject_before_send(context, AdmissionLost("PROVIDER_STOPPING"))
                 return
+            if context.kind == "image" and r.get("_retired_image_handoff"):
+                # Image reference upload precedes the generation POST. Check
+                # the withdrawn-account proof before entering the handler as
+                # well as at the later irreversible generation send guard.
+                from services.account_exit import archived_exit
+                from services.retired_image_handoff import switch_ready
+                with self._final_guard_transaction(context) as (db, _accounts, final_guard):
+                    current = self.store.read_receipt(db, "image", context.owner, context.request_id)
+                    marker = (current or {}).get("_retired_image_handoff")
+                    original = self.store.read_receipt(db, "image", context.owner, marker.get("original_id")) if isinstance(marker, dict) else None
+                    parent = self.store.runtime(db, (original or {}).get("_product_work_key", ""))
+                    now = float(self.clock())
+                    if (not current or current.get("_claim_id") != context.claim or current.get("status") != "running"
+                            or not _live_claim_deadline(current, now) or not parent
+                            or not switch_ready(self.store, db, parent, current, now)
+                            or not archived_exit(self.store, db, original, commit=final_guard, queued_owner=context.owner)):
+                        raise AdmissionLost("retired image authority changed before preparation")
+            if context.kind == "image" and r.get("_image_quota_failover") and r.get("_completion_of"):
+                from services.account_exit import archived_exit
+                from services.generation_completion import replacement_send_allowed
+                with self._final_guard_transaction(context) as (db, _accounts, final_guard):
+                    current = self.store.read_receipt(db, "image", context.owner, context.request_id)
+                    root = self.store.read_receipt(db, "image", context.owner, r["_completion_of"])
+                    retired = (root or {}).get("_retired_image_handoff")
+                    if retired is not None:
+                        origin = self.store.read_receipt(db, "image", context.owner, retired.get("original_id")) if isinstance(retired, dict) else None
+                        if (not current or current.get("_claim_id") != context.claim or current.get("status") != "running"
+                                or not _live_claim_deadline(current, float(self.clock()))
+                                or not replacement_send_allowed(self.store, db, "image", context.owner, context.request_id, current)
+                                or not origin or not archived_exit(self.store, db, origin, commit=final_guard, queued_owner=context.owner)):
+                            raise AdmissionLost("retired quota origin changed before preparation")
             with executing(context):
                 self.handlers[context.kind](context, body)
                 if context.preparation_lost:
@@ -5006,6 +5313,9 @@ class PoolAdmission:
                         reset_unsent_image_attempt(context.kind, r)
                     self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
         finally:
+            if hasattr(context, "_prepared_input_identity"):
+                del context._prepared_input_identity
+            context._prepared_preserved_cursor = None
             done.set()
             heart.join()
             with self.store.transaction() as db:
@@ -5061,6 +5371,8 @@ def configure_original_task_admission():
     text_task_service.admission = admission
     admission.listing_text = text_task_service
     image_task_service.admission = admission
+    from services.listing_program import configured_executor
+    admission.listing_executor = configured_executor(text_task_service, image_task_service)
     from services.work_lifecycle import WorkLifecycleService
     admission.work_lifecycle = WorkLifecycleService(text_task_service, image_task_service)
     from services.generation_completion import GenerationCompletionService

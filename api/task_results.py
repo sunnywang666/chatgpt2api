@@ -174,12 +174,18 @@ def create_router() -> APIRouter:
             compatibility, result, result_ready = await run_in_threadpool(
                 _image_projection, receipt, request, private_bound=private_bound)
 
+        retired_image = None
+        if private_bound and kind == "image" and receipt.get("_retired_image_reservation"):
+            from services.retired_image_handoff import read_projection
+            retired_image = await run_in_threadpool(read_projection, image_task_service.store, owner, receipt)
+
         return JSONResponse({
             "protocol": "task-result-v1",
             "kind": kind,
             "request_id": request_id,
             "status": _status(kind, receipt),
             "result_ready": result_ready,
+            **({"retired_image_successor": retired_image} if retired_image else {}),
             **({"original_read_stop_reason": "ORIGINAL_RESULT_NO_FINAL"}
                if private_bound and kind == "text" and not result_ready and _original_read_stop(receipt, request_id)
                else {}),

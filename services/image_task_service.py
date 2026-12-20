@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from services.receipt_inputs import _request_hash, _clean, UNRECOVERABLE_QUALIFIED_READS
 from services.image_thread import (PROTOCOL as IMAGE_THREAD_PROTOCOL, ImageThreadError, input_fields, accept_thread, public_thread, finished_parent, saved_image_bytes, source_fingerprint)
 
 import json
@@ -20,7 +21,7 @@ from services.config import DATA_DIR, config
 from services.task_store import (TaskStore, recovery_control, pending_image_result_ids,
                                  image_poll_window, lease_may_be_live, scheduling_time, has_prior_image_slot)
 from services.pool_admission import image_result_stage
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from services.request_context import (current_request, AdmissionLost, bounded_lock, operation_budget,
                                       operation_deadline, operation_remaining, manual_conversation_read_budget)
 from utils.log import logger
@@ -36,7 +37,6 @@ TASK_STATUS_ERROR = "error"
 TERMINAL_STATUSES = {TASK_STATUS_SUCCESS, TASK_STATUS_ERROR}
 UNFINISHED_STATUSES = {TASK_STATUS_QUEUED, TASK_STATUS_RUNNING}
 UNRECOVERABLE_MIN_AGE_SECONDS = 15.0 * 60.0
-UNRECOVERABLE_QUALIFIED_READS = 3
 IMAGE_ACTIVE_BUDGET_SECONDS = 300.0
 
 
@@ -78,10 +78,6 @@ def _timestamp(value: object) -> float:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except Exception:
         return 0.0
-
-
-def _clean(value: object, default: str = "") -> str:
-    return str(value or default).strip()
 
 
 def _owner_id(identity: dict[str, object]) -> str:
@@ -409,49 +405,6 @@ def _latest_completed_manual_image_turn(
         raise ConversationImageAdoptionError("latest manual request has no completed image")
     records.sort(key=lambda record: path.index(_clean(record.get("message_id"))))
     return request_message_id, records[-1], current_node
-
-
-def _request_hash(mode: str, payload: dict[str, Any]) -> str:
-    """Hash the immutable task request without persisting prompts or image bytes."""
-    image_hashes = []
-    for item in payload.get("images") or []:
-        if isinstance(item, tuple) and item and isinstance(item[0], bytes):
-            image_hashes.append(hashlib.sha256(item[0]).hexdigest())
-    mask_hashes = []
-    for item in payload.get("mask") or []:
-        if isinstance(item, tuple) and item and isinstance(item[0], bytes):
-            mask_hashes.append(hashlib.sha256(item[0]).hexdigest())
-    contract = {
-        "mode": mode,
-        "prompt_sha256": hashlib.sha256(_clean(payload.get("prompt")).encode("utf-8")).hexdigest(),
-        "model": _clean(payload.get("model"), "gpt-image-2"),
-        "size": _clean(payload.get("size")),
-        "quality": _clean(payload.get("quality"), "auto"),
-        "provider_binding_id": _clean(payload.get("provider_binding_id")),
-        "provider_account_identity": _clean(payload.get("provider_account_identity")),
-        "client_conversation_id": _clean(payload.get("client_conversation_id")),
-        "conversation_id": _clean(payload.get("conversation_id")),
-        "parent_message_id": _clean(payload.get("parent_message_id")),
-        "retain_conversation": bool(payload.get("retain_conversation")),
-        "image_sha256": image_hashes,
-        "mask_sha256": mask_hashes,
-    }
-    # Keep old task fingerprints unchanged when the caller has no override.
-    if _clean(payload.get("upstream_model")):
-        contract["upstream_model"] = _clean(payload.get("upstream_model"))
-    if "_requested_account_ref" in payload:
-        contract["_requested_account_ref"] = payload["_requested_account_ref"]
-    if "_scheduling" in payload:
-        contract["_scheduling"] = payload["_scheduling"]
-    if "_product_work" in payload:
-        contract["_product_work"] = payload["_product_work"]
-    if "image_account_handoff_v1" in payload:
-        contract["image_account_handoff_v1"] = payload["image_account_handoff_v1"]
-    if "_confirmed_terminal_successor" in payload:
-        contract["_confirmed_terminal_successor"] = payload["_confirmed_terminal_successor"]
-    contract.update(input_fields(payload))
-    encoded = json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _retained_media_sha256(task: dict[str, Any], *, verify_saved_replica: bool) -> list[str]:
@@ -933,8 +886,9 @@ class ImageTaskService:
             if task_key is not None and task_keys is not None:
                 raise ValueError("task_key and task_keys are mutually exclusive")
             keys = [task_key] if task_key is not None else task_keys
-            with self.store.transaction() as db:
+            with ExitStack() as authority, self.store.transaction() as db:
                 self._transaction_local.db = db
+                self._transaction_local.authority = authority
                 try:
                     if keys is None:
                         self._tasks = {key: json.loads(raw) for key, raw in db.execute("SELECT task_key,receipt FROM image_requests")}
@@ -950,6 +904,7 @@ class ImageTaskService:
                     yield db
                 finally:
                     self._transaction_local.db = None
+                    self._transaction_local.authority = None
 
     def resource_occupancy(self) -> dict:
         """Internal aggregate only: keep unfinished original receipts after restart."""
@@ -1649,6 +1604,12 @@ class ImageTaskService:
                                                        marker["previous_request_id"])
                 task["_product_work_key"] = predecessor["_product_work_key"]
                 task["_product_work"] = predecessor["_product_work"]
+            if payload.get("_retired_image_handoff") is not None:
+                from services.retired_image_handoff import attach
+                original = attach(self.store, self._transaction_local.db, owner, task, payload,
+                                  self._transaction_local.authority, time.time())
+                task["_product_work_key"] = original["_product_work_key"]
+                task["_product_work"] = original["_product_work"]
             if is_codex_image_model(task["model"]):
                 task["_route"] = "codex"
                 if any(payload.get(k) for k in ("provider_binding_id", "conversation_id", "parent_message_id", "retain_conversation")):
@@ -1687,7 +1648,7 @@ class ImageTaskService:
             accept_thread(task, self._tasks.values(), payload, mode, output_reader=read_source)
             from services.generation_completion import attach_replacement
             attach_replacement(self.store, self._transaction_local.db, "image", owner, task_id, payload, task)
-            if (task.get("retain_receipt") and not task.get("_completion_of")
+            if (task.get("retain_receipt") and not task.get("_completion_of") and not task.get("_retired_image_handoff")
                     and not task.get("_confirmed_terminal_successor") and task.get("_route", "chat") == "chat"):
                 task["_automatic_generation_recovery"] = True
             from services.workflow_scheduling import prepare_receipt

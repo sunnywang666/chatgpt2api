@@ -9,7 +9,6 @@ import hashlib
 import json
 import math
 
-from services.conversation_binding_service import ConversationBindingError
 
 PROTOCOL = "text-account-handoff-v1"
 FIELD = "_text_account_handoff"
@@ -252,6 +251,7 @@ def original_bound_model_eligibility(original):
 
 
 def reject(code="CHAT_ACCOUNT_HANDOFF_INVALID"):
+    from services.conversation_binding_service import ConversationBindingError
     raise ConversationBindingError("account handoff evidence changed", code=code)
 
 
@@ -326,6 +326,7 @@ def failed_review_resume_at(child, now):
 
 def exhausted_prior_child(store, db, owner, original_id, now, *, historical=False):
     """Read the one bounded first attempt before a final fresh-session handoff."""
+    from services.conversation_binding_service import ConversationBindingError
     from services.text_task_service import TextTaskService
 
     rows = db.execute("SELECT id,request_hash,receipt FROM requests WHERE owner=? AND "
@@ -540,6 +541,7 @@ def _prior_copy_step(receipt):
 
 def _retired_review_proven(store, db, parent, root, first, active_id, now):
     """Recheck the first review only for its already registered, active successor."""
+    from services.conversation_binding_service import ConversationBindingError
     owner, root_id, first_id = parent["owner"], root["request_id"], first["request_id"]
     if not active_id or not review_handoff(root) or not review_handoff(first):
         return False
@@ -663,6 +665,7 @@ def stopped_gallery_send(receipt, now):
 
 def exhausted_listing_handoff_failure(store, db, parent, now, *, rejected_copy=None):
     """Two saved redo sends were exhausted on one exact product chain."""
+    from services.conversation_binding_service import ConversationBindingError
     from services.product_work import _claims, _saved_current_session_result
     from services.text_task_service import TextTaskService
 
@@ -829,6 +832,7 @@ def _later_members_safe(store, db, parent, original_id, now, *, historical=False
 
 def _bound_copy_step_proven(store, db, owner, original_id, original, parent, retained):
     """Prove the saved copy step kept by the closed combined-copy derivation."""
+    from services.conversation_binding_service import ConversationBindingError
     from services.category_directory_derivation import derive_retained_input
     from services.text_task_service import TextTaskService
 
@@ -959,7 +963,7 @@ def _archived_gallery_branch(store, owner, original, previous):
         seen.add(cursor)
 
 
-def _queued_source(store, db, owner, rid, digest, old, child_id, *, completed_read=False):
+def _queued_source(store, db, owner, rid, digest, old, child_id, *, now, completed_read=False):
     """Only a never-claimed listing turn or its exact committed replacement."""
     from services.product_work import (_cancel_unsent_eligible, _cancelled_unsent_step,
         _key, _saved_current_session_result, admission_control)
@@ -974,6 +978,26 @@ def _queued_source(store, db, owner, rid, digest, old, child_id, *, completed_re
         departed = archived_exit(store, db, old, queued_owner=owner)
     except AccountStateBusy:
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+    if old.get("_listing_program") and ((old.get("status") == "queued" and not child_id)
+                                        or (old.get("status") == "cancelled" and child_id)):
+        from services.listing_program import queued_handoff_context
+        parent = store.runtime(db, old.get("_product_work_key", ""))
+        try:
+            transfer = queued_handoff_context(store, db, owner, old, parent or {}, child_id, departed=departed)
+        except (ValueError, KeyError, TypeError, OSError):
+            reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
+        old["_archived_account_exit"] = departed
+        old["_queued_transfer"] = transfer
+        return digest, old, parent
+    if not old.get("_listing_program") and review_handoff(old):
+        from services.retired_image_handoff import legacy_review_context
+        parent = store.runtime(db, old.get("_product_work_key", ""))
+        transfer = legacy_review_context(store, db, owner, old, parent or {}, now, child_id=child_id)
+        if transfer is not None:
+            old["_archived_account_exit"] = departed
+            old["_legacy_retired_review"] = True
+            old["_queued_transfer"] = transfer
+            return digest, old, parent
     steps = ("direct-listing.content.copy:", "direct-listing.generic.recovery:", "direct-listing.gallery.review:")
     # A re-added login must block fresh work, but cannot revoke the proof
     # behind an already saved replacement. Only a read-only GET can use it.
@@ -1085,12 +1109,13 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
     original.pop("_verified_gallery", None)
     original.pop("_gallery_continuation", None)
     original.pop("_queued_transfer", None)
+    original.pop("_legacy_retired_review", None)
     original.pop("_archived_account_exit", None)
     if allow_queued and original.get("status") in {"queued", "cancelled"}:
         if mode is not None or failed_copy_result is not None:
             reject()
         return _queued_source(store, db, owner, original_id, row[0], original, registered_child,
-                              completed_read=completed_read)
+                              now=now, completed_read=completed_read)
     non_text = _non_text_recognition(original)
     correction = (_missing_copy_correction(store, db, owner, original, now,
                                            historical=allow_late_original)
@@ -1242,6 +1267,7 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
 
 def _codex_fallback_context(store, db, owner, parent, receipt, body):
     """Accept only a saved native fallback with its server-owned origin chain."""
+    from services.conversation_binding_service import ConversationBindingError
     from services.codex_text_fallback import validate_prepared
 
     original_id = receipt.get("_codex_fallback_of")
@@ -1398,7 +1424,7 @@ def body_from_source(original_id, digest, original, parent, payload,
             or original["status"] == "succeeded" and not unavailable and original_id not in {
                 ref.get("request_id") for ref in payload.get("context_refs", []) if isinstance(ref, dict)}
             or not isinstance(payload.get("messages"), list) or not payload["messages"]
-            or not isinstance(refs, list) or len(refs) > 8
+            or not isinstance(refs, list) or (len(refs) > 8 and not (queued and original.get("_listing_program")))
             or not (non_text or unavailable) and not refs
             or not TextTaskService._json_exportable(payload["messages"])):
         reject()
@@ -1451,6 +1477,7 @@ def order_link(previous, child):
 
 def gallery_history(store, db, parent, original, child, now):
     """Prove the frozen first switch even after its child has itself retired."""
+    from services.conversation_binding_service import ConversationBindingError
     from services.product_work import _gallery_evidence
     owner, rid = parent["owner"], original["request_id"]
     try:

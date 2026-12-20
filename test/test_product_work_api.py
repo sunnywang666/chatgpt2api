@@ -1083,6 +1083,19 @@ def test_protocol_only_negotiation_never_waits_for_account_capacity(monkeypatch)
         assert contract.status_code == 200
         assert contract.json()["protocol"] == "product-work-v1"
         assert "product_count_limit" not in contract.json()
+        assert "product_program_saved_procurement" not in contract.json()
+        assert "product_program_prepared_content" not in contract.json()
+        assert "product_program_prepared_image" not in contract.json()
         assert calls == []
         assert client.get(path, headers=headers).json()["product_count_limit"] == 6
+        assert calls == [1]
+        monkeypatch.setattr(product_works, "get_product_work_service", lambda: SimpleNamespace(
+            text=SimpleNamespace(admission=SimpleNamespace(listing_executor=object()))))
+        active = client.get(path + "?protocol_only=true", headers=headers)
+        assert active.status_code == 200
+        assert active.json()["product_program_saved_procurement"] is True
+        assert active.json()["product_program_prepared_content"] is True
+        assert active.json()["product_program_prepared_image"] is True
+        assert active.json()["product_program_prefix"] is True
+        assert active.json()["product_program_series"] is True
         assert calls == [1]

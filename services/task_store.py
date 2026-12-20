@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 from contextlib import contextmanager
+import fcntl
 import json
 import math
 import os
@@ -419,12 +420,14 @@ _CLAIM_METADATA = "CAST(json_remove(receipt,'$.content','$.data') AS TEXT)"
 # Keep small scheduling keys before the large metadata in the existing
 # covering index. SQLite maintains these expressions in the receipt write,
 # even for legacy SQL writers. No cross-transaction occupancy cache.
-# coalesce(...,NULL) preserves SQL types (including numeric lookalikes)
-# without SQLite 3.45's JSON subtype, even when used in an OR scan.
-_CLAIM_STATUS = "coalesce(json_extract(receipt,'$.status'),NULL)"
-_CONVERSATION = "coalesce(json_extract(receipt,'$.conversation_id'),NULL)"
-_SUCCESSOR_PARENT = "coalesce(json_extract(receipt,'$._supersedes_request_id'),NULL)"
-_SUCCESSOR_FALLBACK = "coalesce(json_extract(receipt,'$._codex_fallback_of'),NULL)"
+# On SQLite 3.46.1, COALESCE(json_extract(...), NULL) in an OR scan
+# reopens the full receipt and decodes saved images for every status check.
+# The CASE expression is read from the index even on that runtime. Avoid a
+# TEXT cast: a numeric lookalike must never match a real conversation ID.
+_CLAIM_STATUS = "CASE WHEN 1 THEN json_extract(receipt,'$.status') END"
+_CONVERSATION = "CASE WHEN 1 THEN json_extract(receipt,'$.conversation_id') END"
+_SUCCESSOR_PARENT = "CASE WHEN 1 THEN json_extract(receipt,'$._supersedes_request_id') END"
+_SUCCESSOR_FALLBACK = "CASE WHEN 1 THEN json_extract(receipt,'$._codex_fallback_of') END"
 _PENDING_COMPLETION = ("CASE WHEN json_type(receipt,'$._completion')='object' AND "
                        "coalesce(json_extract(receipt,'$._completion.state'),'') "
                        "NOT IN ('completed','result_ready') THEN 1 ELSE 0 END")
@@ -637,6 +640,8 @@ def _unpack(value):
 class _ReceiptConnection(sqlite3.Connection):
     """Only opaque wakeups travel between a transaction and local subscribers."""
     product_keys = None
+    listing_ready = False
+    listing_probe_keys = None
 
 
 def _product_changed(db, kind, owner, request_id, receipt):
@@ -653,6 +658,11 @@ def _product_changed(db, kind, owner, request_id, receipt):
                     and isinstance(account, str) and account and not receipt.get("_recovery_paused")
                     and not receipt.get("_send_hold") and receipt.get("_route") != "codex"
                     and (receipt.get("content") if kind == "text" else receipt.get("data")))
+    if source == "internal:listing" and receipt.get("_listing_program"):
+        if db.in_transaction and can_continue:
+            from services.listing_program import on_saved
+            on_saved(db, kind, owner, request_id, receipt)
+        can_continue = False
     if kind == "text" and source == "internal:listing" and can_continue and receipt.get("_listing_more"):
         if db.in_transaction:
             from services.listing_sequence import record_answer
@@ -668,6 +678,8 @@ class _LocalWriteOrder:
         self.condition = threading.Condition()
         self.turns = []
         self.product_listeners = {}
+        self.listing_signal = threading.Event()
+        self.listing_result_keys = set()
         # Only bridge the live response-to-next-turn gap. No reservation
         # survives a restart, a listener disconnect or an abandoned tail.
         self.turn_handoffs = {}
@@ -932,6 +944,12 @@ class TaskStore:
         finally:
             db.close()
         # Exceptions (including a commit failure) never reach this point.
+        if getattr(db, "listing_ready", False):
+            self._local_order.listing_signal.set()
+        if pending := getattr(db, "listing_probe_keys", None):
+            with self._local_order.condition:
+                self._local_order.listing_result_keys.update(pending)
+            self._local_order.listing_signal.set()
         if changes := getattr(db, "product_keys", None):
             self._local_order.committed(changes)
 
@@ -1045,22 +1063,31 @@ class TaskStore:
         cls.set_runtime(db, "acceptance_sequence", value)
         return value
 
+    @contextmanager
+    def input_directory(self, *, review=False):
+        # Several writers create a file before acquiring their receipt
+        # transaction. Only an original-intake review needs exclusive access
+        # to this directory. It never waits for a writer holding a file.
+        directory = os.open(self.input_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(directory, (fcntl.LOCK_EX | fcntl.LOCK_NB) if review else fcntl.LOCK_SH)
+            yield directory
+        finally:
+            os.close(directory)
+
     def save_input(self, body):
         if self.input_dir.is_symlink():
             raise ValueError("private input directory is not a real directory")
         self.input_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.input_dir, 0o700)
         name = uuid.uuid4().hex + ".json"
-        fd = os.open(self.input_dir / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(_pack(body), handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        directory = os.open(self.input_dir, os.O_RDONLY)
-        try:
+        with self.input_directory() as directory:
+            fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(_pack(body), handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.fsync(directory)
-        finally:
-            os.close(directory)
         return name
 
     def load_input(self, name):
@@ -1160,7 +1187,11 @@ class TaskStore:
         where = (" WHERE (" + " OR ".join(conditions) + ")" if conditions
                  else " WHERE 0" if statuses is not None else "")
         if turn_only:
-            where += (" AND " if where else " WHERE ") + f"{_TURN_EVIDENCE}=1"
+            # A bound program can own the interval between materializing its
+            # successor and claiming it. Keep those queued rows in the narrow
+            # send guard too, using the existing covering projection.
+            where += ((" AND " if where else " WHERE ") + f"({_TURN_EVIDENCE}=1 OR "
+                      f"({_CLAIM_STATUS}='queued' AND instr({_CLAIM_METADATA}, '\"_listing_program\"')>0))")
         # The send guard also needs a few successful text corrections. Never
         # apply this text-only predicate to historical image metadata.
         text_where = where

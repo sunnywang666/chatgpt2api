@@ -74,6 +74,23 @@ def _validate(owner, turns, source):
         _require(prompt.get("responseRule") == (final_rule if index == len(turns) else _ACK))
 
 
+def used_template(body, client, frozen_hash):
+    """Recover only the original encoding covered by the preactivation hash."""
+    from itertools import combinations
+    from services.receipt_inputs import text_request_hash
+
+    template = {k: v for k, v in body.items() if k not in _CURSOR}
+    template["client_conversation_id"] = client
+    # The original HTTP body may have omitted cursor fields or set them
+    # explicitly to null. Never choose a shape without the original hash.
+    for count in range(len(_CURSOR) + 1):
+        for fields in combinations(_CURSOR, count):
+            value = {**template, **dict.fromkeys(fields)}
+            if text_request_hash(value) == frozen_hash:
+                return value
+    _require(False)
+
+
 def _submission(service, owner, turns, source):
     _require(service.admission is not None)
     _validate(owner, turns, source)
@@ -107,6 +124,9 @@ def require_unreserved_text(store, db, owner, rid):
     if re.fullmatch(_ID, rid):
         permit = store.runtime(db, _scope_key(rid))
         if permit and permit.get("owner") == owner:
+            if permit.get("state") == "program_turn":
+                from services.listing_program import require_registration
+                require_registration(permit, owner, rid)
             _require(permit.get("state") not in ("prepared_series", "activated_series", "series_child"))
 
 
@@ -151,7 +171,8 @@ def prepare(service, owner, turns, source):
                 _require(existing["entries"] == entries and existing["product_ref"] == ref)
                 return _stage_view(existing)
             _require(not store.runtime(db, _key(source, owner, ref))
-                     and store.runtime(db, _group_scope(owner, ref)) is None)
+                     and store.runtime(db, _group_scope(owner, ref)) is None
+                     and store.runtime(db, "listing_program:" + _key(_SOURCE, owner, ref)) is None)
             store.set_runtime(db, _group_scope(owner, ref), rid)
             for item, _ in entries:
                 _require(store.runtime(db, _scope_key(item)) is None
@@ -237,7 +258,10 @@ def _ready(current):
             or current.get("_submission_started") is not True or current.get("_recovery_claim_id")
             or current.get("recovery_claim_id") or current.get("_listing_more") is not True):
         return False
-    content = current.get("content")
+    return procurement_acknowledged(current.get("content"))
+
+
+def procurement_acknowledged(content):
     if not isinstance(content, str):
         return False
     # Match procurementReply's whole-message envelopes. A partial snippet or

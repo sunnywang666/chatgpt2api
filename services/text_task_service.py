@@ -47,6 +47,8 @@ from services.conversation_binding_service import (
 )
 
 
+from services.receipt_inputs import (text_request_hash, verified_terminal_empty, verified_retryable_empty,
+                                     safe_empty_reply_evidence)
 from services.task_store import (EXECUTION_TIMELINE_LIMIT, TaskStore, failed_before_send_timeline,
                                  incomplete_recovery_stopped, recovery_control,
                                  recovery_lease_available, scheduling_time, send_hold_control, sqlite_writer_busy)
@@ -883,78 +885,9 @@ class TextTaskService:
                     and receipt.get("upstream_outcome") == "not_sent"
                     and not receipt.get("_submission_started"))
 
-    @staticmethod
-    def _verified_terminal_empty(receipt):
-        """Only an exact, persisted original-turn proof can open correction."""
-        evidence = receipt.get(TURN_END_EVIDENCE_FIELD)
-        if (receipt.get("route") != "chat" or not receipt.get("_public_session_ref")
-                or receipt.get("status") not in {"unknown", "failed"}
-                or (receipt.get("status") == "failed" and (
-                    receipt.get("error_code") != "RESULT_UNRECOVERABLE" or receipt.get("upstream_outcome") != "unknown"))
-                or receipt.get("recovery_reason") != TextRecoveryReason.REQUEST_RESULT_TERMINAL_EMPTY.value
-                or receipt.get("_upstream_terminal") is not True
-                or receipt.get("recovery_requires_new_conversation") is True
-                or not isinstance(evidence, dict)
-                or set(evidence) != {"conversation_id", "request_message_id", "final_message_id", "observed_at"}
-                or any(not isinstance(evidence.get(k), str) or not evidence[k].strip()
-                       for k in ("conversation_id", "request_message_id", "final_message_id"))
-                or evidence["request_message_id"] != receipt.get("request_message_id")
-                or evidence["final_message_id"] == evidence["request_message_id"]
-                or evidence["conversation_id"] != receipt.get("conversation_id")
-                or type(evidence["observed_at"]) not in {int, float}
-                or not math.isfinite(evidence["observed_at"]) or evidence["observed_at"] <= 0
-                or any(not isinstance(receipt.get(k), str) or not receipt[k]
-                       for k in ("provider_binding_id", "provider_account_identity", "client_conversation_id", "model"))):
-            return None
-        return evidence
-
-    @classmethod
-    def _verified_retryable_empty(cls, receipt):
-        """An ended-empty turn OR a verified empty response after local completion.
-
-        The latter is a one-retry policy, not evidence of remote cancellation.
-        Legacy responses without stream diagnostics need the existing bounded
-        unchanged-result observation; arbitrary timeouts are insufficient.
-        """
-        ended = cls._verified_terminal_empty(receipt)
-        if ended:
-            return {**ended, "retry_parent_message_id": ended["final_message_id"]}
-        evidence = receipt.get("_empty_reply_evidence")
-        if (receipt.get("route") != "chat" or not receipt.get("_public_session_ref")
-                or receipt.get("_forward_protocol") or receipt.get("_operation", "text") != "text"
-                or receipt.get("status") != "unknown" or receipt.get("_executing")
-                or receipt.get("content") or receipt.get("recovery_requires_new_conversation")
-                or not cls._safe_empty_reply_evidence(evidence, receipt)
-                or any(not isinstance(receipt.get(k), str) or not receipt[k] for k in (
-                    "provider_binding_id", "provider_account_identity", "client_conversation_id", "model"))):
-            return None
-        timeline = receipt.get("_execution_timeline") or []
-        stages = {item.get("stage") for item in timeline if isinstance(item, dict)}
-        stream = next((item for item in reversed(timeline) if isinstance(item, dict)
-                       and item.get("stage") == "stream_finished"), {})
-        closed = (stream.get("stream_end") == "done" and not stream.get("sse_error_event")
-                  and not stream.get("sse_parse_errors"))
-        legacy_observed = (not stream and type(receipt.get("_result_wait_ended_at")) in {int, float}
-                           and (receipt.get("_result_no_progress_reads") or 0) >= 3)
-        if (not {"send_call_started", "response_headers_received", "task_finished"} <= stages
-                or not (closed or legacy_observed)):
-            return None
-        return evidence
-
-    @staticmethod
-    def _safe_empty_reply_evidence(evidence, receipt):
-        fields = {"conversation_id", "request_message_id", "final_message_id", "retry_parent_message_id", "observed_at"}
-        if (not isinstance(evidence, dict) or set(evidence) != fields
-                or any(not isinstance(evidence.get(k), str) or not 1 <= len(evidence[k]) <= 200
-                       for k in fields - {"observed_at"})
-                or evidence["conversation_id"] != receipt.get("conversation_id")
-                or evidence["request_message_id"] != receipt.get("request_message_id")
-                or evidence["final_message_id"] == evidence["request_message_id"]
-                or evidence["retry_parent_message_id"] == evidence["request_message_id"]
-                or type(evidence["observed_at"]) not in {int, float}
-                or not math.isfinite(evidence["observed_at"]) or evidence["observed_at"] <= 0):
-            return None
-        return dict(evidence)
+    _verified_terminal_empty = staticmethod(verified_terminal_empty)
+    _verified_retryable_empty = staticmethod(verified_retryable_empty)
+    _safe_empty_reply_evidence = staticmethod(safe_empty_reply_evidence)
 
     @classmethod
     def _fresh_terminal_empty_continuation(cls, previous, correction, recovered):
@@ -3625,26 +3558,7 @@ class TextTaskService:
                 "request identity is required",
                 code="CONVERSATION_BINDING_CONTRACT_INVALID",
             )
-        def immutable(value):
-            # Public multimodal requests are validated into bytes before they
-            # reach the durable service. Hash the bytes without storing another
-            # copy of the image in the receipt or relying on JSON serialization.
-            if isinstance(value, (bytes, bytearray)):
-                data = bytes(value)
-                return {
-                    "$bytes_sha256": hashlib.sha256(data).hexdigest(),
-                    "$bytes_length": len(data),
-                }
-            if isinstance(value, dict):
-                return {str(key): immutable(item) for key, item in value.items()}
-            if isinstance(value, (list, tuple)):
-                return [immutable(item) for item in value]
-            return value
-
-        request_hash = hashlib.sha256(
-            json.dumps(immutable(body), sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-        return request_id, request_hash
+        return request_id, text_request_hash(body)
 
     SUPERSEDE_FIELDS = frozenset({"supersedes_request_id", "client_request_id", "provider_binding_id",
         "provider_account_identity", "client_conversation_id", "conversation_id", "parent_message_id"})
@@ -6814,7 +6728,8 @@ class TextTaskService:
                 allow_queued=queued, registered_child=existing_child and existing_child["request_id"])
             if queued:
                 prepared = old.get("_queued_transfer")
-                if (not prepared or payload["messages"] != [] or payload["context_refs"] != []
+                expected_refs = prepared.get("context_refs") if prepared and old.get("_legacy_retired_review") is True else []
+                if (not prepared or payload["messages"] != [] or payload["context_refs"] != expected_refs
                         or payload.get("image_task_ids", []) != [] or "thinking_effort" in payload
                         or filtered_messages is not None and filtered_messages != prepared["messages"]):
                     raise ConversationBindingError("invalid queued transfer", code="CHAT_ACCOUNT_HANDOFF_INVALID")
@@ -7300,7 +7215,10 @@ class TextTaskService:
                     prepare_receipt(receipt, body.get("_scheduling"), receipt["_source"])
                     if self.admission is None:
                         raise WorkLifecycleError("PRODUCT_WORK_UNAVAILABLE", 503)
-                if retired_sources and retired_sources[0].get("_listing_first"):
+                # Adopted procurement turns retain their original series proof.
+                # Only the live product program can register their successor.
+                if (retired_sources and retired_sources[0].get("_listing_first")
+                        and not retired_sources[0].get("_listing_program")):
                     from services.listing_sequence import attach_archived_successor
                     attach_archived_successor(self.store, db, owner, retired_sources[0], receipt, product)
                 parent = ensure_product_work(self.store, db, "text", owner, request_id, receipt,
@@ -7889,6 +7807,16 @@ class TextTaskService:
                     or preserve_submission_parent) and not missing_attempt:
                 # The immutable predecessor link keeps its submitted root;
                 # request_parent_message_id records the actual fresh tool tail.
+                ctx = current_request.get()
+                if (claim and ctx is not None and ctx.claim == claim and ctx.request_id == request_id
+                        and ctx.owner == owner and cursor.get("_submission_parent_message_id")
+                        and cursor.get("request_parent_message_id")):
+                    # Only this in-memory call may use its freshly verified tail.
+                    # Never replace the predecessor's original submission root.
+                    ctx._prepared_preserved_cursor = (
+                        claim, receipt.get("request_message_id"), receipt.get("conversation_id"),
+                        receipt.get("_submission_parent_message_id"), cursor["request_parent_message_id"],
+                        cursor["_submission_parent_message_id"])
                 cursor = {k: v for k, v in cursor.items() if k != "_submission_parent_message_id"}
             self._update(owner, request_id, **cursor)
         if body.get("_forward"):

@@ -162,7 +162,7 @@ class WaitingRequest:
         for value in (self.bound_account, self.order_group, self.fair_group, self.fair_subgroup):
             if value is not None:
                 _name(value)
-        if self.product_lane not in {None, 'new', 'continuation'}:
+        if self.product_lane not in {None, 'new', 'continuation', 'program'}:
             raise InvalidSnapshot('invalid product lane')
         _unique_needs(self.needs)
 
@@ -493,14 +493,15 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
                             return dispatch
         return None
 
-    # Existing continuations and true non-product traffic share the established
-    # source/group rotation.  Fresh products are a separate last phase, so a
-    # cursor pointing at a product-new workflow cannot jump ahead of ready
-    # continuations. `product_lane` is trusted adapter data, never a name
-    # inferred from another workflow's fair_group.
-    primary = [request for request in pending if request.product_lane != 'new']
+    # Return the admitted program's next eligible turn to its account before
+    # an independent chat can take the place. A blocked program never prevents
+    # other work from using an available account. Preserve rotation per lane.
+    programs = [request for request in pending if request.product_lane == 'program']
+    primary = [request for request in pending if request.product_lane in {None, 'continuation'}]
     fresh_products = [request for request in pending if request.product_lane == 'new']
-    dispatch = scan(primary)
+    dispatch = scan(programs)
+    if dispatch is None:
+        dispatch = scan(primary)
     if dispatch is None:
         dispatch = scan(fresh_products)
     if dispatch is not None:

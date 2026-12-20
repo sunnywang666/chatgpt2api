@@ -12,6 +12,7 @@ on:
       - .github/workflows/docker-publish.yml
       - tools/ci/provider-company-queue-fallback.sh
       - api/product_works.py
+      - api/listing_programs.py
       - api/ai.py
       - api/app.py
       - api/chat_requests.py
@@ -26,6 +27,7 @@ on:
       - api/generation_completion.py
       - services/generation_completion.py
       - services/image_quota_successor.py
+      - services/retired_image_handoff.py
       - test/test_generation_completion.py
       - test/test_image_quota_successor.py
       - test/test_image_account_handoff.py
@@ -81,6 +83,8 @@ on:
       - test/test_product_work_api.py
       - test/test_product_work_admission.py
       - test/test_original_procurement_intake.py
+      - test/test_listing_program.py
+      - test/test_listing_program_adoption.py
       - test/test_result_commit_recovery.py
       - test/test_admission_planner.py
       - test/test_bound_text_archive.py
@@ -97,8 +101,11 @@ on:
       - services/product_work.py
       - services/original_procurement.py
       - services/listing_sequence.py
+      - services/listing_program.py
+      - services/listing_program_adoption.py
       - scripts/review_original_procurement.py
       - services/content_filter.py
+      - services/receipt_inputs.py
       - services/task_store.py
       - services/text_task_service.py
       - services/public_chat_service.py
@@ -237,6 +244,8 @@ jobs:
             test/test_key_policy_http.py \
             test/test_original_operation_budget.py \
             test/test_product_compact_successor.py \
+            test/test_listing_program.py \
+            test/test_listing_program_adoption.py \
             test/test_completed_image_continuation.py &
           admission_pid=$!
           run_suite recovery \

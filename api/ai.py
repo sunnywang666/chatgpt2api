@@ -226,7 +226,13 @@ class AccountHandoffRequest(BaseModel):
     @model_validator(mode="after")
     def versioned_unavailable_session(self):
         if self.mode == "queued_unsent":
-            if self.messages or self.context_refs or self.thinking_effort or self.image_task_ids or self.failed_copy_result:
+            # One expected copy proof is accepted only for a review-shaped
+            # request; the service must still prove the retired image chain.
+            step = self.product_work.get("step_ref")
+            review_ref = (len(self.context_refs) == 1 and isinstance(step, str)
+                          and step.startswith("direct-listing.content.main-image-review:")
+                          and bool(step[len("direct-listing.content.main-image-review:"):]))
+            if self.messages or self.context_refs and not review_ref or self.thinking_effort or self.image_task_ids or self.failed_copy_result:
                 raise ValueError("queued handoff uses only frozen source input")
         elif not self.messages:
             raise ValueError("handoff messages required")
@@ -964,6 +970,9 @@ def create_router() -> APIRouter:
             raise HTTPException(404, detail={"code": "TASK_NOT_FOUND"})
         require_chat_text_policy(identity)
         return identity, source
+
+    from api.listing_programs import install_listing_routes
+    install_listing_routes(router, text_task_service, workbench_input_identity)
 
     @router.post("/api/conversation-bindings/text-requests/{request_id}/cancel-unsent")
     async def cancel_unsent_text(request_id: str, body: OrdinaryUnsentCancellationRequest, request: Request,

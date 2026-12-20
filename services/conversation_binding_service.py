@@ -23,6 +23,7 @@ from services.request_context import (ARCHIVE_OPERATION_BUDGET_SECONDS, bounded_
                                       manual_conversation_read_budget, operation_budget,
                                       operation_effective_deadline, current_operation_deadline,
                                       current_request)
+from services.receipt_inputs import TERMINAL_EMPTY_REASON, TURN_END_EVIDENCE_FIELD
 from services.task_store import sqlite_diagnostics
 from utils.helper import UpstreamHTTPError
 from utils.log import logger
@@ -39,7 +40,7 @@ class TextRecoveryReason(str, Enum):
     REQUEST_RESULT_INCOMPLETE = "REQUEST_RESULT_INCOMPLETE"
     REQUEST_CONVERSATION_ADVANCED = "REQUEST_CONVERSATION_ADVANCED"
     REQUEST_RESULT_NOT_FOUND = "REQUEST_RESULT_NOT_FOUND"
-    REQUEST_RESULT_TERMINAL_EMPTY = "REQUEST_RESULT_TERMINAL_EMPTY"
+    REQUEST_RESULT_TERMINAL_EMPTY = TERMINAL_EMPTY_REASON
     REQUEST_RESULT_NON_TEXT = "REQUEST_RESULT_NON_TEXT"
     REQUEST_CONVERSATION_UNATTRIBUTABLE = "REQUEST_CONVERSATION_UNATTRIBUTABLE"
     REQUEST_CONVERSATION_SCAN_INCOMPLETE = "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
@@ -49,7 +50,6 @@ class TextRecoveryReason(str, Enum):
 _ACTIVE_TEXT_RESULT_STATUSES = frozenset({"in_progress", "running", "pending", "queued"})
 _PARTIAL_TEXT_RESULT_STATUS = "finished_partial_completion"
 NON_TEXT_RESULT_FIELD = "_non_text_result"
-TURN_END_EVIDENCE_FIELD = "_turn_end_evidence"
 COMPLETED_SUCCESSOR_EVIDENCE_FIELD = "_completed_successor_evidence"
 RESULT_OBSERVATION_FIELD = "_original_result_observation"
 OBSERVED_CONTENT_TYPES = frozenset({"text", "code", "execution_output", "thoughts", "reasoning_recap"})
@@ -1502,6 +1502,16 @@ class ConversationBindingService:
             if pending and any(conversation_id not in failed_reads
                                for conversation_id in pending):
                 break
+            # After head drift there is no offset to defend. A fresh list can
+            # use up the whole read window before a single known detail GET
+            # reaches the account. Give due local waits their original turn
+            # first. This pass cannot certify coverage or a unique match.
+            if scan.get("restart_from_head") and any(
+                failure["error"].get("read_stage") == "account_wait"
+                and failure["next_at"] <= time.time()
+                for failure in failed_reads.values()
+            ):
+                break
             # Bound each persisted candidate window, then inspect it before
             # continuing from the accumulated upstream offset in another
             # recovery round. This keeps the receipt small without turning the
@@ -1591,10 +1601,10 @@ class ConversationBindingService:
 
             scan["conversation_ids"].extend(page_ids)
             scan["next_offset"] += len(raw_page_ids)
+            # An empty terminal page does not advance the offset. Its preceding
+            # full page was just revalidated and remains the offset's proof.
             if raw_page_ids:
                 scan["page_anchor"] = {"offset": page_offset, "ids": raw_page_ids}
-            else:
-                scan.pop("page_anchor", None)
             scan.pop("restart_from_head", None)
             dispatch_at = cls._receipt_dispatch_time(receipt)
             covered_by_time = (
@@ -1689,8 +1699,9 @@ class ConversationBindingService:
             first = min(failed_reads.values(), key=lambda row: row["next_at"])
             failure = last_failure or ConversationBindingError(
                 "candidate reads remain unresolved", code=first["code"],
-                recovery_scan=scan, recovery_read_error=first["error"],
+                recovery_read_error=first["error"],
             )
+            failure.recovery_scan = cls._scan_checkpoint(scan)
             failure.retry_after = max(1, math.ceil(first["next_at"] - time.time()))
             raise failure
         if not matches:
@@ -1709,6 +1720,10 @@ class ConversationBindingService:
         # Use a fresh bounded window for the exact matched conversation. A full
         # account scan may already have consumed nearly all of the 20-second
         # budget, while the durable recovery claim lasts 60 seconds.
+        # A new empty head has no offset to certify. In that case the saved
+        # checkpoint still asks for a fresh head. Only after that list GET
+        # returns empty again with the same checked match may we read it.
+        scan = cls._scan_checkpoint(scan)
         if receipt.get(RECOVERY_CONVERSATION_SCAN_FIELD) != scan:
             raise cls._scan_incomplete(scan)
 
@@ -1925,12 +1940,35 @@ class ConversationBindingService:
         }
 
     @staticmethod
+    def _scan_checkpoint(scan: dict[str, Any] | None, *, refresh_match: bool = False) -> dict[str, Any] | None:
+        # A moved head can be disjoint from the previous pending details.
+        # Their union may exceed the number of entries seen in the *new*
+        # list. Keep all detail evidence, but never advance a list offset
+        # to fit it or persist a cursor the two receipt readers will reject.
+        # If the final exact GET failed, a competing reply may have appeared
+        # during the cooldown. Preserve the match and check the list again.
+        if (scan and not scan.get("restart_from_head")
+                and (refresh_match or scan["next_offset"] < len(scan["conversation_ids"]))):
+            if (scan["coverage_complete"] and not scan.get("failed_reads")
+                    and scan["next_index"] == len(scan["conversation_ids"])
+                    and len(scan["matches"]) == 1):
+                # Completed nonmatches from an earlier head need not fit in
+                # the shorter page. Never discard a pending or failed detail.
+                scan = dict(scan, conversation_ids=[scan["matches"][0]["conversation_id"]], next_index=1)
+                if scan["next_offset"] and not refresh_match:
+                    return scan
+            scan = dict(scan, next_offset=0, coverage_complete=False, time_order_valid=False,
+                        last_update_time=None, restart_from_head=True)
+            scan.pop("page_anchor", None)
+        return scan
+
+    @staticmethod
     def _scan_incomplete(scan: dict[str, Any] | None = None) -> ConversationBindingError:
         return ConversationBindingError(
             "bounded recent conversation scan is incomplete",
             code="CONVERSATION_OUTCOME_UNKNOWN",
             recovery_reason=TextRecoveryReason.REQUEST_CONVERSATION_SCAN_INCOMPLETE.value,
-            recovery_scan=scan,
+            recovery_scan=ConversationBindingService._scan_checkpoint(scan),
         )
 
     @staticmethod
@@ -1961,7 +1999,7 @@ class ConversationBindingService:
         return ConversationBindingError(
             "bounded recent conversation read failed",
             code=code if code in _READ_CODES else "RECOVERY_READ_FAILED",
-            recovery_scan=scan,
+            recovery_scan=ConversationBindingService._scan_checkpoint(scan, refresh_match=phase == "matched_conversation"),
             recovery_read_error=safe_evidence,
         )
 
