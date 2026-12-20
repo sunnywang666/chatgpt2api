@@ -956,8 +956,10 @@ def _archived_gallery_branch(store, owner, original, previous):
                 or prior.get("parent_message_id") in seen or not isinstance(frozen, dict)
                 or frozen.get("product_work") != prior["_product_work"]
                 or not Text._workbench_input_at_parent(owner, member["request_id"], digest, prior, frozen, cursor)
-                or any(prior.get(k) not in (None, cursor)
-                       for k in ("_submission_parent_message_id", "request_parent_message_id"))):
+                # Older receipts store a missing request parent as "". The
+                # original hashed input above must still point to this reply.
+                or prior.get("_submission_parent_message_id") not in (None, cursor)
+                or prior.get("request_parent_message_id") not in (None, "", cursor)):
             reject()
         cursor = prior["parent_message_id"]
         seen.add(cursor)

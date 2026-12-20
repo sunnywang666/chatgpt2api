@@ -1979,7 +1979,7 @@ class PoolAdmission:
                     except (ValueError, TypeError, KeyError):
                         continue
                     if child:
-                        dependent.append((owner, request_id, receipt, child))
+                        dependent.append((owner, request_id, receipt, child, receipt["_attempt_finished_at"]))
             receipts = text_receipts + image_receipts
             from services.text_task_service import TextTaskService
             rows = []
@@ -1988,6 +1988,16 @@ class PoolAdmission:
                 if (receipt.get("status") not in {"unknown", "failed", "error"}
                         and not (kind == "text" and TextTaskService._completed_reserved_original_recheck(receipt, now))):
                     continue
+                if (kind == "text" and receipt.get("_attempt_finished_at") and receipt.get("_listing_program")
+                        and "text" in self.recoveries):
+                    from services.listing_program import due_program_original
+                    try:
+                        check = due_program_original(self.store, db, row[1], row[2], receipt, now)
+                    except (KeyError, ValueError, TypeError, AttributeError):
+                        check = None
+                    if check:
+                        dependent.append((row[1], row[2], receipt, None, check[1]))
+                        continue
                 raw = TextTaskService._recovery_due_at(receipt) if kind == "text" else receipt.get("next_poll_at")
                 due_at = scheduling_time(raw, missing=0.0)
                 if due_at is not None and due_at <= now:
@@ -2035,11 +2045,13 @@ class PoolAdmission:
                 except Exception:
                     pass  # Original read handlers retain bounded retry evidence.
                 return
-        for owner, request_id, receipt, child in dependent:
-            ended = scheduling_time(receipt.get("_attempt_finished_at"))
+        for owner, request_id, receipt, child, due_at in dependent:
+            ended = scheduling_time(due_at)
             if ended is None or not recovery_lease_available(receipt, now):
                 continue
             def read_dependent(current_owner, current_id, child_id=child):
+                if child_id is None:
+                    return self.recoveries["text"](current_owner, current_id)
                 return self.dependent_recovery(current_owner, current_id, child_id)
             read_dependent.requires_account = True
             if background:

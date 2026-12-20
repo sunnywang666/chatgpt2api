@@ -314,10 +314,14 @@ def recovered_answer_tails(store):
         ).fetchall()
 
 
-def restore_recovered_answer(store, candidate, stop):
+def restore_recovered_answer(store, candidate, stop, *, background=False):
     import time
     key, owner, rid = candidate
-    with store.transaction(busy_timeout_secs=0.05, writer_deadline=time.monotonic() + 0.05, cancelled=stop) as db:
+    # The allocation loop only tries opportunistically. A dedicated result
+    # worker can wait its turn behind an image commit without blocking
+    # allocation or holding a database lock. Keep stop checks at 50 ms.
+    deadline = time.monotonic() + (5 if background else 0.05)
+    with store.transaction(busy_timeout_secs=0.05, writer_deadline=deadline, cancelled=stop) as db:
         parent = store.runtime(db, key)
         if (not parent or parent.get("state") != "active" or parent.get("source") != _SOURCE
                 or parent.get("owner") != owner or parent.get("results_saved")

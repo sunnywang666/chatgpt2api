@@ -178,7 +178,10 @@ def test_retired_image_uses_only_the_local_result_origin(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["resume", "repeat", "live", "output", "sent", "unknown", "paused", "other", "stopped",
-                                    "observed", "newer"])
+                                    "observed", "newer", "capacity", "capacity-stored", "capacity-started",
+                                    "capacity-prior", "capacity-output", "capacity-pause", "capacity-other",
+                                    "capacity-reason", "capacity-newer", "capacity-marker", "capacity-changed",
+                                    "capacity-claimed", "capacity-sent", "capacity-unknown"])
 def test_pool_resumes_only_an_unsent_retired_image_upload(mode, monkeypatch, tmp_path):
     test_retired_image_source_requires_exact_original_and_proved_history(
         None, "upload-" + mode, monkeypatch, tmp_path)
@@ -638,7 +641,7 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
             with actual.connect() as tx:
                 current = actual.read_receipt(tx, "image", owner, rid)
                 assert tx.execute("SELECT count(*) FROM image_requests WHERE json_type(receipt, '$._retired_image_handoff')='object'").fetchone()[0] == 1
-                if terminal not in {"upload-repeat", "upload-resume"}:
+                if terminal not in {"upload-repeat", "upload-resume"} and not terminal.startswith("upload-capacity"):
                     assert current == failed
                     return
                 assert current["status"] == "queued"
@@ -648,6 +651,64 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
             pool.clock.now += 3
             retry = pool.claim_next()
             assert retry and retry.request_id == rid
+            if terminal.startswith("upload-capacity"):
+                from services.pool_admission import _retain_uncertain_original
+
+                pool._reject_before_send(retry, AdmissionLost("original Chat account capacity changed before send"))
+                pool.clock.now += 2
+                with actual.transaction() as tx:
+                    back = actual.read_receipt(tx, "image", owner, rid)
+                    assert back["status"] == "queued" and back["upstream_outcome"] == "not_sent"
+                    assert back["_execution_timeline"][-1]["reason"] == "chat_capacity_changed"
+                    if terminal == "upload-capacity":
+                        assert not original_send_uncertain("image", back)
+                    else:
+                        # Recreate the prior release's automatic projection, which
+                        # incorrectly counted the upload failure as a generation.
+                        _retain_uncertain_original("image", owner, rid, back)
+                        if terminal == "upload-capacity-started":
+                            back["_submission_started"] = True
+                        if terminal == "upload-capacity-prior":
+                            back["_execution_timeline"].insert(1, {"stage": "send_call_started", "at": pool.clock.now})
+                        if terminal == "upload-capacity-output":
+                            back["result_file_ids"] = ["existing"]
+                        if terminal == "upload-capacity-pause":
+                            parent = actual.runtime(tx, key)
+                            parent["admission_control"]["state"] = "paused"
+                            actual.set_runtime(tx, key, parent)
+                        if terminal == "upload-capacity-other":
+                            back["_execution_timeline"][-1]["request_ref"] = "incorrect"
+                        if terminal == "upload-capacity-reason":
+                            back["_execution_timeline"][-1]["reason"] = "invalid_send_count"
+                        if terminal == "upload-capacity-newer":
+                            back["_execution_timeline"].append({"stage": "execution_claimed", "at": pool.clock.now})
+                        if terminal == "upload-capacity-marker":
+                            back["_execution_timeline"] = [x for x in back["_execution_timeline"]
+                                                           if x["stage"] != "not_submitted_retry_queued"]
+                        if terminal == "upload-capacity-changed":
+                            back["last_recovery_failure"]["phase"] = "different"
+                        if terminal == "upload-capacity-claimed":
+                            back["_claim_id"] = "still-running"
+                            back["_claim_until"] = pool.clock.now + 60
+                        if terminal == "upload-capacity-sent":
+                            back["_send_sequence"] = 1
+                        if terminal == "upload-capacity-unknown":
+                            back["waiting"] = {"reasons": ["provider_result_pending"]}
+                        actual.write_receipt(tx, "image", owner, rid, back)
+                restarted.process_one()
+                completion.process_one()
+                with actual.connect() as tx:
+                    after = actual.read_receipt(tx, "image", owner, rid)
+                    if terminal not in {"upload-capacity", "upload-capacity-stored"}:
+                        assert after == back
+                        assert not sends
+                        return
+                    assert after["status"] == "queued" and not original_send_uncertain("image", after)
+                    assert after["_input_ref"] == failed["_input_ref"] and after["request_hash"] == failed["request_hash"]
+                    assert sum(x["stage"] == "not_submitted_retry_queued" for x in after["_execution_timeline"]) == 1
+                pool.clock.now += 2
+                retry = pool.claim_next()
+                assert retry and retry.request_id == rid
             if terminal == "upload-repeat":
                 pool.execute(retry)
                 pool.clock.now += 1000
