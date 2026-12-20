@@ -1544,3 +1544,50 @@ def test_existing_input_compaction_never_substitutes_a_file_or_reissues_work(run
         saved = store.read_receipt(db, "text", OWNER, ORIGINAL)
         assert saved["_input_ref"] == (other.name if change == "different_receipt" else name)
         assert db.execute("SELECT count(*) FROM requests").fetchone() == (1,)
+
+
+def test_cold_volume_restores_prepared_program_before_any_turn_exists(runtime, tmp_path, monkeypatch):
+    import base64
+    import hashlib
+    import random
+    import sqlite3
+    import tarfile
+    from services.task_store import TaskStore
+    from test.test_listing_program import MEDIA
+
+    source = runtime[2]
+    plan = deepcopy(PLAN)
+    photo = plan["media"][0]
+    raw = random.Random(797).randbytes(288 * 1024)
+    photo.update(data="data:image/jpeg;base64," + base64.b64encode(raw).decode(),
+                 sha256=hashlib.sha256(raw).hexdigest())
+    monkeypatch.setitem(MEDIA, "sha256", photo["sha256"])
+    plan["media"].append({**photo, "sourceImageRef": "second-photo-label"})
+    prepared = p.prepare(source, OWNER, plan)
+    key = p._PROGRAM + p._name(OWNER, PRODUCT)
+    snapshot = tmp_path / "snapshot.sqlite3"
+    with source.connect() as db, sqlite3.connect(snapshot) as saved:
+        assert not list(source.receipts(db))
+        state = source.runtime(db, key)
+        db.backup(saved)
+    original = (source.input_dir / state["input"]).read_bytes()
+    assert original.startswith(b"\x1f\x8b")
+    # A cold volume backup includes the input directory independently of
+    # request rows. A prepared program does not yet have a request receipt.
+    bundle = tmp_path / "volume.tar.gz"
+    with tarfile.open(bundle, "w:gz") as archive:
+        archive.add(snapshot, arcname=source.path.name)
+        archive.add(source.input_dir, arcname=source.input_dir.name)
+    target = tmp_path / "restore"
+    with tarfile.open(bundle, "r:gz") as archive:
+        archive.extractall(target, filter="data")
+    reopened = TaskStore(target / source.path.name)
+    with reopened.connect() as db:
+        assert reopened.runtime(db, key) == state
+        assert not list(reopened.receipts(db))
+    assert (reopened.input_dir / state["input"]).read_bytes() == original
+    assert reopened.load_input(state["input"]) == plan
+    assert p.prepare(reopened, OWNER, plan) == prepared
+    assert not p.ready_keys(reopened)
+    assert p.activate(reopened, OWNER, PRODUCT, ORIGINAL, prepared["activation_id"])["state"] == "ready"
+    assert not p.ready_keys(source)
