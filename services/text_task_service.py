@@ -7132,7 +7132,7 @@ class TextTaskService:
                 if not receipt.get("_input_ref"):
                     # Original ID/hash already matched. Retain the actual input
                     # of a legacy explicitly-unsent retry before accepting it.
-                    receipt.update(_input_ref=self.store.save_input(body),
+                    receipt.update(_input_ref=self.store.save_input(body, listing_turn=source == "internal:listing"),
                                    _sequence=self.store.next_sequence(db),
                                    _source=source or "key:" + owner,
                                    _input_bytes=_retained_size(body),
@@ -7191,7 +7191,9 @@ class TextTaskService:
                 assigned_sequence = self.store.next_sequence(db)
                 if expected_native_sequence is not None and assigned_sequence != expected_native_sequence:
                     raise ConversationBindingError("native no-final acceptance order changed", code="CHAT_SUPERSEDE_INVALID")
-                receipt.update({"_input_ref": _activation["inputs"][0] if _activation is not None else self.store.save_input(body),
+                retained = (_activation["inputs"][0] if _activation is not None
+                            else self.store.save_input(body, listing_turn=source == "internal:listing"))
+                receipt.update({"_input_ref": retained,
                                 "_sequence": assigned_sequence,
                                 "_source": source or "key:" + owner,
                                 "_input_bytes": _retained_size(body),

@@ -1549,6 +1549,7 @@ def test_original_review_reads_large_frozen_turns_without_changing_the_accepted_
     head = read(runtime, "text", OWNER, ORIGINAL)
     name = head["_listing_inputs"][0]
     path = store.input_dir / name
+    assert path.read_bytes().startswith(b"\x1f\x8b")
     assert store.load_input(name) == turns[1]
     if change == "same":
         assert review_intake(store.path, selection, apply=True)["reviewed"] == selection["candidates"]

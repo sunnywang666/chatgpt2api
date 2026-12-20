@@ -5,15 +5,22 @@ import os
 import sqlite3
 import tarfile
 
+import pytest
+
 from services import backup_service
 from services.task_store import TaskStore
 
 
-def test_original_task_backup_restores_private_input_and_committed_wire_prefix(tmp_path, monkeypatch):
+@pytest.mark.parametrize("compressed", [False, True])
+def test_original_task_backup_restores_private_input_and_committed_wire_prefix(tmp_path, monkeypatch, compressed):
     source = tmp_path / "source"
     store = TaskStore(source / "text_tasks.sqlite3")
     body = {"prompt": "original", "images": [("image.png", b"original-image", "image/png")]}
-    ref = store.save_input(body)
+    if compressed:
+        body["image_url"] = "data:image/png;base64," + "YWJj" * 70000
+    ref = store.save_input(body, listing_turn=compressed)
+    raw = (store.input_dir / ref).read_bytes()
+    assert raw.startswith(b"\x1f\x8b") is compressed
     output = store.create_output()
     with store.output_file(output, append=True) as handle:
         handle.write(b"committed-uncommitted")
@@ -39,6 +46,7 @@ def test_original_task_backup_restores_private_input_and_committed_wire_prefix(t
             path.write_bytes(bundle.extractfile(item).read())
             os.chmod(path, item.mode)
     recovered = TaskStore(restored / "text_tasks.sqlite3")
+    assert (recovered.input_dir / ref).read_bytes() == raw
     assert recovered.load_input(ref) == body
     with recovered.output_file(output) as handle:
         assert handle.read() == b"committed"

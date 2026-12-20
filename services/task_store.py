@@ -671,6 +671,40 @@ def _pack_listing(body):
     return ["listing_media", _pack({**body, "media": media})]
 
 
+def _picture_chars(value):
+    if isinstance(value, str):
+        return len(value) if value.startswith("data:image/") else 0
+    if isinstance(value, dict):
+        return sum(_picture_chars(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(_picture_chars(item) for item in value)
+    return 0
+
+
+def _dump_input(handle, packed, *, ascii_only, compact):
+    options = dict(ensure_ascii=ascii_only, separators=(",", ":"), allow_nan=False)
+    if compact:
+        # Base64 carries only six bits per character. Huffman coding removes
+        # this overhead without searching JPEGs for long repeated sequences.
+        encoder = json.JSONEncoder(**options)
+        compressor = zlib.compressobj(1, zlib.DEFLATED, 31, 8, zlib.Z_HUFFMAN_ONLY)
+        size = 0
+        for chunk in encoder.iterencode(packed):
+            part = chunk.encode()
+            size += len(part)
+            if size > LISTING_STREAM_LIMIT:
+                # The previous reader caps expanded gzip, but plain JSON
+                # always retains its existing limits and semantics.
+                handle.seek(0)
+                handle.truncate()
+                break
+            handle.buffer.write(compressor.compress(part))
+        else:
+            handle.buffer.write(compressor.flush())
+            return
+    json.dump(packed, handle, **options)
+
+
 def _read_private_input(handle, read_json):
     # Leave the existing plain JSON path and the operator's binary JSON
     # reader intact. Check the complete gzip member before either reader
@@ -1163,12 +1197,13 @@ class TaskStore:
         finally:
             os.close(directory)
 
-    def save_input(self, body, *, ensure_ascii=False, listing_media=False):
+    def save_input(self, body, *, ensure_ascii=False, listing_media=False, listing_turn=False):
         if self.input_dir.is_symlink():
             raise ValueError("private input directory is not a real directory")
         self.input_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.input_dir, 0o700)
         packed = _pack_listing(body) if listing_media else _pack(body)
+        compact = (listing_media or listing_turn) and _picture_chars(body) >= 256 * 1024
         name = uuid.uuid4().hex + ".json"
         with self.input_directory() as directory:
             fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory)
@@ -1176,8 +1211,7 @@ class TaskStore:
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     created = os.fstat(fd)
-                    json.dump(packed, handle, ensure_ascii=ensure_ascii or listing_media,
-                              separators=(",", ":"), allow_nan=False)
+                    _dump_input(handle, packed, ascii_only=ensure_ascii or listing_media, compact=compact)
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.fsync(directory)
