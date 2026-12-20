@@ -2538,22 +2538,39 @@ class PoolAdmission:
         return len(keys) * max(1, int(settings.get("chat_account_concurrency", 1)))
 
     def defer_listing_prefetch(self):
-        """Report low input space with waiting work, never reserve or dispatch."""
-        observation = self._prefetch_observation
-        if observation is None:
-            return False
-        observed, snapshot, selection, now = observation
-        if not 0 <= time.monotonic() - observed < 60:
-            return False
-        # Use the deployment's existing available-capacity warning. Inspect
-        # the immutable planning view outside all account and store locks.
+        """Advise on new input uploads only. Never reserve or dispatch here."""
         import shutil
         from services.admission_planner import InvalidSnapshot
+
         try:
-            return (shutil.disk_usage(self.store.input_dir).free < 20 * 1024**3
-                    and _full_program_queue(snapshot, selection, now))
-        except (OSError, InvalidSnapshot):
+            free = shutil.disk_usage(self.store.input_dir).free
+        except OSError:
             return False
+        # Below the production update floor, leave space for already accepted
+        # work even at startup or while the dispatch loop has no idle worker.
+        if free < 8 * 1024**3:
+            return True
+        observation = self._prefetch_observation
+        if free >= 20 * 1024**3 or observation is None:
+            return False
+        observed, snapshot, selection, now, reserved = observation
+        if not 0 <= time.monotonic() - observed < 60:
+            return False
+        try:
+            if reserved:
+                # Only the last successful pick has not yet been charged to
+                # this view. Reuse the pure planner outside the writer. This
+                # projection changes no real cursor, clock or reservation.
+                snapshot = after_product_reservation(snapshot, selection.dispatch, {
+                    "owners": dict(snapshot.last_owner_by_source),
+                    "groups": dict(snapshot.last_group_by_source),
+                    "subgroups": dict(snapshot.last_subgroup_by_group),
+                })
+                selection = choose_next(snapshot, now)
+            return _full_program_queue(snapshot, selection, now)
+        except InvalidSnapshot:
+            return False
+
     def product_capacity_limit(self):
         return self.observe_product_capacity_limit({})
 
@@ -4117,8 +4134,7 @@ class PoolAdmission:
             # checks current authority for every claim, including early refill.
             self._quota_checks = quota_checks
             self._quota_exclusive = quota_exclusive
-            if self.listing_executor is not None:
-                self._prefetch_observation = (time.monotonic(), snapshot, selection, now)            # Deferred diagnostics never reserve an account or a slot.  They
+            # Deferred diagnostics never reserve an account or a slot.  They
             # may use the planning snapshot, while the dispatch below must
             # revalidate the complete account snapshot before any durable
             # affinity/claim write.
@@ -4133,6 +4149,7 @@ class PoolAdmission:
             # within this writer transaction. Every send still checks live state.
             claims = []
             used_turns, used_products = set(), set()
+            last_pick_reserved = False
             while selection.dispatch and not self._stop.is_set():
                 pick = selection.dispatch
                 r = self.store.read_receipt(db, pick.ref.kind, pick.ref.owner, pick.ref.request_id)
@@ -4146,12 +4163,16 @@ class PoolAdmission:
                 claims.append(context)
                 if (not turn or (limit is not None and len(claims) >= limit) or len(claims) >= len(final_rows)
                         or self._stop.is_set()):
+                    last_pick_reserved = True
                     break
                 used_turns.add(turn)
                 used_products.add(r["_product_work_key"])
                 snapshot = after_product_reservation(snapshot, pick, self.store.runtime(db, "fairness"))
-                selection = choose_next(snapshot, float(self.clock()))
-            return tuple(claims)
+                now = float(self.clock())
+                selection = choose_next(snapshot, now)
+        if self.listing_executor is not None:
+            self._prefetch_observation = (time.monotonic(), snapshot, selection, now, last_pick_reserved)
+        return tuple(claims)
 
     @staticmethod
     def _independent_product_turn(snapshot, pick, r, product_state):
