@@ -574,12 +574,16 @@ def _view(state):
             **({"code": state["code"]} if "code" in state else {})}
 
 
+def _read_view(state):
+    return {**_view(state), **({"activation_id": state["token"]} if state["status"] == "prepared" else {})}
+
+
 def read(store, owner, ref):
     key = _name(owner, ref)
     with store.connect() as db:
         state = store.runtime(db, _PROGRAM + key)
         _require(state and state["owner"] == owner and state["ref"] == ref, "LISTING_PROGRAM_NOT_FOUND")
-    return {**_view(state), **({"activation_id": state["token"]} if state["status"] == "prepared" else {})}
+    return _read_view(state)
 
 
 def _picture(raw):
@@ -658,15 +662,25 @@ def prepare(store, owner, envelope):
     from services.original_procurement import _scope_key
     fingerprint = _digest(envelope)
     record = _PROGRAM + key
+
+    def existing(prior):
+        _require(prior["digest"] == fingerprint and prior["owner"] == owner and not prior.get("adopted_first"))
+        return _read_view(prior)
+
+    # A replay only needs the receipt, even if there is no space for a second
+    # full copy. On a miss the original transaction still resolves races.
+    with store.connect() as db:
+        prior = store.runtime(db, record)
+    if prior is not None:
+        return existing(prior)
     # Keep the media-heavy file ASCII. A single emoji in the metadata would
     # otherwise make Python's JSON reader allocate four bytes per base64 byte.
-    name = store.save_input(envelope, ensure_ascii=True)
+    name = store.save_input(envelope, listing_media=True)
     try:
         with store.transaction() as db:
             prior = store.runtime(db, record)
             if prior is not None:
-                _require(prior["digest"] == fingerprint and prior["owner"] == owner and not prior.get("adopted_first"))
-                current = prior
+                return existing(prior)
             else:
                 _require(store.runtime(db, key) is None
                          and store.runtime(db, _group_scope(owner, envelope["product_ref"])) is None)
@@ -686,7 +700,7 @@ def prepare(store, owner, envelope):
                                token=secrets.token_hex(16), status="prepared", turns=[],
                                input=name, digest=fingerprint)
                 store.set_runtime(db, record, current)
-        return {**_view(current), **({"activation_id": current["token"]} if current["status"] == "prepared" else {})}
+        return _read_view(current)
     finally:
         _clean(store, name, record, "input")
 
