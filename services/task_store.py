@@ -646,6 +646,43 @@ def _unpack(value):
     raise ValueError("invalid durable input")
 
 
+# Same upper bound as the listing upload, including every occurrence of
+# an image. The private file can be much smaller than the original request.
+LISTING_STREAM_LIMIT = 256 * 1024 * 1024
+
+
+def _unpack_input(value):
+    tag, data = value
+    if tag != "listing_media":
+        return _unpack(value)
+    # A reference can only name an earlier literal in this one file. Keep
+    # each item's own URL, reference and position. The original program
+    # digest and decoded picture hashes are still checked by the caller.
+    body = _unpack(data)
+    if (not isinstance(body, dict) or not body.get("program_id")
+            or not isinstance(body.get("media"), list) or not body["media"]):
+        raise ValueError("invalid listing input")
+    literals = {}
+    expanded = 0
+    for index, item in enumerate(body["media"]):
+        if not isinstance(item, dict) or not isinstance(item.get("sha256"), str):
+            raise ValueError("invalid listing picture")
+        payload = item.get("data")
+        if type(payload) is int:
+            origin = literals.get(payload)
+            if origin is None or origin["sha256"] != item["sha256"]:
+                raise ValueError("invalid local picture reference")
+            item["data"] = origin["data"]
+        elif isinstance(payload, str) and payload.startswith("data:image/"):
+            literals[index] = item
+        else:
+            raise ValueError("invalid listing picture data")
+        expanded += len(item["data"])
+        if expanded > LISTING_STREAM_LIMIT:
+            raise ValueError("listing pictures exceed the input limit")
+    return body
+
+
 class _ReceiptConnection(sqlite3.Connection):
     """Only opaque wakeups travel between a transaction and local subscribers."""
     product_keys = None
@@ -1108,7 +1145,7 @@ class TaskStore:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
                 raise ValueError("private input permissions are invalid")
-            return _unpack(read_json(handle))
+            return _unpack_input(read_json(handle))
 
     def create_output(self):
         # Same private directory and durability boundary as accepted inputs.
