@@ -177,6 +177,13 @@ def test_retired_image_uses_only_the_local_result_origin(monkeypatch):
         assert not independent_main_image(original)
 
 
+@pytest.mark.parametrize("mode", ["resume", "repeat", "live", "output", "sent", "unknown", "paused", "other", "stopped",
+                                    "observed", "newer"])
+def test_pool_resumes_only_an_unsent_retired_image_upload(mode, monkeypatch, tmp_path):
+    test_retired_image_source_requires_exact_original_and_proved_history(
+        None, "upload-" + mode, monkeypatch, tmp_path)
+
+
 @pytest.mark.parametrize("mode", ["quota", "ready", "paused", "pending", "different-image"])
 def test_pool_owns_review_move_after_a_legacy_image(mode, monkeypatch, tmp_path):
     test_retired_image_source_requires_exact_original_and_proved_history(
@@ -585,6 +592,78 @@ def test_retired_image_source_requires_exact_original_and_proved_history(damage,
         pool.clock.now += 2
         claim = pool.claim_next()
         assert claim and claim.request_id == child["id"]
+        if terminal.startswith("upload-"):
+            from services.protocol.conversation import ImageGenerationError
+            from services.task_store import proven_unsent_image_failure, original_send_uncertain
+
+            def upload_failure(payload):
+                payload["progress_callback"]("uploading")
+                raise ImageGenerationError("reference upload", status_code=502,
+                                           code="IMAGE_GENERATION_NOT_SUBMITTED", upstream_submitted=False)
+
+            images.edit_handler = upload_failure
+            pool.execute(claim)
+            rid = child["id"]
+            with actual.transaction() as tx:
+                failed = actual.read_receipt(tx, "image", owner, rid)
+                assert failed["last_recovery_failure"]["phase"] == "upload_image_reference"
+                assert failed["status"] == "error" and not failed["_turn_reserved"]
+                pool.clock.now = max(pool.clock.now, failed["_claim_until"] + 1)
+                assert proven_unsent_image_failure(failed, pool.clock.now)
+                if terminal == "upload-live":
+                    failed["_claim_until"] = pool.clock.now + 90
+                if terminal == "upload-observed":
+                    failed["_first_qualified_image_assets_observed_at"] = pool.clock.now
+                if terminal == "upload-newer":
+                    work = actual.runtime(tx, key)
+                    work["members"].append({**work["members"][-1], "request_id": "later"})
+                    actual.set_runtime(tx, key, work)
+                if terminal == "upload-output":
+                    failed["_pending_image_output"] = ["unresolved"]
+                if terminal == "upload-sent":
+                    failed["_execution_timeline"].insert(-1, {"stage": "send_call_started", "at": pool.clock.now})
+                if terminal == "upload-unknown":
+                    failed["upstream_outcome"] = "unknown"
+                if terminal == "upload-paused":
+                    work = actual.runtime(tx, key)
+                    work["admission_control"]["state"] = "paused"
+                    actual.set_runtime(tx, key, work)
+                if terminal == "upload-other":
+                    failed["_retired_image_handoff"]["original_id"] = "different"
+                if terminal == "upload-stopped":
+                    pool._stop.set()
+                actual.write_receipt(tx, "image", owner, rid, failed)
+            restarted.process_one()
+            completion.process_one()
+            with actual.connect() as tx:
+                current = actual.read_receipt(tx, "image", owner, rid)
+                assert tx.execute("SELECT count(*) FROM image_requests WHERE json_type(receipt, '$._retired_image_handoff')='object'").fetchone()[0] == 1
+                if terminal not in {"upload-repeat", "upload-resume"}:
+                    assert current == failed
+                    return
+                assert current["status"] == "queued"
+                assert current["_input_ref"] == failed["_input_ref"] and current["request_hash"] == failed["request_hash"]
+                assert not original_send_uncertain("image", current)
+                assert not sends and current["_claim_id"] is None
+            pool.clock.now += 3
+            retry = pool.claim_next()
+            assert retry and retry.request_id == rid
+            if terminal == "upload-repeat":
+                pool.execute(retry)
+                pool.clock.now += 1000
+                restarted.process_one()
+                assert not sends and pool.claim_next() is None
+                return
+            images.edit_handler = image_handler
+            pool.execute(retry)
+            restarted.process_one()
+            with actual.connect() as tx:
+                done = actual.read_receipt(tx, "image", owner, rid)
+                first = actual.read_receipt(tx, "image", owner, "queued")
+                assert done["status"] == "success" and first["_submission_started"] is False
+            assert len(sends) == 1 and pool.claim_next() is None
+            assert read_projection(actual, owner, first)["result_ready"] is True
+            return
         if terminal == "unknown":
             claim.before_send()
             pool.update_claim(claim, status="unknown", upstream_outcome="unknown", upstream_unfinished=True,
