@@ -1462,6 +1462,7 @@ class PoolAdmission:
         self._next_codex_probe = 0.0
         self._next_image_probe = 0.0
         self._quota_checks = {}
+        self._waiting_program_start_at = None
         self._quota_exclusive = frozenset()
         if hasattr(self.accounts, "bind_capacity_watcher"):
             self.accounts.bind_capacity_watcher(self.wake, self._quota_watch_held)
@@ -2503,6 +2504,19 @@ class PoolAdmission:
             keys.add(account_clock_key(account))
         # Compatibility hint for ProductWork clients, never a dispatch limit.
         return len(keys) * max(1, int(settings.get("chat_account_concurrency", 1)))
+
+    def defer_listing_prefetch(self):
+        """Slow only untouched uploads when the input volume and first-turn queue are both busy."""
+        observed = self._waiting_program_start_at
+        if observed is None or not 0 <= time.monotonic() - observed < 60:
+            return False
+        # Match the deployment's available-capacity warning. This is a
+        # hint, never a reservation, dispatch limit or result-read gate.
+        import shutil
+        try:
+            return shutil.disk_usage(self.store.input_dir).free < 20 * 1024**3
+        except OSError:
+            return False
 
     def product_capacity_limit(self):
         return self.observe_product_capacity_limit({})
@@ -4067,6 +4081,17 @@ class PoolAdmission:
             # checks current authority for every claim, including early refill.
             self._quota_checks = quota_checks
             self._quota_exclusive = quota_exclusive
+            # Use the existing allocation result. A paused, account-bound,
+            # unavailable or unfinished request cannot represent spare work
+            # for a newly free account. No extra catalog or database reads.
+            if self.listing_executor is not None:
+                backed_up = {d.ref for d in selection.deferred
+                             if "resource_full" in d.reasons
+                             and set(d.reasons) <= {"resource_full", "product_continuation"}}
+                waiting_start = any(q.product_lane == "program_start" and not q.bound_account
+                                     and q.payload_saved and q.send_count_valid and q.ref in backed_up
+                                     for q in snapshot.requests)
+                self._waiting_program_start_at = time.monotonic() if waiting_start else None
             # Deferred diagnostics never reserve an account or a slot.  They
             # may use the planning snapshot, while the dispatch below must
             # revalidate the complete account snapshot before any durable

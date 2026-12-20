@@ -117,6 +117,9 @@ def capability_payload(request, authorization, observation=None):
             protocol["product_program_prepared_content"] = True
             protocol["product_program_prepared_image"] = True
             protocol["product_program_media_stream"] = True
+            defer = getattr(admission, "defer_listing_prefetch", None)
+            if callable(defer) and defer() is True:
+                protocol["product_program_defer_prefetch"] = True
         if getattr(request, "query_params", {}).get("protocol_only") == "true":
             return protocol
         observed_read = getattr(service, "observe_product_capacity_limit", None)

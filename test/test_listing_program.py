@@ -2126,6 +2126,51 @@ def test_successor_queue_competes_with_prepared_work_until_claim(runtime, after,
         assert spare.receipt()["_submission_started"] is True
 
 
+def test_low_space_defers_only_prefetch_while_first_turns_are_waiting(runtime, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+    from test.test_product_work_admission import finish
+    from test.test_original_procurement_intake import _series_controls
+    pool = one_slot(runtime)
+    available = 19 * 1024**3
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=available))
+    assert pool.defer_listing_prefetch() is False
+    text_submit(runtime, "other", product=None)
+    busy = pool.claim_next()
+    assert busy and busy.request_id == "other"
+    busy.before_send()
+    begin(runtime)
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    assert pool.claim_next() is None
+    assert pool.defer_listing_prefetch() is True
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "disk_usage", lambda path: (_ for _ in ()).throw(OSError()))
+        assert pool.defer_listing_prefetch() is False
+    observed = pool._waiting_program_start_at
+    pool._waiting_program_start_at -= 61
+    assert pool.defer_listing_prefetch() is False
+    pool._waiting_program_start_at = observed
+    available = 20 * 1024**3
+    assert pool.defer_listing_prefetch() is False
+    available -= 1
+    service, identity = _series_controls(runtime)
+    paused = service.admission_control(identity, PRODUCT, True, 0)["admission_control"]
+    assert pool.claim_next() is None
+    assert pool.defer_listing_prefetch() is False
+    service.admission_control(identity, PRODUCT, False, paused["version"])
+    assert pool.claim_next() is None
+    assert pool.defer_listing_prefetch() is True
+    finish(runtime, "text", "owner-a", "other")
+    runtime[0].now += 5
+    first = pool.claim_next()
+    assert first and first.request_id == ORIGINAL
+    assert pool.defer_listing_prefetch() is False
+    series_answer(runtime, first)
+    assert next_turn(runtime).request_id == PRIOR
+    assert pool.defer_listing_prefetch() is False
+
+
 def test_unstarted_program_gets_a_free_turn_amid_unrelated_legacy_continuations(runtime):
     from test.test_product_fairness import submit
     from test.test_product_work_admission import finish
