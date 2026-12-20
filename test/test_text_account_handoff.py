@@ -3500,7 +3500,9 @@ def test_queued_handoff_after_explicit_archived_exit_never_uses_the_old_login(h,
 
 @pytest.mark.parametrize("h", ["direct-listing.gallery.review:first"], indirect=True)
 @pytest.mark.parametrize("damage", ["none", "other_step", "not_archived", "changed_input", "broken_chain",
-                                     "duplicate_cursor", "unfinished", "sibling", "third_party"])
+                                     "duplicate_cursor", "unfinished", "sibling", "third_party",
+                                     "legacy_empty", "wrong_request_parent", "wrong_submission_parent",
+                                     "legacy_broken_chain"])
 @pytest.mark.parametrize("timing", ["before", "after"])
 def test_explicit_archived_exit_rebuilds_only_the_submitted_gallery_branch(h, damage, timing):
     service, store, target, _, context = h
@@ -3513,7 +3515,7 @@ def test_explicit_archived_exit_rebuilds_only_the_submitted_gallery_branch(h, da
         rid = f"other-{i}"
         kind = "direct-listing.content.copy" if damage == "other_step" and i == 3 else step
         service.submit("owner", {**turn, "client_request_id": rid,
-            "parent_message_id": "different" if damage == "broken_chain" and i == 2 else cursor,
+            "parent_message_id": "different" if damage in {"broken_chain", "legacy_broken_chain"} and i == 2 else cursor,
             "messages": [{"role": "user", "content": "previous repair"}],
             "product_work": {"product_ref": "one-product", "step_ref": f"{kind}:{rid}"}}, source=source)
         cursor = f"reply-{i}"
@@ -3522,6 +3524,14 @@ def test_explicit_archived_exit_rebuilds_only_the_submitted_gallery_branch(h, da
             prior.update(status="succeeded", upstream_outcome="completed", content="previous reply",
                          parent_message_id=cursor, _submission_started=True, _upstream_terminal=True,
                          _executing=False, _turn_reserved=False)
+            if i in (1, 2, 3, 5, 6) and damage in {
+                    "legacy_empty", "legacy_broken_chain", "wrong_request_parent", "wrong_submission_parent"}:
+                prior.pop("_submission_parent_message_id", None)
+                prior["request_parent_message_id"] = ""
+                if i == 2 and damage == "wrong_request_parent":
+                    prior["request_parent_message_id"] = "other-reply"
+                if i == 2 and damage == "wrong_submission_parent":
+                    prior["_submission_parent_message_id"] = "other-reply"
             store.write_receipt(db, "text", "owner", rid, prior)
     if damage == "not_archived":
         request = _queued_bound(h, step=step + ":old")
@@ -3536,19 +3546,34 @@ def test_explicit_archived_exit_rebuilds_only_the_submitted_gallery_branch(h, da
                           "third_party": {"_source": "internal:someone-else"},
                           "changed_input": {"_input_ref": "missing"}}[damage])
             store.write_receipt(db, "text", "owner", "other-4", prior)
-    if damage != "none":
+    if damage not in {"none", "legacy_empty"}:
         with pytest.raises(ConversationBindingError):
             service.read_account_handoff("owner", "old", source=source)
         return
-    _, messages = service.queued_handoff_messages("owner", "old", request, source=source)
+    if damage == "legacy_empty":
+        from services import listing_program as program
+
+        key, = program.waiting_text_keys(store)
+        assert program.recover_waiting_text(service, key)
+        assert not program.recover_waiting_text(service, key)
+        child_id = program.retired_turn_id("old")
+        with store.connect() as db:
+            old = store.read_receipt(db, "text", "owner", "old")
+            assert old["status"] == "cancelled" and not old["_submission_started"]
+            child = store.read_receipt(db, "text", "owner", child_id)
+            assert child["_supersedes_request_id"] == "old"
+            messages = store.load_input(child["_input_ref"])["messages"]
+    else:
+        _, messages = service.queued_handoff_messages("owner", "old", request, source=source)
+        child = service.submit_account_handoff("owner", "old", request, source=source, filtered_messages=messages)
+        child_id = child["request_id"]
+        assert child_id == "child"
     assert [m["content"] for m in messages] == ["source facts", "saved recognition", "write the listing"]
-    child = service.submit_account_handoff("owner", "old", request, source=source, filtered_messages=messages)
-    assert child["request_id"] == "child"
     claim = service.admission.claim_next()
-    assert claim and claim.request_id == "child"
+    assert claim and claim.request_id == child_id
     service.admission.execute(claim)
     with store.connect() as db:
-        assert store.read_receipt(db, "text", "owner", "child")["status"] == "succeeded"
+        assert store.read_receipt(db, "text", "owner", child_id)["status"] == "succeeded"
         for i in range(1, 8):
             assert store.read_receipt(db, "text", "owner", f"other-{i}")["content"] == "previous reply"
 
