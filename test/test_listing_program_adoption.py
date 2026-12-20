@@ -377,3 +377,51 @@ def test_legacy_ack_only_applies_to_that_saved_reply(runtime):
         assert not p._finished(altered, 'text', key, state, tail)
         assert not p._finished({**prior, '_upstream_terminal': False}, 'text', key, state, state['turns'][0])
         assert not p._finished({**prior, 'content': 'changed'}, 'text', key, state, state['turns'][0])
+
+@pytest.mark.parametrize('queued', [True, False])
+@pytest.mark.parametrize('resumed', [True, False])
+def test_saved_legacy_product_must_actually_claim_before_owning_a_place(runtime, queued, resumed):
+    plan, engine = saved_prefix(runtime, queued=queued)
+    store = runtime[2]
+    key = p._name(OWNER, PRODUCT)
+    with store.transaction() as db:
+        parent = store.runtime(db, key)
+        parent['admission_control'] = {'state': 'active', 'version': 2 if resumed else 0, 'slot_held': not resumed}
+        store.set_runtime(db, key, parent)
+    adoption.adopt(store, OWNER, plan, engine)
+    with store.connect() as db:
+        assert p.continuation_places(store, db, None, set()) == {}
+    if not queued:
+        assert p.advance_one(runtime[4], runtime[5], key, engine)
+    rid = plan['procurement_turns'][-1]['request_id']
+    with store.connect() as db:
+        current = store.read_receipt(db, 'text', OWNER, rid)
+        assert not p.owns_program_place(store, db, None, 'text', OWNER, rid, current)
+    assert runtime[3].claim_next().request_id == rid
+    with store.connect() as db:
+        current = store.read_receipt(db, 'text', OWNER, rid)
+        assert p.owns_program_place(store, db, None, 'text', OWNER, rid, current)
+
+
+@pytest.mark.parametrize('conflict', ['cycle', 'client_conversation_id', 'provider_binding_id', 'provider_account_identity'])
+def test_prior_cursor_must_be_unique_and_belong_to_the_current_session(runtime, conflict):
+    plan, engine = saved_prefix(runtime, count=3)
+    store = runtime[2]
+    key = p._name(OWNER, PRODUCT)
+    saved = plan['original_prefix']['receipts']
+    if conflict == 'cycle':
+        old = saved[0]['currentParentMessageId']
+        saved[2]['currentParentMessageId'] = old
+        update_receipt(runtime, 'text', OWNER, saved[2]['requestId'], parent_message_id=old)
+    else:
+        with store.transaction() as db:
+            parent = store.runtime(db, key)
+            row = store.read_receipt(db, 'text', OWNER, ORIGINAL)
+            parent['active_session'] = {k: row[k] for k in ('provider_binding_id', 'provider_account_identity', 'client_conversation_id')}
+            parent['active_session'][conflict] = 'other'
+            store.set_runtime(db, key, parent)
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(store, OWNER, plan, engine)
+    with store.connect() as db:
+        assert not store.runtime(db, key).get('_listing_program')
+        assert not store.runtime(db, p._PROGRAM + key)

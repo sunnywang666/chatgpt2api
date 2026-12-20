@@ -5,7 +5,7 @@ import time
 from datetime import datetime, timezone
 
 from services import listing_program as p
-from services.product_work import _saved_current_session_result, admission_control, normalize_product_work
+from services.product_work import _saved_current_session_result, admission_control, current_product_session, normalize_product_work
 from services.text_task_service import TextTaskService
 from services.original_procurement import _scope_key
 from services.listing_sequence import _group_scope, _object, procurement_acknowledged
@@ -150,6 +150,7 @@ def adopt(store, owner, envelope, rules):
     answers = []
     descriptors = []
     previous = None
+    outputs = set()
     for i, (turn, (old, stored_hash)) in enumerate(zip(existing, originals, strict=True)):
         result = rules('next', p._evidence(store, state, envelope, list(answers), p._now()))
         p._require(type(result) is dict and result.get('state') == 'next')
@@ -167,6 +168,8 @@ def adopt(store, owner, envelope, rules):
                      stage='procurement', client=state['client'], descriptor_digest=p._digest(step))
         if i < len(reported):
             _saved_ack(old, reported[i], entry, expected, previous)
+            p._require(old['parent_message_id'] not in outputs)
+            outputs.add(old['parent_message_id'])
             answers.append(dict(stepId=entry['step'], descriptor=step, savedAt=entry['savedAt'], result=old['content']))
         state['turns'].append(entry)
         descriptors.append(step)
@@ -197,7 +200,11 @@ def adopt(store, owner, envelope, rules):
                        and ('admission_control' not in parent or parent['admission_control'] == admission_control(parent))
                        and not parent.get('_listing_program') and not parent.get('_listing_series')
                        and not store.runtime(db, _group_scope(owner, envelope['product_ref']))
-                       and parent.get('members') == p._program_members(state))
+                       and parent.get('members') == p._program_members(state)
+                       and not parent.get('_quota_pending') and not parent.get('_retired_image_pending')
+                       and (parent.get('active_session') is None or
+                            (isinstance(parent['active_session'], dict)
+                             and all(current_product_session(parent, row) for row, _ in originals))))
             reservation = p._reservation(owner, envelope['product_ref'], envelope['program_id'])
             for turn in turns[len(existing):]:
                 rid = turn['request_id']
@@ -205,6 +212,11 @@ def adopt(store, owner, envelope, rules):
                            and not db.execute('SELECT 1 FROM requests WHERE id=? LIMIT 1', (rid,)).fetchone())
                 store.set_runtime(db, _scope_key(rid), reservation)
             parent['_listing_program'] = state['id']
+            if reported:
+                # These are retained historical parents, not live model turns.
+                # Keep ownership and queue order; only an actual new claim can
+                # take a physical place. A ready ACK has no account reservation.
+                parent['admission_control'] = {**admission_control(parent), 'slot_held': False}
             store.set_runtime(db, key, parent)
             for old, _ in originals:
                 old['_listing_program'] = state['id']
@@ -212,7 +224,7 @@ def adopt(store, owner, envelope, rules):
             if queued:
                 store.set_runtime(db, record, state)
             else:
-                p._notify(store, db, key, state, originals[-1][0]['provider_account_identity'])
+                p._notify(store, db, key, state)
         return p._view(state)
     finally:
         p._clean(store, state['input'], record, 'input')
