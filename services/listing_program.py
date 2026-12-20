@@ -660,7 +660,7 @@ def prepare(store, owner, envelope):
     record = _PROGRAM + key
     # Keep the media-heavy file ASCII. A single emoji in the metadata would
     # otherwise make Python's JSON reader allocate four bytes per base64 byte.
-    name = store.save_input(envelope, ensure_ascii=True)
+    name = store.save_input(envelope, listing_media=True)
     try:
         with store.transaction() as db:
             prior = store.runtime(db, record)

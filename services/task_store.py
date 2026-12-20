@@ -651,6 +651,23 @@ def _unpack(value):
 LISTING_STREAM_LIMIT = 256 * 1024 * 1024
 
 
+def _pack_listing(body):
+    # Both entry points have already validated the complete envelope.
+    # Retain every original label, URL and digest, sharing only identical
+    # data URLs inside this file. No other request or file is needed.
+    seen = {}
+    media = []
+    for index, image in enumerate(body["media"]):
+        payload = image["data"]
+        if not isinstance(payload, str):
+            raise ValueError("invalid listing picture data")
+        first = seen.setdefault((image["sha256"], payload), index)
+        media.append(image if first == index else {**image, "data": first})
+    if len(seen) == len(media):
+        return _pack(body)
+    return ["listing_media", _pack({**body, "media": media})]
+
+
 def _unpack_input(value):
     tag, data = value
     if tag != "listing_media":
@@ -1121,16 +1138,18 @@ class TaskStore:
         finally:
             os.close(directory)
 
-    def save_input(self, body, *, ensure_ascii=False):
+    def save_input(self, body, *, ensure_ascii=False, listing_media=False):
         if self.input_dir.is_symlink():
             raise ValueError("private input directory is not a real directory")
         self.input_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.input_dir, 0o700)
+        packed = _pack_listing(body) if listing_media else _pack(body)
         name = uuid.uuid4().hex + ".json"
         with self.input_directory() as directory:
             fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(_pack(body), handle, ensure_ascii=ensure_ascii, separators=(",", ":"), allow_nan=False)
+                json.dump(packed, handle, ensure_ascii=ensure_ascii or listing_media,
+                          separators=(",", ":"), allow_nan=False)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.fsync(directory)

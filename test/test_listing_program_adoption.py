@@ -1230,3 +1230,65 @@ def test_prepared_picture_preserves_earlier_edits_without_ignoring_conflicting_e
         assert not receipt(runtime, 'image', OWNER, name).get('_listing_program')
     assert not receipt(runtime, 'text', OWNER, ORIGINAL).get('_listing_program')
     assert not p.ready_keys(store)
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+def test_one_private_copy_per_identical_listing_picture_survives_reopen_and_handoff(runtime, adopt):
+    from services.task_store import TaskStore
+
+    store = runtime[2]
+    original = deepcopy(PLAN)
+    first = original["media"][0]
+    original["input"]["label"] = "同款 🎈"
+    original["media"].extend([
+        {**first, "sourceImageRef": "different-ref"},
+        {**first, "url": "https://example.invalid/another"},
+        {**first, "sourceImageRef": "different-mime", "data": first["data"].replace("png", "jpeg")},
+    ])
+    caller_copy = deepcopy(original)
+    if adopt:
+        setup_original(runtime, original, unclaimed=True)
+        prior = receipt(runtime, "text", OWNER, ORIGINAL)["_input_ref"]
+        old = (store.input_dir / prior).read_bytes()
+        saved = adoption.adopt(store, OWNER, original, rules)
+    else:
+        saved = p.prepare(store, OWNER, original)
+
+    assert original == caller_copy
+    reopened = TaskStore(store.path)
+    with reopened.connect() as db:
+        state = reopened.runtime(db, p._PROGRAM + p._name(OWNER, PRODUCT))
+    persisted = (reopened.input_dir / state["input"]).read_bytes()
+    assert persisted.isascii() and persisted.count(first["data"].encode()) == 1
+    assert persisted.count(original["media"][-1]["data"].encode()) == 1
+    body = reopened.load_input(state["input"])
+    assert body == caller_copy and p._digest(body) == state["digest"]
+    assert len(p._sources(body["media"])) == 4
+    if adopt:
+        assert adoption.adopt(reopened, OWNER, original, rules) == saved
+        assert (store.input_dir / prior).read_bytes() == old
+        assert runtime[3].claim_next().request_id == ORIGINAL
+    else:
+        from test.test_listing_program import next_turn
+        assert p.prepare(reopened, OWNER, original) == saved
+        p.activate(reopened, OWNER, PRODUCT, ORIGINAL, saved["activation_id"])
+        assert next_turn(runtime).request_id == ORIGINAL
+
+
+def test_compact_storage_does_not_change_distinct_media_or_interpret_incoming_indices(runtime):
+    import json
+    from services.task_store import _pack
+    store = runtime[2]
+    malformed = deepcopy(PLAN)
+    malformed["media"].append({**malformed["media"][0], "data": 0, "sourceImageRef": "new"})
+    with pytest.raises(WorkLifecycleError):
+        p.prepare(store, OWNER, malformed)
+    p.prepare(store, OWNER, PLAN)
+    with store.connect() as db:
+        state = store.runtime(db, p._PROGRAM + p._name(OWNER, PRODUCT))
+    path = store.input_dir / state["input"]
+    assert path.read_bytes() == json.dumps(_pack(PLAN), ensure_ascii=True, separators=(",", ":")).encode()
+    other = {"media": [PLAN["media"][0], PLAN["media"][0]], "notes": [0, 1, 2]}
+    saved = store.save_input(other)
+    assert store.load_input(saved) == other
+    assert (store.input_dir / saved).read_bytes().count(other["media"][0]["data"].encode()) == 2
