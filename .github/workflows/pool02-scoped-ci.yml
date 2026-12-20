@@ -27,6 +27,7 @@ on:
       - api/generation_completion.py
       - services/generation_completion.py
       - services/image_quota_successor.py
+      - services/retired_image_handoff.py
       - test/test_generation_completion.py
       - test/test_image_quota_successor.py
       - test/test_image_account_handoff.py

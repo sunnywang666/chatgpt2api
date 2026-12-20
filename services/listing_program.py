@@ -58,6 +58,12 @@ def _hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _turn_ids(entry):
+    if entry.get("retired_image_id"):
+        return [entry["rid"], *(entry.get("quota_ids") or [entry["retired_image_id"]])]
+    return entry.get("quota_ids") or [entry["rid"]]
+
+
 def _current(store, db, key, state, *, reservation_account=None):
     """Recheck ownership on both sides of any slow, read-only computation."""
     if not state or state.get("status") != "ready":
@@ -73,7 +79,7 @@ def _current(store, db, key, state, *, reservation_account=None):
         return False
     tail = state["turns"][-1]
     last = parent["members"][-1]
-    if (last["kind"], last["request_id"], last["step_ref"]) != (tail["kind"], (tail.get("quota_ids") or [tail["rid"]])[-1], tail["step_ref"]):
+    if (last["kind"], last["request_id"], last["step_ref"]) != (tail["kind"], _turn_ids(tail)[-1], tail["step_ref"]):
         return False
     row = _turn_result(store, db, key, state, tail)
     if not _finished(row, tail["kind"], key, state, tail):
@@ -110,7 +116,7 @@ def _name(owner, ref):
 def _notify(store, db, key, state, account=None):
     store.set_runtime(db, _PROGRAM + key, state)
     marker = {"id": state["id"], "account": account,
-              "tail": (state["turns"][-1].get("quota_ids") or [state["turns"][-1]["rid"]])[-1] if state["turns"] else None}
+              "tail": _turn_ids(state["turns"][-1])[-1] if state["turns"] else None}
     store.set_runtime(db, _READY + key, marker)
     db.listing_ready = True
 
@@ -177,9 +183,9 @@ def on_saved(db, kind, owner, rid, row, store=None):
             or not state["turns"]):
         return
     tail = state["turns"][-1]
-    if tail["kind"] != kind or rid not in (tail.get("quota_ids") or [tail["rid"]]):
+    if tail["kind"] != kind or rid not in _turn_ids(tail):
         return
-    if tail.get("quota_ids"):
+    if tail.get("quota_ids") or tail.get("retired_image_id"):
         if store is None:
             if db.listing_probe_keys is None:
                 db.listing_probe_keys = set()
@@ -201,6 +207,21 @@ def register_member(store, db, key, parent, member, row):
     if state is None:
         _require(token is None and not parent.get("_listing_program"))
         return
+    if token is None and member.get("kind") == "image" and row.get("_retired_image_handoff"):
+        from services.retired_image_handoff import registration_successor
+        tail = state["turns"][-1] if state.get("turns") else None
+        root = store.read_receipt(db, "image", state["owner"], tail["rid"]) if tail else None
+        _require(state.get("status") == "waiting" and tail and tail["kind"] == "image"
+                 and not tail.get("quota_ids") and not tail.get("retired_image_id")
+                 and parent.get("_listing_program") == state["id"] and parent.get("state") == "active"
+                 and admission_control(parent)["state"] == "active" and root
+                 and root.get("_listing_program") == state["id"] and registration_successor(root, row),
+                 "LISTING_PROGRAM_CONFLICT")
+        _verify_chain(store, db, key, {**state, "turns": state["turns"][:-1]})
+        row["_listing_program"] = state["id"]
+        tail["retired_image_id"] = member["request_id"]
+        store.set_runtime(db, _PROGRAM + key, state)
+        return
     if token and token.get("handoff") and member.get("kind") == "text":
         from services.text_account_handoff import FIELD, QUEUED_MODE
         tail = state["turns"][-1] if state.get("turns") else None
@@ -220,7 +241,8 @@ def register_member(store, db, key, parent, member, row):
     if token is None and member.get("kind") == "image" and row.get("_image_quota_failover"):
         from services.image_quota_successor import confirmed_history, registration_successor
         tail = state["turns"][-1] if state.get("turns") else None
-        root = store.read_receipt(db, "image", state["owner"], tail["rid"]) if tail else None
+        physical_root = tail.get("retired_image_id") or tail["rid"] if tail else None
+        root = store.read_receipt(db, "image", state["owner"], physical_root) if physical_root else None
         _require(state.get("status") == "waiting" and tail and tail["kind"] == "image"
                  and parent.get("_listing_program") == state["id"] and parent.get("state") == "active"
                  and admission_control(parent)["state"] == "active"
@@ -229,7 +251,7 @@ def register_member(store, db, key, parent, member, row):
                  and confirmed_history(store, db, root, current=row, registering=True),
                  "LISTING_PROGRAM_CONFLICT")
         row["_listing_program"] = state["id"]
-        tail.setdefault("quota_ids", [tail["rid"]]).append(member["request_id"])
+        tail.setdefault("quota_ids", [physical_root]).append(member["request_id"])
         store.set_runtime(db, _PROGRAM + key, state)
         return
     _require(token is not None and token["key"] == key and state == token["state"])
@@ -256,11 +278,31 @@ def register_member(store, db, key, parent, member, row):
 
 def _program_members(state):
     return [dict(kind=entry["kind"], owner=state["owner"], request_id=rid, step_ref=entry["step_ref"])
-            for entry in state["turns"] for rid in entry.get("quota_ids", [entry["rid"]])]
+            for entry in state["turns"] for rid in _turn_ids(entry)]
 
 
 def _turn_result(store, db, key, state, entry):
     root = store.read_receipt(db, entry["kind"], state["owner"], entry["rid"])
+    if entry.get("retired_image_id"):
+        from services.retired_image_handoff import resolved_originals
+        child = store.read_receipt(db, "image", state["owner"], entry["retired_image_id"])
+        parent = store.runtime(db, key)
+        if entry.get("quota_ids"):
+            from services.image_quota_successor import quota_result
+            ids = entry["quota_ids"]
+            if (not root or not child or not parent or not isinstance(ids, list) or len(ids) < 2
+                    or ids[0] != child["id"] or len(ids) != len(set(ids))):
+                return None
+            current = store.read_receipt(db, "image", state["owner"], ids[-1])
+            result = quota_result(store, db, child, current)
+            if not result or [row["id"] for row in result[0]] + [ids[-1]] != ids:
+                return None
+            entry["winner_id"] = result[1]["id"]
+            return result[1]
+        if not root or not child or not parent or root["id"] not in resolved_originals(store, db, parent, child, time.time()):
+            return None
+        entry["winner_id"] = child["id"]
+        return child
     if not entry.get("quota_ids"):
         return root
     if entry["kind"] == "text":
@@ -304,6 +346,45 @@ def _verify_chain(store, db, key, state):
     return rows
 
 
+def retired_image_review_origin(store, db, parent, old, now):
+    """Prove this unsent review follows this program's saved retired-account image."""
+    from services.retired_image_handoff import resolved_originals
+    active = parent.get("active_session")
+    state = store.runtime(db, _PROGRAM + parent.get("key", ""))
+    turns = state.get("turns") if isinstance(state, dict) else None
+    if (not isinstance(active, dict) or not isinstance(turns, list) or len(turns) < 2
+            or not all(isinstance(turn, dict) for turn in turns[-2:])
+            or not state.get("id") or state.get("id") != parent.get("_listing_program")
+            or state.get("owner") != parent.get("owner") or state.get("status") != "waiting"):
+        return False
+    image, review = turns[-2:]
+    ids = review.get("quota_ids") or [review.get("rid")]
+    if (image.get("kind") != "image" or not image.get("retired_image_id")
+            or review.get("kind") != "text" or not isinstance(ids, list) or not ids
+            or ids[-1] != old.get("request_id")):
+        return False
+    child = _turn_result(store, db, parent["key"], state, image) if image.get("quota_ids") else store.read_receipt(db, "image", parent["owner"], image["retired_image_id"])
+    if (not child or not image.get("quota_ids")
+            and image["rid"] not in resolved_originals(store, db, parent, child, now)):
+        return False
+    if len(ids) == 1:
+        if (active.get("request_id") != child.get("id")
+                or any(active.get(k) != child.get(k) or old.get(k) != child.get(k)
+                       for k in ("provider_binding_id", "provider_account_identity", "client_conversation_id"))
+                or old.get("conversation_id") != child.get("conversation_id")
+                or old.get("parent_message_id") != child.get("parent_message_id")):
+            return False
+    elif (active.get("request_id") != old.get("request_id")
+          or any(active.get(k) != old.get(k) for k in (
+              "provider_binding_id", "provider_account_identity", "client_conversation_id"))):
+        return False
+    try:
+        descriptor = store.load_input(review["descriptor"])
+        return _digest(descriptor) == review["descriptor_digest"] and descriptor.get("stage") == "image_review"
+    except (AttributeError, KeyError, TypeError, ValueError, OSError):
+        return False
+
+
 def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, departed=False):
     """Rebuild only this program's proved, completed steps as passive context."""
     from services.product_work import _cancel_unsent_eligible, _cancelled_unsent_step
@@ -319,7 +400,8 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
              and parent.get("product_ref") == state.get("ref")
              and old.get("_product_work", {}).get("product_ref") == state.get("ref")
              and parent.get("state") in ({"active", "closing", "completed"} if child_id else {"active"})
-             and (child_id or admission_control(parent)["state"] == "active" and not parent.get("active_session"))
+             and (child_id or admission_control(parent)["state"] == "active" and
+                  (not parent.get("active_session") or retired_image_review_origin(store, db, parent, old, time.time())))
              and len(indices) == 1 and (child_id or indices[0] == len(state["turns"]) - 1)
              and state["turns"][indices[0]]["kind"] == "text"
              and parent.get("members") == _program_members(state))
@@ -575,10 +657,17 @@ def certificate(store, owner, ref):
         step.update({k: row[k] for k in _CURSOR}, terminal=True)
         actual = row.get("request_id") if entry["kind"] == "text" else row.get("id")
         if actual != entry["rid"]:
-            _require(entry.get("quota_ids") and entry.get("winner_id") == actual
-                     and actual in entry["quota_ids"] and row.get("client_conversation_id"))
-            proof = {"kind":"queued_unsent_handoff" if entry["kind"] == "text" else "confirmed_image_quota",
-                     "original_unsent":entry["kind"] == "text"}
+            _require(entry.get("winner_id") == actual and actual in _turn_ids(entry)
+                     and row.get("client_conversation_id"))
+            retired = entry["kind"] == "image" and bool(entry.get("retired_image_id"))
+            _require(retired or entry.get("quota_ids"))
+            proof = {"kind": "retired_account_unsent_image" if retired else
+                     "queued_unsent_handoff" if entry["kind"] == "text" else "confirmed_image_quota",
+                     "original_unsent": bool(retired or entry["kind"] == "text")}
+            if retired and actual != entry["retired_image_id"]:
+                _require(entry.get("quota_ids") and entry["quota_ids"][0] == entry["retired_image_id"]
+                         and actual in entry["quota_ids"])
+                proof.update(quota_original_id=entry["retired_image_id"], quota_winner_id=actual)
             if entry["kind"] == "text":
                 previous = entry["quota_ids"][-2]
                 _require(actual == entry["quota_ids"][-1]
@@ -779,7 +868,7 @@ def archive_parent(store, db, state):
              and store.runtime(db, _PROGRAM + key) == state and state["turns"]
              and state["status"] in ("completed", "skipped")
              and pending and pending.get("id") == state["id"]
-             and pending.get("tail") == (state["turns"][-1].get("quota_ids") or [state["turns"][-1]["rid"]])[-1]
+             and pending.get("tail") == _turn_ids(state["turns"][-1])[-1]
              and admission_control(parent)["state"] == "active"
              and [(row["kind"], row["owner"], row["request_id"], row["step_ref"]) for row in parent["members"]]
              == [(item["kind"], item["owner"], item["request_id"], item["step_ref"]) for item in _program_members(state)])

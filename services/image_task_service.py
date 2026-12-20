@@ -20,7 +20,7 @@ from services.config import DATA_DIR, config
 from services.task_store import (TaskStore, recovery_control, pending_image_result_ids,
                                  image_poll_window, lease_may_be_live, scheduling_time, has_prior_image_slot)
 from services.pool_admission import image_result_stage
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from services.request_context import (current_request, AdmissionLost, bounded_lock, operation_budget,
                                       operation_deadline, operation_remaining, manual_conversation_read_budget)
 from utils.log import logger
@@ -449,6 +449,8 @@ def _request_hash(mode: str, payload: dict[str, Any]) -> str:
         contract["image_account_handoff_v1"] = payload["image_account_handoff_v1"]
     if "_confirmed_terminal_successor" in payload:
         contract["_confirmed_terminal_successor"] = payload["_confirmed_terminal_successor"]
+    if "_retired_image_handoff" in payload:
+        contract["_retired_image_handoff"] = payload["_retired_image_handoff"]
     contract.update(input_fields(payload))
     encoded = json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -933,8 +935,9 @@ class ImageTaskService:
             if task_key is not None and task_keys is not None:
                 raise ValueError("task_key and task_keys are mutually exclusive")
             keys = [task_key] if task_key is not None else task_keys
-            with self.store.transaction() as db:
+            with ExitStack() as authority, self.store.transaction() as db:
                 self._transaction_local.db = db
+                self._transaction_local.authority = authority
                 try:
                     if keys is None:
                         self._tasks = {key: json.loads(raw) for key, raw in db.execute("SELECT task_key,receipt FROM image_requests")}
@@ -950,6 +953,7 @@ class ImageTaskService:
                     yield db
                 finally:
                     self._transaction_local.db = None
+                    self._transaction_local.authority = None
 
     def resource_occupancy(self) -> dict:
         """Internal aggregate only: keep unfinished original receipts after restart."""
@@ -1649,6 +1653,12 @@ class ImageTaskService:
                                                        marker["previous_request_id"])
                 task["_product_work_key"] = predecessor["_product_work_key"]
                 task["_product_work"] = predecessor["_product_work"]
+            if payload.get("_retired_image_handoff") is not None:
+                from services.retired_image_handoff import attach
+                original = attach(self.store, self._transaction_local.db, owner, task, payload,
+                                  self._transaction_local.authority, time.time())
+                task["_product_work_key"] = original["_product_work_key"]
+                task["_product_work"] = original["_product_work"]
             if is_codex_image_model(task["model"]):
                 task["_route"] = "codex"
                 if any(payload.get(k) for k in ("provider_binding_id", "conversation_id", "parent_message_id", "retain_conversation")):
@@ -1687,7 +1697,7 @@ class ImageTaskService:
             accept_thread(task, self._tasks.values(), payload, mode, output_reader=read_source)
             from services.generation_completion import attach_replacement
             attach_replacement(self.store, self._transaction_local.db, "image", owner, task_id, payload, task)
-            if (task.get("retain_receipt") and not task.get("_completion_of")
+            if (task.get("retain_receipt") and not task.get("_completion_of") and not task.get("_retired_image_handoff")
                     and not task.get("_confirmed_terminal_successor") and task.get("_route", "chat") == "chat"):
                 task["_automatic_generation_recovery"] = True
             from services.workflow_scheduling import prepare_receipt

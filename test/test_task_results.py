@@ -321,6 +321,26 @@ def test_task_result_private_admin_bound_receipts_match_snapshot(result_api):
     assert external_admin.status_code == 403
 
 
+def test_retired_image_projection_is_private_and_keeps_original_status(result_api, monkeypatch):
+    import services.retired_image_handoff as retired
+    admin_owner = result_api.admin_item["id"]
+    marker = {"protocol": "image-retired-account-v1", "attempt_id": "child"}
+    _put_image(result_api.images, admin_owner, "original", _retired_image_reservation=marker)
+    _put_image(result_api.images, result_api.owner_a["id"], "user-original", _retired_image_reservation=marker)
+    projection = {"protocol": "image-retired-account-v1", "original_id": "original", "attempt_id": "child",
+                  "status": "succeeded", "result_ready": True}
+    reader = Mock(return_value=projection)
+    monkeypatch.setattr(retired, "read_projection", reader)
+    response = result_api.client.get("/api/task-results/image/original", headers=result_api.headers(result_api.admin))
+    assert response.status_code == 200
+    assert response.json()["status"] == "queued" and response.json()["result_ready"] is False
+    assert response.json()["retired_image_successor"] == projection
+    assert reader.call_count == 1
+    user = result_api.client.get("/api/task-results/image/user-original", headers=result_api.headers())
+    assert user.status_code == 200 and "retired_image_successor" not in user.json()
+    assert reader.call_count == 1
+
+
 def test_task_result_is_read_only_and_survives_restart(result_api, monkeypatch):
     original = _put_text(
         result_api.text, result_api.owner_a["id"], "restartable", status="succeeded", content="saved answer",

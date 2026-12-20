@@ -366,8 +366,28 @@ class GenerationCompletionService:
         else:
             pure = (row.get("retain_receipt") and row.get("model") == "gpt-image-2"
                     and row.get("mode") in {"generate", "edit"} and row.get("_route", "chat") != "codex")
+            if trusted_quota_failover and row.get("_retired_image_handoff") is not None:
+                from services.account_exit import covered_by_archive
+                from services.retired_image_handoff import switch_ready
+                marker = row["_retired_image_handoff"]
+                origin = self.store.read_receipt(db, "image", owner, marker.get("original_id")) if isinstance(marker, dict) else None
+                work = self.store.runtime(db, row.get("_product_work_key", ""))
+                pure = bool(row.get("owner_id") == owner and row.get("id") == request_id
+                            and row.get("_source") == "internal:listing" and row.get("model") == "gpt-image-2"
+                            and row.get("mode") in {"generate", "edit"} and row.get("_route", "chat") != "codex"
+                            and row.get("upstream_submission_started") is True
+                            and origin and work and covered_by_archive(self.store, db, origin, queued_owner=owner)
+                            and switch_ready(self.store, db, work, row, float(self.clock()), quota_chain=True))
+                state = row.get("_completion") or {}
+                if pure and state.get("quota_history"):
+                    from services.image_quota_successor import confirmed_history
+                    current_id = state.get("replacement_id")
+                    current = self.store.read_receipt(db, "image", owner, current_id) if isinstance(current_id, str) else None
+                    pure = bool(confirmed_history(self.store, db, row, current=current,
+                        registering=current is None and not state.get("registered_id"), for_result=True))
             legacy_admin_original = (
                 owner == "admin"
+                and not row.get("_retired_image_handoff")
                 and row.get("owner_id") == owner
                 and row.get("id") == request_id
                 and row.get("retain_receipt") is not True
@@ -1140,6 +1160,9 @@ class GenerationCompletionService:
         with self.store.transaction() as db:
             root = self._root(db, "image", owner, request_id,
                               trusted_quota_failover=identity.get("role") == "admin")
+            if (root.get("_retired_image_handoff") and getattr(self.text.admission, "_stop", None) is not None
+                    and self.text.admission._stop.is_set()):
+                raise CompletionError("PROVIDER_STOPPING")
             from services.product_work import require_product_source
             require_product_source({**identity, "_trusted_source": root.get("_source")})
             from services.image_quota_successor import eligible_original, exhaustion
@@ -1260,7 +1283,9 @@ class GenerationCompletionService:
         history = ((root or {}).get("_completion") or {}).get("quota_history")
         extra = {}
         if include_history and history:
-            if status == "succeeded" and not saved_quota_result(child):
+            if (status == "succeeded" and (not saved_quota_result(child)
+                    or (root or {}).get("_retired_image_handoff")
+                    and child.get("upstream_submission_started") is not True)):
                 status = "unknown"
             extra["quota_continuation"] = {
                 "exhausted": [{k: v for k, v in row.items() if k != "request_hash"} for row in history],
@@ -1767,6 +1792,8 @@ class GenerationCompletionService:
 
     def _quota_registration_error(self, owner, rid, expected, error):
         """Record only the reservation this caller actually tried to make."""
+        if getattr(error, "code", None) == "PROVIDER_STOPPING":
+            return  # Keep the same durable reservation for the next start.
         from services.product_work import admission_control
         from services.image_quota_successor import eligible_original
         with self.store.transaction() as db:
@@ -1814,11 +1841,75 @@ class GenerationCompletionService:
         from services.image_quota_successor import eligible_original, readable_reservation
         continuations = []
         listing_quota = []
+        # Account withdrawal is a separate local, never-sent proof; it does
+        # not reinterpret a queued task as a quota failure or retry UNKNOWN.
+        admission = getattr(self.text, "admission", None)
+        stop = getattr(admission, "_stop", None)
+        if self.images is not None and stop is not None and not stop.is_set():
+            from services.retired_image_handoff import ROOT_FIELD, reserve
+            from services.account_state_lock import AccountStateBusy
+            from services.task_store import _CLAIM_METADATA, _CLAIM_STATUS
+            with self.store.connect() as db:
+                metadata = _CLAIM_METADATA
+                rows = db.execute(f"SELECT {metadata} FROM image_requests INDEXED BY image_requests_claim_receipt_projection "
+                    f"WHERE {_CLAIM_STATUS}='queued' AND json_extract({metadata},'$._source')='internal:listing' "
+                    f"AND ((json_type({metadata},'$._retired_image_reservation')='object' AND "
+                    f"(COALESCE(json_extract({metadata},'$._retired_image_reservation.registered'),0)!=1 OR "
+                    f"(json_type({metadata},'$._listing_program')='text' AND "
+                    f"COALESCE(json_extract({metadata},'$._retired_image_reservation.settled'),0)!=1))) OR "
+                    f"(json_type({metadata},'$._retired_image_reservation') IS NULL AND EXISTS "
+                    f"(SELECT 1 FROM json_each({metadata},'$.waiting.reasons') WHERE value='bound_account_unavailable')))").fetchall()
+                pending = [(row.get("owner_id"), row.get("id"), row) for (raw,) in rows
+                           if isinstance((row := json.loads(raw)), dict) and row.get("owner_id") and row.get("id")]
+            if pending:
+                start = getattr(self, "_retired_image_scan", 0) % len(pending)
+                for offset in range(min(8, len(pending))):
+                    owner, rid, row = pending[(start + offset) % len(pending)]
+                    self._retired_image_scan = (start + offset + 1) % len(pending)
+                    try:
+                        state = row.get(ROOT_FIELD) or reserve(self.store, owner, rid, float(self.clock()))
+                        if not state or stop.is_set():
+                            continue
+                        with self.store.connect() as db:
+                            existing = self.store.read_receipt(db, "image", owner, state["attempt_id"])
+                        if not existing and not state.get("registered"):
+                            body = self.store.load_input(state["prepared_input"])
+                            self.images._submit(body["identity"], client_task_id=state["attempt_id"],
+                                                mode=body["mode"], payload=body["payload"])
+                        elif existing and existing.get("_listing_program") and existing.get("status") == "success":
+                            from services.listing_program import on_saved, _PROGRAM
+                            with self.store.transaction() as db:
+                                current = self.store.read_receipt(db, "image", owner, state["attempt_id"])
+                                if current and current.get("status") == "success":
+                                    on_saved(db, "image", owner, state["attempt_id"], current, self.store)
+                                    parent_state = self.store.runtime(db, _PROGRAM + current["_product_work_key"])
+                                    if parent_state and parent_state.get("status") in {"ready", "completed", "skipped"}:
+                                        original = self.store.read_receipt(db, "image", owner, rid)
+                                        if original and (original.get(ROOT_FIELD) or {}).get("attempt_id") == state["attempt_id"]:
+                                            original[ROOT_FIELD]["settled"] = True
+                                            self.store.write_receipt(db, "image", owner, rid, original)
+                        break
+                    except (AccountStateBusy, OSError, ValueError, KeyError, TypeError, WorkLifecycleError):
+                        continue
         # Only newly accepted pure-generation requests opt into the automatic
         # policy. Upgrading never silently replays historical UNKNOWN receipts.
         with self.store.transaction() as db:
             for kind, owner, rid, row in self.store.claim_receipts(
                     db, statuses=("unknown", "failed", "error"), include_pending_completion=True):
+                if (kind == "image" and row.get("_retired_image_handoff") and not row.get("_listing_program")
+                        and not row.get("_completion_of") and not row.get("_completion") and eligible_original(row)
+                        and stop is not None and not stop.is_set()):
+                    from services.account_exit import covered_by_archive
+                    from services.product_work import admission_control
+                    from services.retired_image_handoff import switch_ready
+                    marker = row.get("_retired_image_handoff")
+                    origin = self.store.read_receipt(db, "image", owner, marker.get("original_id")) if isinstance(marker, dict) else None
+                    work = self.store.runtime(db, row.get("_product_work_key", ""))
+                    if (origin and work and work.get("state") == "active" and admission_control(work)["state"] == "active"
+                            and covered_by_archive(self.store, db, origin, queued_owner=owner)
+                            and switch_ready(self.store, db, work, row, float(self.clock()), quota_chain=True)):
+                        listing_quota.append((owner, rid))
+                    continue
                 if (kind == "image" and row.get("_listing_program") and not row.get("_completion_of")
                         and not row.get("_completion") and eligible_original(row)):
                     from services.product_work import admission_control

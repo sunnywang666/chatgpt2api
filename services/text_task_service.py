@@ -6814,7 +6814,8 @@ class TextTaskService:
                 allow_queued=queued, registered_child=existing_child and existing_child["request_id"])
             if queued:
                 prepared = old.get("_queued_transfer")
-                if (not prepared or payload["messages"] != [] or payload["context_refs"] != []
+                expected_refs = prepared.get("context_refs") if prepared and old.get("_legacy_retired_review") is True else []
+                if (not prepared or payload["messages"] != [] or payload["context_refs"] != expected_refs
                         or payload.get("image_task_ids", []) != [] or "thinking_effort" in payload
                         or filtered_messages is not None and filtered_messages != prepared["messages"]):
                     raise ConversationBindingError("invalid queued transfer", code="CHAT_ACCOUNT_HANDOFF_INVALID")
