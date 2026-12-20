@@ -92,8 +92,8 @@ def _original_block(state):
 
 
 def incomplete_procurement_keys(store):
-    # One initial look at previously saved, unanswered decisions. These are
-    # not a retry queue. The rule reads the original before any admission.
+    # Once per rules process, revisit earlier unanswered decisions. The
+    # calculator rereads the original before any new text can be registered.
     with store.connect() as db:
         return [name[len(_PROGRAM):] for name, in db.execute(
             "SELECT t.name FROM task_runtime t JOIN task_runtime p ON p.name=substr(t.name,?) "
@@ -1254,6 +1254,7 @@ class ListingExecutor:
     def run(self):
         admission = self.text.admission
         outstanding = None
+        rules_socket = None
         while not admission._stop.is_set():
             self.signal.clear()
             try:
@@ -1261,8 +1262,19 @@ class ListingExecutor:
                 waiting = waiting_text_keys(self.text.store)
                 with self.text.store._local_order.condition:
                     results = set(self.text.store._local_order.listing_result_keys)
-                if outstanding is None:
+                # Workbench can replace just the calculator while the pool
+                # keeps running. Discover previously blocked answers once
+                # on the new socket, even when the old rule returned 200.
+                current_socket = rules_socket
+                if self.rules is local_rules:
+                    try:
+                        sock = os.stat(_SOCKET, follow_symlinks=False)
+                        current_socket = (sock.st_dev, sock.st_ino, sock.st_ctime_ns)
+                    except OSError:
+                        pass
+                if outstanding is None or current_socket != rules_socket:
                     outstanding = incomplete_procurement_keys(self.text.store)
+                    rules_socket = current_socket
                 keys = list(dict.fromkeys([*ready, *results, *outstanding[-1:], *waiting]))
             except (ValueError, OSError, sqlite3.Error):
                 admission._stop.wait(1.0)

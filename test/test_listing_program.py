@@ -2492,3 +2492,83 @@ def test_original_question_survives_pause_or_transient_rule_read_without_resendi
         thread.join(3)
         assert not thread.is_alive()
         pool._stop.clear()
+
+def test_replacing_only_the_local_rules_revisits_an_existing_answer_once(runtime, monkeypatch):
+    import json
+    import socket
+    import tempfile
+    import threading
+    import time
+    from pathlib import Path
+    from http.server import BaseHTTPRequestHandler
+    from socketserver import UnixStreamServer
+
+    store, pool, text, images = runtime[2:]
+    key = _unfinished_judgment(runtime)
+    old = row(runtime, "text", OWNER, PRIOR)
+    seen = []
+    switched = threading.Event()
+    with tempfile.TemporaryDirectory(prefix="original-", dir="/tmp") as root:
+        path = str(Path(root, "rule.sock"))
+        monkeypatch.setattr(program, "_SOCKET", path)
+
+        class Rules(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                assert self.path == "/next"
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                response = _ask_missing_evidence("next", body)
+                seen.append(self.server.generation)
+                if self.server.generation == 1:
+                    response = {"state": "blocked", "code": program._MISSING_DECISION}
+                packet = json.dumps(response).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(packet)))
+                self.end_headers()
+                self.wfile.write(packet)
+                switched.set()
+
+        executor = program.ListingExecutor(text, images, program.local_rules)
+        pool.listing_executor = executor
+        worker = threading.Thread(target=executor.run)
+        try:
+            for generation in [1, 2]:
+                switched.clear()
+                with UnixStreamServer(path, Rules) as server:
+                    assert server.socket.family == socket.AF_UNIX
+                    server.generation = generation
+                    server.timeout = 3
+                    if generation == 1:
+                        worker.start()
+                    else:
+                        executor.signal.set()
+                    server.handle_request()
+                    assert switched.is_set(), (seen, executor._errors)
+                    until = time.monotonic() + 2
+                    while time.monotonic() < until:
+                        with pool._worker_lock:
+                            if key not in executor._running:
+                                executor._retry.pop(key, None)
+                                break
+                        time.sleep(.01)
+                    with store.connect() as db:
+                        state = store.runtime(db, program._PROGRAM + key)
+                    if generation == 1:
+                        assert state["status"] == "blocked" and len(state["turns"]) == 2
+                        executor.signal.set()
+                        server.timeout = .1
+                        server.handle_request()
+                        assert seen == [1]
+                Path(path).unlink()
+            assert seen == [1, 2] and state["status"] == "waiting"
+            assert [entry["step"] for entry in state["turns"][2:]] == ["source-facts:clarify"]
+            assert row(runtime, "text", OWNER, PRIOR) == old
+            assert not program.incomplete_procurement_keys(store)
+        finally:
+            pool.stop(timeout=3)
+            worker.join(3)
+            pool._stop.clear()
+            assert not worker.is_alive()
