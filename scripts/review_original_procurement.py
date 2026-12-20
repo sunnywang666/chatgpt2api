@@ -423,6 +423,11 @@ def _ledger(store, db, owner, items, review, media):
     refs = {row["product_ref"] for row in items}
     steps = {row["step_ref"] for row in items}
     clients = {"direct-listing-product:" + ref for ref in refs}
+    # Capture names beside the SQLite snapshot. A large receipt scan can
+    # otherwise expose the file of a later writer but not its owning row.
+    folder = store.input_dir
+    _require(folder.is_dir() and not folder.is_symlink())
+    files = _inventory(folder)
     canonical, order, lower, anchors, series, reservations = set(), {}, [], [], {}, []
     org = items[0]["organization_id"]
     for kind, principal, rid, receipt in store._projected_receipts(db, "", ()):
@@ -458,9 +463,6 @@ def _ledger(store, db, owner, items, review, media):
     start = max(lower)
     _require(start <= through and active - start < len(order))
     _require(all(i in order and order[i][4] for i in range(start, active + 1)))
-    folder = store.input_dir
-    _require(folder.is_dir() and not folder.is_symlink())
-    files = _inventory(folder)
     _require(canonical <= files.keys())
     try:
         auxiliary, records, committed = _retained_inputs(store, db, series, reservations, files, first, canonical,
@@ -513,11 +515,31 @@ def review_intake(path, envelope, *, apply=False, media_window=None):
     checked = {}
     for snapshot in range(3):
         media = {}
+        # Only a read-only page may restart once, within the original budget.
+        # A changing inventory cannot prove absence or grant a permission.
+        initial_page = windowed and not apply and snapshot == 0
+        directory_mtime = store.input_dir.lstat().st_mtime_ns if initial_page else None
         with closing(sqlite3.connect(uri+"?mode=ro", uri=True, timeout=5)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN")
-            evidence, anchor, active, images, files, records, series, committed = _ledger(
-                store, db, owner, items, seen, media)
+            version = db.execute("PRAGMA data_version").fetchone() if initial_page else None
+            try:
+                evidence, anchor, active, images, files, records, series, committed = _ledger(
+                    store, db, owner, items, seen, media)
+            except (WorkLifecycleError, FileNotFoundError):
+                db.rollback()
+                if not initial_page or time.monotonic() >= deadline:
+                    raise
+                # prepare() stages a file before its SQLite transaction.
+                # Release this reader, then give that writer a chance to
+                # publish the owner. No lock or approval is held here.
+                if store.input_dir.lstat().st_mtime_ns != directory_mtime:
+                    until = min(deadline, time.monotonic() + 0.5)
+                    while db.execute("PRAGMA data_version").fetchone() == version and time.monotonic() < until:
+                        time.sleep(0.025)
+                elif db.execute("PRAGMA data_version").fetchone() == version:
+                    raise
+                continue
             if windowed:
                 tokens = {key: _hash([evidence, key, task[1], task[2]]) for key, task in media.items()}
             pending = {key: task for key, task in media.items()
@@ -534,6 +556,13 @@ def review_intake(path, envelope, *, apply=False, media_window=None):
                 checked[key] = (args, stats)
                 if windowed and not apply and (len(checked) >= 48 or time.monotonic() >= deadline):
                     break
+        except FileNotFoundError:
+            # A normal advance commits the next original turn and removes
+            # its template. Reconstruct it only from a new committed receipt.
+            if initial_page and time.monotonic() < deadline and store.input_dir.lstat().st_mtime_ns != directory_mtime:
+                checked.clear()
+                continue
+            _require(False)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, WorkLifecycleError):
             _require(False)
         if windowed and not apply:
