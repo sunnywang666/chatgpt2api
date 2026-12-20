@@ -1081,7 +1081,7 @@ class TaskStore:
         finally:
             os.close(directory)
 
-    def save_input(self, body):
+    def save_input(self, body, *, ensure_ascii=False):
         if self.input_dir.is_symlink():
             raise ValueError("private input directory is not a real directory")
         self.input_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1090,7 +1090,7 @@ class TaskStore:
         with self.input_directory() as directory:
             fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(_pack(body), handle, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                json.dump(_pack(body), handle, ensure_ascii=ensure_ascii, separators=(",", ":"), allow_nan=False)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.fsync(directory)

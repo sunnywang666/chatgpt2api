@@ -506,7 +506,7 @@ def adopt(store, owner, envelope, rules):
         descriptors.append(step)
         previous = old
 
-    state['input'] = store.save_input(envelope)
+    state['input'] = store.save_input(envelope, ensure_ascii=True)
     try:
         for entry, step in zip(state['turns'], descriptors, strict=True):
             entry['descriptor'] = store.save_input(step)
