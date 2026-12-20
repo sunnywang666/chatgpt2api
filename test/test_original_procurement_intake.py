@@ -1155,6 +1155,92 @@ def _other_review(runtime, *, conflicting=None):
     return selection
 
 
+@pytest.mark.parametrize("kind", ["staged", "program", "used", "active"])
+def test_review_media_window_reuses_only_this_selection_without_holding_the_writer(runtime, monkeypatch, kind):
+    from scripts import review_original_procurement as review
+    from services import listing_program, listing_sequence
+    from test.test_listing_program import PLAN
+
+    selected = _other_review(runtime)
+    store, service = runtime[2], runtime[4]
+    if kind == "program":
+        listing_program.prepare(store, OWNER, PLAN)
+    else:
+        staged = listing_sequence.prepare(service, OWNER, three_turns(), SOURCE)
+        if kind != "staged":
+            listing_sequence.activate(service, OWNER, staged, SOURCE)
+        if kind == "used":
+            series_answer(runtime, runtime[3].claim_next())
+            listing_sequence.advance(service)
+    request = selected["candidates"][0]["request_id"]
+    selected.pop("review")
+    calls = []
+    real = type(store).load_input
+
+    def observe(self, name, **kwargs):
+        calls.append(name)
+        return real(self, name, **kwargs)
+
+    monkeypatch.setattr(type(store), "load_input", observe)
+    page = review.review_intake(store.path, selected, media_window=[])
+    assert page["state"] == "checking" and page["count"] == 1 and len(page["checked"]) == 1
+    assert calls and not service.read_original_procurement(OWNER, request)
+    selected["review"] = page["review"]
+    calls.clear()
+    proof = page["checked"]
+    assert review.review_intake(store.path, selected, media_window=proof) == {
+        "state": "inspected", "count": 1, "review": page["review"]}
+    assert not calls
+    assert review.review_intake(store.path, selected, media_window=proof, apply=True)["state"] == "reviewed"
+    assert service.read_original_procurement(OWNER, request)["state"] == "reviewed"
+    assert not calls
+
+
+@pytest.mark.parametrize("change", ["missing", "wrong", "newer", "tamper", "orphan", "changed-order", "same-id"])
+def test_review_media_window_revalidates_every_changed_input_and_never_skips_ownership(runtime, change):
+    from scripts.review_original_procurement import review_intake
+    from services import listing_sequence
+    from services.work_lifecycle import WorkLifecycleError
+
+    selected = _other_review(runtime)
+    store, service = runtime[2], runtime[4]
+    request = selected["candidates"][0]["request_id"]
+    listing_sequence.submit(service, OWNER, three_turns(), SOURCE)
+    head = read(runtime, "text", OWNER, ORIGINAL)
+    first = review_intake(store.path, selected, media_window=[])
+    checked = first["checked"]
+    name = head["_listing_inputs"][0]
+    if change == "missing":
+        checked = []
+    elif change == "wrong":
+        checked = ["a" * 64]
+    elif change in ("newer", "tamper"):
+        body = store.load_input(name) if change == "newer" else make_turn(request)
+        (store.input_dir / store.save_input(body)).replace(store.input_dir / name)
+    elif change == "orphan":
+        store.save_input(make_turn(request))
+    elif change == "changed-order":
+        head["_listing_series"][-1][1] = "0" * 64
+        update_receipt(runtime, "text", OWNER, ORIGINAL, _listing_series=head["_listing_series"])
+    else:
+        marker = make_turn(request, ref="product-work-v1:" + "d" * 64)
+        marker["product_work"]["step_ref"] = "auxiliary"
+        service.submit(OWNER, marker, source=SOURCE)
+    if change in ("missing", "wrong", "newer"):
+        second = review_intake(store.path, selected, media_window=checked)
+        assert second["state"] == "checking" and len(second["checked"]) == 1
+        assert not set(second["checked"]).intersection(checked)
+        # A recent unrelated change must pass the full in-call read as well.
+        assert review_intake(store.path, selected, apply=True, media_window=checked)["state"] == "reviewed"
+        return
+    else:
+        with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+            review_intake(store.path, selected, media_window=checked)
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review_intake(store.path, selected, apply=True, media_window=checked)
+    assert not service.read_original_procurement(OWNER, request)
+
+
 @pytest.mark.parametrize("kind", ["staged", "program", "used"])
 @pytest.mark.parametrize("grant", [False, True])
 def test_frozen_media_read_allows_a_concurrent_sqlite_commit(runtime, monkeypatch, kind, grant):
@@ -1419,7 +1505,7 @@ def test_frozen_inputs_do_not_hide_originals_or_mismatched_files(runtime, kind, 
         assert store.runtime(db, scope) == before
 
 
-def _fresh_review(tmp_path, store, selection, *, apply=False):
+def _fresh_review(tmp_path, store, selection, *, apply=False, window=False):
     """Run the installed command in a clean process, never using the live singletons from this test."""
     import json
     import os
@@ -1438,12 +1524,72 @@ for name in ("account_service", "image_task_service", "text_task_service", "conf
 runpy.run_module("scripts.review_original_procurement", run_name="__main__")
 """
     result = subprocess.run([sys.executable, "-B", "-c", probe, "--database", str(store.path),
-                             *(["--apply"] if apply else [])],
+                             *(["--media-window"] if window else []), *(["--apply"] if apply else [])],
                             cwd=Path(__file__).resolve().parents[1], env=env, input=json.dumps(selection),
                             text=True, capture_output=True, timeout=20)
     assert result.returncode == 0, result.stderr[-400:]
     assert not (tmp_path / "unrelated-data").exists()
     return json.loads(result.stdout)
+
+
+def test_media_window_command_reloads_the_same_inputs_after_process_exit(runtime, tmp_path):
+    from services import listing_sequence
+    store, service = runtime[2], runtime[4]
+    original = _other_review(runtime)
+    original.pop("review")
+    listing_sequence.prepare(service, OWNER, three_turns(), SOURCE)
+    first = _fresh_review(tmp_path, store, {**original, "checked": []}, window=True)
+    assert first["state"] == "checking" and len(first["checked"]) == 1
+    assert set(first) == {"state", "count", "checked", "review"}
+    recorded = dict(original, review=first["review"], checked=first["checked"])
+    assert _fresh_review(tmp_path, store, recorded, window=True) == {
+        "state": "inspected", "review": first["review"], "count": 1}
+    assert _fresh_review(tmp_path, store, recorded, apply=True, window=True) == {
+        "state": "reviewed", "reviewed": original["candidates"]}
+
+
+def test_review_finishes_one_complete_group_per_elapsed_window_and_checks_a_new_owner(runtime, monkeypatch):
+    import scripts.review_original_procurement as review
+    from services import listing_sequence
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    selected = _other_review(runtime)
+    store, service = runtime[2], runtime[4]
+
+    def queue():
+        turns, ref, job = three_turns(), "product-work-v1:" + uuid4().hex * 2, str(uuid4())
+        for body in turns:
+            body["product_work"]["product_ref"] = ref
+            body["product_work"]["step_ref"] = body["product_work"]["step_ref"].replace(JOB, job)
+            body["client_conversation_id"] = "direct-listing-product:" + ref
+            body["client_request_id"] = str(uuid4())
+        listing_sequence.prepare(service, OWNER, turns, SOURCE)
+
+    queue()
+    queue()
+    clock = iter(range(0, 2000, 50))
+    monkeypatch.setattr(review, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    tokens = []
+    for _ in range(2):
+        page = review.review_intake(store.path, selected, media_window=tokens)
+        assert page["state"] == "checking" and len(page["checked"]) == 1
+        tokens.extend(page["checked"])
+    assert len(set(tokens)) == 2
+    assert review.review_intake(store.path, selected, media_window=tokens)["state"] == "inspected"
+    queue()
+    assert review.review_intake(store.path, selected, media_window=tokens)["state"] == "checking"
+    # Replacing or introducing work before grant must cause a physical read.
+    captured = []
+    checked = review._validated_turn_hash
+
+    def record(turn):
+        captured.append(turn["client_request_id"])
+        return checked(turn)
+
+    monkeypatch.setattr(review, "_validated_turn_hash", record)
+    assert review.review_intake(store.path, selected, apply=True, media_window=tokens)["state"] == "reviewed"
+    assert len(captured) == 3
 
 
 @pytest.mark.parametrize("previous", [False, True])
