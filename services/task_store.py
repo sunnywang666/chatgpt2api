@@ -419,12 +419,14 @@ _CLAIM_METADATA = "CAST(json_remove(receipt,'$.content','$.data') AS TEXT)"
 # Keep small scheduling keys before the large metadata in the existing
 # covering index. SQLite maintains these expressions in the receipt write,
 # even for legacy SQL writers. No cross-transaction occupancy cache.
-# coalesce(...,NULL) preserves SQL types (including numeric lookalikes)
-# without SQLite 3.45's JSON subtype, even when used in an OR scan.
-_CLAIM_STATUS = "coalesce(json_extract(receipt,'$.status'),NULL)"
-_CONVERSATION = "coalesce(json_extract(receipt,'$.conversation_id'),NULL)"
-_SUCCESSOR_PARENT = "coalesce(json_extract(receipt,'$._supersedes_request_id'),NULL)"
-_SUCCESSOR_FALLBACK = "coalesce(json_extract(receipt,'$._codex_fallback_of'),NULL)"
+# On SQLite 3.46.1, COALESCE(json_extract(...), NULL) in an OR scan
+# reopens the full receipt and decodes saved images for every status check.
+# The CASE expression is read from the index even on that runtime. Avoid a
+# TEXT cast: a numeric lookalike must never match a real conversation ID.
+_CLAIM_STATUS = "CASE WHEN 1 THEN json_extract(receipt,'$.status') END"
+_CONVERSATION = "CASE WHEN 1 THEN json_extract(receipt,'$.conversation_id') END"
+_SUCCESSOR_PARENT = "CASE WHEN 1 THEN json_extract(receipt,'$._supersedes_request_id') END"
+_SUCCESSOR_FALLBACK = "CASE WHEN 1 THEN json_extract(receipt,'$._codex_fallback_of') END"
 _PENDING_COMPLETION = ("CASE WHEN json_type(receipt,'$._completion')='object' AND "
                        "coalesce(json_extract(receipt,'$._completion.state'),'') "
                        "NOT IN ('completed','result_ready') THEN 1 ELSE 0 END")
