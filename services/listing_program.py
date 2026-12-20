@@ -1130,12 +1130,13 @@ def retired_turn_id(original_id):
 
 def _legacy_retired_turn(store, db, key):
     from services.account_exit import covered_by_archive
+    from services.text_account_handoff import review_handoff
     from services.task_store import _send_hold_eligible
 
     parent = store.runtime(db, key)
     if (not parent or parent.get("key") != key or parent.get("source") != _SOURCE
             or parent.get("state") not in ("active", "queued") or parent.get("_listing_program")
-            or parent.get("active_session") or parent.get("results_saved")
+            or parent.get("results_saved")
             or admission_control(parent)["state"] != "active" or not parent.get("members")):
         return None
     tail = parent["members"][-1]
@@ -1150,13 +1151,22 @@ def _legacy_retired_turn(store, db, key):
             or old.get("request_id") != tail["request_id"] or old.get("_send_hold") or old.get("_recovery_paused")
             or old.get("status") != "queued" or not _send_hold_eligible(old)
             or "bound_account_unavailable" not in ((old.get("waiting") or {}).get("reasons") or ())
-            or not covered_by_archive(store, db, old, queued_owner=owner)):
+            or "earlier_group_request_unfinished" in ((old.get("waiting") or {}).get("reasons") or ())):
+        return None
+    if review_handoff(old):
+        # The review can be bound to the replacement image account. Its
+        # original copy and exact winner are checked before any handoff.
+        if not parent.get("active_session"):
+            return None
+        return owner, old
+    if parent.get("active_session") or not covered_by_archive(store, db, old, queued_owner=owner):
         return None
     return owner, old
 
 
 def _legacy_waits(db):
     from services.account_exit import _key as archive_key
+    from services.text_account_handoff import review_handoff
     from services.task_store import _CLAIM_METADATA, _CLAIM_STATUS
 
     if not db.execute("SELECT 1 FROM task_runtime WHERE name GLOB 'archived-exit:*' LIMIT 1").fetchone():
@@ -1172,7 +1182,8 @@ def _legacy_waits(db):
     for raw, in rows:
         row = json.loads(raw)
         key = row.get("_product_work_key")
-        if not key or not db.execute("SELECT 1 FROM task_runtime WHERE name=?", (archive_key(row),)).fetchone():
+        if not key or not (review_handoff(row) or db.execute(
+                "SELECT 1 FROM task_runtime WHERE name=?", (archive_key(row),)).fetchone()):
             continue
         parent = db.execute("SELECT 1 FROM task_runtime WHERE name=? AND json_extract(value,'$.state') "
             "IN ('active','queued') AND coalesce(json_extract(value,'$.admission_control.state'),'active')='active' "
@@ -1280,6 +1291,21 @@ def recover_waiting_text(text, key):
         return False
     if not old or old.get("status") != "queued" or old.get("_submission_started") is not False:
         return False
+    from services.text_account_handoff import review_handoff
+    review = not state and review_handoff(old)
+    refs = []
+    if review:
+        from services.text_account_handoff import original_bound_model_eligibility
+        if original_bound_model_eligibility(old).get("reason") != "model_quota_exhausted":
+            return False
+        from services.retired_image_handoff import legacy_review_context
+        with store.connect() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            transfer = legacy_review_context(store, db, owner, old, store.runtime(db, key) or {}, text._now())
+        if not transfer:
+            return False
+        refs = transfer["context_refs"]
     if state and not archived:
         # The ordinary queue can have hundreds of healthy turns waiting
         # for a slot. Never rebuild all their media to ask about a model.
@@ -1290,13 +1316,13 @@ def recover_waiting_text(text, key):
     eligibility = offer.get("original_bound_model_eligibility") or {}
     if (offer.get("mode") != "queued_unsent" or eligibility.get("state") != "blocked"
             or eligibility.get("reason") not in {"model_quota_exhausted", "model_not_listed", "account_retired"}
-            or not state and eligibility.get("reason") != "account_retired"
+            or not state and eligibility.get("reason") != ("model_quota_exhausted" if review else "account_retired")
             or not offer.get("targets")):
         return False
     child = (str(uuid.uuid5(uuid.UUID(state["id"]), "text-handoff/" + old["request_id"])) if state
              else retired_turn_id(old["request_id"]))
     payload = {"client_request_id":child, "original_input_hash":offer["original_input_hash"],
-               "target_account_ref":offer["targets"][0]["target_account_ref"], "messages":[], "context_refs":[],
+               "target_account_ref":offer["targets"][0]["target_account_ref"], "messages":[], "context_refs":refs,
                "product_work":offer["product_work"], "mode":"queued_unsent",
                "expected_product_work_version":offer["expected_product_work_version"]}
     from services.content_filter import check_request, request_text

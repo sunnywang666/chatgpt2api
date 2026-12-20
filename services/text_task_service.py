@@ -6652,11 +6652,13 @@ class TextTaskService:
         # When the local executor owns a retired turn, observers can still
         # follow the recorded child, but need not pick an account or POST.
         if (queued and not child and not for_submission and self.admission.listing_executor is not None
-                and original.get("_archived_account_exit") and not original.get("_legacy_retired_review")
+                and (eligibility.get("reason") == "model_quota_exhausted" if original.get("_legacy_retired_review")
+                     else original.get("_archived_account_exit"))
                 and (not _parent.get("_listing_series") or _parent["_listing_series"] == original.get("_listing_first"))
                 and (not original.get("_listing_first") or original.get("_listing_index", 0) > 0)
-                and (original.get("_listing_program") or (not _parent.get("active_session")
-                     and "bound_account_unavailable" in ((original.get("waiting") or {}).get("reasons") or ())))):
+                and (original.get("_listing_program") or ((not _parent.get("active_session") or original.get("_legacy_retired_review"))
+                     and "bound_account_unavailable" in ((original.get("waiting") or {}).get("reasons") or ())
+                     and "earlier_group_request_unfinished" not in ((original.get("waiting") or {}).get("reasons") or ())))):
             blocked = True
         return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
                 **({"mode": "queued_unsent", "expected_product_work_version": _parent.get("version", 1)}
