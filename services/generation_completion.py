@@ -1402,8 +1402,9 @@ class GenerationCompletionService:
                     boot=self.text.boot if kind == "text" else root.get("boot"))
         if kind == "image":
             root.update(active_attempt_started_at=None, active_attempt_deadline_at=None)
-        state.update(state="checking_original", same_request_retry=True, next_at=now)
-        state.pop("reason", None)
+        if state is not None:
+            state.update(state="checking_original", same_request_retry=True, next_at=now)
+            state.pop("reason", None)
 
     def _load_verified_input(self, db, kind, owner, request_id, receipt):
         try:
@@ -1844,6 +1845,37 @@ class GenerationCompletionService:
         except (OSError, ValueError) as error:
             self._quota_registration_error(owner, rid, expected, error)
 
+    def _resume_retired_upload(self, db, owner, rid, row, now):
+        """A failed local upload has not used the registered image turn."""
+        from services.account_exit import covered_by_archive
+        from services.product_work import admission_control
+        from services.retired_image_handoff import switch_ready
+        from services.task_store import original_send_uncertain, proven_unsent_image_failure
+
+        marker = row.get("_retired_image_handoff")
+        if (not isinstance(marker, dict) or row.get("_source") != "internal:listing"
+                or row.get("_turn_reserved") is not False or not proven_unsent_image_failure(row, now)
+                or any(event.get("stage") == "not_submitted_retry_queued"
+                       for event in row.get("_execution_timeline", []))):
+            return False
+        work = self.store.runtime(db, row.get("_product_work_key", ""))
+        if (not work or work.get("state") != "active" or admission_control(work)["state"] != "active"
+                or work.get("_retired_image_pending") != rid or work.get("owner") != owner
+                or not work.get("members") or work["members"][-1].get("request_id") != rid):
+            return False
+        origin = self.store.read_receipt(db, "image", owner, marker.get("original_id"))
+        if (not origin or not covered_by_archive(self.store, db, origin, queued_owner=owner)
+                or not switch_ready(self.store, db, work, row, now)):
+            return False
+        # Reuse the registered input and ID. No completion child or quota
+        # decision is created. Admission still checks the original at send.
+        retry = copy.deepcopy(row)
+        self._queue_not_sent(retry, None, now, "image")
+        if original_send_uncertain("image", retry):
+            return False
+        self.store.write_receipt(db, "image", owner, rid, retry)
+        return True
+
     def process_one(self, *, dispatch=None):
         from services.image_quota_successor import eligible_original, readable_reservation
         continuations = []
@@ -1903,6 +1935,10 @@ class GenerationCompletionService:
         with self.store.transaction() as db:
             for kind, owner, rid, row in self.store.claim_receipts(
                     db, statuses=("unknown", "failed", "error"), include_pending_completion=True):
+                if (kind == "image" and row.get("_retired_image_handoff") and row.get("status") == "error"
+                        and stop is not None and not stop.is_set()
+                        and self._resume_retired_upload(db, owner, rid, row, float(self.clock()))):
+                    continue
                 if (kind == "image" and row.get("_retired_image_handoff") and not row.get("_listing_program")
                         and not row.get("_completion_of") and not row.get("_completion") and eligible_original(row)
                         and stop is not None and not stop.is_set()):
