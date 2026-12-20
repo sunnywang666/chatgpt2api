@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 
 from services.original_procurement import _ID, _SOURCE, _STEP, _require, arm_scope, review_scope
 from services.task_store import TaskStore, _CLAIM_METADATA
@@ -486,7 +487,7 @@ def _ledger(store, db, owner, items, review, media):
     return evidence, anchor, active, images, files, records, series, committed
 
 
-def review_intake(path, envelope, *, apply=False):
+def review_intake(path, envelope, *, apply=False, media_window=None):
     owner, items = envelope["owner"], envelope["candidates"]
     _require(isinstance(owner, str) and owner.strip() and set(envelope) <= {"owner", "candidates", "review"})
     _validate(items)
@@ -495,11 +496,20 @@ def review_intake(path, envelope, *, apply=False):
     _require(path.is_file() and not path.is_symlink())
     store = TaskStore(path)
     uri = path.resolve().as_uri()
-    # The pool also uses SQLite in rollback-journal mode. A reader that
-    # decodes all frozen images in a transaction blocks ordinary commits.
-    # Collect owners and references together, then close the snapshot before
-    # doing media IO. Refresh the ledger after this pass, reusing only checks
-    # for identical inputs of this same call (including their file stats).
+    # Only the private operator command supplies these values. It obtains them
+    # from successful read-only invocations for the same instance, deployment,
+    # ordered selection and ledger. No public task can supply a checked input.
+    windowed = media_window is not None
+    if windowed:
+        _require(type(media_window) is list and len(media_window) <= 1024
+                 and all(isinstance(token, str) and re.fullmatch("[0-9a-f]{64}", token) for token in media_window)
+                 and len(set(media_window)) == len(media_window) and (not media_window or isinstance(seen, dict)))
+    earlier = set(media_window or ())
+    deadline = time.monotonic() + 45
+    # Always rebuild owners, reservations, order and file inventory. In a
+    # window reuse only the exact previous validation arguments (including
+    # consumed originals), their file identities and this checked selection.
+    # A grant still reads any last-minute changes, as in a one-shot review.
     checked = {}
     for snapshot in range(3):
         media = {}
@@ -508,7 +518,10 @@ def review_intake(path, envelope, *, apply=False):
             db.execute("BEGIN")
             evidence, anchor, active, images, files, records, series, committed = _ledger(
                 store, db, owner, items, seen, media)
-            pending = {key: task for key, task in media.items() if checked.get(key) != task[1:]}
+            if windowed:
+                tokens = {key: _hash([evidence, key, task[1], task[2]]) for key, task in media.items()}
+            pending = {key: task for key, task in media.items()
+                       if checked.get(key) != task[1:] and (not windowed or tokens[key] not in earlier)}
             if not pending:
                 proposed = [review_scope(store, db, owner, item, anchor) for item in items]
                 break
@@ -519,8 +532,15 @@ def review_intake(path, envelope, *, apply=False):
             for key, (validate, args, stats) in pending.items():
                 validate(*args)
                 checked[key] = (args, stats)
+                if windowed and not apply and (len(checked) >= 48 or time.monotonic() >= deadline):
+                    break
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, WorkLifecycleError):
             _require(False)
+        if windowed and not apply:
+            # This result cannot authorize anything. A subsequent inspection
+            # must find no remaining work in a fresh database snapshot.
+            return {"state": "checking", "count": len(items), "review": evidence,
+                    "checked": [tokens[key] for key in checked]}
     if not apply:
         return {"state": "inspected", "count": len(items), "review": evidence}
     with ExitStack() as rollback, closing(sqlite3.connect(uri+"?mode=rw", uri=True, timeout=5)) as db:
@@ -550,11 +570,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--media-window", action="store_true", help="resume checked inputs from the private operator")
     args = parser.parse_args()
     try:
         raw = sys.stdin.buffer.read(512_001)
         _require(len(raw) <= 512_000)
-        print(json.dumps(review_intake(args.database, json.loads(raw), apply=args.apply)))
+        envelope = json.loads(raw)
+        _require(isinstance(envelope, dict))
+        window = envelope.pop("checked") if args.media_window else None
+        _require(not args.media_window or type(window) is list)
+        print(json.dumps(review_intake(args.database, envelope, apply=args.apply, media_window=window)))
     except (WorkLifecycleError, OSError, sqlite3.Error, KeyError, TypeError, ValueError, AttributeError):
         print("PROCUREMENT_ORIGINAL_UNPROVEN", file=sys.stderr)
         raise SystemExit(2) from None
