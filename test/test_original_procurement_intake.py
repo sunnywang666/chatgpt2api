@@ -1270,6 +1270,52 @@ def test_frozen_inputs_do_not_hide_originals_or_mismatched_files(runtime, kind, 
         assert store.runtime(db, scope) == before
 
 
+def _fresh_review(tmp_path, store, selection, *, apply=False):
+    """Run the installed command in a clean process, never using the live singletons from this test."""
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+    import tempfile
+    env = {**os.environ, "HOME": str(tmp_path), "TMPDIR": tempfile.gettempdir(),
+           "PROVIDER_DATA_DIR": str(tmp_path / "unrelated-data")}
+    # Fail before any singleton could connect to an account, load storage
+    # configuration or start polling this database.
+    probe = """
+import runpy, sys
+for name in ("account_service", "image_task_service", "text_task_service", "config", "pool_admission"):
+    sys.modules["services." + name] = None
+runpy.run_module("scripts.review_original_procurement", run_name="__main__")
+"""
+    result = subprocess.run([sys.executable, "-B", "-c", probe, "--database", str(store.path),
+                             *(["--apply"] if apply else [])],
+                            cwd=Path(__file__).resolve().parents[1], env=env, input=json.dumps(selection),
+                            text=True, capture_output=True, timeout=20)
+    assert result.returncode == 0, result.stderr[-400:]
+    assert not (tmp_path / "unrelated-data").exists()
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("previous", [False, True])
+def test_review_is_a_single_json_result_and_never_boots_the_pool(runtime, http, monkeypatch, tmp_path, previous):
+    body, selection = reviewed_selection(runtime, previous=previous)
+    store, admission = runtime[2:4]
+    wake = Mock()
+    monkeypatch.setattr(admission, "wake", wake)
+    fresh = _fresh_review(tmp_path, store, {k: v for k, v in selection.items() if k != "review"})
+    assert fresh == {"state": "inspected", "count": 1, "review": selection["review"]}
+    assert http.get().status_code == 404
+    assert _fresh_review(tmp_path, store, selection, apply=True) == {
+        "state": "reviewed", "reviewed": selection["candidates"]}
+    assert http.get().json()["state"] == "reviewed"
+    assert read(runtime, "text", OWNER, ORIGINAL) is None
+    wake.assert_not_called()
+    assert http(body).status_code == 200
+    assert http.get().status_code == 404
+    assert wake.call_count == 1
+
+
 def _reject_contradictory_child(store, selection, kind, owner, rid, state, child, monkeypatch, fault):
     import scripts.review_original_procurement as review
     from services.original_procurement import _scope_key
@@ -1453,7 +1499,7 @@ def test_review_matches_only_one_proven_previous_quota_input(tmp_path, monkeypat
     for path in store.input_dir.glob("*.json"):
         os.utime(path, (stamp, stamp))
     if change == "none":
-        assert review_intake(store.path, selection, apply=True)["state"] == "reviewed"
+        assert _fresh_review(tmp_path, store, selection, apply=True)["state"] == "reviewed"
     else:
         with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
             review_intake(store.path, selection, apply=True)

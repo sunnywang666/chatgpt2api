@@ -9,7 +9,6 @@ import hashlib
 import json
 import math
 
-from services.conversation_binding_service import ConversationBindingError
 
 PROTOCOL = "text-account-handoff-v1"
 FIELD = "_text_account_handoff"
@@ -252,6 +251,7 @@ def original_bound_model_eligibility(original):
 
 
 def reject(code="CHAT_ACCOUNT_HANDOFF_INVALID"):
+    from services.conversation_binding_service import ConversationBindingError
     raise ConversationBindingError("account handoff evidence changed", code=code)
 
 
@@ -326,6 +326,7 @@ def failed_review_resume_at(child, now):
 
 def exhausted_prior_child(store, db, owner, original_id, now, *, historical=False):
     """Read the one bounded first attempt before a final fresh-session handoff."""
+    from services.conversation_binding_service import ConversationBindingError
     from services.text_task_service import TextTaskService
 
     rows = db.execute("SELECT id,request_hash,receipt FROM requests WHERE owner=? AND "
@@ -540,6 +541,7 @@ def _prior_copy_step(receipt):
 
 def _retired_review_proven(store, db, parent, root, first, active_id, now):
     """Recheck the first review only for its already registered, active successor."""
+    from services.conversation_binding_service import ConversationBindingError
     owner, root_id, first_id = parent["owner"], root["request_id"], first["request_id"]
     if not active_id or not review_handoff(root) or not review_handoff(first):
         return False
@@ -663,6 +665,7 @@ def stopped_gallery_send(receipt, now):
 
 def exhausted_listing_handoff_failure(store, db, parent, now, *, rejected_copy=None):
     """Two saved redo sends were exhausted on one exact product chain."""
+    from services.conversation_binding_service import ConversationBindingError
     from services.product_work import _claims, _saved_current_session_result
     from services.text_task_service import TextTaskService
 
@@ -829,6 +832,7 @@ def _later_members_safe(store, db, parent, original_id, now, *, historical=False
 
 def _bound_copy_step_proven(store, db, owner, original_id, original, parent, retained):
     """Prove the saved copy step kept by the closed combined-copy derivation."""
+    from services.conversation_binding_service import ConversationBindingError
     from services.category_directory_derivation import derive_retained_input
     from services.text_task_service import TextTaskService
 
@@ -1263,6 +1267,7 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
 
 def _codex_fallback_context(store, db, owner, parent, receipt, body):
     """Accept only a saved native fallback with its server-owned origin chain."""
+    from services.conversation_binding_service import ConversationBindingError
     from services.codex_text_fallback import validate_prepared
 
     original_id = receipt.get("_codex_fallback_of")
@@ -1472,6 +1477,7 @@ def order_link(previous, child):
 
 def gallery_history(store, db, parent, original, child, now):
     """Prove the frozen first switch even after its child has itself retired."""
+    from services.conversation_binding_service import ConversationBindingError
     from services.product_work import _gallery_evidence
     owner, rid = parent["owner"], original["request_id"]
     try:

@@ -103,11 +103,16 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
     from services import listing_program as program, listing_sequence
     from services.listing_program_adoption import _layout
     from services.original_procurement import _scope_key
-    from services.text_task_service import TextTaskService
+    from services.receipt_inputs import text_request_hash, verified_retryable_empty, _request_hash
 
     owned = set()
     records = {}
     committed = {}
+
+    def submission_identity(owner, body):
+        request_id = body.get("client_request_id")
+        _require(owner and isinstance(request_id, str) and request_id == request_id.strip() and 0 < len(request_id) <= 200)
+        return request_id, text_request_hash(body)
 
     def load(name):
         _require(name in files and name not in canonical and name not in owned and files[name][-1] == 1)
@@ -148,7 +153,7 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
                  and child["_listing_index"] == index and child["_listing_more"] is (index + 1 < len(entries))
                  and child["_product_work_key"] == key and child["_input_ref"] in canonical)
         body = store.load_input(child["_input_ref"])
-        _require(TextTaskService._submission_identity(owner, body) == (child_id, committed["text", owner, child_id][0])
+        _require(submission_identity(owner, body) == (child_id, committed["text", owner, child_id][0])
                  and body["product_work"] == child["_product_work"])
         prior_id = entries[index - 1][0]
         alias = child.get("_listing_replacement")
@@ -174,14 +179,14 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
         for count in range(len(_CURSOR) + 1):
             for fields in combinations(_CURSOR, count):
                 value = {**template, **dict.fromkeys(fields)}
-                if TextTaskService._submission_identity(owner, value)[1] == frozen_hash:
+                if submission_identity(owner, value)[1] == frozen_hash:
                     return value
         _require(False)
 
     def check_series(owner, entries, turns, ref):
         listing_sequence._validate(owner, turns, _SOURCE)
         _require(ref not in refs and ref == turns[0]["product_work"]["product_ref"]
-                 and entries == [list(TextTaskService._submission_identity(owner, turn)) for turn in turns]
+                 and entries == [list(submission_identity(owner, turn)) for turn in turns]
                  and all(turn["client_request_id"] not in tracked and turn["product_work"]["step_ref"] not in steps
                          for turn in turns))
 
@@ -201,7 +206,6 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
         if name not in files or files[name][-2] < first_ms * 1_000_000:
             continue
         from services.generation_completion import GenerationCompletionService
-        from services.image_task_service import _request_hash
         from services import image_quota_successor, retired_image_handoff
         root = snapshot(kind, owner, rid)
         state = root[slot]
@@ -217,7 +221,7 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
                      and root["id"] == rid and root["request_hash"] == _request_hash(original["mode"], original["payload"]))
             original_payload, payload = original["payload"], prepared["payload"]
         else:
-            _require(root["request_id"] == rid and TextTaskService._submission_identity(owner, original)
+            _require(root["request_id"] == rid and submission_identity(owner, original)
                      == (rid, committed[kind, owner, rid][0]))
             original_payload, payload = original, prepared
         for value in (original_payload, payload):
@@ -241,7 +245,7 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
         else:
             expected = GenerationCompletionService.prepared_body(
                 kind, rid, root, child_id, original,
-                retryable_empty=kind == "text" and TextTaskService._verified_retryable_empty(root))
+                retryable_empty=kind == "text" and verified_retryable_empty(root))
         _require(prepared == expected)
         if not retired:
             # Registration writes a second, canonical input. If there is a
@@ -257,7 +261,7 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
                      and store.load_input(child["_input_ref"]) == prepared)
             if kind == "text":
                 _require(child["request_id"] == child_id
-                         and TextTaskService._submission_identity(owner, prepared) == (child_id, row[0]))
+                         and submission_identity(owner, prepared) == (child_id, row[0]))
             else:
                 _require(child["id"] == child_id and child["owner_id"] == owner
                          and child["request_hash"] == _request_hash(prepared["mode"], payload))
@@ -297,6 +301,26 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
                 raw_image = load(turn["rendered"])
                 _require(turn["kind"] == "image" and set(raw_image) == {"data"}
                          and program._hash(raw_image["data"]) == turn["rendered_sha256"])
+    def retired_input(owner, root, work, origin):
+        # This proves historical file ownership only. Asking whether a live
+        # account may switch would initialize the scheduler in a read-only CLI.
+        from services.account_exit import _key as archive_key
+        from services.retired_image_handoff import ROOT_FIELD, prepared_body, _child_identity
+        _require(snapshot("image", owner, origin["id"]) == origin and origin["owner_id"] == owner
+                 and origin["_input_ref"] in canonical and root["_input_ref"] in canonical
+                 and origin.get("_submission_started") is False and not origin.get("upstream_submission_started")
+                 and work["key"] == root["_product_work_key"] and origin["_sequence"] < root["_sequence"])
+        for key in (archive_key(origin), work["key"]):
+            raw = db.execute("SELECT value FROM task_runtime WHERE name=?", (key,)).fetchone()
+            _require(raw and raw[0])
+            records[key] = raw[0]
+        source = store.load_input(origin["_input_ref"])
+        stored = store.load_input(root["_input_ref"])
+        prepared = store.load_input(origin[ROOT_FIELD]["prepared_input"])
+        return (source["identity"]["id"] == owner and origin["request_hash"] == _request_hash(source["mode"], source["payload"])
+                and _child_identity(origin, root, prepared)
+                and stored == prepared == prepared_body(source, origin, root["id"]))
+
     # A later quota refusal replaces the pointer on the root. The former
     # template remains on disk. It can be associated only with the single
     # canonical, refused child proven by the complete quota history.
@@ -304,7 +328,7 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
     for name in files.keys() - canonical - owned:
         if files[name][-2] < first_ms * 1_000_000:
             continue
-        from services.image_quota_successor import confirmed_history
+        from services.image_quota_successor import _history_rows
         body = load(name)
         payload = body["payload"]
         marker = payload["_image_quota_failover"]
@@ -314,8 +338,8 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
         root = snapshot("image", owner, rid)
         state = root["_completion"]
         _require(state.get("quota_history") and state["replacement_id"] != child_id)
-        previous = confirmed_history(store, db, root, registering=not state.get("registered_id"),
-                                     for_result=True, read_only=True)
+        previous = _history_rows(store, db, root, current=None, registering=not state.get("registered_id"),
+                                 for_result=True, verify_retired=lambda work, origin: retired_input(owner, root, work, origin))
         _require(previous)
         for row in previous:
             _require(snapshot("image", owner, row["id"]) == row)

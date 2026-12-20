@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from services.receipt_inputs import _request_hash, _clean, UNRECOVERABLE_QUALIFIED_READS
 from services.image_thread import (PROTOCOL as IMAGE_THREAD_PROTOCOL, ImageThreadError, input_fields, accept_thread, public_thread, finished_parent, saved_image_bytes, source_fingerprint)
 
 import json
@@ -36,7 +37,6 @@ TASK_STATUS_ERROR = "error"
 TERMINAL_STATUSES = {TASK_STATUS_SUCCESS, TASK_STATUS_ERROR}
 UNFINISHED_STATUSES = {TASK_STATUS_QUEUED, TASK_STATUS_RUNNING}
 UNRECOVERABLE_MIN_AGE_SECONDS = 15.0 * 60.0
-UNRECOVERABLE_QUALIFIED_READS = 3
 IMAGE_ACTIVE_BUDGET_SECONDS = 300.0
 
 
@@ -78,10 +78,6 @@ def _timestamp(value: object) -> float:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except Exception:
         return 0.0
-
-
-def _clean(value: object, default: str = "") -> str:
-    return str(value or default).strip()
 
 
 def _owner_id(identity: dict[str, object]) -> str:
@@ -409,51 +405,6 @@ def _latest_completed_manual_image_turn(
         raise ConversationImageAdoptionError("latest manual request has no completed image")
     records.sort(key=lambda record: path.index(_clean(record.get("message_id"))))
     return request_message_id, records[-1], current_node
-
-
-def _request_hash(mode: str, payload: dict[str, Any]) -> str:
-    """Hash the immutable task request without persisting prompts or image bytes."""
-    image_hashes = []
-    for item in payload.get("images") or []:
-        if isinstance(item, tuple) and item and isinstance(item[0], bytes):
-            image_hashes.append(hashlib.sha256(item[0]).hexdigest())
-    mask_hashes = []
-    for item in payload.get("mask") or []:
-        if isinstance(item, tuple) and item and isinstance(item[0], bytes):
-            mask_hashes.append(hashlib.sha256(item[0]).hexdigest())
-    contract = {
-        "mode": mode,
-        "prompt_sha256": hashlib.sha256(_clean(payload.get("prompt")).encode("utf-8")).hexdigest(),
-        "model": _clean(payload.get("model"), "gpt-image-2"),
-        "size": _clean(payload.get("size")),
-        "quality": _clean(payload.get("quality"), "auto"),
-        "provider_binding_id": _clean(payload.get("provider_binding_id")),
-        "provider_account_identity": _clean(payload.get("provider_account_identity")),
-        "client_conversation_id": _clean(payload.get("client_conversation_id")),
-        "conversation_id": _clean(payload.get("conversation_id")),
-        "parent_message_id": _clean(payload.get("parent_message_id")),
-        "retain_conversation": bool(payload.get("retain_conversation")),
-        "image_sha256": image_hashes,
-        "mask_sha256": mask_hashes,
-    }
-    # Keep old task fingerprints unchanged when the caller has no override.
-    if _clean(payload.get("upstream_model")):
-        contract["upstream_model"] = _clean(payload.get("upstream_model"))
-    if "_requested_account_ref" in payload:
-        contract["_requested_account_ref"] = payload["_requested_account_ref"]
-    if "_scheduling" in payload:
-        contract["_scheduling"] = payload["_scheduling"]
-    if "_product_work" in payload:
-        contract["_product_work"] = payload["_product_work"]
-    if "image_account_handoff_v1" in payload:
-        contract["image_account_handoff_v1"] = payload["image_account_handoff_v1"]
-    if "_confirmed_terminal_successor" in payload:
-        contract["_confirmed_terminal_successor"] = payload["_confirmed_terminal_successor"]
-    if "_retired_image_handoff" in payload:
-        contract["_retired_image_handoff"] = payload["_retired_image_handoff"]
-    contract.update(input_fields(payload))
-    encoded = json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _retained_media_sha256(task: dict[str, Any], *, verify_saved_replica: bool) -> list[str]:

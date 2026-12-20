@@ -23,6 +23,7 @@ from services.request_context import (ARCHIVE_OPERATION_BUDGET_SECONDS, bounded_
                                       manual_conversation_read_budget, operation_budget,
                                       operation_effective_deadline, current_operation_deadline,
                                       current_request)
+from services.receipt_inputs import TERMINAL_EMPTY_REASON, TURN_END_EVIDENCE_FIELD
 from services.task_store import sqlite_diagnostics
 from utils.helper import UpstreamHTTPError
 from utils.log import logger
@@ -39,7 +40,7 @@ class TextRecoveryReason(str, Enum):
     REQUEST_RESULT_INCOMPLETE = "REQUEST_RESULT_INCOMPLETE"
     REQUEST_CONVERSATION_ADVANCED = "REQUEST_CONVERSATION_ADVANCED"
     REQUEST_RESULT_NOT_FOUND = "REQUEST_RESULT_NOT_FOUND"
-    REQUEST_RESULT_TERMINAL_EMPTY = "REQUEST_RESULT_TERMINAL_EMPTY"
+    REQUEST_RESULT_TERMINAL_EMPTY = TERMINAL_EMPTY_REASON
     REQUEST_RESULT_NON_TEXT = "REQUEST_RESULT_NON_TEXT"
     REQUEST_CONVERSATION_UNATTRIBUTABLE = "REQUEST_CONVERSATION_UNATTRIBUTABLE"
     REQUEST_CONVERSATION_SCAN_INCOMPLETE = "REQUEST_CONVERSATION_SCAN_INCOMPLETE"
@@ -49,7 +50,6 @@ class TextRecoveryReason(str, Enum):
 _ACTIVE_TEXT_RESULT_STATUSES = frozenset({"in_progress", "running", "pending", "queued"})
 _PARTIAL_TEXT_RESULT_STATUS = "finished_partial_completion"
 NON_TEXT_RESULT_FIELD = "_non_text_result"
-TURN_END_EVIDENCE_FIELD = "_turn_end_evidence"
 COMPLETED_SUCCESSOR_EVIDENCE_FIELD = "_completed_successor_evidence"
 RESULT_OBSERVATION_FIELD = "_original_result_observation"
 OBSERVED_CONTENT_TYPES = frozenset({"text", "code", "execution_output", "thoughts", "reasoning_recap"})

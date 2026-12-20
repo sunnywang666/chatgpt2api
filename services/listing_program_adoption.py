@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 
 from services import listing_program as p
 from services.product_work import _saved_current_session_result, admission_control, current_product_session, normalize_product_work
-from services.text_task_service import TextTaskService
 from services.original_procurement import _scope_key
 from services.listing_sequence import _group_scope, _object, procurement_acknowledged
 
@@ -96,6 +95,7 @@ def _saved_ack(row, reported, entry, expected, prior):
 
 
 def _read_original(store, db, owner, key, turn, pending):
+    from services.text_task_service import TextTaskService
     rid = turn['request_id']
     old = store.read_receipt(db, 'text', owner, rid)
     p._require(old and old.get('request_id') == rid and old.get('_source') == p._SOURCE
@@ -127,6 +127,7 @@ def _attached(prior, owner, digest):
 
 
 def adopt(store, owner, envelope, rules):
+    from services.text_task_service import TextTaskService
     key, reported, queued = _layout(owner, envelope)
     record = p._PROGRAM + key
     fingerprint = p._digest(envelope)
