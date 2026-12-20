@@ -241,7 +241,10 @@ def _ready(current):
             or current.get("_submission_started") is not True or current.get("_recovery_claim_id")
             or current.get("recovery_claim_id") or current.get("_listing_more") is not True):
         return False
-    content = current.get("content")
+    return procurement_acknowledged(current.get("content"))
+
+
+def procurement_acknowledged(content):
     if not isinstance(content, str):
         return False
     # Match procurementReply's whole-message envelopes. A partial snippet or
