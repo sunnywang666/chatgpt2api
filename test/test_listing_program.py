@@ -1967,3 +1967,71 @@ def test_successor_queue_competes_with_prepared_work_until_claim(runtime, after,
     else:
         spare.before_send()
         assert spare.receipt()["_submission_started"] is True
+
+
+def test_unstarted_program_gets_a_free_turn_amid_unrelated_legacy_continuations(runtime):
+    from test.test_product_fairness import submit
+    from test.test_product_work_admission import finish
+    pool = one_slot(runtime)
+    def legacy(product, step):
+        meta = {"product_ref": product, "step_ref": step, "fairness": dict(FAIR)}
+        submit(runtime, product + step, owner=OWNER, meta=meta)
+    for product in ("old-a", "old-b", "old-c"):
+        legacy(product, "first")
+        claim = pool.claim_next()
+        assert claim and claim.request_id == product + "first"
+        finish(runtime, "text", OWNER, claim.request_id)
+    for product in ("old-a", "old-b", "old-c"):
+        legacy(product, "copy")
+    begin(runtime)
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    claim = pool.claim_next()
+    assert claim and claim.request_id == "old-acopy"
+    finish(runtime, "text", OWNER, claim.request_id)
+    # Other originals still have eligible messages. An unrelated backlog may
+    # not monopolize every newly free place. Once started, keep this place.
+    first = pool.claim_next()
+    assert first and first.request_id == ORIGINAL
+    series_answer(runtime, first)
+    assert pool.claim_next() is None
+    second = next_turn(runtime)
+    assert second and second.request_id == PRIOR
+    series_answer(runtime, second)
+    for stage in STEPS[2:]:
+        assert pool.claim_next() is None
+        current = next_turn(runtime)
+        assert current and not current.request_id.startswith("old-")
+        if stage == "image":
+            image_answer(runtime, current)
+        else:
+            series_answer(runtime, current)
+    assert next_turn(runtime).request_id == "old-bcopy"
+    assert program.read(runtime[2], OWNER, PRODUCT)["state"] == "completed"
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_bound_legacy_product_keeps_its_place_across_root_rotation_only_while_ready(runtime, ready):
+    pool = one_slot(runtime)
+    old = "product-work-v1:" + "a" * 64
+    runtime[4].submit(OWNER, make_turn("old-start", ref=old), source=SOURCE)
+    first = pool.claim_next()
+    assert first and first.request_id == "old-start"
+    cursor = series_answer(runtime, first)
+    begin(runtime)
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    old_step = make_turn("old-next", item="source-facts-batch:2", ref=old)
+    runtime[4].submit(OWNER, {**old_step, **cursor}, source=SOURCE)
+    if not ready:
+        update_receipt(runtime, "text", OWNER, "old-next", _ready_at=runtime[0].now + 300)
+    claim = pool.claim_next()
+    assert claim and claim.request_id == ("old-next" if ready else ORIGINAL)
+    if ready:
+        cursor = series_answer(runtime, claim)
+        following = make_turn("old-third", item="source-facts-batch:3", ref=old)
+        runtime[4].submit(OWNER, {**following, **cursor}, source=SOURCE)
+        claim = pool.claim_next()
+        assert claim and claim.request_id == "old-third"
+        series_answer(runtime, claim)
+        assert pool.claim_next().request_id == ORIGINAL

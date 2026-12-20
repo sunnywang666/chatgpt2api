@@ -439,6 +439,19 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(snap.requests[0].state,'unknown')
 
 class ProductPriorityTests(unittest.TestCase):
+    def test_first_program_turn_yields_to_real_handoff_on_this_account_only(self):
+        first = request(1, source="listing", product_lane="program_start", operation="text")
+        snap = fixture(2, per_account=1, requests=[first], interval=0)
+        snap = replace(snap, offers=tuple(replace(offer, fresh_after=110.)
+                                           if offer.account == "account-0" else offer
+                                           for offer in snap.offers))
+        self.assertEqual(choose_next(snap, 100).dispatch.account, "account-1")
+        bound = replace(snap, requests=(replace(first, bound_account="account-0"),))
+        waiting = choose_next(bound, 100)
+        self.assertIsNone(waiting.dispatch)
+        self.assertEqual(waiting.next_wake_at, 110.)
+        self.assertEqual(choose_next(bound, 110).dispatch.account, "account-0")
+
     def test_older_fresh_waits_for_each_ready_continuation(self):
         fresh = request(1, source='listing', fair_group='product-new', product_lane='new')
         for sequence in range(2, 102):

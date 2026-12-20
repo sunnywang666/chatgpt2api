@@ -2602,6 +2602,8 @@ class PoolAdmission:
         from services.text_task_service import TextTaskService
         works, workflow_clocks = workflow_state or ({}, {})
         product_works = product_state or {}
+        product_limit = max(1, int(settings.get("chat_account_concurrency", 1)))
+        last_products = cursor.get("products") or {}
         product_handoffs = (self.store.product_handoffs(product_works, now)
                     if db is not None and not capacity_only and not dashboard else {})
         program_places = {}
@@ -3005,6 +3007,7 @@ class PoolAdmission:
             thread_resources.extend(scheduling_resources)
             product_needs = ()
             product_lane = None
+            product_created_at = None
             product_fair_group = None
             product_fair_source = None
             product_fair_root = None
@@ -3035,12 +3038,25 @@ class PoolAdmission:
                 elif valid_parent and parent.get("state") == "active":
                     product_fair_group = "product-continuation"
                     product_lane = "continuation"
+                    if product_fair_source is not None and source == "internal:listing":
+                        product_created_at = scheduling_time(parent.get("created_at"))
                     if (self.listing_executor is not None and db is not None and r.get("_listing_program")
                             and owns_program_place(self.store, db, product_state, kind, owner, request_id, r)):
+                        product_lane = "program"
+                    elif (product_created_at is not None and not r.get("_listing_program")
+                          and control["slot_held"] and r.get("provider_account_identity")
+                          and product_key in last_products.get(r["provider_account_identity"], [])[-product_limit:]):
+                        # An older, individually registered step can continue on
+                        # the same free account. This affects ordering only: no
+                        # hold, timer or capacity is created for a missing step.
                         product_lane = "program"
                 elif valid_parent and parent.get("state") == "queued" and parent.get("slot_held") is False:
                     product_fair_group = "product-new"
                     product_lane = "new"
+                    if (self.listing_executor is not None and source == "internal:listing"
+                            and product_fair_source is not None and r.get("_listing_program")
+                            and r["_listing_program"] == parent.get("_listing_program")):
+                        product_lane = "program_start"
                 else:
                     # Do not dispatch a closed, mismatched, or otherwise
                     # invalid parent while preserving its original receipt.
@@ -3125,7 +3141,7 @@ class PoolAdmission:
                 # second top-level caller turn by using multiple key owners.
                 fair_group=fair_group,
                 fair_subgroup=fair_subgroup,
-                product_lane=product_lane,
+                product_lane=product_lane, product_created_at=product_created_at,
                 ready_at=None if ready_at is None else max(ready_at, scheduling_ready),
                 needs=thread_needs + physical_needs + product_needs + tuple(scheduling_needs) + (Need("execution_input_bytes", max(1, int(r.get("_input_bytes") or 1))),)
                       + ((Need("chat_executor"),) if kind == "text" and route == "chat" and r.get("_operation") != "image" else ())
@@ -4219,8 +4235,18 @@ class PoolAdmission:
         selected = next(request for request in snapshot.requests if request.ref == ref)
         if selected.fair_subgroup is not None:
             subgroups[fairness_subgroup_key(pick.source, selected_group)] = fairness_lane(selected.fair_subgroup)
+        # Keep one recent product per configured physical place in the existing
+        # rotation cursor. Other work displaces it as soon as it takes that place.
+        limit = max(1, int(settings.get("chat_account_concurrency", 1)))
+        recent = self.store.runtime(db, "fairness", {}).get("products") or {}
+        products = {account: keys[-limit:] for account, keys in recent.items() if account in rows}
+        if selected.route == "chat":
+            product = r.get("_product_work_key") if selected.fair_subgroup is not None else None
+            turns = [key for key in products.get(pick.account, []) if not product or key != product]
+            products[pick.account] = (turns + [product])[-limit:]
         self.store.set_runtime(db, "fairness", {"source": pick.source, "account": pick.account,
-                                                  "owners": owners, "groups": groups, "subgroups": subgroups})
+                                                  "owners": owners, "groups": groups, "subgroups": subgroups,
+                                                  "products": products})
         context = ExecutionContext(self, ref.kind, ref.owner, ref.request_id, claim, claimed_at=now)
         if ref.kind == "image" and physical_conversation_key(r):
             # Keep the exact proof used for this claim. A late original

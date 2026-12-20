@@ -135,3 +135,32 @@ def test_legacy_metadata_bytes_and_fairness_roundtrip():
     old = {"product_ref": "p", "step_ref": "s"}
     assert ProductWorkInput.model_validate(old).model_dump() == old
     assert ProductWorkInput.model_validate(metadata()).model_dump() == metadata()
+
+
+@pytest.mark.parametrize("older_ready", [True, False])
+def test_continuing_product_does_not_rejoin_at_the_back_after_every_answer(runtime, older_ready):
+    from test.test_product_work_admission import update_receipt
+    _, accounts, _, pool, _, _ = runtime
+    accounts.update_account("fixture-token-1", {"managed_disabled": True}, quiet=True)
+    pool.settings = lambda: {"image_account_concurrency": 1, "chat_account_concurrency": 1}
+    # Two partially completed originals share one account. The older product's
+    # next message arrives later, after its last result was processed.
+    for product in ("first", "second"):
+        submit(runtime, product, product=product)
+        claim = pool.claim_next()
+        assert claim and claim.request_id == product
+        finish(runtime, "text", claim.owner, product)
+    for product in ("second", "first"):
+        submit(runtime, product + "-copy", product=product, step="copy")
+    if not older_ready:
+        update_receipt(runtime, "text", "key-a", "first-copy", _ready_at=runtime[0].now + 90)
+    next_claim = pool.claim_next()
+    assert next_claim and next_claim.request_id == ("first-copy" if older_ready else "second-copy")
+    assert pool.claim_next() is None
+    finish(runtime, "text", next_claim.owner, next_claim.request_id)
+    if older_ready:
+        submit(runtime, "first-review", product="first", step="review")
+        assert pool.claim_next().request_id == "first-review"
+    else:
+        runtime[0].now += 100
+        assert pool.claim_next().request_id == "first-copy"
