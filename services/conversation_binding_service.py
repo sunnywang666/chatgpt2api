@@ -1940,20 +1940,22 @@ class ConversationBindingService:
         }
 
     @staticmethod
-    def _scan_checkpoint(scan: dict[str, Any] | None) -> dict[str, Any] | None:
+    def _scan_checkpoint(scan: dict[str, Any] | None, *, refresh_match: bool = False) -> dict[str, Any] | None:
         # A moved head can be disjoint from the previous pending details.
         # Their union may exceed the number of entries seen in the *new*
         # list. Keep all detail evidence, but never advance a list offset
         # to fit it or persist a cursor the two receipt readers will reject.
+        # If the final exact GET failed, a competing reply may have appeared
+        # during the cooldown. Preserve the match and check the list again.
         if (scan and not scan.get("restart_from_head")
-                and scan["next_offset"] < len(scan["conversation_ids"])):
+                and (refresh_match or scan["next_offset"] < len(scan["conversation_ids"]))):
             if (scan["coverage_complete"] and not scan.get("failed_reads")
                     and scan["next_index"] == len(scan["conversation_ids"])
                     and len(scan["matches"]) == 1):
                 # Completed nonmatches from an earlier head need not fit in
                 # the shorter page. Never discard a pending or failed detail.
                 scan = dict(scan, conversation_ids=[scan["matches"][0]["conversation_id"]], next_index=1)
-                if scan["next_offset"]:
+                if scan["next_offset"] and not refresh_match:
                     return scan
             scan = dict(scan, next_offset=0, coverage_complete=False, time_order_valid=False,
                         last_update_time=None, restart_from_head=True)
@@ -1997,7 +1999,7 @@ class ConversationBindingService:
         return ConversationBindingError(
             "bounded recent conversation read failed",
             code=code if code in _READ_CODES else "RECOVERY_READ_FAILED",
-            recovery_scan=ConversationBindingService._scan_checkpoint(scan),
+            recovery_scan=ConversationBindingService._scan_checkpoint(scan, refresh_match=phase == "matched_conversation"),
             recovery_read_error=safe_evidence,
         )
 

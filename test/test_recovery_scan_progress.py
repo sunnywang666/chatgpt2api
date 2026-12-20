@@ -764,22 +764,32 @@ def test_exact_full_page_boundary_retains_the_checked_anchor_for_final_read(cloc
     assert row[SCAN]["page_anchor"]["offset"] == size - 20
     assert [cid for cid, _ in backend.calls] == [str(i) for i in range(size)] + ["0"]
 
-def test_empty_moved_head_rechecks_the_list_if_a_matched_detail_is_lost(clock):
+
+@pytest.mark.parametrize("head", [[], [{"id": "new"}], [{"id": f"other-{i}"} for i in range(20)]])
+@pytest.mark.parametrize("outage", ["rate", "timeout"])
+def test_a_failed_final_detail_rechecks_list_for_competing_matches(clock, head, outage):
     row, backend = receipt(), Backend([])
     _drift_after_local_wait(clock, row, backend)
-    backend._list_recent_conversations = mock.Mock(return_value=[])
+    backend._list_recent_conversations = mock.Mock(side_effect=lambda offset, limit, **_: head[offset:offset+limit])
     for i in range(20):
         backend.rows[f"old-{i}"] = document(f"old-{i}", i == 0)
+        backend.rows[f"other-{i}"] = document(f"other-{i}")
     scan_error(backend, row)
     assert row[SCAN]["restart_from_head"] and len(row[SCAN]["matches"]) == 1
-    backend.rows["old-0"] = http_error(429, 30)
-    error = scan_error(backend, row)
+    backend.rows["old-0"] = http_error(429, 30) if outage == "rate" else TimeoutError("lost exact read")
+    for _ in range(5):
+        error = scan_error(backend, row)
+        if getattr(error, "recovery_read_error", None):
+            break
     assert error.recovery_read_error["phase"] == "matched_conversation"
-    assert error.recovery_read_error["http_status"] == 429
+    if outage == "rate":
+        assert error.recovery_read_error["http_status"] == 429
     assert TextTaskService._safe_recovery_scan(row[SCAN]) == row[SCAN]
     assert Binding._validated_recovery_scan(row, Binding._recovery_scan_identity(row)) == row[SCAN]
-    backend._list_recent_conversations.return_value = [{"id": "other"}]
+    changed = [{"id": "other"}, *head]
+    backend._list_recent_conversations.side_effect = lambda offset, limit, **_: changed[offset:offset+limit]
     backend.rows["other"] = document("other", True)
+    backend.rows["old-0"] = document("old-0", True)
     clock.advance(31)
     conflict = scan_error(backend, row)
     assert conflict.code == "CONVERSATION_BINDING_MISMATCH" and not conflict.conversation_id
