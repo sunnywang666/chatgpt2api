@@ -1537,6 +1537,7 @@ class PoolAdmission:
         return not any(worker.is_alive() for worker in workers)
 
     def _loop(self):
+        restore = None if getattr(self, "listing_text", None) is not None else deque()
         while not self._stop.is_set():
             self._event.clear()
             try:
@@ -1548,6 +1549,27 @@ class PoolAdmission:
                 # allocation loop.
                 if self._recovery_thread is None or not self._recovery_thread.is_alive():
                     self._recovery_thread = self._start_worker("original-result-read", self._recovery_loop)
+                if restore is None or restore:
+                    # One old notification per ordinary allocation pass. A
+                    # busy writer or bad row cannot hold up other products.
+                    candidate = None
+                    try:
+                        from services.listing_sequence import recovered_answer_tails, restore_recovered_answer
+                        if restore is None:
+                            restore = deque(recovered_answer_tails(self.store))
+                        if restore:
+                            candidate = restore.popleft()
+                            restore_recovered_answer(self.store, candidate, self._stop)
+                    except Exception as exc:
+                        from utils.log import logger
+                        if sqlite_writer_busy(exc):
+                            if candidate is not None:
+                                restore.append(candidate)
+                        else:
+                            if restore is None:
+                                restore = deque()
+                            logger.warning({"event": "task_admission_unavailable", "layer": "provider",
+                                            "phase": "listing_restore", **sqlite_diagnostics(exc)})
                 while not self._stop.is_set():
                     claims = background_read(self.claim_ready, self._stop)()
                     if not claims:

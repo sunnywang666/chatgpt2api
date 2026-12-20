@@ -242,9 +242,10 @@ def _inputs(envelope, turn, step, sources, previous):
 def _saved_reply(row, reported, entry, expected, prior, *, final, prepared=False):
     # A settled Content continuation also proves that the previous exact
     # answer was used as a parent. A standalone final still needs its marker.
+    ended = seq.listing_text_ended(row)
     p._require(_saved_current_session_result(row)
                and procurement_acknowledged(row['content']) is not final
-               and row.get('_upstream_terminal', prepared or not final) is True
+               and (ended or ('_upstream_terminal' not in row and (prepared or not final)))
                and row.get('_executing') is False and row.get('_turn_reserved') is False
                and not row.get('error_code') and not row.get('_original_result_observation')
                and all(isinstance(row.get(k), str) and row[k].strip() for k in p._CURSOR))
@@ -260,7 +261,7 @@ def _saved_reply(row, reported, entry, expected, prior, *, final, prepared=False
     p._require(type(stamp) in (float, int) and 0 < stamp <= time.time())
     entry.update(savedAt=datetime.fromtimestamp(stamp, timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z'),
                  proof=p._proof(row, 'text'))
-    if '_upstream_terminal' not in row:
+    if not ended:
         entry['legacy_parent' if prepared else 'legacy_ack'] = True
 
 

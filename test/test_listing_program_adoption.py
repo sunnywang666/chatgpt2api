@@ -655,9 +655,19 @@ def answered_original(rt, mode, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["single", "legacy", "activated"])
-def test_saved_final_procurement_moves_to_gallery_without_rebuying_answers(runtime, mode, monkeypatch):
+@pytest.mark.parametrize("original_read", [False, True])
+def test_saved_final_procurement_moves_to_gallery_without_rebuying_answers(runtime, mode, monkeypatch, original_read):
     plan, engine, ids = answered_original(runtime, mode, monkeypatch)
     store = runtime[2]
+    if original_read:
+        with store.transaction() as db:
+            saved = store.read_receipt(db, "text", OWNER, ids[-1])
+            saved.pop("_upstream_terminal")
+            saved["binding_status"] = "bound"
+            saved["_turn_end_evidence"] = dict(conversation_id=saved["conversation_id"],
+                request_message_id=saved["request_message_id"], final_message_id=saved["parent_message_id"],
+                observed_at=saved["finished_at"])
+            store.write_receipt(db, "text", OWNER, ids[-1], saved)
     if mode == "activated":
         # A terminal original can retain its old claim ID for attribution
         # after the executor and its reservation have both been released.

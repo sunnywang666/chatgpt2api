@@ -460,6 +460,155 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
         assert any(chat == "retired-child-chat" for _, chat in archived)
 
 
+def recover_program_answer(runtime, claim):
+    """One real send path, a dropped stream, then only the original branch GET."""
+    from unittest.mock import Mock
+    from services.conversation_binding_service import ConversationBindingService
+    from services.request_context import current_request
+    from test.test_unknown_turn_recovery import document
+
+    clock, _, _, admission, text, _ = runtime
+    sent = []
+
+    def runner(_body, on_cursor):
+        here = current_request.get()
+        sent.append(here.request_id)
+        here.before_send()
+        account = row(runtime, "text", OWNER, here.request_id)["provider_account_identity"]
+        on_cursor(dict(provider_account_identity=account, provider_binding_id="binding-" + account.split("-")[-1],
+                       conversation_id="first-chat", parent_message_id="parent"))
+        raise TimeoutError("synthetic stream interruption")
+
+    text.runner = runner
+    admission.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    admission.execute(claim)
+    original = row(runtime, "text", OWNER, claim.request_id)
+    assert original["status"] == "unknown" and original["_submission_started"] is True
+    assert not program.ready_keys(runtime[2])
+    backend = Mock()
+    doc = document(original)
+    doc["mapping"][doc["current_node"]]["message"]["content"]["parts"] = ['{"received":true}']
+    text.recovery_reader = lambda receipt: ConversationBindingService._read_text_request_result(
+        backend, receipt, document=doc,
+    )
+    result = text.read(OWNER, claim.request_id)
+    assert result["status"] == "succeeded" and result["content"] == '{"received":true}'
+    assert sent == [claim.request_id] and not backend.session.post.called
+    saved = row(runtime, "text", OWNER, claim.request_id)
+    assert saved["_turn_end_evidence"]["final_message_id"] == saved["parent_message_id"] == doc["current_node"]
+    assert saved["_turn_reserved"] is False and saved["_executing"] is False
+    clock.now += 5
+    return saved
+
+
+def test_recovered_original_continues_the_same_program_without_a_new_send(runtime):
+    begin(runtime)
+    claim = next_turn(runtime)
+    saved = recover_program_answer(runtime, claim)
+    assert program.ready_keys(runtime[2]) == [saved["_product_work_key"]]
+    second = next_turn(runtime)
+    assert second.request_id == PRIOR
+    assert not program.ready_keys(runtime[2])
+    assert row(runtime, "text", OWNER, ORIGINAL) == saved
+
+
+@pytest.mark.parametrize("series", [False, True], ids=["whole-product", "supplier-group"])
+@pytest.mark.parametrize("paused", [False, True])
+def test_restart_continues_the_verified_original_answer_exactly_once(runtime, monkeypatch, series, paused):
+    from services import listing_sequence
+    from test.test_original_procurement_intake import _series_controls, three_turns
+
+    _, _, store, pool, text, _ = runtime
+    if series:
+        text.submit_procurement_series(OWNER, three_turns(), source=SOURCE)
+        claim = pool.claim_next()
+    else:
+        begin(runtime)
+        claim = next_turn(runtime)
+    # The old version committed the reader's proof but missed the notification.
+    with monkeypatch.context() as patch:
+        patch.setattr(listing_sequence, "listing_text_ended", lambda _: False)
+        saved = recover_program_answer(runtime, claim)
+    service, identity = _series_controls(runtime)
+    if paused:
+        service.admission_control(identity, PRODUCT, True, 0)
+    assert not program.ready_keys(store)
+    assert pool.claim_next() is None
+    for _ in range(2):
+        for candidate in listing_sequence.recovered_answer_tails(store):
+            listing_sequence.restore_recovered_answer(store, candidate, pool._stop)
+    if paused:
+        assert not program.ready_keys(store)
+        assert pool.claim_next() is None
+        current = service.get_admission(identity, PRODUCT)["admission_control"]
+        service.admission_control(identity, PRODUCT, False, current["version"])
+    second = pool.claim_next() if series else next_turn(runtime)
+    assert second and second.request_id == PRIOR
+    assert not program.ready_keys(store)
+    for candidate in listing_sequence.recovered_answer_tails(store):
+        listing_sequence.restore_recovered_answer(store, candidate, pool._stop)
+    assert not program.ready_keys(store) and pool.claim_next() is None
+    assert row(runtime, "text", OWNER, ORIGINAL) == saved
+    assert row(runtime, "text", OWNER, PRIOR)["_submission_started"] is False
+
+
+def test_restore_yields_to_live_work_and_rechecks_a_paused_product(runtime, monkeypatch):
+    import time
+    from services import listing_sequence
+    from services.task_store import LocalWriterBusy
+    from test.test_original_procurement_intake import _series_controls
+
+    _, _, store, pool, _, _ = runtime
+    begin(runtime)
+    with monkeypatch.context() as patch:
+        patch.setattr(listing_sequence, "listing_text_ended", lambda _: False)
+        recover_program_answer(runtime, next_turn(runtime))
+    candidate, = listing_sequence.recovered_answer_tails(store)
+    with store.transaction():
+        start = time.monotonic()
+        with pytest.raises(LocalWriterBusy):
+            listing_sequence.restore_recovered_answer(store, candidate, pool._stop)
+        assert time.monotonic() - start < 1
+    service, identity = _series_controls(runtime)
+    service.admission_control(identity, PRODUCT, True, 0)
+    listing_sequence.restore_recovered_answer(store, candidate, pool._stop)
+    with store.connect() as db:
+        assert not store.runtime(db, program._READY + candidate[0])
+    assert row(runtime, "text", OWNER, PRIOR) is None
+    current = service.get_admission(identity, PRODUCT)["admission_control"]
+    service.admission_control(identity, PRODUCT, False, current["version"])
+    assert next_turn(runtime).request_id == PRIOR
+    listing_sequence.restore_recovered_answer(store, candidate, pool._stop)
+    assert not program.ready_keys(store)
+
+
+@pytest.mark.parametrize("bad", [
+    "conversation_id", "request_message_id", "final_message_id", "observed_at",
+    "reserved", "executing", "reader", "pause", "unfinished", "missing", "unbound", "parent", "wrong-result",
+])
+def test_readback_cannot_advance_an_incomplete_or_unrelated_answer(runtime, monkeypatch, bad):
+    from services import listing_sequence
+    begin(runtime)
+    claim = next_turn(runtime)
+    with monkeypatch.context() as patch:
+        patch.setattr(listing_sequence, "listing_text_ended", lambda _: False)
+        saved = recover_program_answer(runtime, claim)
+    if bad in saved["_turn_end_evidence"]:
+        changes = {"_turn_end_evidence": {**saved["_turn_end_evidence"], bad: 0 if bad == "observed_at" else "alien"}}
+    else:
+        changes = {"reserved": {"_turn_reserved": True}, "executing": {"_executing": True},
+                   "reader": {"recovery_claim_id": "new-reader"}, "pause": {"_recovery_paused": True},
+                   "unfinished": {"_upstream_terminal": False}, "missing": {"_turn_end_evidence": None},
+                   "unbound": {"binding_status": "unbound"},
+                   "parent": {"request_parent_message_id": saved["parent_message_id"]},
+                   "wrong-result": {"upstream_outcome": "unknown"}}[bad]
+    update_receipt(runtime, "text", OWNER, claim.request_id, **changes)
+    for candidate in listing_sequence.recovered_answer_tails(runtime[2]):
+        listing_sequence.restore_recovered_answer(runtime[2], candidate, runtime[3]._stop)
+    assert not program.ready_keys(runtime[2])
+    assert row(runtime, "text", OWNER, PRIOR) is None
+
+
 def test_ambiguous_read_does_not_let_another_product_take_or_fork_the_turn(runtime):
     begin(runtime)
     claim = next_turn(runtime)
@@ -599,7 +748,8 @@ def test_no_ten_second_handoff_between_text_image_and_review_and_release_on_comp
     assert program.read(runtime[2], OWNER, PRODUCT)["state"] == "completed"
 
 
-def test_real_dispatcher_continues_all_stages_without_workbench_polls(runtime):
+@pytest.mark.parametrize("reader_restart", [False, True])
+def test_real_dispatcher_continues_all_stages_without_workbench_polls(runtime, monkeypatch, reader_restart):
     import threading
     clock, _, store, _, _, _ = runtime
     done = threading.Event()
@@ -625,9 +775,16 @@ def test_real_dispatcher_continues_all_stages_without_workbench_polls(runtime):
             raise
 
     pool = one_slot(runtime)
+    begin(runtime)
+    if reader_restart:
+        from services import listing_sequence
+        with monkeypatch.context() as patch:
+            patch.setattr(listing_sequence, "listing_text_ended", lambda _: False)
+            recover_program_answer(runtime, next_turn(runtime))
+        assert not program.ready_keys(store)
+        pool.listing_text = runtime[4]
     pool.register("text", respond)
     pool.register("image", respond)
-    begin(runtime)
     pool.start()
     try:
         assert done.wait(10), (callbacks, pool.listing_executor._errors)
@@ -636,7 +793,7 @@ def test_real_dispatcher_continues_all_stages_without_workbench_polls(runtime):
     assert not errors
     result = program.certificate(store, OWNER, PRODUCT)
     assert [t["stage"] for t in result["steps"]] == STEPS
-    assert [c[1] for c in callbacks] == [s["request_id"] for s in result["steps"]] + ["competing"]
+    assert [c[1] for c in callbacks] == [s["request_id"] for s in result["steps"][int(reader_restart):]] + ["competing"]
 
 
 def test_retry_reacquires_handoff_only_when_calculation_restarts(runtime, monkeypatch):
