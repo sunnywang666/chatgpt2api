@@ -938,3 +938,126 @@ def test_prepared_content_requires_the_exact_contiguous_original(runtime, monkey
         assert db.execute("SELECT count(*) FROM requests").fetchone() == (len(ids),)
     for request in ids:
         assert not receipt(runtime, "text", OWNER, request).get("_listing_program")
+
+
+def prepared_picture(rt, monkeypatch, *, legacy=False):
+    from uuid import uuid4
+    from test.test_listing_program import IMAGE, MEDIA
+    from test.test_original_procurement_intake import series_answer
+    plan, text_rules, ids = prepared_original(rt, monkeypatch, ('gallery', 'attributes', 'copy'), legacy=legacy)
+    claim = rt[3].claim_next()
+    assert claim and claim.request_id == ids[-1]
+    before = series_answer(rt, claim, '{"title":"saved copy"}')
+    with rt[2].transaction() as db:
+        row = rt[2].read_receipt(db, 'text', OWNER, ids[-1])
+        row.update(finished_at=1700000125., _submission_parent_message_id=row['request_parent_message_id'],
+                   _claim_id=None, _claim_until=0)
+        if legacy:
+            row.pop('_upstream_terminal')
+        rt[2].write_receipt(db, 'text', OWNER, ids[-1], row)
+    plan['original_prefix']['receipts'].append(dict(plan['original_prefix']['receipts'][0],
+        requestId=ids[-1],model=row['model'],currentParentMessageId=before['parent_message_id']))
+    item = plan['input']['procurement']['preparedContent']
+    plan['input']['content']['productId'] = '123456789'
+    origin = str(uuid4())
+    rid = 'direct-listing:' + item['contentJobId'] + ':123456789:' + p._hash(b'wb-1')[:32]
+    prompt = '{"task":"ecommerce_main_image","title":"fixture"}'
+    item['steps'].append(dict(stage='image', requestId=origin, taskId=rid,
+        promptSha256=p._hash(prompt.encode()), images=[deepcopy(MEDIA)], watermarkProfile='none'))
+    work = dict(product_ref=PRODUCT, step_ref='direct-listing.content.image:' + origin, fairness=plan['fairness'])
+    rt[5].submit_edit({'id':OWNER, 'role':'admin', '_trusted_source':'internal:listing', 'external_image_client':True},
+        client_task_id=rid, prompt=prompt, model=plan['image_model'], size=plan['image_size'], quality='high',
+        upstream_model=plan['image_conversation_model'], client_conversation_id=plan['client_conversation_id'],
+        retain_conversation=True, product_work=work, images=[(IMAGE,'source.png','image/png')], **before)
+
+    def engine(name, body):
+        if name == 'image':
+            return rules(name, body)
+        pos = len(body['receipts'])
+        if pos < len(ids):
+            return text_rules(name, body)
+        if pos == len(ids):
+            return {'state':'next', 'step':dict(stage='image', stepId='prepared-4', originalRequestId=rid,
+                             context=dict(sourceImageRef='wb-1',poolWatermarkProfile='none'))}
+        image = body['receipts'][4]
+        if pos == 5:
+            return {'state':'next','step':dict(stage='image_review',stepId='review',prompt='check saved image',
+                context=dict(generatedAssetReference=image['asset']['reference']),images=[])}
+        return {'state':'completed','material':{'content':{'images':[dict(
+            imageStepId=image['stepId'],reviewStepId='review', asset=image['asset'],review=dict(title_rendered=True,
+              product_matches_source=True,quantity_matches_sale_spec=True,aspect_ratio_3_4=True,
+              evidence='same product and reference image', rendered_title='fixture'))]}}}
+    return plan,engine,rid
+
+
+@pytest.mark.parametrize('legacy', [False,True])
+def test_prepared_picture_keeps_first_queued_image_and_advances_review(runtime, monkeypatch, legacy):
+    from test.test_listing_program import image_answer
+    from test.test_original_procurement_intake import series_answer
+    plan,engine,rid = prepared_picture(runtime,monkeypatch,legacy=legacy)
+    store = runtime[2]
+    before = receipt(runtime,'image',OWNER,rid)
+    view = adoption.adopt(store,OWNER,plan,engine)
+    assert view == adoption.adopt(store,OWNER,plan,engine)
+    assert view['steps'][-1] == dict(request_id=rid,kind='image',stage='image',step_id='prepared-4',saved=False)
+    assert receipt(runtime,'image',OWNER,rid)=={**before,'_listing_program':ORIGINAL}
+    claim = runtime[3].claim_next()
+    assert claim and claim.kind=='image' and claim.request_id==rid
+    image_answer(runtime,claim)
+    key, = p.ready_keys(store)
+    assert p.advance_one(runtime[4],runtime[5],key,engine)
+    check = runtime[3].claim_next()
+    assert check and check.kind=='text'
+    assert receipt(runtime,'text',OWNER,check.request_id)['request_parent_message_id']=='image-reply-'+rid
+    series_answer(runtime,check,'{"review":"ok"}')
+    assert p.advance_one(runtime[4],runtime[5],key,engine)
+    assert p.read(store,OWNER,PRODUCT)['state']=='completed'
+    assert len(p.certificate(store,OWNER,PRODUCT)['steps'])==6
+    assert p.asset_bytes(store,OWNER,PRODUCT,rid)==b'output'
+
+
+@pytest.mark.parametrize('changed', ['sent', 'claim', 'output', 'finished', 'cursor', 'next_claim', 'different_task',
+                                     'prompt', 'source', 'request', 'product', 'profile', 'duplicate', 'new_attempt'])
+def test_queued_picture_does_not_move_a_different_or_started_request(runtime, monkeypatch, changed):
+    from uuid import uuid4
+    plan,engine,rid = prepared_picture(runtime,monkeypatch)
+    store = runtime[2]
+    info = plan['input']['procurement']['preparedContent']
+    item = info['steps'][-1]
+    if changed == 'sent':
+        update_receipt(runtime,'image',OWNER,rid,upstream_submission_started=True)
+    if changed == 'claim':
+        assert runtime[3].claim_next().request_id == rid
+    if changed == 'output':
+        update_receipt(runtime,'image',OWNER,rid,data=[{'url':'existing-output'}])
+    if changed == 'finished':
+        update_receipt(runtime,'image',OWNER,rid,status='success')
+    if changed == 'cursor':
+        update_receipt(runtime,'image',OWNER,rid,parent_message_id='other')
+    if changed == 'next_claim':
+        old = engine
+        def engine(action,data):
+            if not data['receipts']:
+                assert runtime[3].claim_next().request_id == rid
+            return old(action,data)
+    if changed == 'different_task':
+        item['taskId'] = str(uuid4())
+    if changed == 'prompt':
+        item['promptSha256'] = '0'*64
+    if changed == 'source':
+        item['images'][0]['sha256'] = '1'*64
+    if changed == 'request':
+        item['requestId'] = str(uuid4())
+    if changed == 'product':
+        plan['input']['content']['productId'] = '123456780'
+    if changed == 'profile':
+        item['watermarkProfile'] = 'balloon'
+    if changed == 'duplicate':
+        info['steps'].append(deepcopy(item))
+    if changed == 'new_attempt':
+        item['taskId'] += ':retry:2'
+    with pytest.raises(WorkLifecycleError):
+        adoption.adopt(store,OWNER,plan,engine)
+    assert not receipt(runtime,'image',OWNER,rid).get('_listing_program')
+    assert not receipt(runtime,'text',OWNER,ORIGINAL).get('_listing_program')
+    assert not p.ready_keys(store)
