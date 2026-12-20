@@ -2493,7 +2493,8 @@ def test_original_question_survives_pause_or_transient_rule_read_without_resendi
         assert not thread.is_alive()
         pool._stop.clear()
 
-def test_replacing_only_the_local_rules_revisits_an_existing_answer_once(runtime, monkeypatch):
+@pytest.mark.parametrize("overlap", [False, True])
+def test_replacing_only_the_local_rules_revisits_an_existing_answer_once(runtime, monkeypatch, overlap):
     import json
     import socket
     import tempfile
@@ -2504,7 +2505,32 @@ def test_replacing_only_the_local_rules_revisits_an_existing_answer_once(runtime
     from socketserver import UnixStreamServer
 
     store, pool, text, images = runtime[2:]
-    key = _unfinished_judgment(runtime)
+    saving, release, rescanned = threading.Event(), threading.Event(), threading.Event()
+    if overlap:
+        begin(runtime)
+        series_answer(runtime, next_turn(runtime))
+        series_answer(runtime, next_turn(runtime), "I received the last batch.")
+        key, = program.ready_keys(store)
+        save = text.store.save_input
+        incomplete = program.incomplete_procurement_keys
+
+        def save_after_switch(value, **kwargs):
+            if value == {"state": "blocked", "code": program._MISSING_DECISION}:
+                saving.set()
+                assert release.wait(5)
+            return save(value, **kwargs)
+
+        def scan(backend):
+            keys = incomplete(backend)
+            if saving.is_set() and not release.is_set():
+                assert key not in keys
+                rescanned.set()
+            return keys
+
+        monkeypatch.setattr(text.store, "save_input", save_after_switch)
+        monkeypatch.setattr(program, "incomplete_procurement_keys", scan)
+    else:
+        key = _unfinished_judgment(runtime)
     old = row(runtime, "text", OWNER, PRIOR)
     seen = []
     switched = threading.Event()
@@ -2545,8 +2571,15 @@ def test_replacing_only_the_local_rules_revisits_an_existing_answer_once(runtime
                         worker.start()
                     else:
                         executor.signal.set()
+                        if overlap:
+                            assert rescanned.wait(2)
+                            release.set()
                     server.handle_request()
                     assert switched.is_set(), (seen, executor._errors)
+                    if overlap and generation == 1:
+                        assert saving.wait(2), (seen, executor._errors)
+                        Path(path).unlink()
+                        continue
                     until = time.monotonic() + 2
                     while time.monotonic() < until:
                         with pool._worker_lock:
@@ -2568,6 +2601,7 @@ def test_replacing_only_the_local_rules_revisits_an_existing_answer_once(runtime
             assert row(runtime, "text", OWNER, PRIOR) == old
             assert not program.incomplete_procurement_keys(store)
         finally:
+            release.set()
             pool.stop(timeout=3)
             worker.join(3)
             pool._stop.clear()

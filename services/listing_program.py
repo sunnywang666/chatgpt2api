@@ -1273,7 +1273,13 @@ class ListingExecutor:
                     except OSError:
                         pass
                 if outstanding is None or current_socket != rules_socket:
-                    outstanding = incomplete_procurement_keys(self.text.store)
+                    # A ready answer can be saving the old calculator's
+                    # decision as we scan. Keep its notification until that
+                    # worker returns, even if the commit removes its marker.
+                    with admission._worker_lock:
+                        finishing = self._running.intersection(ready)
+                    blocked = incomplete_procurement_keys(self.text.store)
+                    outstanding = [*finishing.difference(blocked), *blocked]
                     rules_socket = current_socket
                 keys = list(dict.fromkeys([*ready, *results, *outstanding[-1:], *waiting]))
             except (ValueError, OSError, sqlite3.Error):
