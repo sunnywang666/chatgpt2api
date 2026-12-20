@@ -1205,7 +1205,9 @@ def waiting_text_keys(store):
             "AND (json_extract(r.receipt,'$.status')='queued' "
             "AND json_extract(r.receipt,'$._submission_started')=0 "
             "OR json_extract(r.receipt,'$.status')='succeeded' "
-            "AND json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))>1)",
+            "AND (json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))>1 "
+            "OR (json_type(r.receipt,'$._turn_end_evidence')='object' "
+            "AND json_type(r.receipt,'$._upstream_terminal') IS NULL)))",
             (len(_PROGRAM) + 1,))]
 
 
@@ -1283,6 +1285,15 @@ def recover_waiting_text(text, key):
             old = store.read_receipt(db, "text", owner, ids[-1])
             from services.account_exit import _key as archive_key
             archived = old and store.runtime(db, archive_key(old))
+    if state and len(ids) == 1 and old and old.get("status") == "succeeded":
+        # A final may be saved after the startup pass or while the original
+        # sender is still retiring. Reuse the same local notification once
+        # the original reader proof is complete, even with no new client GET.
+        if ("_upstream_terminal" not in old and old.get("_turn_end_evidence")
+                and _finished(old, "text", key, state, tail)):
+            from services.listing_sequence import restore_recovered_answer
+            restore_recovered_answer(store, (key, owner, ids[0]), text.admission._stop)
+        return False
     if state and len(ids) > 1 and old and old.get("status") == "succeeded":
         with store.transaction() as db:
             child = store.read_receipt(db, "text", owner, ids[-1])

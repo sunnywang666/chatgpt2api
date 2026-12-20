@@ -552,6 +552,33 @@ def test_restart_continues_the_verified_original_answer_exactly_once(runtime, mo
     assert row(runtime, "text", OWNER, PRIOR)["_submission_started"] is False
 
 
+def test_dispatcher_finds_saved_reader_answer_after_startup_scan(runtime, monkeypatch):
+    from services import listing_sequence
+
+    _, _, store, pool, text, _ = runtime
+    begin(runtime)
+    claim = next_turn(runtime)
+    assert not listing_sequence.recovered_answer_tails(store)
+    with monkeypatch.context() as patch:
+        patch.setattr(listing_sequence, "listing_text_ended", lambda _: False)
+        saved = recover_program_answer(runtime, claim)
+    key = saved["_product_work_key"]
+    assert not program.ready_keys(store)
+    assert program.waiting_text_keys(store) == [key]
+    text.recovery_reader = lambda *_: pytest.fail("a saved final does not require another read")
+    for _ in range(2):
+        program.recover_waiting_text(text, key)
+    assert program.ready_keys(store) == [key]
+    assert not program.waiting_text_keys(store)
+    assert row(runtime, "text", OWNER, ORIGINAL) == saved
+    assert next_turn(runtime).request_id == PRIOR
+    program.recover_waiting_text(text, key)
+    assert not program.ready_keys(store)
+    assert row(runtime, "text", OWNER, ORIGINAL) == saved
+    assert not row(runtime, "text", OWNER, PRIOR)["_submission_started"]
+    assert pool.claim_next() is None
+
+
 def test_restore_yields_to_live_work_and_rechecks_a_paused_product(runtime, monkeypatch):
     import time
     from services import listing_sequence
@@ -572,6 +599,8 @@ def test_restore_yields_to_live_work_and_rechecks_a_paused_product(runtime, monk
     service, identity = _series_controls(runtime)
     service.admission_control(identity, PRODUCT, True, 0)
     listing_sequence.restore_recovered_answer(store, candidate, pool._stop)
+    assert candidate[0] not in program.waiting_text_keys(store)
+    program.recover_waiting_text(runtime[4], candidate[0])
     with store.connect() as db:
         assert not store.runtime(db, program._READY + candidate[0])
     assert row(runtime, "text", OWNER, PRIOR) is None
@@ -605,6 +634,7 @@ def test_readback_cannot_advance_an_incomplete_or_unrelated_answer(runtime, monk
     update_receipt(runtime, "text", OWNER, claim.request_id, **changes)
     for candidate in listing_sequence.recovered_answer_tails(runtime[2]):
         listing_sequence.restore_recovered_answer(runtime[2], candidate, runtime[3]._stop)
+    program.recover_waiting_text(runtime[4], saved["_product_work_key"])
     assert not program.ready_keys(runtime[2])
     assert row(runtime, "text", OWNER, PRIOR) is None
 
