@@ -1,10 +1,12 @@
 """Attach an exact saved procurement prefix or unclaimed original to one frozen listing program."""
 import base64
+import re
 import secrets
 import time
 from datetime import datetime, timezone
 
-from services import listing_program as p
+from services import listing_program as p, listing_sequence as seq
+from services.receipt_inputs import text_request_hash
 from services.product_work import _saved_current_session_result, admission_control, current_product_session, normalize_product_work
 from services.original_procurement import _scope_key
 from services.listing_sequence import _group_scope, _object, procurement_acknowledged
@@ -35,10 +37,14 @@ def _same_initial_request(actual, expected):
 
 
 def _in_flight(old):
+    # The send guard clears an unused claim with a numeric zero. An expired
+    # timestamp, a false boolean or an outstanding recovery are not releases.
+    until = old.get('_claim_until')
     return (old.get('_submission_started') is True or old.get('upstream_submission_started') is True
         or old.get('send_count', 0) != 0 or old.get('_upstream_call_count', 0) not in (0, None)
         or old.get('_executing') is True or old.get('_turn_reserved') is True
-        or any(old.get(f) is not None for f in ('_claim_id', '_claim_until',
+        or (until is not None and (type(until) not in (int, float) or until != 0))
+        or any(old.get(f) is not None for f in ('_claim_id',
             'recovery_claim_id', 'recovery_claimed_at', 'recovery_lease_until',
             '_recovery_claim_id', '_recovery_claim_until', '_last_sent_sequence')))
 
@@ -46,13 +52,19 @@ def _in_flight(old):
 def _layout(owner, envelope):
     p._require(type(envelope) is dict)
     body = dict(envelope)
+    if 'original_series_activation' in body:
+        token = body.pop('original_series_activation')
+        p._require(type(token) is str and re.fullmatch('[a-f0-9]{32}', token))
     if 'original_prefix' not in body:
         return p._validate(owner, body), [], True
     prefix = body.pop('original_prefix')
     key = p._validate(owner, body)
     p._require(type(prefix) is dict and set(prefix) == {'receipts', 'queued'}
                and type(prefix['queued']) is bool and type(prefix['receipts']) is list
-               and 0 < len(prefix['receipts']) < len(body['procurement_turns']))
+               and 0 < len(prefix['receipts']) <= len(body['procurement_turns']))
+    complete = len(prefix['receipts']) == len(body['procurement_turns'])
+    p._require(not (complete and prefix['queued']))
+    p._require('original_series_activation' not in envelope or prefix['queued'] or complete)
     return key, prefix['receipts'], prefix['queued']
 
 
@@ -72,9 +84,12 @@ def _inputs(envelope, turn, step, sources, previous):
             **({k: previous[k] for k in p._CURSOR} if previous else {})}
 
 
-def _saved_ack(row, reported, entry, expected, prior):
-    p._require(_saved_current_session_result(row) and procurement_acknowledged(row['content'])
-               and row.get('_upstream_terminal', True) is True
+def _saved_reply(row, reported, entry, expected, prior, *, final):
+    # Older acknowledgement records predate the terminal flag. A final
+    # purchase answer must have independent evidence that the turn ended.
+    p._require(_saved_current_session_result(row)
+               and procurement_acknowledged(row['content']) is not final
+               and row.get('_upstream_terminal', not final) is True
                and row.get('_executing') is False and row.get('_turn_reserved') is False
                and not row.get('error_code') and not row.get('_original_result_observation')
                and all(isinstance(row.get(k), str) and row[k].strip() for k in p._CURSOR))
@@ -94,17 +109,20 @@ def _saved_ack(row, reported, entry, expected, prior):
         entry['legacy_ack'] = True
 
 
-def _read_original(store, db, owner, key, turn, pending):
+def _read_original(store, db, owner, key, turn, pending, *, series=None):
     from services.text_task_service import TextTaskService
     rid = turn['request_id']
     old = store.read_receipt(db, 'text', owner, rid)
     p._require(old and old.get('request_id') == rid and old.get('_source') == p._SOURCE
                and old.get('_product_work_key') == key and not old.get('_listing_program')
-               and not old.get('_listing_first') and not old.get('_send_hold') and not old.get('_recovery_paused')
+               and old.get('_listing_first') == series and not old.get('_send_hold') and not old.get('_recovery_paused')
                and not old.get('_text_account_handoff') and not old.get('_image_quota_failover')
                and not old.get('_supersedes_request_id') and not old.get('_superseded_by_request_id'))
     permit = store.runtime(db, _scope_key(rid))
-    if permit is not None:
+    if series:
+        expected = dict(state='activated_series', owner=owner, request_id=rid) if rid == series else None
+        p._require(permit == expected)
+    elif permit is not None:
         # Original intake spends this one-use permission in the same commit
         # as the text receipt. It does not authorize another registration.
         # Older tombstones omit the owner, so require the one physical row.
@@ -121,6 +139,69 @@ def _read_original(store, db, owner, key, turn, pending):
     return old, match[0]
 
 
+def _group_inputs(store, owner, envelope, originals, sources):
+    """Prove the activated group before exchanging its unstarted reservations.
+
+    A queued tail has no pending series advancement. Used templates may have
+    been unlinked, but their exact bodies must still match the original hash.
+    """
+    turns = envelope['procurement_turns']
+    ids = [t['request_id'] for t in turns]
+    head = originals[0][0]
+    entries, files = head.get('_listing_series'), head.get('_listing_inputs')
+    p._require(len(ids) >= 2 and head.get('_listing_activation') ==
+               dict(state='prepared', activation_id=envelope['original_series_activation'],
+                    product_ref=envelope['product_ref'], request_ids=ids)
+               and type(entries) is list and len(entries) == len(ids)
+               and all(type(r) is list and len(r) == 2 and r[0] == rid for r, rid in zip(entries, ids))
+               and type(files) is list and len(files) == len(ids) - 1
+               and all(isinstance(f, str) and f for f in files)
+               and len(set(files + [row['_input_ref'] for row, _ in originals])) == len(files) + len(originals))
+    templates = []
+    for i, turn in enumerate(turns):
+        if i < len(originals):
+            row = originals[i][0]
+            p._require(row.get('_listing_first') == ids[0] and type(row.get('_listing_index')) is int
+                       and row['_listing_index'] == i and row.get('_listing_more') is (i + 1 < len(ids))
+                       and not row.get('_listing_replacement'))
+            actual = store.load_input(row['_input_ref'])
+            body = (seq.used_template(actual, envelope['client_conversation_id'], entries[i][1]) if i else actual)
+        else:
+            body = store.load_input(files[i-1])
+        p._require(isinstance(body, dict) and body.get('client_request_id') == ids[i]
+                   and text_request_hash(body) == entries[i][1]
+                   and body.get('product_work') == {'product_ref': envelope['product_ref'],
+                                                    'step_ref': turn['step_ref'], 'fairness': envelope['fairness']}
+                   and body.get('client_conversation_id') == envelope['client_conversation_id']
+                   and body.get('model') == envelope['text_model'] and body.get('thinking_effort') == 'standard')
+        templates.append(body)
+    seq._validate(owner, templates, p._SOURCE)
+    # Every later round has already been signed with its own images.
+    # Compare the label, content type and bytes before transferring ownership.
+    media = {(ref, mime, sha) for (ref, _), (sha, mime, _) in sources.items()}
+    from services.original_procurement import _input_identity
+    for template in templates:
+        p._require(all(tuple(image) in media for image in _input_identity(template)['images']))
+
+
+def original_group_turn(store, state, envelope, position, body):
+    """Register the exact frozen turn, with only its already verified live cursor."""
+    with store.connect() as db:
+        first = store.read_receipt(db, 'text', state['owner'], state['id'])
+    p._require(first and first.get('_listing_program') == state['id']
+               and first.get('_listing_activation', {}).get('activation_id') == envelope['original_series_activation'])
+    entry = first['_listing_series'][position]
+    template = store.load_input(first['_listing_inputs'][position-1])
+    # A proved account handoff may change the physical client. Compare with
+    # the frozen logical client before applying that physical cursor.
+    logical = {k: v for k, v in body.items() if k not in p._CURSOR}
+    logical['client_conversation_id'] = state['client']
+    p._require(type(template) is dict and entry == [body['client_request_id'], text_request_hash(template)]
+               and _same_initial_request(template, logical))
+    return {**template, 'client_conversation_id': body['client_conversation_id'],
+            **{k: body[k] for k in p._CURSOR}}
+
+
 def _attached(prior, owner, digest):
     p._require(prior.get('owner') == owner and prior.get('digest') == digest and prior.get('adopted_first') is True)
     return p._view(prior)
@@ -134,8 +215,11 @@ def adopt(store, owner, envelope, rules):
     turns = envelope['procurement_turns']
     existing = turns[:len(reported) + int(queued)]
 
+    series = envelope['program_id'] if 'original_series_activation' in envelope else None
+
     def snapshot(db):
-        return [_read_original(store, db, owner, key, t, i == len(reported)) for i, t in enumerate(existing)]
+        return [_read_original(store, db, owner, key, t, i == len(reported), series=series)
+                for i, t in enumerate(existing)]
 
     with store.connect() as db:
         db.execute('BEGIN')
@@ -143,6 +227,13 @@ def adopt(store, owner, envelope, rules):
         if prior:
             return _attached(prior, owner, fingerprint)
         originals = snapshot(db)
+    sources = p._sources(envelope['media'])
+    if series:
+        try:
+            _group_inputs(store, owner, envelope, originals, sources)
+        except (OSError, IndexError, TypeError, ValueError, KeyError) as exc:
+            from services.work_lifecycle import WorkLifecycleError
+            raise WorkLifecycleError('LISTING_PROGRAM_CONFLICT') from exc
 
     # The only external computation is a pure replay of each frozen instruction.
     # The caller's cursor never supplies AI content or overrides saved results.
@@ -153,7 +244,6 @@ def adopt(store, owner, envelope, rules):
                  procurement_turns=turns, client=envelope['client_conversation_id'],
                  fairness=envelope['fairness'], token=secrets.token_hex(16), adopted_first=True,
                  status='waiting' if queued else 'ready', turns=[], digest=fingerprint)
-    sources = p._sources(envelope['media'])
     answers = []
     descriptors = []
     previous = None
@@ -174,7 +264,7 @@ def adopt(store, owner, envelope, rules):
         entry = dict(kind='text', rid=turn['request_id'], step=turn['step_id'], step_ref=turn['step_ref'],
                      stage='procurement', client=state['client'], descriptor_digest=p._digest(step))
         if i < len(reported):
-            _saved_ack(old, reported[i], entry, expected, previous)
+            _saved_reply(old, reported[i], entry, expected, previous, final=i + 1 == len(turns))
             p._require(old['parent_message_id'] not in outputs)
             outputs.add(old['parent_message_id'])
             answers.append(dict(stepId=entry['step'], descriptor=step, savedAt=entry['savedAt'], result=old['content']))
@@ -205,7 +295,9 @@ def adopt(store, owner, envelope, rules):
                        and parent.get('fairness') == envelope['fairness']
                        and admission_control(parent)['state'] == 'active'
                        and ('admission_control' not in parent or parent['admission_control'] == admission_control(parent))
-                       and not parent.get('_listing_program') and not parent.get('_listing_series')
+                       and not parent.get('_listing_program')
+                       and parent.get('_listing_series') == (series if len(existing) < len(turns) else None)
+                       and store.runtime(db, seq._PREFIX + key) is None
                        and not store.runtime(db, _group_scope(owner, envelope['product_ref']))
                        and parent.get('members') == p._program_members(state)
                        and not parent.get('_quota_pending') and not parent.get('_retired_image_pending')
@@ -215,9 +307,12 @@ def adopt(store, owner, envelope, rules):
             reservation = p._reservation(owner, envelope['product_ref'], envelope['program_id'])
             for turn in turns[len(existing):]:
                 rid = turn['request_id']
-                p._require(store.runtime(db, _scope_key(rid)) is None
+                expected = seq._child(owner, series) if series else None
+                p._require(store.runtime(db, _scope_key(rid)) == expected
                            and not db.execute('SELECT 1 FROM requests WHERE id=? LIMIT 1', (rid,)).fetchone())
                 store.set_runtime(db, _scope_key(rid), reservation)
+            if series:
+                parent.pop('_listing_series', None)
             parent['_listing_program'] = state['id']
             if reported:
                 # These are retained historical parents, not live model turns.

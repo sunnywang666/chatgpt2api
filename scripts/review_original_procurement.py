@@ -143,7 +143,6 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
         # advance() removes a template only after inserting the corresponding
         # original with a cursor. Reconstruct that template from the committed
         # input, never from the current model, another product or a retry.
-        from itertools import combinations
         from services.original_procurement import _CURSOR
         from services.product_work import _key
         child_id, frozen_hash = entries[index]
@@ -172,16 +171,7 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
         head = original_row(owner, rid)
         plan = {"owner": owner, "first": rid, "index": index - 1, "key": key}
         _require(body["client_conversation_id"] == listing_sequence._current_session(store, db, plan, head, previous))
-        template = {k: v for k, v in body.items() if k not in _CURSOR}
-        template["client_conversation_id"] = head["client_conversation_id"]
-        # The input schema permits both absent and explicitly null cursor
-        # fields. Only the exact original hash can identify the encoding.
-        for count in range(len(_CURSOR) + 1):
-            for fields in combinations(_CURSOR, count):
-                value = {**template, **dict.fromkeys(fields)}
-                if submission_identity(owner, value)[1] == frozen_hash:
-                    return value
-        _require(False)
+        return listing_sequence.used_template(body, head["client_conversation_id"], frozen_hash)
 
     def check_series(owner, entries, turns, ref):
         listing_sequence._validate(owner, turns, _SOURCE)

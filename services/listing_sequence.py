@@ -74,6 +74,23 @@ def _validate(owner, turns, source):
         _require(prompt.get("responseRule") == (final_rule if index == len(turns) else _ACK))
 
 
+def used_template(body, client, frozen_hash):
+    """Recover only the original encoding covered by the preactivation hash."""
+    from itertools import combinations
+    from services.receipt_inputs import text_request_hash
+
+    template = {k: v for k, v in body.items() if k not in _CURSOR}
+    template["client_conversation_id"] = client
+    # The original HTTP body may have omitted cursor fields or set them
+    # explicitly to null. Never choose a shape without the original hash.
+    for count in range(len(_CURSOR) + 1):
+        for fields in combinations(_CURSOR, count):
+            value = {**template, **dict.fromkeys(fields)}
+            if text_request_hash(value) == frozen_hash:
+                return value
+    _require(False)
+
+
 def _submission(service, owner, turns, source):
     _require(service.admission is not None)
     _validate(owner, turns, source)

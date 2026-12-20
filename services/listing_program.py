@@ -847,6 +847,9 @@ def _submit(text, images, key, state, step, sources, envelope, cursor):
                                          else "standard"),
                         product_work=work,
                         messages=[{"role": "user", "content": content}])
+            if position < len(turns) and "original_series_activation" in envelope:
+                from services.listing_program_adoption import original_group_turn
+                body = original_group_turn(store, state, envelope, position, body)
             with locking_product_conversations([body], budget_seconds=0.2):
                 text._submit_prepared(state["owner"], body, source=_SOURCE)
         else:

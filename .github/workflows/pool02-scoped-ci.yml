@@ -244,6 +244,8 @@ jobs:
             test/test_key_policy_http.py \
             test/test_original_operation_budget.py \
             test/test_product_compact_successor.py \
+            test/test_listing_program.py \
+            test/test_listing_program_adoption.py \
             test/test_completed_image_continuation.py &
           admission_pid=$!
           run_suite recovery \
@@ -251,8 +253,6 @@ jobs:
             test/test_product_work_api.py \
             test/test_product_work_admission.py \
             test/test_original_procurement_intake.py \
-            test/test_listing_program.py \
-            test/test_listing_program_adoption.py \
             test/test_result_commit_recovery.py \
             test/test_admission_planner.py \
             test/test_bound_text_archive.py \
