@@ -1147,12 +1147,24 @@ class TaskStore:
         name = uuid.uuid4().hex + ".json"
         with self.input_directory() as directory:
             fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(packed, handle, ensure_ascii=ensure_ascii or listing_media,
-                          separators=(",", ":"), allow_nan=False)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.fsync(directory)
+            created = None
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    created = os.fstat(fd)
+                    json.dump(packed, handle, ensure_ascii=ensure_ascii or listing_media,
+                              separators=(",", ":"), allow_nan=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.fsync(directory)
+            except BaseException:
+                # No caller has received this private file yet. If the write
+                # failed, discard only the file just created, never a replacement.
+                try:
+                    if created and os.path.samestat(created, os.stat(name, dir_fd=directory, follow_symlinks=False)):
+                        os.unlink(name, dir_fd=directory)
+                except OSError:
+                    pass  # Preserve the original write error.
+                raise
         return name
 
     def load_input(self, name, *, read_json=json.load):

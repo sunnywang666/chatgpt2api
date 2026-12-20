@@ -1292,3 +1292,70 @@ def test_compact_storage_does_not_change_distinct_media_or_interpret_incoming_in
     saved = store.save_input(other)
     assert store.load_input(saved) == other
     assert (store.input_dir / saved).read_bytes().count(other["media"][0]["data"].encode()) == 2
+
+
+def test_duplicate_listing_prepare_reuses_the_existing_file_even_on_full_disk(runtime, monkeypatch):
+    import errno
+
+    store = runtime[2]
+    prepared = p.prepare(store, OWNER, PLAN)
+    existing = list(store.input_dir.iterdir())
+
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "simulated full volume")
+
+    monkeypatch.setattr(store, "save_input", full)
+    assert p.prepare(store, OWNER, deepcopy(PLAN)) == prepared
+    different = deepcopy(PLAN)
+    different["input"]["changed"] = True
+    with pytest.raises(WorkLifecycleError):
+        p.prepare(store, OWNER, different)
+    p.activate(store, OWNER, PRODUCT, ORIGINAL, prepared["activation_id"])
+    replay = p.prepare(store, OWNER, PLAN)
+    assert replay["state"] == "ready" and "activation_id" not in replay
+    assert list(store.input_dir.iterdir()) == existing
+
+
+@pytest.mark.parametrize("fault", ["write", "file-sync", "directory-sync", "swapped"])
+def test_failed_private_input_write_leaves_no_new_partial_copy(runtime, monkeypatch, fault):
+    import errno
+    import os
+    import stat
+    from services import task_store
+
+    store = runtime[2]
+    saved = store.save_input(PLAN)
+    existing = set(store.input_dir.iterdir())
+    original_fsync = os.fsync
+    original_dump = task_store.json.dump
+
+    def fail_after_part(value, out, **kwargs):
+        if fault == "write":
+            out.write("[")
+            raise OSError(errno.ENOSPC, "partial JSON")
+        return original_dump(value, out, **kwargs)
+
+    def fail_sync(fd):
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if fault == "swapped" and not directory:
+            added, = set(store.input_dir.iterdir()) - existing
+            added.unlink()
+            added.write_bytes(b"later file")
+            raise OSError(errno.EIO, "replacement")
+        if fault == ("directory-sync" if directory else "file-sync"):
+            raise OSError(errno.ENOSPC, "simulated sync error")
+        return original_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_store.json, "dump", fail_after_part)
+        patch.setattr(os, "fsync", fail_sync)
+        with pytest.raises(OSError) as error:
+            store.save_input(PLAN, listing_media=True)
+        assert error.value.errno == (errno.EIO if fault == "swapped" else errno.ENOSPC)
+    assert store.load_input(saved) == PLAN
+    added = set(store.input_dir.iterdir()) - existing
+    if fault == "swapped":
+        other, = added
+        assert other.read_bytes() == b"later file"
+    else:
+        assert not added
