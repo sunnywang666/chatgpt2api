@@ -1191,6 +1191,120 @@ def _other_review(runtime, *, conflicting=None):
     return selection
 
 
+@pytest.mark.parametrize("kind", ["normal", "program"])
+def test_review_media_window_observes_fresh_winner_after_unrelated_input_commit(runtime, monkeypatch, kind):
+    import threading
+    from services import listing_program
+    from services.task_store import TaskStore
+    from scripts import review_original_procurement as review
+    from test.test_listing_program import PLAN
+
+    selected = _other_review(runtime)
+    store, service = runtime[2], runtime[4]
+    created = threading.Event()
+    save_input, inventory = TaskStore.save_input, review._inventory
+    runs = []
+
+    def save(self, *args, **kwargs):
+        saved = save_input(self, *args, **kwargs)
+        created.set()
+        return saved
+
+    def writer():
+        if kind == "program":
+            return listing_program.prepare(store, OWNER, PLAN)
+        turn = make_turn("later-concurrent", ref="product-work-v1:" + "c" * 64)
+        turn["product_work"]["step_ref"] = "unrelated:one"
+        return service.submit(OWNER, turn, source=SOURCE)
+
+    def new_file_before_commit(folder):
+        if not runs:
+            runs.append(executor.submit(writer))
+            assert created.wait(5)
+        return inventory(folder)
+
+    monkeypatch.setattr(TaskStore, "save_input", save)
+    monkeypatch.setattr(review, "_inventory", new_file_before_commit)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        page = review.review_intake(store.path, selected, media_window=[])
+        runs[0].result(timeout=5)
+    if kind == "program":
+        assert page["state"] == "checking"
+        page = review.review_intake(store.path, selected, media_window=page["checked"])
+    assert page == {"state": "inspected", "count": 1, "review": selected["review"]}
+    assert not service.read_original_procurement(OWNER, selected["candidates"][0]["request_id"])
+
+
+def test_review_media_window_can_read_the_real_advance_after_original_template_was_consumed(runtime, monkeypatch):
+    from scripts import review_original_procurement as review
+    from services import listing_sequence
+    from services.task_store import TaskStore
+
+    selected = _other_review(runtime)
+    store, admission, service = runtime[2:5]
+    listing_sequence.submit(service, OWNER, three_turns(), SOURCE)
+    claim = admission.claim_next()
+    assert claim and claim.request_id == ORIGINAL
+    series_answer(runtime, claim)
+    template = store.input_dir / read(runtime, "text", OWNER, ORIGINAL)["_listing_inputs"][0]
+    assert template.is_file()
+    original = TaskStore.load_input
+    advanced = []
+
+    def load(self, name, **kwargs):
+        if kwargs.get("read_json") is not None and not advanced:
+            advanced.append(True)
+            listing_sequence.advance(service)
+            assert not template.exists()
+        return original(self, name, **kwargs)
+
+    monkeypatch.setattr(TaskStore, "load_input", load)
+    page = review.review_intake(store.path, selected, media_window=[])
+    assert page["state"] == "checking" and page["review"] == selected["review"] and advanced
+    result = review.review_intake(store.path, selected, media_window=page["checked"])
+    assert result == {"state": "inspected", "count": 1, "review": selected["review"]}
+
+
+@pytest.mark.parametrize("fault", ["orphan", "missing", "target"])
+def test_review_media_window_will_not_skip_evidence_after_a_move(runtime, monkeypatch, fault):
+    from scripts import review_original_procurement as review
+    from services import listing_sequence
+    from services.task_store import TaskStore
+    from services.work_lifecycle import WorkLifecycleError
+
+    selected = _other_review(runtime)
+    store, service = runtime[2], runtime[4]
+    original = selected["candidates"][0]["request_id"]
+    if fault == "missing":
+        listing_sequence.prepare(service, OWNER, three_turns(), SOURCE)
+    inventory, read_input = review._inventory, TaskStore.load_input
+    scans = []
+    removed = []
+
+    def change(folder):
+        scans.append(True)
+        if fault != "missing":
+            store.save_input(make_turn(original if fault == "target" else "extra-unowned"))
+        return inventory(folder)
+
+    def missing(self, name, **kwargs):
+        if fault == "missing" and kwargs.get("read_json") is not None and not removed:
+            (store.input_dir / name).unlink()
+            removed.append(name)
+        return read_input(self, name, **kwargs)
+
+    monkeypatch.setattr(review, "_inventory", change)
+    monkeypatch.setattr(TaskStore, "load_input", missing)
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review.review_intake(store.path, selected, media_window=[])
+    assert len(scans) == 2 and bool(removed) == (fault == "missing")
+    assert not service.read_original_procurement(OWNER, original)
+    scans.clear()
+    with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+        review.review_intake(store.path, selected, media_window=[], apply=True)
+    assert len(scans) == 1 and not service.read_original_procurement(OWNER, original)
+
+
 @pytest.mark.parametrize("kind", ["staged", "program", "used", "active"])
 def test_review_media_window_reuses_only_this_selection_without_holding_the_writer(runtime, monkeypatch, kind):
     from scripts import review_original_procurement as review
