@@ -789,6 +789,58 @@ def test_crash_after_persist_retries_only_close_on_the_same_owner_and_terminal_t
     assert program.certificate(store, OWNER, PRODUCT) == saved
 
 
+@pytest.mark.parametrize("answered", [False, True])
+def test_paused_program_leaves_the_scheduler_until_the_same_product_resumes(runtime, monkeypatch, answered):
+    from test.test_original_procurement_intake import _series_controls
+
+    _, _, store, pool, text, images = runtime
+    one_slot(runtime)
+    control, identity = _series_controls(runtime)
+    begin(runtime)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    if answered:
+        series_answer(runtime, pool.claim_next())
+        assert program.ready_keys(store) == [key]
+    else:
+        assert program.waiting_text_keys(store) == [key]
+    paused = control.admission_control(identity, PRODUCT, True, 0)["admission_control"]
+    assert paused["state"] == "paused"
+    with store.connect() as db:
+        before = store.runtime(db, program._READY + key)
+        assert bool(before) == answered
+    assert not program.ready_keys(store)
+    assert not program.waiting_text_keys(store)
+    # Exercise the scheduler, including successive wakeups from unrelated work.
+    started, ticks = [], []
+    def idle(_):
+        ticks.append(None)
+        if len(ticks) == 7:
+            pool._stop.set()
+    def unexpected_worker(kind, callback, candidate):
+        started.append((kind, candidate))
+        return False
+    executor = pool.listing_executor
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "_start_worker", unexpected_worker)
+        patch.setattr(executor.signal, "wait", idle)
+        try:
+            executor.run()
+        finally:
+            pool._stop.clear()
+    assert not started and len(ticks) == 7
+    control.admission_control(identity, PRODUCT, False, paused["version"])
+    with store.connect() as db:
+        assert store.runtime(db, program._READY + key) == before
+    if answered:
+        assert program.ready_keys(store) == [key]
+        assert program.advance_one(text, images, key, rules)
+    else:
+        assert program.waiting_text_keys(store) == [key]
+    assert pool.claim_next().request_id == (PRIOR if answered else ORIGINAL)
+    assert pool.claim_next() is None
+
+
 def test_late_success_during_pause_waits_and_then_uses_the_exact_original_answer(runtime, monkeypatch):
     from test.test_original_procurement_intake import _series_controls
 
@@ -805,7 +857,10 @@ def test_late_success_during_pause_waits_and_then_uses_the_exact_original_answer
     with monkeypatch.context() as patch:
         patch.setattr(type(claim), "before_send", pause_after_send)
         series_answer(runtime, claim)
-    key, = program.ready_keys(store)
+    key = program._name(OWNER, PRODUCT)
+    with store.connect() as db:
+        assert store.runtime(db, program._READY + key)["tail"] == ORIGINAL
+    assert not program.ready_keys(store)
     assert not program.advance_one(text, images, key, rules)
     assert pool.claim_next() is None
     assert service.get(identity, PRODUCT)["admission_control"]["state"] in ("pausing", "paused")

@@ -1034,10 +1034,20 @@ def advance_one(text, images, key, rules):
 
 
 def ready_keys(store):
+    # Keep the durable answer while paused. A standing marker would otherwise
+    # bypass the executor's wait on every scan, including its own wakeups.
+    # A first turn has no parent yet. Saved archive work is independent.
     with store.connect() as db:
         return [name[len(_READY):] for name, in db.execute(
-            "SELECT name FROM task_runtime WHERE name GLOB 'listing_advance:*' "
-            "ORDER BY (json_extract(value,'$.tail') IS NULL),rowid")]
+            "SELECT m.name FROM task_runtime m "
+            "JOIN task_runtime s ON s.name=?1 || substr(m.name,?2) "
+            "LEFT JOIN task_runtime p ON p.name=substr(m.name,?2) "
+            "WHERE m.name GLOB 'listing_advance:*' "
+            "AND (json_extract(s.value,'$.status') IN ('completed','skipped') OR ("
+            "json_extract(s.value,'$.status')='ready' AND "
+            "coalesce(json_extract(p.value,'$.admission_control.state'),'active')='active')) "
+            "ORDER BY (json_extract(m.value,'$.tail') IS NULL),m.rowid",
+            (_PROGRAM, len(_READY) + 1))]
 
 
 def waiting_text_keys(store):
@@ -1046,12 +1056,15 @@ def waiting_text_keys(store):
             "SELECT t.name FROM task_runtime t JOIN requests r "
             "ON r.owner=json_extract(t.value,'$.owner') AND r.id=coalesce("
             "json_extract(t.value,'$.turns[#-1].quota_ids[#-1]'),json_extract(t.value,'$.turns[#-1].rid')) "
+            "JOIN task_runtime p ON p.name=substr(t.name,?) "
             "WHERE t.name GLOB 'listing_program:*' AND json_extract(t.value,'$.status')='waiting' "
+            "AND coalesce(json_extract(p.value,'$.admission_control.state'),'active')='active' "
             "AND json_extract(t.value,'$.turns[#-1].kind')='text' "
             "AND (json_extract(r.receipt,'$.status')='queued' "
             "AND json_extract(r.receipt,'$._submission_started')=0 "
             "OR json_extract(r.receipt,'$.status')='succeeded' "
-            "AND json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))>1)")]
+            "AND json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))>1)",
+            (len(_PROGRAM) + 1,))]
 
 
 def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
