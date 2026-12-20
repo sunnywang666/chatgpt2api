@@ -1431,7 +1431,8 @@ def test_text_handoff_keeps_more_than_eight_proved_turns(runtime, monkeypatch):
     assert [ref["request_id"] for ref in child["_text_account_handoff"]["context_refs"]] == ids[:-1]
 
 
-def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypatch):
+@pytest.mark.parametrize("adopt_group", [False, True])
+def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypatch, adopt_group):
     import time
     from datetime import datetime
     from services import account_service as account_module
@@ -1444,13 +1445,20 @@ def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypa
         def now(cls, tz=None): return cls.fromtimestamp(clock.now, tz)
     monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
     monkeypatch.setattr(account_module, "account_service", accounts)
-    pool.listing_executor = program.ListingExecutor(text, images, rules)
-    begin(runtime)
-    first = next_turn(runtime)
-    series_answer(runtime, first)
-    update_receipt(runtime, "text", OWNER, ORIGINAL, _claim_id=None, _claim_until=0)
-    key, = program.ready_keys(store)
-    assert program.advance_one(text, images, key, rules)
+    if adopt_group:
+        from test.test_listing_program_adoption import activated_group, adoption
+        plan, engine, ids, _ = activated_group(runtime, 1, monkeypatch)
+        assert adoption.adopt(store, OWNER, plan, engine)["state"] == "waiting"
+        pool.listing_executor = program.ListingExecutor(text, images, engine)
+        key = row(runtime, "text", OWNER, PRIOR)["_product_work_key"]
+    else:
+        pool.listing_executor = program.ListingExecutor(text, images, rules)
+        begin(runtime)
+        first = next_turn(runtime)
+        series_answer(runtime, first)
+        update_receipt(runtime, "text", OWNER, ORIGINAL, _claim_id=None, _claim_until=0)
+        key, = program.ready_keys(store)
+        assert program.advance_one(text, images, key, rules)
     pending = row(runtime, "text", OWNER, PRIOR)
     bound = pending["provider_account_identity"]
     current = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == bound)
@@ -1471,6 +1479,11 @@ def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypa
     series_answer(runtime, child)
     program.recover_waiting_text(text, key)
     assert program.ready_keys(store) == [key]
+    if adopt_group:
+        assert program.advance_one(text, images, key, engine)
+        following = pool.claim_next()
+        assert following and following.request_id == ids[2]
+        assert row(runtime, "text", OWNER, ids[2])["provider_account_identity"] == other
 
 
 @pytest.mark.parametrize("case", ["unknown", "paused", "no_target", "model_unknown", "restored_during_registration"])

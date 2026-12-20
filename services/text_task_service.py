@@ -7215,7 +7215,10 @@ class TextTaskService:
                     prepare_receipt(receipt, body.get("_scheduling"), receipt["_source"])
                     if self.admission is None:
                         raise WorkLifecycleError("PRODUCT_WORK_UNAVAILABLE", 503)
-                if retired_sources and retired_sources[0].get("_listing_first"):
+                # Adopted procurement turns retain their original series proof.
+                # Only the live product program can register their successor.
+                if (retired_sources and retired_sources[0].get("_listing_first")
+                        and not retired_sources[0].get("_listing_program")):
                     from services.listing_sequence import attach_archived_successor
                     attach_archived_successor(self.store, db, owner, retired_sources[0], receipt, product)
                 parent = ensure_product_work(self.store, db, "text", owner, request_id, receipt,
