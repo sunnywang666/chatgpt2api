@@ -1063,6 +1063,43 @@ def _live_claim_deadline(receipt, now):
     return deadline is not None and deadline > now
 
 
+def _listing_result_lookup_only(r, now):
+    # A finished listing sender may still need to find the right conversation
+    # or branch. Only free the account place. Keep the original order and GET.
+    if (r.get("status") != "unknown" or r.get("_source") != "internal:listing"
+            or not r.get("_product_work_key") or r.get("_operation") != "text" or r.get("_route") != "chat"
+            or r.get("_forward_protocol") or r.get("_submission_started") is not True
+            or r.get("upstream_unfinished")
+            or type(r.get("recovery_attempt")) is not int or r["recovery_attempt"] < 1):
+        return False
+    until = scheduling_time(r.get("_claim_until"))
+    if until is None or until > now:
+        return False
+    reason = r.get("recovery_reason")
+    if r.get("_recovery_paused") is True and reason == "REQUEST_RESULT_INCOMPLETE":
+        # An older interrupted sender can retain both execution flags. An exact
+        # read released capacity after the claim, before the operator paused it.
+        released = scheduling_time(r.get("_result_read_capacity_released_at"))
+        paused = scheduling_time(r.get("_recovery_control_updated_at"))
+        return bool(released and paused and 0 < until <= released <= paused <= now
+                    and r.get("recovery_phase") == "read_text_result" and recovery_lease_available(r, now)
+                    and r.get("conversation_id") and r.get("request_message_id"))
+    if r.get("_executing") is not False:
+        return False
+    if reason not in ("REQUEST_PARENT_MISMATCH", "REQUEST_BRANCH_AMBIGUOUS", "REQUEST_CONVERSATION_SCAN_INCOMPLETE"):
+        if reason or r.get("original_failure_phase") != "stream_open" or r.get("conversation_id"):
+            return False
+    timeline = r.get("_execution_timeline")
+    if not isinstance(timeline, list) or not timeline or not isinstance(timeline[-1], dict):
+        return False
+    end = timeline[-1]
+    finished = scheduling_time(r.get("finished_at"))
+    from services.text_task_service import TextTaskService
+    return (end.get("stage") == "task_finished" and end.get("task_status") == "unknown"
+            and finished is not None and finished > 0
+            and now - finished >= TextTaskService.UNRECOVERABLE_MIN_AGE_SECONDS)
+
+
 def _preparing_chat(receipt):
     """A live, fenced local preparation, before any committed send intent."""
     return (receipt.get("_route", "chat") == "chat" and receipt.get("status") == "running"
@@ -2863,6 +2900,7 @@ class PoolAdmission:
                                                and (
                                                    TextTaskService._qualified_stalled_incomplete_capacity_boundary(r, now)
                                                    or TextTaskService._bounded_unreadable_result_capacity_boundary(r, now)
+                                                   or _listing_result_lookup_only(r, now)
                                                ))
             turn_active = (active and not original_turn_ended(kind, r) and not wait_ended and not empty_local_released
                            and not stalled_local_capacity_released
@@ -3299,6 +3337,36 @@ class PoolAdmission:
                         last_subgroup_by_group=tuple((key, value) for key, value in subgroups.items()
                                                     if isinstance(key, str) and isinstance(value, str)))
 
+    def _unopened_listing(self, db, r, now):
+        # Older chat opens can fail before the first send and still enter
+        # conversation lookup. There is no answer to fetch in that case.
+        if (r.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
+                or r.get("original_failure_phase") != "stream_open" or r.get("original_exception_category") != "other"
+                or r.get("original_http_status") or r.get("original_upstream_response_ids")
+                or r.get("original_upstream_error")
+                or r.get("_source") != "internal:listing" or not r.get("_product_work_key")
+                or r.get("_operation") != "text" or r.get("_route") != "chat"
+                or r.get("_submission_started") is not False or r.get("_upstream_call_count")
+                or r.get("_turn_reserved") or r.get("_paused") or r.get("_send_hold")
+                or r.get("_recovery_paused") or r.get("_recovery_suppressed")
+                or r.get("_completion") or r.get("_completion_of") or r.get("recovery_claim_id")
+                or not recovery_lease_available(r, now)):
+            return False
+        scan = r.get("_recovery_conversation_scan") or {}
+        if not isinstance(scan, dict) or scan.get("matches"):
+            return False
+        parent = self.store.runtime(db, r["_product_work_key"]) or {}
+        return parent.get("state") == "active" and product_work.admission_control(parent)["state"] == "active"
+
+    @staticmethod
+    def _resume_unopened_listing(r):
+        # Keep the previous preparation failure in the timeline, not as a
+        # pending answer on the original that is now ready for its first send.
+        r.update(upstream_outcome="not_sent", error_code=None, finished_at=None, recovery_next_at=None,
+                 recovery_attempt=0, recovery_no_result_reads=0, recovery_error_code=None,
+                 recovery_last_read_error=None, recovery_phase=None, recovery_requires_new_conversation=False)
+        r.pop("_recovery_conversation_scan", None)
+
     def _recover_claims(self, db, receipts, now):
         from services.text_task_service import TextTaskService
         for kind, owner, request_id, r in receipts:
@@ -3313,11 +3381,14 @@ class PoolAdmission:
                 self.store.write_receipt(db, kind, owner, request_id, r)
             if kind == "text" and TextTaskService._end_execution_wait(r, now):
                 self.store.write_receipt(db, kind, owner, request_id, r)
-            if not r.get("_claim_id") or r.get("status") != "running":
+            if not r.get("_claim_id"):
+                continue
+            unopened = kind == "text" and r.get("status") == "unknown" and self._unopened_listing(db, r, now)
+            if not unopened and r.get("status") != "running":
                 continue
             deadline = scheduling_time(r.get("_claim_until"))
             if deadline is None:
-                if not r.get("waiting"):
+                if not unopened and not r.get("waiting"):
                     r["waiting"] = {"reasons": ["invalid_claim_deadline"], "next_check_at": None,
                                     "action": "check_original_receipt"}
                     self.store.write_receipt(db, kind, owner, request_id, r)
@@ -3325,8 +3396,12 @@ class PoolAdmission:
             if deadline > now:
                 continue
             if original_send_uncertain(kind, r):
+                if unopened:
+                    continue
                 _retain_uncertain_original(kind, owner, request_id, r)
             else:
+                if unopened:
+                    self._resume_unopened_listing(r)
                 r.update(status="queued", _turn_reserved=False, _claim_id=None,
                          _claim_until=None, _executing=False, upstream_unfinished=False)
             self.store.write_receipt(db, kind, owner, request_id, r)
@@ -5256,6 +5331,8 @@ class PoolAdmission:
                             and r.get("error_code") in {"CONVERSATION_OUTCOME_UNKNOWN", "CONVERSATION_BINDING_UNAVAILABLE",
                                                         "IMAGE_RESOURCE_UNAVAILABLE"}):
                         record_unsent_failure(context, r, float(self.clock()))
+                        if context.kind == "text" and self._unopened_listing(db, r, float(self.clock())):
+                            self._resume_unopened_listing(r)
                         r.update(status="queued", _claim_id=None, _claim_until=0, _executing=False,
                                  _turn_reserved=False, upstream_unfinished=False,
                                  _ready_at=float(self.clock()) + 1)

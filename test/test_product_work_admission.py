@@ -2344,3 +2344,256 @@ def test_new_text_admission_notifies_the_live_subscription_while_still_queued(ru
         text_submit(runtime, "queued-first-turn")
         assert not store._local_order.turn_handoffs
     assert all(part == {("text", "queued-first-turn")} for part in seen)
+
+def _interrupted_open(rt, **changes):
+    clock, _, _, admission, _, _ = rt
+    text_submit(rt, "unopened", step="direct-listing.procurement.source-facts:job:source-facts")
+    prior = admission.claim_next()
+    assert prior and prior.request_id == "unopened" and prior.receipt()["_submission_started"] is False
+    # A local exception while preparing the conversation used to convert
+    # an unissued claim into a reader looking forever for a non-existent reply.
+    values = dict(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                  original_failure_phase="stream_open", original_exception_category="other",
+                  finished_at=clock.now, upstream_unfinished=False, recovery_attempt=363,
+                  recovery_error_code="RECOVERY_READ_FAILED", recovery_next_at=clock.now + 900,
+                  recovery_phase="conversation_list", recovery_requires_new_conversation=True,
+                  recovery_no_result_reads=1, _recovery_conversation_scan={"next_index": 18})
+    update_receipt(rt, "text", "owner-a", "unopened", **{**values, **changes})
+    return prior
+
+
+def test_unopened_listing_claim_reuses_the_original_once_without_waiting_for_an_answer(runtime):
+    from services.request_context import AdmissionLost
+    clock, _, store, admission, _, _ = runtime
+    old = _interrupted_open(runtime)
+    before = old.receipt()
+    assert admission.claim_next() is None
+    clock.now += admission.CLAIM_SECONDS + 1
+    _, _, restarted = build(store.path.parent, clock)
+    first = restarted.claim_next()
+    if not first:  # A cold catalog can fill on the next ordinary scheduler pass.
+        first = restarted.claim_next()
+    assert first and first.request_id == old.request_id and first.claim != old.claim
+    after = first.receipt()
+    for key in ("_input_ref", "_product_work_key", "_product_work", "request_message_id",
+                "client_conversation_id", "provider_binding_id", "provider_account_identity"):
+        assert after[key] == before[key]
+    assert not after.get("error_code") and not after.get("finished_at")
+    assert not after.get("recovery_next_at") and not after.get("_recovery_conversation_scan")
+    assert not after.get("recovery_requires_new_conversation")
+    assert not after.get("recovery_attempt") and not after.get("recovery_no_result_reads")
+    with pytest.raises(AdmissionLost):
+        old.before_send()
+    first.before_send()
+    clock.now += admission.CLAIM_SECONDS + 1
+    assert restarted.claim_next() is None
+    saved = receipt(runtime, "text", "owner-a", old.request_id)
+    assert saved["_submission_started"] is True
+    assert [e["stage"] for e in saved["_execution_timeline"]].count("send_guard_passed") == 1
+
+
+@pytest.mark.parametrize("conflict", [
+    {"_submission_started": True}, {"_submission_started": None}, {"_last_sent_sequence": 0},
+    {"_upstream_call_count": 1}, {"content": "late"}, {"_execution_timeline": []},
+    {"_execution_timeline": [{"stage": "execution_claimed"}, {"stage": "first_output"}]},
+    {"_recovery_paused": True}, {"_recovery_suppressed": True}, {"_paused": True},
+    {"original_failure_phase": "cursor_read"}, {"recovery_claim_id": "active", "recovery_lease_until": 2e10},
+    {"upstream_outcome": "unknown"}, {"_send_hold": True}, {"upstream_unfinished": True},
+    {"_operation": "image"}, {"_turn_reserved": True}, {"original_exception_category": "http"},
+    {"original_http_status": 409}, {"original_upstream_response_ids": ["real"]},
+    {"_recovery_conversation_scan": {"matches": [{"conversation_id": "read-this"}]}},
+    {"_execution_timeline": [{"stage": "execution_claimed"}, {"stage": "send_call_started"}]},
+])
+def test_unopened_listing_claim_does_not_restart_a_submitted_paused_or_reading_original(runtime, conflict):
+    clock, _, _, admission, _, _ = runtime
+    original = _interrupted_open(runtime, **conflict)
+    clock.now += admission.CLAIM_SECONDS + 1
+    assert admission.claim_next() is None
+    assert receipt(runtime, "text", "owner-a", original.request_id)["status"] == "unknown"
+
+
+def test_unopened_listing_claim_obeys_the_original_product_pause(runtime):
+    clock, _, _, admission, text, image = runtime
+    original = _interrupted_open(runtime)
+    service = ProductWorkService(text, image, clock=clock)
+    identity = {"id": "owner-a", "role": "admin", "_trusted_source": SOURCE_A}
+    service.admission_control(identity, "product-a", True, 0)
+    clock.now += admission.CLAIM_SECONDS + 1
+    assert admission.claim_next() is None
+    held = receipt(runtime, "text", "owner-a", original.request_id)
+    assert held["status"] == "unknown" and held["_submission_started"] is False
+    service.admission_control(identity, "product-a", False, 1)
+    accepted = admission.claim_next()
+    if accepted is None:
+        after = receipt(runtime, "text", "owner-a", original.request_id)
+        assert after["status"] == "queued"
+        assert after["waiting"]["admission_diagnostics"]["account_eligibility"][0]["failed_checks"] == ["catalog_unavailable"]
+        accepted = admission.claim_next()
+    assert accepted and accepted.request_id == original.request_id
+
+
+@pytest.mark.parametrize("send_started", [False, True])
+def test_open_error_during_normal_execution_reports_the_actual_send_state(runtime, send_started):
+    from services.conversation_binding_service import ConversationBindingError
+    from services.request_context import current_request
+
+    clock, _, _, admission, text, _ = runtime
+    text_submit(runtime, "open-now", step="direct-listing.procurement.source-facts:job:source-facts")
+    sends = []
+
+    def interrupt(body, on_cursor):
+        if send_started:
+            current_request.get().before_send()
+            sends.append(body["client_request_id"])
+        raise ConversationBindingError("interrupted", code="CONVERSATION_OUTCOME_UNKNOWN",
+                                       original_failure_phase="stream_open", original_exception_category="other")
+
+    def answer(body, on_cursor):
+        current_request.get().before_send()
+        sends.append(body["client_request_id"])
+        return {"content": "original answer"}
+
+    text.runner = interrupt
+    admission.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    admission.execute(admission.claim_next())
+    original = receipt(runtime, "text", "owner-a", "open-now")
+    if send_started:
+        assert original["_submission_started"] and original["status"] == "unknown"
+        clock.now += admission.CLAIM_SECONDS + 1
+        assert admission.claim_next() is None and sends == ["open-now"]
+        return
+    assert original["status"] == "queued" and not original["_submission_started"]
+    assert not original.get("error_code") and not original.get("finished_at")
+    assert original["upstream_outcome"] == "not_sent"
+    assert any(t["stage"] == "pre_submit_failure" for t in original["_execution_timeline"])
+    text.runner = answer
+    clock.now += 2
+    retry = admission.claim_next()
+    assert retry and retry.request_id == "open-now"
+    admission.execute(retry)
+    saved = receipt(runtime, "text", "owner-a", "open-now")
+    assert saved["status"] == "succeeded" and saved["content"] == "original answer"
+    assert sends == ["open-now"] and admission.claim_next() is None
+
+
+def _read_only_listing_turn(rt, *, reason, phase="cursor_read", reserved=False, bound=True):
+    clock, accounts, _, admission, _, _ = rt
+    accounts.update_account("fixture-token-1", {"managed_disabled": True}, quiet=True)
+    text_submit(rt, "previous", product="older", conversation="old-thread")
+    original = admission.claim_next()
+    original.before_send()
+    update_receipt(rt, "text", "owner-a", "previous", status="unknown", _executing=False,
+                   upstream_unfinished=False, error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                   finished_at=clock.now, _turn_reserved=reserved, original_failure_phase=phase,
+                   conversation_id="original-thread" if bound else None, recovery_attempt=7,
+                   recovery_reason=reason, recovery_error_code="CONVERSATION_BINDING_MISMATCH" if bound else "RECOVERY_READ_FAILED",
+                   recovery_phase="conversation_detail" if bound else "conversation_list",
+                   recovery_next_at=clock.now+1800)
+    original.record_outcome()
+    text_submit(rt, "independent", product="another")
+    return original
+
+
+@pytest.mark.parametrize("reason,phase,reserved,bound", [
+    (None, "stream_open", False, False),
+    ("REQUEST_CONVERSATION_SCAN_INCOMPLETE", "stream_open", True, False),
+    ("REQUEST_PARENT_MISMATCH", "cursor_read", True, True),
+    ("REQUEST_BRANCH_AMBIGUOUS", "cursor_read", False, True),
+])
+def test_listing_lookup_after_sender_exit_leaves_room_without_replaying(runtime, reason, phase, reserved, bound):
+    clock, _, store, admission, _, _ = runtime
+    old = _read_only_listing_turn(runtime, reason=reason, phase=phase, reserved=reserved, bound=bound)
+    # The original still occupies its conversation and a recent generation keeps its place.
+    clock.now += TextTaskService.UNRECOVERABLE_MIN_AGE_SECONDS - 1
+    assert admission.claim_next() is None
+    before = old.receipt()
+    clock.now += 2
+    _, _, after_restart = build(store.path.parent, clock)
+    next_turn = after_restart.claim_next()
+    assert next_turn and next_turn.request_id == "independent"
+    next_turn.before_send()
+    assert after_restart.claim_next() is None
+    after = old.receipt()
+    assert after == before
+    assert after["status"] == "unknown" and after["recovery_next_at"] > clock.now
+    assert after_restart.resource_snapshot()["chat_turn"]["slots_free"] == 0
+
+
+@pytest.mark.parametrize("conflict", [
+    {"_executing": True}, {"_claim_until": 99999}, {"upstream_unfinished": True},
+    {"_claim_until": "broken"}, {"_execution_timeline": []}, {"_submission_started": False},
+    {"recovery_attempt": 0}, {"recovery_attempt": -1}, {"recovery_attempt": "bad"}, {"recovery_attempt": True},
+    {"_recovery_suppressed": True}, {"_operation": "image"},
+    {"recovery_reason": "REQUEST_RESULT_INCOMPLETE"}, {"_source": "internal:content"},
+])
+def test_listing_lookup_does_not_infer_sender_exit_from_age(runtime, conflict):
+    clock, _, _, admission, _, _ = runtime
+    old = _read_only_listing_turn(runtime, reason="REQUEST_BRANCH_AMBIGUOUS")
+    update_receipt(runtime, "text", "owner-a", old.request_id, **conflict)
+    clock.now += 86400
+    claim = admission.claim_next()
+    if conflict.get("_recovery_suppressed"):
+        # Existing suppression already releases capacity. It must not wake the old request.
+        assert claim and claim.request_id == "independent"
+    else:
+        assert claim is None
+    assert old.receipt()["status"] == "unknown"
+
+
+def test_old_read_keeps_the_same_conversation_in_order_and_can_finish_late(runtime):
+    clock, _, _, admission, _, _ = runtime
+    old = _read_only_listing_turn(runtime, reason="REQUEST_PARENT_MISMATCH", reserved=True)
+    clock.now += 3600
+    update_receipt(runtime, "text", "owner-a", "independent", _ready_at=clock.now + 60)
+    text_submit(runtime, "same-physical", product="third")
+    original = old.receipt()
+    update_receipt(runtime, "text", "owner-a", "same-physical",
+                   provider_binding_id=original["provider_binding_id"],
+                   provider_account_identity=original["provider_account_identity"],
+                   conversation_id=original["conversation_id"])
+    update_receipt(runtime, "text", "owner-a", old.request_id, recovery_claim_id="read-original",
+                   recovery_claimed_at=clock.now, recovery_lease_until=clock.now + 30)
+    assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 1
+    assert admission.claim_next() is None
+    assert receipt(runtime, "text", "owner-a", "same-physical")["status"] == "queued"
+    assert old.receipt()["recovery_claim_id"] == "read-original"
+    update_receipt(runtime, "text", "owner-a", old.request_id,
+                   status="succeeded", content="late response", _turn_reserved=False,
+                   recovery_claim_id=None, recovery_claimed_at=None, recovery_lease_until=None,
+                   _upstream_terminal=True, upstream_outcome="completed")
+    assert old.receipt()["content"] == "late response"
+    assert admission.resource_snapshot()["chat_turn"]["slots_free"] == 1
+
+
+@pytest.mark.parametrize("case", ["paused", "still_sending", "no_exact_read", "prior_read", "resumed", "reading"])
+def test_expired_listing_sender_with_a_paused_exact_lookup_never_resumes_or_blocks_other_products(runtime, case):
+    clock, accounts, store, admission, _, _ = runtime
+    accounts.update_account("fixture-token-1", {"managed_disabled": True}, quiet=True)
+    text_submit(runtime, "old-copy", product="previous-product", step="direct-listing.content.copy:old-copy")
+    old = admission.claim_next()
+    old.before_send()
+    clock.now += 86400
+    # Historical interrupted senders have no finish event and can retain both flags.
+    # Their later exact read released local capacity before the operator paused further reads.
+    update_receipt(runtime, "text", "owner-a", old.request_id,
+                   status="unknown", upstream_outcome="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                   conversation_id="original-conversation", request_message_id="original-message",
+                   _claim_until=clock.now + 10 if case == "still_sending" else clock.now - 7200,
+                   _turn_reserved=True, _executing=True, recovery_attempt=21,
+                   _recovery_paused=case != "resumed", _recovery_control_updated_at=clock.now - 1800,
+                   recovery_phase="read_text_result", recovery_reason="REQUEST_RESULT_INCOMPLETE",
+                   _result_read_capacity_released_at=None if case == "no_exact_read" else clock.now - (
+                       9000 if case == "prior_read" else 3600),
+                   recovery_claim_id="reader" if case == "reading" else None,
+                   recovery_lease_until=clock.now + 30 if case == "reading" else None)
+    text_submit(runtime, "fresh", product="other-product")
+    before = old.receipt()
+    _, _, restarted = build(store.path.parent, clock)
+    assert restarted.resource_snapshot()["chat_turn"]["slots_free"] == int(case == "paused")
+    claimed = restarted.claim_next()
+    if case == "paused":
+        assert claimed and claimed.request_id == "fresh"
+        claimed.before_send()
+    else:
+        assert claimed is None
+    assert old.receipt() == before
