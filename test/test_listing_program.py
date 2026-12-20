@@ -587,6 +587,55 @@ def test_dispatcher_finds_saved_reader_answer_after_startup_scan(runtime, monkey
     assert pool.claim_next() is None
 
 
+@pytest.mark.parametrize("pending", ["released", "paused", "stopping"])
+def test_background_saved_answer_keeps_its_turn_behind_a_busy_writer(runtime, monkeypatch, pending):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from services import listing_sequence
+    from services.task_store import LocalWriterBusy
+
+    _, _, store, pool, text, _ = runtime
+    begin(runtime)
+    original = next_turn(runtime)
+    with monkeypatch.context() as patch:
+        patch.setattr(listing_sequence, "listing_text_ended", lambda _: False)
+        saved = recover_program_answer(runtime, original)
+    key = saved["_product_work_key"]
+    text.recovery_reader = lambda *_: pytest.fail("never read or generate the saved answer again")
+    # A normal receipt commit can take longer than the allocation loop's
+    # short opportunistic budget. The dedicated dispatcher already has a
+    # place in the same local queue and need not give it up every 50 ms.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with store.transaction() as db:
+            if pending == "paused":
+                parent = store.runtime(db, key)
+                parent["admission_control"]["state"] = "paused"
+                store.set_runtime(db, key, parent)
+            result = executor.submit(program.recover_waiting_text, text, key)
+            deadline = time.monotonic() + 2
+            while len(store._local_order.turns) < 2 and not result.done() and time.monotonic() < deadline:
+                time.sleep(.002)
+            assert len(store._local_order.turns) == 2
+            if pending == "stopping":
+                pool._stop.set()
+                with pytest.raises(LocalWriterBusy):
+                    result.result(timeout=1)
+                assert len(store._local_order.turns) == 1
+            else:
+                time.sleep(.12)
+                assert not result.done()
+        if pending != "stopping":
+            assert result.result(timeout=2) is False
+    assert row(runtime, "text", OWNER, ORIGINAL) == saved
+    if pending == "released":
+        assert program.ready_keys(store) == [key]
+        assert next_turn(runtime).request_id == PRIOR
+        assert pool.claim_next() is None
+    else:
+        assert not program.ready_keys(store)
+        assert row(runtime, "text", OWNER, PRIOR) is None
+
+
 def test_restore_yields_to_live_work_and_rechecks_a_paused_product(runtime, monkeypatch):
     import time
     from services import listing_sequence

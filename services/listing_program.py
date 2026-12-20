@@ -1380,7 +1380,7 @@ def recover_waiting_text(text, key):
         if ("_upstream_terminal" not in old and old.get("_turn_end_evidence")
                 and _finished(old, "text", key, state, tail)):
             from services.listing_sequence import restore_recovered_answer
-            restore_recovered_answer(store, (key, owner, ids[0]), text.admission._stop)
+            restore_recovered_answer(store, (key, owner, ids[0]), text.admission._stop, background=True)
         return False
     if state and len(ids) > 1 and old and old.get("status") == "succeeded":
         with store.transaction() as db:
