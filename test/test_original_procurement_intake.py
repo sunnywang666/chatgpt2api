@@ -1155,6 +1155,45 @@ def _other_review(runtime, *, conflicting=None):
     return selection
 
 
+@pytest.mark.parametrize("change", ["same", "altered-image", "invalid-data", "not-private"])
+def test_original_review_reads_large_frozen_turns_without_changing_the_accepted_images(runtime, change):
+    import base64
+    import json
+    from scripts.review_original_procurement import review_intake
+    from services import listing_sequence
+    from services.task_store import _pack
+    from services.work_lifecycle import WorkLifecycleError
+
+    selection = _other_review(runtime)
+    store, service = runtime[2], runtime[4]
+    turns = three_turns()
+    for index, turn in enumerate(turns):
+        content = turn["messages"][0]["content"]
+        prompt = json.loads(content[0]["text"])
+        prompt["note"] = '商品 · фото 🎈 "原图"'
+        content[0]["text"] = json.dumps(prompt, ensure_ascii=False)
+        content[2]["image_url"]["url"] = "data:image/jpeg;base64," + base64.b64encode(
+            bytes([index]) * (256 * 1024 + index)).decode("ascii")
+    listing_sequence.submit(service, OWNER, turns, SOURCE)
+    head = read(runtime, "text", OWNER, ORIGINAL)
+    name = head["_listing_inputs"][0]
+    path = store.input_dir / name
+    assert store.load_input(name) == turns[1]
+    if change == "same":
+        assert review_intake(store.path, selection, apply=True)["reviewed"] == selection["candidates"]
+    else:
+        if change == "not-private":
+            path.chmod(0o644)
+        else:
+            image = turns[1]["messages"][0]["content"][2]["image_url"]
+            image["url"] = image["url"][:-4] + ("AA==" if change == "altered-image" else "%%%!")
+            path.write_text(json.dumps(_pack(turns[1]), ensure_ascii=False), encoding="utf-8")
+        with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+            review_intake(store.path, selection, apply=True)
+    assert not read(runtime, "text", OWNER, selection["candidates"][0]["request_id"])
+    assert read(runtime, "text", OWNER, ORIGINAL) == head
+
+
 @pytest.mark.parametrize("kind", ["staged", "registered", "activated", "program", "prefix", "completed"])
 def test_later_unrelated_frozen_inputs_are_not_orphans(runtime, kind):
     from scripts.review_original_procurement import review_intake

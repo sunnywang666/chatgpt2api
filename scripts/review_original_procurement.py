@@ -114,10 +114,17 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
         _require(owner and isinstance(request_id, str) and request_id == request_id.strip() and 0 < len(request_id) <= 200)
         return request_id, text_request_hash(body)
 
-    def load(name):
+    # Supplier turns can each contain a full batch of inline images. Decode
+    # those packed JSON documents from bytes once, keeping the same private
+    # file checks, unpacker, validation and canonical request hashes.
+    def read_turn(handle):
+        from pydantic_core import from_json
+        return from_json(handle.buffer.read(), allow_inf_nan=False, cache_strings="keys")
+
+    def load(name, *, turn=False):
         _require(name in files and name not in canonical and name not in owned and files[name][-1] == 1)
         owned.add(name)
-        value = store.load_input(name)
+        value = store.load_input(name, read_json=read_turn) if turn else store.load_input(name)
         _require(type(value) is dict)
         payload = value.get("payload", {})
         for content in (value, payload):
@@ -151,7 +158,7 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
         _require(child["_listing_first"] == rid and type(child["_listing_index"]) is int
                  and child["_listing_index"] == index and child["_listing_more"] is (index + 1 < len(entries))
                  and child["_product_work_key"] == key and child["_input_ref"] in canonical)
-        body = store.load_input(child["_input_ref"])
+        body = store.load_input(child["_input_ref"], read_json=read_turn)
         _require(submission_identity(owner, body) == (child_id, committed["text", owner, child_id][0])
                  and body["product_work"] == child["_product_work"])
         prior_id = entries[index - 1][0]
@@ -183,9 +190,9 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
     for (owner, rid), (head, entries, inputs, ref) in series.items():
         _require(head in canonical and head in files and entries[0][0] == rid)
         _require(len(entries) == len(inputs) + 1 and len(set(inputs)) == len(inputs))
-        turns = [store.load_input(head)]
+        turns = [store.load_input(head, read_json=read_turn)]
         for index, filename in enumerate(inputs, 1):
-            turns.append(load(filename) if filename in files else used_template(owner, rid, entries, index, ref))
+            turns.append(load(filename, turn=True) if filename in files else used_template(owner, rid, entries, index, ref))
         check_series(owner, entries, turns, ref)
 
     # These reservations can own a second file even after their child was
@@ -270,7 +277,7 @@ def _retained_inputs(store, db, series, reservations, files, first_ms, canonical
             rid = state["request_id"]
             _require(name == _scope_key(rid) and state["source"] == _SOURCE and state["entries"][0][0] == rid
                      and store.runtime(db, listing_sequence._group_scope(owner, ref)) == rid)
-            check_series(owner, state["entries"], [load(key) for key in state["inputs"]], ref)
+            check_series(owner, state["entries"], [load(key, turn=True) for key in state["inputs"]], ref)
             continue
 
         body = load(state["input"])
