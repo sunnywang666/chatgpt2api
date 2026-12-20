@@ -267,6 +267,16 @@ def _ready_turns(store, identity, owner, source, organization_id, keys, *, inclu
                     turn["result_ready"] = state["result_ready"]
                 else:
                     turn["waiting"] = receipt.get("status") in {"queued", "running"}
+                    # The pool advances programs and images itself. For a legacy
+                    # text turn the original job must read the handoff offer.
+                    # Release just its wait hint, never its binding or its queue.
+                    if (kind == "text" and receipt.get("status") == "queued"
+                            and not receipt.get("_listing_program")
+                            and "bound_account_unavailable" in ((receipt.get("waiting") or {}).get("reasons") or [])):
+                        from services.account_exit import covered_by_archive
+                        from services.task_store import _send_hold_eligible
+                        if _send_hold_eligible(receipt) and covered_by_archive(store, db, receipt, queued_owner=owner):
+                            turn["waiting"] = False
                 if archived:
                     if not state["result_ready"]:
                         continue
