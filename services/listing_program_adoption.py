@@ -65,7 +65,7 @@ def _prepared_turns(envelope):
                and isinstance(prepared.get('saleComposition'), list) and prepared['saleComposition']
                and isinstance(prepared.get('steps'), list) and 1 <= len(prepared['steps']) <= 64
                and len(envelope['procurement_turns']) == 1 and 'original_series_activation' not in envelope)
-    names = {'gallery': 'gallery.review', 'attributes': 'content.attributes', 'copy': 'content.copy'}
+    names = {'gallery': 'gallery.review', 'attributes': 'content.attributes', 'copy': 'content.copy', 'image': 'content.image'}
     seen = {envelope['program_id']}
     originals = []
     previous = None
@@ -74,8 +74,19 @@ def _prepared_turns(envelope):
                    and isinstance(item.get('stage'), str) and item['stage'] in names)
         stage, rid = item['stage'], item['requestId']
         p._require((previous in (None, 'gallery') and stage in ('gallery', 'attributes'))
-                   or (previous == 'attributes' and stage == 'copy'))
-        originals.append(dict(request_id=rid, step_id=f'prepared-{i}', stage=stage,
+                   or (previous == 'attributes' and stage == 'copy')
+                   or (previous == 'copy' and stage == 'image' and i == len(prepared['steps'])))
+        physical = rid
+        if stage == 'image':
+            product = envelope['input']['content'].get('productId')
+            media = item.get('images')
+            p._require(isinstance(product, str) and re.fullmatch('[0-9]{1,32}', product)
+                       and isinstance(media, list) and media and isinstance(media[0], dict)
+                       and isinstance(media[0].get('sourceImageRef'), str))
+            suffix = p._hash(media[0]['sourceImageRef'].encode())[:32]
+            physical = f"direct-listing:{prepared['contentJobId']}:{product}:{suffix}"
+            p._require(item.get('taskId') == physical)
+        originals.append(dict(request_id=physical, step_id=f'prepared-{i}', stage=stage,
                               step_ref=f'direct-listing.{names[stage]}:{rid}'))
         seen.add(rid)
         previous = stage
@@ -124,6 +135,31 @@ def _prepared_gallery(item, parts, sources):
                 pending = name == 'image_ref' or obj[name] not in refs
     p._require(not pending and markers == labels and previews == item.get('previewSha256')
                and categories == ([item['preselectedCategory']] if 'preselectedCategory' in item else []))
+
+
+def _prepared_image(envelope, turn, step, body, previous, sources, old):
+    """An edit already queued by the original client. No new image is submitted."""
+    from services.receipt_inputs import _request_hash
+    item = envelope['input']['procurement']['preparedContent']['steps'][-1]
+    payload = body['payload']
+    media = p._attachments(item, sources)
+    p._require(media and body['mode'] == old.get('mode') == 'edit'
+               and body['identity']['id'] == old['owner_id']
+               and body['identity'].get('_trusted_source') == p._SOURCE
+               and body['identity'].get('role') == 'admin'
+               and _request_hash('edit', payload) == old['request_hash']
+               and payload['_product_work'] == old.get('_product_work') == normalize_product_work(dict(
+                   product_ref=envelope['product_ref'], step_ref=turn['step_ref'], fairness=envelope['fairness']))
+               and payload['client_conversation_id'] == old.get('client_conversation_id') == envelope['client_conversation_id']
+               and all(payload.get(k) == old.get(k) == previous[k] for k in p._CURSOR)
+               and payload.get('retain_conversation') is True and payload.get('n') == 1 and not payload.get('mask')
+               and payload.get('model') == envelope['image_model'] and payload.get('size') == envelope['image_size']
+               and payload.get('upstream_model') == envelope['image_conversation_model'] and payload.get('quality') == 'high'
+               and p._hash(payload['prompt'].encode()) == item['promptSha256']
+               and [image[0] for image in payload['images']] == [data for _, _, data in media]
+               and item['watermarkProfile'] in ('none', 'hair_accessory', 'balloon')
+               and step == dict(stage='image', stepId=turn['step_id'], originalRequestId=turn['request_id'],
+                                context=dict(sourceImageRef=media[0][0], poolWatermarkProfile=item['watermarkProfile'])))
 
 
 def _prepared_original(envelope, turn, step, actual, previous, sources, position):
@@ -222,6 +258,18 @@ def _saved_reply(row, reported, entry, expected, prior, *, final, prepared=False
 def _read_original(store, db, owner, key, turn, pending, *, series=None):
     from services.text_task_service import TextTaskService
     rid = turn['request_id']
+    if turn.get('stage') == 'image':
+        from services.task_store import original_send_uncertain
+        old = store.read_receipt(db, 'image', owner, rid)
+        p._require(pending and old and old.get('owner_id') == owner and old.get('id') == rid
+                   and old.get('_source') == p._SOURCE and old.get('_product_work_key') == key
+                   and not old.get('_listing_program') and old.get('status') == 'queued'
+                   and old.get('binding_status') == 'bound' and old.get('_input_ref') and old.get('request_hash')
+                   and not any(old.get(k) for k in ('_send_hold','_recovery_paused','_completion','_completion_of',
+                                                   '_retired_image_handoff','_image_quota_failover','upstream_unfinished')))
+        p._require(not _in_flight(old) and not original_send_uncertain('image', old),
+                   'LISTING_PROGRAM_ORIGINAL_IN_FLIGHT')
+        return old, old['request_hash']
     old = store.read_receipt(db, 'text', owner, rid)
     p._require(old and old.get('request_id') == rid and old.get('_source') == p._SOURCE
                and old.get('_product_work_key') == key and not old.get('_listing_program')
@@ -376,6 +424,13 @@ def adopt(store, owner, envelope, rules):
         p._require(type(result) is dict and result.get('state') == 'next')
         step = result.get('step')
         actual = store.load_input(old['_input_ref'])
+        if turn.get('stage') == 'image':
+            _prepared_image(envelope, turn, step, actual, previous, sources, old)
+            state['turns'].append(dict(kind='image', rid=turn['request_id'], step=turn['step_id'],
+                stage='image', step_ref=turn['step_ref'], client=state['client'], descriptor_digest=p._digest(step),
+                prepared_input_hash=stored_hash))
+            descriptors.append(step)
+            continue
         expected = (_prepared_original(envelope, turn, step, actual, previous, sources, i) if prepared
                     else _inputs(envelope, turn, step, sources, previous))
         p._require(old.get('_product_work') == expected['product_work']
@@ -449,9 +504,9 @@ def adopt(store, owner, envelope, rules):
                 # take a physical place. A ready ACK has no account reservation.
                 parent['admission_control'] = {**admission_control(parent), 'slot_held': False}
             store.set_runtime(db, key, parent)
-            for old, _ in originals:
+            for entry, (old, _) in zip(state['turns'], originals, strict=True):
                 old['_listing_program'] = state['id']
-                store.write_receipt(db, 'text', owner, old['request_id'], old)
+                store.write_receipt(db, entry['kind'], owner, entry['rid'], old)
             if queued:
                 store.set_runtime(db, record, state)
             else:

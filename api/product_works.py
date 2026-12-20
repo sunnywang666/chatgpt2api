@@ -115,6 +115,7 @@ def capability_payload(request, authorization, observation=None):
             protocol["product_program_series"] = True
             protocol["product_program_saved_procurement"] = True
             protocol["product_program_prepared_content"] = True
+            protocol["product_program_prepared_image"] = True
         if getattr(request, "query_params", {}).get("protocol_only") == "true":
             return protocol
         observed_read = getattr(service, "observe_product_capacity_limit", None)

@@ -106,7 +106,7 @@ def _finished(row, kind, key, state, entry):
     # A prepared legacy parent was also matched to the immutable cursor
     # in a following original. No later program step inherits this fact.
     legacy_parent = (entry.get("legacy_parent") is True and entry.get("stage") in
-                     ("procurement", "gallery", "attributes") and bool(entry.get("prepared_input_hash")))
+                     ("procurement", "gallery", "attributes", "copy") and bool(entry.get("prepared_input_hash")))
     historical = (state.get("adopted_first") is True and (legacy_ack or legacy_parent)
                   and "_upstream_terminal" not in row and entry.get("proof") == _proof(row, kind))
     return _saved_current_session_result(row) and (row.get("_upstream_terminal") is True or historical)
@@ -445,23 +445,26 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
         descriptor = store.load_input(entry["descriptor"])
         _require(_digest(descriptor) == entry["descriptor_digest"])
         if "prepared_input_hash" in entry:
-            # An adopted message uses its original prompt and attachments.
-            # A compact receipt identifying it is not a prompt template.
-            original = store.read_receipt(db, "text", owner, entry["rid"])
+            # An adopted step retains its original prompt. Its descriptor
+            # identifies the receipt and cannot be sent as a new request.
+            original = store.read_receipt(db, entry["kind"], owner, entry["rid"])
             _require(original and original.get("_product_work_key") == key
                      and descriptor.get("originalRequestId") == entry["rid"]
                      and original.get("_listing_program") == state["id"])
-            from services.receipt_inputs import text_request_hash
             body = store.load_input(original["_input_ref"])
-            _require(text_request_hash(body) == entry["prepared_input_hash"]
-                     and body["client_request_id"] == entry["rid"]
-                     and len(body["messages"]) == 1 and body["messages"][0]["role"] == "user")
-            parts = body["messages"][0]["content"]
+            if entry["kind"] == "image":
+                from services.receipt_inputs import _request_hash
+                _require(_request_hash(body["mode"], body["payload"]) == entry["prepared_input_hash"])
+                item = envelope["input"]["procurement"]["preparedContent"]["steps"][-1]
+                parts = _prompt_parts(body["payload"]["prompt"], _attachments(item, sources))
+            else:
+                from services.receipt_inputs import text_request_hash
+                _require(text_request_hash(body) == entry["prepared_input_hash"]
+                         and body["client_request_id"] == entry["rid"]
+                         and len(body["messages"]) == 1 and body["messages"][0]["role"] == "user")
+                parts = body["messages"][0]["content"]
         else:
-            parts = [{"type":"text", "text": descriptor["prompt"]}]
-            for label, mime, data in _attachments(descriptor, sources):
-                parts.extend([{"type":"text", "text":label}, {"type":"image_url", "image_url":{
-                    "url":"data:" + mime + ";base64," + base64.b64encode(data).decode()}}])
+            parts = _prompt_parts(descriptor["prompt"], _attachments(descriptor, sources))
         if entry["kind"] == "image":
             from services.image_thread import saved_image_bytes
             original = saved_image_bytes(row)
@@ -825,6 +828,15 @@ def _attachments(step, sources):
     return media
 
 
+def _prompt_parts(prompt, media):
+    content = [{"type": "text", "text": prompt}]
+    for label, mime, raw in media:
+        content.extend([{"type": "text", "text": label},
+                        {"type": "image_url", "image_url": {
+                            "url": "data:" + mime + ";base64," + base64.b64encode(raw).decode()}}])
+    return content
+
+
 def _submit(text, images, key, state, step, sources, envelope, cursor):
     from services.content_filter import check_request
     store = text.store
@@ -855,11 +867,7 @@ def _submit(text, images, key, state, step, sources, envelope, cursor):
     try:
         _require(not text.admission._stop.is_set())
         if kind == "text":
-            content = [{"type": "text", "text": step["prompt"]}]
-            for label, mime, raw in media:
-                content.extend([{"type": "text", "text": label},
-                    {"type": "image_url", "image_url": {
-                        "url": "data:" + mime + ";base64," + base64.b64encode(raw).decode()}}])
+            content = _prompt_parts(step["prompt"], media)
             body = dict(client_request_id=rid, client_conversation_id=client, **cursor,
                         model=(envelope["copy_model"] if step["stage"] in ("attributes", "copy", "category")
                                else "gpt-5-6-instant" if step["stage"] == "diagnose" else envelope["text_model"]),
