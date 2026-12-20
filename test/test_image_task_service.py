@@ -1541,6 +1541,48 @@ class ImageTaskServiceTests(unittest.TestCase):
             with service.store.connect() as db:
                 self.assertIsNone(service.store.read_receipt(db, "image", "owner-1", "policy-task"))
 
+    def test_original_poll_reads_and_writes_only_its_own_task_and_the_named_predecessor(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "image_tasks.json"
+            write_policy_task(path, error_code="CONVERSATION_OUTCOME_UNKNOWN", upstream_unfinished=True, next_poll_at=0)
+            service = self.make_service(path)
+            service._update_task("owner-1:policy-task", _image_thread={"id": "thread", "previous_task_id": "previous"})
+            history = {"id": "history", "owner_id": "owner-1", "status": "success",
+                       "data": [{"b64_json": "unrelated-history-" + "a" * 1_000_000}]}
+            previous = {"id": "previous", "owner_id": "owner-1", "status": "success", "revision": 9}
+            # Simulate another process saving an image while this process has an old copy.
+            service._tasks["owner-1:history"] = dict(history, status="running")
+            service._tasks["owner-1:previous"] = dict(previous, revision=3)
+            with service.store.transaction() as db:
+                for row in (history, previous):
+                    service.store.write_receipt(db, "image", "owner-1", row["id"], row)
+            loads, unrelated = json.loads, []
+            def observe(raw, *args, **kwargs):
+                if "unrelated-history-" in raw:
+                    unrelated.append(len(raw))
+                return loads(raw, *args, **kwargs)
+            with (mock.patch("services.image_task_service.json.loads", side_effect=observe),
+                  mock.patch.object(service.store, "write_receipt", wraps=service.store.write_receipt) as writes,
+                  mock.patch.object(service.store, "read_receipt", wraps=service.store.read_receipt) as reads,
+                  mock.patch("services.image_task_service.threading.Thread") as thread,
+                  mock.patch("services.account_service.account_service.get_bound_account_identity", side_effect=TimeoutError),
+                  mock.patch("services.openai_backend_api.OpenAIBackendAPI") as backend):
+                result = service.resume_poll(OWNER, "policy-task")
+                self.assertEqual(result["status"], "running")
+                dispatch = thread.call_args.kwargs
+                dispatch["target"](*dispatch["args"])
+                self.assertEqual(unrelated, [])
+                self.assertEqual([c.args[3] for c in writes.call_args_list], ["policy-task", "policy-task"])
+                self.assertTrue(any(c.args[1:4] == ("image", "owner-1", "previous") for c in reads.call_args_list))
+                backend.assert_not_called()
+            with service.store.connect() as db:
+                self.assertEqual(service.store.read_receipt(db, "image", "owner-1", "history"), history)
+                self.assertEqual(service.store.read_receipt(db, "image", "owner-1", "previous"), previous)
+                own = service.store.read_receipt(db, "image", "owner-1", "policy-task")
+                self.assertEqual(own["status"], "error")
+                self.assertEqual(own["poll_failures"], 1)
+                self.assertGreater(own["next_poll_at"], time.time())
+
     def test_nested_progress_update_preserves_outer_transaction_changes(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / "image_tasks.json"

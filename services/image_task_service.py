@@ -2242,7 +2242,7 @@ class ImageTaskService:
         except Exception:
             pass
 
-    def _update_task(self, key: str, **updates: Any) -> None:
+    def _update_task(self, key: str, *, save_only_current: bool = False, **updates: Any) -> None:
         saved_count = None
         wake_image_generation = False
         nested = getattr(self._transaction_local, "db", None) is not None
@@ -2300,7 +2300,7 @@ class ImageTaskService:
             if (original and context is not None and context.kind == "image"
                     and key == _task_key(context.owner, context.request_id)):
                 remember(context, original, task)
-            self._save_locked(task_key=None if nested else key)
+            self._save_locked(task_key=key if save_only_current or not nested else None)
             self._slot_condition.notify_all()
         if wake_image_generation and not nested and self.admission is not None:
             self.admission.wake()
@@ -2512,7 +2512,7 @@ class ImageTaskService:
         recovery_deadline = time.monotonic() + max(0.0, recovery_budget)
         owner = _owner_id(identity)
         key = _task_key(owner, _clean(task_id))
-        with self._transaction():
+        with self._transaction(task_key=key):
             task = self._tasks.get(key)
             if task is None:
                 raise ValueError("task not found")
@@ -2577,9 +2577,9 @@ class ImageTaskService:
                         and not task.get("_upstream_terminal") and unresolved_result("image", task))
                 task.update(_claim_id=claim, _claim_until=self.admission.clock() + self.admission.CLAIM_SECONDS,
                             _submission_started=True, _executing=True, _turn_reserved=held)
-            # 将任务状态重置为 running
+            # Only this row was read and claimed. Other cached tasks can be stale.
             self._update_task(
-                key,
+                key, save_only_current=True,
                 status=TASK_STATUS_RUNNING,
                 error="",
                 **({"deadline_recovery_started": True} if deadline_recovery_start else {}),
@@ -2967,7 +2967,7 @@ class ImageTaskService:
             from services.openai_backend_api import ImageContentPolicyError, ImagePollTimeoutError, OpenAIBackendAPI
             from services.protocol.conversation import format_image_result, _validate_image_download_count
 
-            with self._transaction():
+            with self._transaction(task_key=key) as db:
                 task = self._tasks.get(key)
                 binding_id = _clean(task.get("provider_binding_id")) if task else ""
                 account_identity = _clean(task.get("provider_account_identity")) if task else ""
@@ -2980,8 +2980,9 @@ class ImageTaskService:
                 expected_parent = (task or {}).get("_image_thread_request_parent")
                 predecessor_message = (task or {}).get("_image_thread_predecessor_message")
                 predecessor_ids = (task or {}).get("_image_thread_predecessor_result_ids")
-                retry_predecessor = self._tasks.get(_task_key(_owner_id(identity),
-                    (image_thread or {}).get("previous_task_id") or ""))
+                previous = (image_thread or {}).get("previous_task_id")
+                retry_predecessor = (self.store.read_receipt(db, "image", _owner_id(identity), previous)
+                                     if previous else None)
             def recovered_parent(backend, result_file_ids, result_sediment_ids):
                 if image_thread:
                     return finished_parent(backend._get_conversation(conversation_id), conversation_id,
@@ -3346,7 +3347,7 @@ class ImageTaskService:
             error_message = str(exc) or "resume poll failed"
             duration_ms = int((time.time() - started) * 1000)
             error_code = _clean(getattr(exc, "code", ""))
-            with self._transaction():
+            with self._transaction(task_key=key):
                 current = self._tasks.get(key, {})
                 failures = int(current.get("poll_failures") or 0) + 1
                 qualified_reads = int(current.get("recovery_no_result_reads") or 0)
