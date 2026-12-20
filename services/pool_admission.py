@@ -35,6 +35,38 @@ from services import durable_image_forward, workflow_scheduling, product_work
 from utils.log import logger
 
 
+def _full_program_queue(snapshot, selection, now):
+    """Observe only unbound starts waiting for capacity, without reserving a turn."""
+    waiting = {q.ref for q in snapshot.requests if q.state == "queued"
+               and q.product_lane == "program_start" and q.bound_account is None}
+    if not waiting or selection.snapshot_problem:
+        return False
+
+    def full(deferred):
+        return any(d.ref in waiting and "resource_full" in d.reasons
+                   and set(d.reasons) <= {"resource_full", "product_continuation", "account_or_shared_pacing"}
+                   for d in deferred)
+
+    if full(selection.deferred):
+        return True
+    if not selection.dispatch:
+        return False
+    # A continuation can win before the first unbound request is examined.
+    # Ask the same pure planner about the skipped starts. Keep earlier
+    # conversation members as order barriers, without making them candidates.
+    waiting.discard(selection.dispatch.ref)
+    waiting.difference_update(d.ref for d in selection.deferred)
+    if not waiting:
+        return False
+    from dataclasses import replace
+    groups = {(q.ref.owner, q.order_group) for q in snapshot.requests if q.ref in waiting and q.order_group}
+    requests = tuple(replace(q, state="active") if q.state == "queued" and q.ref not in waiting else q
+                     for q in snapshot.requests
+                     if q.ref in waiting or (q.ref.owner, q.order_group) in groups)
+    skipped = choose_next(replace(snapshot, requests=requests), now)
+    return full(skipped.deferred)
+
+
 def _send_held(receipt):
     # Pausing a recovered forward must not erase its queued continuation.
     return receipt.get("_send_hold") is True or (
@@ -1462,6 +1494,7 @@ class PoolAdmission:
         self._next_codex_probe = 0.0
         self._next_image_probe = 0.0
         self._quota_checks = {}
+        self._prefetch_observation = None
         self._quota_exclusive = frozenset()
         if hasattr(self.accounts, "bind_capacity_watcher"):
             self.accounts.bind_capacity_watcher(self.wake, self._quota_watch_held)
@@ -2504,6 +2537,23 @@ class PoolAdmission:
         # Compatibility hint for ProductWork clients, never a dispatch limit.
         return len(keys) * max(1, int(settings.get("chat_account_concurrency", 1)))
 
+    def defer_listing_prefetch(self):
+        """Report low input space with waiting work, never reserve or dispatch."""
+        observation = self._prefetch_observation
+        if observation is None:
+            return False
+        observed, snapshot, selection, now = observation
+        if not 0 <= time.monotonic() - observed < 60:
+            return False
+        # Use the deployment's existing available-capacity warning. Inspect
+        # the immutable planning view outside all account and store locks.
+        import shutil
+        from services.admission_planner import InvalidSnapshot
+        try:
+            return (shutil.disk_usage(self.store.input_dir).free < 20 * 1024**3
+                    and _full_program_queue(snapshot, selection, now))
+        except (OSError, InvalidSnapshot):
+            return False
     def product_capacity_limit(self):
         return self.observe_product_capacity_limit({})
 
@@ -4067,7 +4117,8 @@ class PoolAdmission:
             # checks current authority for every claim, including early refill.
             self._quota_checks = quota_checks
             self._quota_exclusive = quota_exclusive
-            # Deferred diagnostics never reserve an account or a slot.  They
+            if self.listing_executor is not None:
+                self._prefetch_observation = (time.monotonic(), snapshot, selection, now)            # Deferred diagnostics never reserve an account or a slot.  They
             # may use the planning snapshot, while the dispatch below must
             # revalidate the complete account snapshot before any durable
             # affinity/claim write.

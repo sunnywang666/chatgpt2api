@@ -1098,6 +1098,14 @@ def test_protocol_only_negotiation_never_waits_for_account_capacity(monkeypatch)
         assert active.json()["product_program_prepared_content"] is True
         assert active.json()["product_program_prepared_image"] is True
         assert active.json()["product_program_media_stream"] is True
+        assert "product_program_defer_prefetch" not in active.json()
+        admission = SimpleNamespace(listing_executor=object(), defer_listing_prefetch=lambda: True)
+        monkeypatch.setattr(product_works, "get_product_work_service", lambda: SimpleNamespace(
+            text=SimpleNamespace(admission=admission)))
+        assert client.get(path + "?protocol_only=true", headers=headers).json()["product_program_defer_prefetch"] is True
+        admission.listing_executor = None
+        assert "product_program_defer_prefetch" not in client.get(path + "?protocol_only=true", headers=headers).json()
+        assert calls == [1]
         assert active.json()["product_program_prefix"] is True
         assert active.json()["product_program_series"] is True
         assert calls == [1]
