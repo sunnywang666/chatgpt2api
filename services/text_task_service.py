@@ -6677,6 +6677,21 @@ class TextTaskService:
                      and "bound_account_unavailable" in ((original.get("waiting") or {}).get("reasons") or ())
                      and "earlier_group_request_unfinished" not in ((original.get("waiting") or {}).get("reasons") or ())))):
             blocked = True
+        targets = []
+        if not child and not blocked:
+            if same_ref:
+                targets = [{"target_account_ref": same_ref, "eligibility": "eligible",
+                            "observed_at": eligibility["observed_at"]}]
+            elif not unavailable and (not _non_text_recognition(original)
+                                      or migration_allowed(eligibility, non_text=True)):
+                targets = account_service.text_successor_targets(original["model"],
+                                                                  original["provider_account_identity"])
+                if queued and len(targets) > 1:
+                    # Both the pool and an older observer take the first offer.
+                    # Spread a retired batch using each request's existing digest.
+                    # No new state, and no change to a previously chosen target.
+                    start = int(digest[:8], 16) % len(targets)
+                    targets = targets[start:] + targets[:start]
         return {"protocol": "text-account-handoff-v1", "original_request_id": original_id,
                 **({"mode": "queued_unsent", "expected_product_work_version": _parent.get("version", 1)}
                    if queued else {}),
@@ -6699,12 +6714,7 @@ class TextTaskService:
                              "account_binding": {"provider_binding_id": child["provider_binding_id"],
                                                  "provider_account_identity": child["provider_account_identity"]}}
                              if child else None,
-                "targets": [] if child or blocked else ([{"target_account_ref": same_ref,
-                    "eligibility": "eligible", "observed_at": eligibility["observed_at"]}] if same_ref else
-                    account_service.text_successor_targets(original["model"],
-                        original["provider_account_identity"]) if
-                        (not unavailable and (not _non_text_recognition(original)
-                            or migration_allowed(eligibility, non_text=True))) else [])}
+                "targets": targets}
 
     def queued_handoff_messages(self, owner, original_id, payload, *, source):
         """The API must filter the actual frozen text, not the empty wire placeholder."""
@@ -7951,10 +7961,14 @@ class TextTaskService:
                     context.gallery_handoff_original = previous
                 if receipt.get("_advanced_session"):
                     body = {**body, "_advanced_session_original": previous}
-                # A pre-conversation MODEL_NOT_FOUND retry has no upstream
-                # message to guard. It still revalidates the frozen original
-                # and bound identity above, then starts a new conversation.
-                if (previous.get("conversation_id") and not receipt.get("_advanced_session")
+                # A validated account handoff starts its own conversation.
+                # The previous message belongs to the old conversation. Asking
+                # the new account to read it would issue a GET with an empty ID.
+                # Same-conversation supersession still checks the original at send.
+                fresh_handoff = (receipt.get("_text_account_handoff") is not None
+                                 and not body.get("conversation_id") and not body.get("parent_message_id")
+                                 and body.get("client_conversation_id") != previous.get("client_conversation_id"))
+                if (previous.get("conversation_id") and not fresh_handoff and not receipt.get("_advanced_session")
                         and not previous.get("_verified_gallery") and not previous.get("_gallery_continuation")):
                     # A missing-node resume must guard the current submitted
                     # successor, not its historical predecessor.

@@ -241,8 +241,12 @@ def test_upgraded_send_keeps_same_binding_and_fresh_no_final_checks(task, bound_
         backend.text_cursor_callback({"request_parent_message_id": "tool", "_submission_parent_message_id": "tool"})
         yield {"type": "conversation.delta", "conversation_id": "original-chat", "delta": "new answer"}
     monkeypatch.setattr(module, "conversation_events", events)
-    monkeypatch.setattr(module.ConversationBindingService, "_read_text_request_result", staticmethod(
-        lambda *_: {"status": "succeeded", "content": "new answer", "parent_message_id": "new-answer"}))
+    def read_answer(backend, receipt, *, deadline_monotonic):
+        assert receipt["conversation_id"] == "original-chat" and receipt["request_message_id"]
+        assert deadline_monotonic > module.time.monotonic()
+        return {"status": "succeeded", "content": "new answer", "parent_message_id": "new-answer"}
+
+    monkeypatch.setattr(module.ConversationBindingService, "_read_text_request_result", staticmethod(read_answer))
     h.service.submit("owner", h.envelope)
     h.admission.execute(h.admission.claim_next())
     result = row(h.service, "successor")
