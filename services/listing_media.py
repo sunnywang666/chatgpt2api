@@ -165,14 +165,21 @@ def _publish(store, db, turn, choice, folder, before, source_stat, encoded):
                   == (before.st_mode, before.st_uid, before.st_gid, 1))
         # The same directory section as intake review and the original
         # compactor. No encoding, file reads or waiting for writers in it.
-        check(_snapshot(db, store, turn) == choice)
-        with store.input_directory(review=True) as locked:
-            check(os.path.samestat(os.fstat(folder), os.fstat(locked)))
-            check(_identity(_stat(locked, name)) == _identity(before))
-            check(_identity(_stat(locked, source[1])) == _identity(source_stat))
-            check(_identity(os.stat(temp, dir_fd=locked, follow_symlinks=False)) == _identity(staged))
-            os.replace(temp, name, src_dir_fd=locked, dst_dir_fd=locked)
-            created = None
+        db.execute("BEGIN")
+        try:
+            check(_selection(store, db, *turn) == choice)
+            # As in the original compactor, retain the last read through
+            # rename. A WAL snapshot would allow a concurrent pause to commit.
+            check(db.execute("PRAGMA journal_mode").fetchone()[0] in ("delete", "truncate", "persist"))
+            with store.input_directory(review=True) as locked:
+                check(os.path.samestat(os.fstat(folder), os.fstat(locked)))
+                check(_identity(_stat(locked, name)) == _identity(before))
+                check(_identity(_stat(locked, source[1])) == _identity(source_stat))
+                check(_identity(os.stat(temp, dir_fd=locked, follow_symlinks=False)) == _identity(staged))
+                os.replace(temp, name, src_dir_fd=locked, dst_dir_fd=locked)
+                created = None
+        finally:
+            db.rollback()
         os.fsync(folder)
         check(os.path.samestat(staged, _stat(folder, name)))
     finally:

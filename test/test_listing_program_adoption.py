@@ -2055,3 +2055,60 @@ def test_answered_file_with_distinct_pictures_keeps_only_its_unique_bytes(runtim
     assert TaskStore(store.path).load_input(ref) == body
     assert next_turn(runtime) is None
     assert p.certificate(store, OWNER, PRODUCT)["state"] == "completed"
+
+
+def test_answer_publication_keeps_pause_and_replace_in_commit_order(runtime, monkeypatch):
+    import os
+    import sqlite3
+    from contextlib import closing
+    from services import listing_media as media
+    from test.test_listing_program import begin, next_turn, series_answer
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    begin(runtime)
+    claim = next_turn(runtime)
+    key = claim.kind, OWNER, claim.request_id
+    series_answer(runtime, claim)
+    path = store.input_dir / receipt(runtime, *key)["_input_ref"]
+    before = store.load_input(path.name)
+    k = p._name(OWNER, PRODUCT)
+    real_replace = os.replace
+    with closing(sqlite3.connect(store.path, timeout=0)) as other:
+        def pause_before_replace(*args, **kw):
+            parent = store.runtime(other, k)
+            parent["admission_control"]["state"] = "paused"
+            store.set_runtime(other, k, parent)
+            # This second connection must not commit between the final
+            # receipt read and the single rename. No hold during encoding.
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.commit()
+            assert other.in_transaction
+            return real_replace(*args, **kw)
+
+        monkeypatch.setattr(media.os, "replace", pause_before_replace)
+        assert media.share_saved(store, key)[0] == "shared"
+        other.commit()
+        assert store.runtime(other, k)["admission_control"]["state"] == "paused"
+    assert store.load_input(path.name) == before
+    assert media.share_saved(store, key) == ("not_applicable", 0)
+
+
+def test_answer_publication_skips_snapshots_that_do_not_serialize_commits(runtime, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from services import listing_media as media
+    from test.test_listing_program import begin, next_turn, series_answer
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    begin(runtime)
+    claim = next_turn(runtime)
+    key = claim.kind, OWNER, claim.request_id
+    series_answer(runtime, claim)
+    path = store.input_dir / receipt(runtime, *key)["_input_ref"]
+    before = path.read_bytes()
+    with closing(sqlite3.connect(store.path)) as other:
+        assert other.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        with pytest.raises(ValueError):
+            media.share_saved(store, key)
+    assert path.read_bytes() == before
+    assert not list(store.input_dir.glob("*.partial"))
