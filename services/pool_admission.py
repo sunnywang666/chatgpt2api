@@ -1225,8 +1225,8 @@ class ExecutionContext:
             self.remember_lease(claimed_at + admission.CLAIM_SECONDS)
 
     def remember_lease(self, expires):
-        # Used only when renewal is interrupted. The durable claim remains
-        # the authority before every send, even during this last live lease.
+        # Schedule the next renewal from the recorded lease. The durable
+        # claim remains the authority before every send and renewal.
         self._preparation_until = (expires, time.monotonic() + max(0., expires - float(self.admission.clock())))
 
     def is_preparing(self):
@@ -5320,7 +5320,15 @@ class PoolAdmission:
                 # A collision may be brief. Budget retries against one lease in
                 # monotonic time, even if the wall clock stalls or moves back.
                 deadline = time.monotonic() + self.CLAIM_SECONDS
-                if done.wait(interval):
+                delay = interval
+                if isinstance(context, ExecutionContext) and context.is_preparing() and context._preparation_until:
+                    # SQLite commit and thread startup can already have used
+                    # the first third of this lease. Join the normal writer
+                    # queue now in that case, with the same claim and expiry.
+                    wall, local = context._preparation_until
+                    remaining = min(wall - float(self.clock()), local - time.monotonic())
+                    delay = min(interval, max(0., remaining - 2 * interval))
+                if done.wait(delay):
                     return
                 warned = False
                 while not done.is_set():
