@@ -152,6 +152,8 @@ class WaitingRequest:
     send_count_valid: bool = True
     # The durable product's arrival, independent of when its latest turn was queued.
     product_created_at: float | None = None
+    # Last product actually claimed on one of this account's physical places.
+    current_product: bool = False
 
     def __post_init__(self) -> None:
         for value in (self.source, self.route, self.model, self.operation):
@@ -473,8 +475,8 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
             wakeups.append(wake)
         return None
 
-    def scan(candidate_requests):
-        """Select within a phase while retaining the normal source rotation."""
+    def rotation(candidate_requests):
+        """Preserve the normal source, owner, root and text/image rotation."""
         sources = _rotate([r.source for r in candidate_requests], snapshot.last_source)
         for source in sources:
             source_pending = [r for r in candidate_requests if r.source == source]
@@ -497,10 +499,28 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
                         owner_position[r.ref.owner],
                         r.product_created_at if r.product_created_at is not None else float("inf"),
                         r.sequence, r.ref))
-                    for request in requests_in_group:
-                        dispatch = select_request(request)
-                        if dispatch is not None:
-                            return dispatch
+                    yield from requests_in_group
+
+    def program_order(programs):
+        # Only reorder the positions belonging to the same bound account.
+        # A waiting step still goes through select_request and yields immediately.
+        ordered = list(rotation(programs))
+        places = {}
+        for i, request in enumerate(ordered):
+            if request.bound_account:
+                places.setdefault(request.bound_account, []).append(i)
+        for positions in places.values():
+            if len(positions) > 1:
+                group = sorted((ordered[i] for i in positions), key=lambda r: not r.current_product)
+                for i, request in zip(positions, group):
+                    ordered[i] = request
+        return ordered
+
+    def scan(ordered):
+        for request in ordered:
+            dispatch = select_request(request)
+            if dispatch is not None:
+                return dispatch
         return None
 
     # Return the admitted program's next eligible turn to its account before
@@ -511,11 +531,11 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
     # people/root/text/image rotation. Only its own admitted steps get priority.
     primary = [request for request in pending if request.product_lane in {None, 'continuation', 'program_start'}]
     fresh_products = [request for request in pending if request.product_lane == 'new']
-    dispatch = scan(programs)
+    dispatch = scan(program_order(programs))
     if dispatch is None:
-        dispatch = scan(primary)
+        dispatch = scan(rotation(primary))
     if dispatch is None:
-        dispatch = scan(fresh_products)
+        dispatch = scan(rotation(fresh_products))
     if dispatch is not None:
         return Selection(dispatch, tuple(deferred), None)
     return Selection(None, tuple(deferred), min(wakeups) if wakeups else None)

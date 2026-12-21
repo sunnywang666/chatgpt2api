@@ -439,6 +439,26 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(snap.requests[0].state,'unknown')
 
 class ProductPriorityTests(unittest.TestCase):
+    def test_only_reorder_competitors_for_the_same_account(self):
+        def step(i, account, current=False, op="text"):
+            return replace(request(i, source="listing", account=account, product_lane="program", operation=op),
+                           current_product=current)
+        older = step(2, "account-0")
+        current = step(3, "account-0", True, "image")
+        peer = step(1, "account-1")
+        snap = fixture(2, requests=[older, current, peer])
+        self.assertEqual(choose_next(snap, 100).dispatch.ref, peer.ref)
+        snap = replace(snap, requests=(older, current))
+        self.assertEqual(choose_next(snap, 100).dispatch.ref, current.ref)
+        # An image-only wait must leave the same account free for text.
+        no_images = resource_update(snap, "account-0:image", capacity=0)
+        choice = choose_next(no_images, 100)
+        self.assertEqual(choice.dispatch.ref, older.ref)
+        self.assertEqual([item.ref for item in choice.deferred], [current.ref])
+        # With several physical places, keep the established rotation among peers.
+        both = replace(snap, requests=(replace(older, current_product=True), current))
+        self.assertEqual(choose_next(both, 100).dispatch.ref, older.ref)
+
     def test_first_program_turn_yields_to_real_handoff_on_this_account_only(self):
         first = request(1, source="listing", product_lane="program_start", operation="text")
         snap = fixture(2, per_account=1, requests=[first], interval=0)
