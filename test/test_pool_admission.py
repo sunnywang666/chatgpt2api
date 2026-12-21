@@ -7121,7 +7121,9 @@ class AdmissionTests(unittest.TestCase):
                 busy_seen.set()
 
         self.text.runner = runner
-        with patch.object(self.admission, "CLAIM_SECONDS", .06), \
+        # This case measures retry after a real 10 ms SQLite timeout. Give
+        # the writer thread time to wake and release it within the test lease.
+        with patch.object(self.admission, "CLAIM_SECONDS", .3), \
                 patch.object(self.admission, "CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS", .01), \
                 patch.object(self.admission, "CLAIM_HEARTBEAT_RETRY_SECS", .01), \
                 patch.object(self.admission, "renew_claim", side_effect=observed_renew), \
@@ -7161,7 +7163,7 @@ class AdmissionTests(unittest.TestCase):
             if entry.get("stage") == "claim_heartbeat_failed":
                 busy_seen.set()
 
-        with patch.object(self.admission, "CLAIM_SECONDS", .06), \
+        with patch.object(self.admission, "CLAIM_SECONDS", .3), \
                 patch.object(self.admission, "CLAIM_HEARTBEAT_WRITER_TIMEOUT_SECS", .01), \
                 patch.object(self.admission, "CLAIM_HEARTBEAT_RETRY_SECS", .01), \
                 patch.object(self.admission, "renew_claim", side_effect=observed_renew), \

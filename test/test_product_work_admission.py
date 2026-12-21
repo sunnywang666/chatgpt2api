@@ -2362,10 +2362,11 @@ def _interrupted_open(rt, **changes):
     return prior
 
 
-def test_unopened_listing_claim_reuses_the_original_once_without_waiting_for_an_answer(runtime):
+@pytest.mark.parametrize("phase", ["stream_open", "runner"])
+def test_unopened_listing_claim_reuses_the_original_once_without_waiting_for_an_answer(runtime, phase):
     from services.request_context import AdmissionLost
     clock, _, store, admission, _, _ = runtime
-    old = _interrupted_open(runtime)
+    old = _interrupted_open(runtime, original_failure_phase=phase)
     before = old.receipt()
     assert admission.claim_next() is None
     clock.now += admission.CLAIM_SECONDS + 1
@@ -2410,6 +2411,23 @@ def test_unopened_listing_claim_does_not_restart_a_submitted_paused_or_reading_o
     clock.now += admission.CLAIM_SECONDS + 1
     assert admission.claim_next() is None
     assert receipt(runtime, "text", "owner-a", original.request_id)["status"] == "unknown"
+
+
+def test_unopened_listing_claim_recovers_the_last_original_after_empty_reads(runtime):
+    clock, _, store, admission, _, _ = runtime
+    old = _interrupted_open(runtime, conversation_id="physical-chat", _executing=False,
+                            recovery_reason="REQUEST_MESSAGE_NOT_FOUND", recovery_no_result_reads=3)
+    clock.now += TextTaskService.UNRECOVERABLE_MIN_AGE_SECONDS + 1
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", "owner-a", old.request_id)
+        assert TextTaskService._end_execution_wait(original, clock.now)
+        assert TextTaskService._end_no_final_recovery(original, clock.now)
+        store.write_receipt(db, "text", "owner-a", old.request_id, original)
+    claim = admission.claim_next() or admission.claim_next()
+    assert claim and claim.request_id == old.request_id
+    assert claim.receipt()["_input_ref"] == original["_input_ref"]
+    claim.before_send()
+    assert claim.receipt()["_submission_started"] is True
 
 
 def test_unopened_listing_claim_obeys_the_original_product_pause(runtime):

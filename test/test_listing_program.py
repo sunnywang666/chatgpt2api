@@ -1951,8 +1951,7 @@ def test_text_handoff_keeps_more_than_eight_proved_turns(runtime, monkeypatch):
     assert [ref["request_id"] for ref in child["_text_account_handoff"]["context_refs"]] == ids[:-1]
 
 
-@pytest.mark.parametrize("adopt_group", [False, True, 'prepared'])
-def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypatch, adopt_group):
+def answered_after_account_removal(runtime, monkeypatch, adopt_group=False):
     import time
     from datetime import datetime
     from services import account_service as account_module
@@ -1966,6 +1965,7 @@ def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypa
     monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
     monkeypatch.setattr(account_module, "account_service", accounts)
     pending_id = PRIOR
+    engine, ids = rules, []
     if adopt_group == "prepared":
         from test.test_listing_program_adoption import prepared_original, adoption
         plan, engine, ids = prepared_original(runtime, monkeypatch, ("gallery","attributes","copy"), legacy=True)
@@ -2011,6 +2011,14 @@ def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypa
     series_answer(runtime, child)
     program.recover_waiting_text(text, key)
     assert program.ready_keys(store) == [key]
+    return child, pending_id, key, other, ids, engine
+
+
+@pytest.mark.parametrize("adopt_group", [False, True, 'prepared'])
+def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypatch, adopt_group):
+    from services import account_service as account_module
+    clock, accounts, store, pool, text, images = runtime
+    child, pending_id, key, other, ids, engine = answered_after_account_removal(runtime, monkeypatch, adopt_group)
     if adopt_group:
         assert program.advance_one(text, images, key, engine)
         following = pool.claim_next()
@@ -3143,6 +3151,155 @@ def program_clocks(monkeypatch, tmp_path):
     from services import account_request_pacing
     monkeypatch.setattr(account_request_pacing, "DATA_DIR", tmp_path)
     monkeypatch.setattr(account_request_pacing, "_clocks", {})
+
+
+def stopped_before_first_send(runtime, phase="runner"):
+    begin(runtime)
+    first = next_turn(runtime)
+    series_answer(runtime, first)
+    old = next_turn(runtime)
+    return first, stop_preparing_turn(runtime, old, phase)
+
+
+def stop_preparing_turn(runtime, old, phase):
+    from services.text_task_service import TextTaskService
+
+    clock, _, store, pool, _, _ = runtime
+    clock.now += pool.CLAIM_SECONDS + 1
+    # The same turn can be claimed twice without either preparation sending.
+    second = pool.claim_next()
+    assert second.request_id == old.request_id and not second.receipt()["_submission_started"]
+    clock.now += TextTaskService.UNRECOVERABLE_MIN_AGE_SECONDS + 1
+    with store.transaction() as db:
+        r = store.read_receipt(db, "text", OWNER, second.request_id)
+        r.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN", original_failure_phase=phase,
+                 original_exception_category="other", upstream_unfinished=False, recovery_attempt=3,
+                 recovery_no_result_reads=3, recovery_reason="REQUEST_MESSAGE_NOT_FOUND", finished_at=clock.now)
+        assert TextTaskService._end_execution_wait(r, clock.now)
+        assert TextTaskService._end_no_final_recovery(r, clock.now)
+        assert r["upstream_outcome"] == "unknown" and r["_submission_started"] is False
+        store.write_receipt(db, "text", OWNER, second.request_id, r)
+    return second
+
+
+@pytest.mark.parametrize("session_pointer", [False, True])
+@pytest.mark.parametrize("drift", [None, "conversation_id", "request_parent_message_id"])
+def test_stopped_preparation_on_the_new_account_uses_its_saved_cursor(runtime, monkeypatch, drift, session_pointer):
+    child, _, key, other, _, _ = answered_after_account_removal(runtime, monkeypatch)
+    _, _, store, pool, _, _ = runtime
+    old = stop_preparing_turn(runtime, next_turn(runtime), "runner")
+    if session_pointer:
+        # A product with an explicit session retains the same physical
+        # cursor as a transferred program without that optional pointer.
+        with store.transaction() as db:
+            parent = store.runtime(db, key)
+            saved = store.read_receipt(db, "text", OWNER, child.request_id)
+            parent["active_session"] = dict(request_id=child.request_id, product_version=1, session_epoch=2,
+                                            **{k: saved[k] for k in ("client_conversation_id",
+                                               "provider_binding_id", "provider_account_identity")})
+            store.set_runtime(db, key, parent)
+    if drift:
+        update_receipt(runtime, "text", OWNER, old.request_id, **{drift: "other"})
+        assert pool.claim_next() is None
+        assert row(runtime, "text", OWNER, old.request_id)["status"] == "failed"
+        return
+    claim = pool.claim_next() or pool.claim_next()
+    assert claim and claim.request_id == old.request_id
+    assert claim.receipt()["provider_account_identity"] == other
+    assert claim.receipt()["request_parent_message_id"] == "response-" + child.request_id
+    series_answer(runtime, claim)
+    assert program.ready_keys(store) == [key]
+
+
+@pytest.mark.parametrize("phase", ["runner", "stream_open"])
+def test_stopped_preparation_rejoins_same_product_for_its_first_send(runtime, phase):
+    from services.request_context import AdmissionLost
+
+    _, _, store, pool, _, _ = runtime
+    first, stale = stopped_before_first_send(runtime, phase)
+    before = row(runtime, "text", OWNER, stale.request_id)
+    first_answer = row(runtime, "text", OWNER, first.request_id)
+    with ThreadPoolExecutor(2) as workers:
+        claims = [c for c in workers.map(lambda _: pool.claim_next(), range(2)) if c]
+        if not claims:
+            waiting = row(runtime, "text", OWNER, stale.request_id)
+            assert waiting["status"] == "queued"
+            assert waiting["waiting"]["admission_diagnostics"]["account_eligibility"][0]["failed_checks"] == [
+                "catalog_unavailable"]
+            claims = [c for c in workers.map(lambda _: pool.claim_next(), range(2)) if c]
+    assert len(claims) == 1
+    claim, = claims
+    assert claim.request_id == stale.request_id and not claim.receipt()["_submission_started"]
+    for field in ("_input_ref", "request_message_id", "request_parent_message_id", "provider_account_identity",
+                  "provider_binding_id", "conversation_id", "_product_work", "_listing_program"):
+        assert claim.receipt()[field] == before[field]
+    assert not claim.receipt().get("_execution_wait_ended_at") and not claim.receipt().get("_attempt_finished_at")
+    with pytest.raises(AdmissionLost):
+        stale.before_send()
+    series_answer(runtime, claim)
+    assert row(runtime, "text", OWNER, first.request_id) == first_answer
+    assert row(runtime, "text", OWNER, claim.request_id)["_submission_started"] is True
+    assert program.ready_keys(store)
+    following = next_turn(runtime)
+    assert following.request_id not in {first.request_id, claim.request_id}
+
+
+@pytest.mark.parametrize("change", [
+    {"_submission_started": True}, {"_submission_started": None}, {"_upstream_call_count": 1},
+    {"_last_sent_sequence": 0}, {"original_http_status": 503}, {"_turn_reserved": True},
+    {"_execution_timeline": []}, {"_execution_timeline": [{"stage":"accepted"},{"stage":"execution_claimed"},
+                                                           {"stage":"send_call_started"}]},
+    {"content": "late"}, {"_original_result_observation": {"status":"pending"}},
+    {"_recovery_conversation_scan": {"matches": ["seen"]}}, {"_send_hold": True},
+    {"_recovery_paused": True}, {"_recovery_suppressed": True},
+    {"_attempt_reason":"ORIGINAL_RESULT_NO_FINAL"}, {"recovery_reason":"REQUEST_RESULT_NOT_FOUND"},
+    {"recovery_claim_id":"read", "recovery_lease_until":2e10}, {"original_failure_phase":"cursor_read"},
+    {"provider_account_identity":"other-account"}, {"_listing_program":"other-program"},
+    {"request_parent_message_id":"other-answer"}, {"_claim_id":"another-claim"},
+    {"_executing":True}, {"upstream_submission_started":True}, {"upstream_unfinished":True},
+    {"_work_key":"another-work"}, {"_superseded_by_request_id":"other"}, {"_expected_sends":True},
+    {"_expected_sends":2}, {"_execution_wait_ended_at":None}, {"_attempt_finished_at":None},
+    {"_upstream_terminal":True}, {"_input_ref":None}, {"send_count":1}, {"_send_sequence":1},
+    {"original_upstream_request_stage":"conversation"}, {"_submission_parent_message_id":"submitted"},
+    {"request_message_id":None}, {"error_code":"OTHER"}, {"upstream_outcome":"failed"},
+])
+def test_stopped_preparation_does_not_replace_an_answer_claim_or_another_session(runtime, change):
+    _, stale = stopped_before_first_send(runtime)
+    update_receipt(runtime, "text", OWNER, stale.request_id, **change)
+    assert runtime[3].claim_next() is None
+    assert row(runtime, "text", OWNER, stale.request_id)["status"] == "failed"
+
+
+def test_stopped_preparation_waits_for_product_resume_and_survives_restart(runtime):
+    from test.test_original_procurement_intake import _series_controls
+    from test.test_product_work_admission import build
+
+    clock, _, store, _, _, _ = runtime
+    _, old = stopped_before_first_send(runtime)
+    control, identity = _series_controls(runtime)
+    paused = control.admission_control(identity, PRODUCT, True, 0)["admission_control"]
+    _, _, restarted = build(store.path.parent, clock)
+    assert restarted.claim_next() is None
+    assert row(runtime, "text", OWNER, old.request_id)["status"] == "failed"
+    control.admission_control(identity, PRODUCT, False, paused["version"])
+    claim = restarted.claim_next() or restarted.claim_next()
+    assert claim and claim.request_id == old.request_id
+    claim.before_send()
+    clock.now += restarted.CLAIM_SECONDS + 1
+    assert restarted.claim_next() is None
+    assert row(runtime, "text", OWNER, old.request_id)["_submission_started"] is True
+
+
+def test_stopped_preparation_only_uses_the_active_program_tail(runtime):
+    _, old = stopped_before_first_send(runtime)
+    store = runtime[2]
+    with store.transaction() as db:
+        key = "listing_program:" + old.receipt()["_product_work_key"]
+        state = store.runtime(db, key)
+        state["turns"][-1]["rid"] = "another-id"
+        store.set_runtime(db, key, state)
+    assert runtime[3].claim_next() is None
+    assert row(runtime, "text", OWNER, old.request_id)["status"] == "failed"
 
 
 def stopped_program_turn(runtime, *, reason="ORIGINAL_RESULT_NO_FINAL", status="failed", step=0):
