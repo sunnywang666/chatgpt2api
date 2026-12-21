@@ -3600,7 +3600,7 @@ class PoolAdmission:
                 or r.get("original_exception_category") != "other"
                 or r.get("original_http_status") or r.get("original_upstream_response_ids")
                 or r.get("original_upstream_error") or r.get("original_upstream_request_stage")
-                or r.get("_original_result_observation") or r.get("_submission_parent_message_id")
+                or r.get("_original_result_observation") or (not stopped and r.get("_submission_parent_message_id"))
                 or r.get("_source") != "internal:listing" or not r.get("_product_work_key")
                 or r.get("_operation") != "text" or r.get("_route") != "chat"
                 or r.get("_submission_started") is not False or r.get("_upstream_call_count")
@@ -3631,9 +3631,27 @@ class PoolAdmission:
                 or "_missing_successor_resume" in r or not self._unopened_listing(db, r, now, stopped=True)):
             return False
         history = r.get("_execution_timeline")
-        if (not isinstance(history, list) or len(history) < 2
-                or any(not isinstance(event, dict) or event.get("stage") !=
-                       ("accepted" if pos == 0 else "execution_claimed") for pos, event in enumerate(history))):
+        if (not isinstance(history, list) or len(history) < 2 or not all(isinstance(e, dict) for e in history)
+                or history[0].get("stage") != "accepted" or history[-1].get("stage") != "execution_claimed"):
+            return False
+        # Preparing a model payload records its parent before the POST. A
+        # claim can expire there and the same request can be claimed again.
+        # Keep an echoed cursor only on the very same saved conversation.
+        expired = False
+        for pos, event in enumerate(history[1:], 1):
+            if event.get("stage") == "execution_claimed":
+                continue
+            if (event.get("stage") != "pre_submit_failure" or event.get("phase") != "before_submit"
+                    or event.get("error_type") != "AdmissionLost" or event.get("reason") != "claim_expired"
+                    or history[pos-1].get("stage") != "execution_claimed"
+                    or history[pos+1].get("stage") != "execution_claimed"
+                    or event.get("request_ref") != hashlib.sha256((owner + ":" + request_id).encode()).hexdigest()[:24]):
+                return False
+            expired = True
+        root = r.get("_submission_parent_message_id")
+        if expired and not r.get("_listing_program"):
+            return False
+        if root and not (expired and root == r.get("request_parent_message_id") == r.get("parent_message_id")):
             return False
         before_stop = r.copy()
         before_stop.pop("upstream_outcome")
