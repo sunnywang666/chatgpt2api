@@ -1263,6 +1263,7 @@ class ExecutionContext:
         self.request_id, self.claim = request_id, claim
         self.claimed_at = claimed_at
         self.queued_behind = frozenset()
+        self.held_listing_conversation = None
         self._attempt_timing = {}
         self._send_committed = False
         self._stream_marker = None
@@ -4719,6 +4720,14 @@ class PoolAdmission:
                                                   "owners": owners, "groups": groups, "subgroups": subgroups,
                                                   "products": products})
         context = ExecutionContext(self, ref.kind, ref.owner, ref.request_id, claim, claimed_at=now)
+        # This is the already bound next turn of a live product. It is not
+        # a new allocation. The same condition covers restart recovery when
+        # the normal claim path wins the race with continue_held().
+        if (selected.listing_product and selected.current_product and selected.product_lane == "program"
+                and selected.bound_account == pick.account and r.get("_route", "chat") == "chat"
+                and all(r.get(k) for k in ("provider_binding_id", "client_conversation_id",
+                                          "conversation_id", "parent_message_id"))):
+            context.held_listing_conversation = (r["_account_resource"][:12], r["conversation_id"])
         if selected.product_lane == "program":
             # Queued contenders the scheduler just passed over cannot also
             # occupy this same place at send time. Still count live claims,

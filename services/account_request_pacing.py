@@ -330,7 +330,9 @@ class AccountRequestClock:
             entry = {"owner": owner, "until": expires}
             queue.append(entry)
             changed = True
-        elif (entry["until"] < now + max(0, delay) + 5
+        # Renew at the boundary too. A reader polling every five seconds
+        # would otherwise wake on its expiry and lose its place.
+        elif (entry["until"] <= now + max(0, delay) + 5
               or deadline is not None and entry["until"] > deadline):
             entry["until"] = expires
             changed = True
@@ -526,6 +528,7 @@ class AccountRequestClock:
         preflight = kwargs.pop("_account_request_preflight", None)
         prepared_authority = kwargs.pop("_account_prepared_authority", None)
         transport_model = kwargs.pop("_account_request_model", None)
+        transport_conversation = kwargs.pop("_account_request_conversation", None)
         if not isinstance(deadline_at, (int, float)) or isinstance(deadline_at, bool):
             deadline_at = None
 
@@ -697,7 +700,20 @@ class AccountRequestClock:
             "conversation_read", "conversation_archive", "conversation_restore"} else None
         read_owner = current_archive_read_owner.get() if archive_guard is not None else None
         original_read_owner = current_original_read_owner.get() if is_conversation_read else None
-        ordinary_owner = (original_read_owner or uuid.uuid4().hex) if is_conversation_read and not read_owner else None
+        # A live product is continuing its own conversation. Its pre-send
+        # check and next message need no place behind background lookups.
+        # Use the same read credit, concurrency, cooldown and send clocks.
+        held = preparing.held_listing_conversation if preparing is not None else None
+        same_account = bool(held and held[0] == self.account_key)
+        live_check = (same_account and binding_read
+                      and raw_path == "/backend-api/conversation/" + held[1] and not parsed_url.query)
+        target_conversation = body.get("conversation_id") if isinstance(body, dict) else transport_conversation
+        live_send = (same_account and (text_preparation or (
+            str(method).upper() == "POST" and target_conversation == held[1]
+            and raw_path in ("/backend-api/conversation", "/backend-api/f/conversation",
+                             "/backend-api/f/conversation/prepare"))))
+        ordinary_owner = ((original_read_owner or uuid.uuid4().hex)
+                          if is_conversation_read and not read_owner and not live_check else None)
         ordinary_registered = False
         read_slot = None
         read_slot_transferred = False
@@ -886,7 +902,7 @@ class AccountRequestClock:
                         self.ordinary_read_wait_until = max((entry["until"] for entry in queue), default=0.0)
                         self._save()
                     archive_busy = self.archive_read_owner and self.archive_read_until > now
-                    if queue and not archive_busy:
+                    if queue and not archive_busy and (not live_send or delay > 0):
                         read_ready = max(self.next_request, self.cooldown_until, self._read_ready(now))
                         if read_ready <= now and self._read_slot_available():
                             delay = max(delay, min(1.0, max(0.1, config.account_request_interval_secs)))
@@ -936,7 +952,10 @@ class AccountRequestClock:
                             if reservation_wait:
                                 retry_check = min(1.0, max(0.1, config.account_request_interval_secs))
                                 read_delay = max(read_delay, min(reservation_wait, retry_check))
-                    elif is_conversation_read:
+                    elif live_check:
+                        if self.archive_read_owner and self.archive_read_until > now:
+                            read_delay = max(read_delay, min(1.0, self.archive_read_until - now))
+                    elif is_conversation_read and ordinary_owner:
                         if self.archive_read_owner and self.archive_read_until > now:
                             read_delay = max(read_delay, self.archive_read_until - now)
                         reservation_deadline = deadline_at
@@ -1603,11 +1622,9 @@ def reserve_account_original_read(account, owner, *, allow_new=True, diagnostic=
             other = next((entry for entry in queue
                           if entry["owner"].startswith(_ORIGINAL_READ_OWNER_PREFIX)
                           and entry["owner"] != owner), None)
-            # A previously queued bounded preaccept ticket must not prevent
-            # the existing ordinary head from consuming its already-due turn.
-            # Conversely, an ordinary reader cannot jump ahead of that ticket.
-            own_is_head = bool(queue and queue[0]["owner"] == owner)
-            if other is not None and not allow_wait_behind and not own_is_head:
+            # A later preaccept reader must not evict an existing reader
+            # waiting behind a preflight. Only block new ordinary tickets.
+            if own is None and other is not None and not allow_wait_behind:
                 return deferred("fifo_other", account_clock_prefix=key[:12], ticket_state="other",
                                 ticket_retained=False)
             if own is None and not allow_new:
@@ -1630,17 +1647,7 @@ def reserve_account_original_read(account, owner, *, allow_new=True, diagnostic=
             ticket_deadline = (now + min(30.0, bounded_wait)
                                if bounded_wait is not None and allow_wait_behind else
                                (now + bounded_wait if bounded_wait is not None else None))
-            if own is not None and ticket_deadline is not None and allow_wait_behind:
-                # `_ordinary_read_turn` renews when less than five seconds
-                # remain.  A due ticket at exactly that boundary would
-                # otherwise expire before the advanced caller's next five-
-                # second physical-read poll.
-                lease_until = min(now + due_seconds + 30.0, ticket_deadline)
-                if own["until"] <= now + 5.0:
-                    own["until"] = lease_until
-                    clock.ordinary_read_wait_until = max(entry["until"] for entry in clock.ordinary_read_queue)
-                    clock._save()
-            first = clock._ordinary_read_turn(owner, now, max(0.0, ready - now), deadline=ticket_deadline)
+            first = clock._ordinary_read_turn(owner, now, due_seconds, deadline=ticket_deadline)
             if not first:
                 position = next((index + 1 for index, entry in enumerate(clock.ordinary_read_queue)
                                  if entry["owner"] == owner), None)

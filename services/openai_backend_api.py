@@ -3913,6 +3913,7 @@ class OpenAIBackendAPI:
             timeout=300,
             stream=True,
             _account_request_model=model,
+            _account_request_conversation=payload.get("conversation_id"),
             _account_request_deadline_monotonic=request_deadline,
             **({"_account_request_preflight": pre_send_check} if pre_send_check is not None else {}),
         )

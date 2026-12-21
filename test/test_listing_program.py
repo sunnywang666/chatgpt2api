@@ -1451,6 +1451,7 @@ def test_held_turn_continues_on_its_own_conversation_without_global_allocation(r
     pool = one_slot(runtime)
     begin(runtime)
     first = next_turn(runtime)
+    assert first.held_listing_conversation is None
     cursor = series_answer(runtime, first)
     key, = program.ready_keys(runtime[2])
     assert program.advance_one(runtime[4], runtime[5], key, rules)
@@ -1469,6 +1470,7 @@ def test_held_turn_continues_on_its_own_conversation_without_global_allocation(r
         claim = pool.claim_next()
     assert claim and claim.request_id == PRIOR
     current = row(runtime, "text", OWNER, PRIOR)
+    assert claim.held_listing_conversation == (current["_account_resource"][:12], cursor["conversation_id"])
     assert all(current[name] == value for name, value in cursor.items())
     assert current["client_conversation_id"] == PLAN["client_conversation_id"]
     assert not current["_submission_started"]

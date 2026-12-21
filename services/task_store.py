@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from time import monotonic as handoff_time
@@ -1100,11 +1101,17 @@ class TaskStore:
         # across a database call, and charge queue time to the original wait.
         order = self._local_order
         turn = None
+        started = time.perf_counter()
+        queued_at = queue_done = begin_at = began = body_done = None
+        queue_depth = 0
+        error_category = None
         try:
             with self.connect(busy_timeout_secs=busy_timeout_secs) as db:
                 remaining = None
                 with order.condition:
                     turn = object()
+                    queued_at = time.perf_counter()
+                    queue_depth = len(order.turns)
                     order.turns.append(turn)
                     if writer_deadline is not None:
                         # A heartbeat has one lease budget. Preserve its queue
@@ -1123,18 +1130,65 @@ class TaskStore:
                         if not order.condition.wait_for(lambda: order.turns[0] is turn, timeout=busy_timeout_secs):
                             raise LocalWriterBusy("local task writer wait expired")
                         remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                queue_done = time.perf_counter()
                 if remaining is not None:
                     db.execute(f"PRAGMA busy_timeout={remaining}")
+                begin_at = time.perf_counter()
                 db.execute("BEGIN IMMEDIATE")
+                began = time.perf_counter()
                 if writer_deadline is not None and (time.monotonic() >= writer_deadline
                                                     or (cancelled is not None and cancelled.is_set())):
                     raise LocalWriterBusy("task writer wait ended")
-                yield db
+                try:
+                    yield db
+                finally:
+                    body_done = time.perf_counter()
+        except sqlite3.Error as exc:
+            if isinstance(exc, LocalWriterBusy):
+                error_category = "local_writer_busy"
+            elif sqlite_writer_busy(exc):
+                error_category = "sqlite_busy_or_locked"
+            else:
+                error_category = "other"
+            raise
         finally:
+            finished = time.perf_counter()
             if turn is not None:
                 with order.condition:
                     order.turns.remove(turn)
                     order.condition.notify_all()
+            # Log only elapsed times and a static code location; never render
+            # exception messages, arguments, database names or receipt data.
+            if (finished - started >= 1.0 or error_category in
+                    {"local_writer_busy", "sqlite_busy_or_locked"}):
+                try:
+                    from utils.log import logger
+                    # Only inspect the caller on a slow transaction. The
+                    # context manager has already released the local writer.
+                    frame = sys._getframe(2)
+                    module = frame.f_globals.get("__name__", "")
+                    function = frame.f_code.co_name
+                    del frame
+                    caller = (module + "." + function if isinstance(module, str)
+                              and module.startswith("services.")
+                              and all(part.isidentifier() for part in module.split("."))
+                              and function.isidentifier() else "other")
+
+                    def ms(start, end):
+                        return round(max(0.0, end - start) * 1000, 1) if start is not None else None
+                    logger.info({
+                        "event": "task_writer_slow", "caller": caller,
+                        "total_ms": ms(started, finished),
+                        "connect_ms": ms(started, queued_at) if queued_at is not None else None,
+                        "queue_ms": ms(queued_at, queue_done or finished),
+                        "begin_ms": ms(begin_at, began or finished),
+                        "body_ms": ms(began, body_done) if body_done is not None else None,
+                        "writer_ms": ms(began, finished),
+                        "exit_ms": ms(body_done, finished),
+                        "queue_depth": queue_depth, "error": error_category,
+                    })
+                except Exception:
+                    pass  # Diagnostics must never alter transaction semantics.
 
     @contextmanager
     def final_receipt_write(self):
