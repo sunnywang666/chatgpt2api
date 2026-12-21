@@ -216,7 +216,6 @@ _ORIGINAL_CHECK_MINUTES = (5, 30, 120, 480)
 def due_program_original(store, db, owner, rid, row, now):
     """Return the next exact original lookup, never a generation or a new session."""
     from services.pool_admission import unknown_text_result
-    from services.product_work import current_product_session
     from services.text_task_service import TextTaskService
 
     ended = row.get("_attempt_finished_at")
@@ -243,6 +242,13 @@ def due_program_original(store, db, owner, rid, row, now):
     due = max(ended, at) + _ORIGINAL_CHECK_MINUTES[count] * 60
     if due > now:
         return None
+    return (count + 1, due) if current_waiting_text(store, db, owner, rid, row) else None
+
+
+def current_waiting_text(store, db, owner, rid, row):
+    """Match a text turn against both the product and its current physical session."""
+    from services.product_work import current_product_session
+
     key = row["_product_work_key"]
     # An original GET does not occupy a sending place. On resume the parent
     # is active before its next queued generation can compete for a slot.
@@ -271,7 +277,7 @@ def due_program_original(store, db, owner, rid, row, now):
                 or marker.get("child_request_id") != rid or marker.get("child_client_conversation_id") != client
                 or marker.get("target_account_identity") != row["provider_account_identity"]):
             return None
-    return (count + 1, due) if client == row["client_conversation_id"] else None
+    return client == row.get("client_conversation_id")
 
 
 def continuation_places(store, db, parents, deferred):

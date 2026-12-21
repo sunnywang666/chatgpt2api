@@ -3459,13 +3459,15 @@ class PoolAdmission:
                         last_subgroup_by_group=tuple((key, value) for key, value in subgroups.items()
                                                     if isinstance(key, str) and isinstance(value, str)))
 
-    def _unopened_listing(self, db, r, now):
+    def _unopened_listing(self, db, r, now, *, stopped=False):
         # Older chat opens can fail before the first send and still enter
         # conversation lookup. There is no answer to fetch in that case.
-        if (r.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
-                or r.get("original_failure_phase") != "stream_open" or r.get("original_exception_category") != "other"
+        if (r.get("error_code") != ("RESULT_UNRECOVERABLE" if stopped else "CONVERSATION_OUTCOME_UNKNOWN")
+                or r.get("original_failure_phase") not in ("stream_open", "runner")
+                or r.get("original_exception_category") != "other"
                 or r.get("original_http_status") or r.get("original_upstream_response_ids")
-                or r.get("original_upstream_error")
+                or r.get("original_upstream_error") or r.get("original_upstream_request_stage")
+                or r.get("_original_result_observation") or r.get("_submission_parent_message_id")
                 or r.get("_source") != "internal:listing" or not r.get("_product_work_key")
                 or r.get("_operation") != "text" or r.get("_route") != "chat"
                 or r.get("_submission_started") is not False or r.get("_upstream_call_count")
@@ -3479,6 +3481,64 @@ class PoolAdmission:
             return False
         parent = self.store.runtime(db, r["_product_work_key"]) or {}
         return parent.get("state") == "active" and product_work.admission_control(parent)["state"] == "active"
+
+    def _stopped_before_send(self, db, owner, request_id, r, now):
+        # _end_execution_wait wrote "unknown" when lookup ended, even if the
+        # worker only claimed the turn. Check the durable pre-send record,
+        # including every claim, before reusing that exact input.
+        if (r.get("upstream_outcome") != "unknown"
+                or r.get("_attempt_reason") != "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
+                or r.get("recovery_reason") != "REQUEST_MESSAGE_NOT_FOUND"
+                or not r.get("_execution_wait_ended_at") or not r.get("_attempt_finished_at")
+                or r.get("_claim_id") or r.get("_executing") or r.get("_claim_until")
+                or expected_send_count(r) != 1 or r.get("_work_key") or r.get("_superseded_by_request_id")
+                or r.get("request_id") != request_id or not all(r.get(field) for field in (
+                    "_input_ref", "request_message_id", "provider_binding_id", "provider_account_identity",
+                    "conversation_id", "client_conversation_id"))
+                or "_missing_successor_resume" in r or not self._unopened_listing(db, r, now, stopped=True)):
+            return False
+        history = r.get("_execution_timeline")
+        if (not isinstance(history, list) or len(history) < 2
+                or any(not isinstance(event, dict) or event.get("stage") !=
+                       ("accepted" if pos == 0 else "execution_claimed") for pos, event in enumerate(history))):
+            return False
+        before_stop = r.copy()
+        before_stop.pop("upstream_outcome")
+        if original_send_uncertain("text", before_stop):
+            return False
+        return self._current_unopened_turn(db, owner, request_id, r)
+
+    def _current_unopened_turn(self, db, owner, request_id, r):
+        parent = self.store.runtime(db, r["_product_work_key"])
+        # The active session identifies an account, not the saved reply
+        # that precedes this request. Check the cursor after a switch too.
+        if len(parent.get("members", [])) > 1:
+            previous = parent["members"][-2]
+            saved = self.store.read_receipt(db, previous["kind"], owner, previous["request_id"])
+            if (not saved or saved.get("_product_work_key") != r["_product_work_key"]
+                    or previous.get("owner") != owner):
+                return False
+            if r.get("_text_account_handoff"):
+                # The first turn on a replacement account starts a new chat.
+                # Its predecessor is the replaced request, not a saved reply.
+                from services.text_account_handoff import order_link
+                if (previous["kind"] != "text" or not order_link(saved, r)
+                        or r.get("conversation_id") or r.get("request_parent_message_id")):
+                    return False
+            elif (saved.get("status") != ("succeeded" if previous["kind"] == "text" else "success")
+                    or any(not r.get(field) or r[field] != saved.get(field) for field in (
+                    "client_conversation_id", "provider_binding_id", "provider_account_identity", "conversation_id"))
+                    or not saved.get("parent_message_id")
+                    or r.get("request_parent_message_id") != saved["parent_message_id"]):
+                return False
+        if r.get("_listing_program"):
+            from services.listing_program import current_waiting_text
+            return current_waiting_text(self.store, db, owner, request_id, r)
+        tail = (parent.get("members") or [{}])[-1]
+        return (not parent.get("_listing_program") and parent.get("owner") == owner == tail.get("owner")
+                and tail.get("kind") == "text" and tail.get("request_id") == request_id
+                and tail.get("step_ref") == (r.get("_product_work") or {}).get("step_ref")
+                and product_work.current_product_session(parent, r))
 
     @staticmethod
     def _resume_unopened_listing(r):
@@ -3501,11 +3561,20 @@ class PoolAdmission:
                     and r.get("_executing") is True and r.get("_submission_started") is False):
                 r.update(_executing=False, _claim_until=None)
                 self.store.write_receipt(db, kind, owner, request_id, r)
-            if kind == "text" and TextTaskService._end_execution_wait(r, now):
+            if (kind == "text" and r.get("status") == "failed" and r.get("_submission_started") is False
+                    and self._stopped_before_send(db, owner, request_id, r, now)):
+                self._resume_unopened_listing(r)
+                for key in ("_execution_wait_ended_at", "_attempt_finished_at", "_attempt_reason", "recovery_reason"):
+                    r.pop(key, None)
+                r.update(status="queued", upstream_unfinished=False, updated_at=now)
+                self.store.write_receipt(db, kind, owner, request_id, r)
+                continue
+            unopened = (kind == "text" and r.get("status") == "unknown" and r.get("_claim_id")
+                        and self._unopened_listing(db, r, now) and not original_send_uncertain(kind, r))
+            if kind == "text" and not unopened and TextTaskService._end_execution_wait(r, now):
                 self.store.write_receipt(db, kind, owner, request_id, r)
             if not r.get("_claim_id"):
                 continue
-            unopened = kind == "text" and r.get("status") == "unknown" and self._unopened_listing(db, r, now)
             if not unopened and r.get("status") != "running":
                 continue
             deadline = scheduling_time(r.get("_claim_until"))
@@ -3517,9 +3586,9 @@ class PoolAdmission:
                 continue
             if deadline > now:
                 continue
-            if original_send_uncertain(kind, r):
-                if unopened:
-                    continue
+            if unopened and not self._current_unopened_turn(db, owner, request_id, r):
+                continue
+            if not unopened and original_send_uncertain(kind, r):
                 _retain_uncertain_original(kind, owner, request_id, r)
             else:
                 if unopened:
@@ -5476,13 +5545,15 @@ class PoolAdmission:
                     if (not original_send_uncertain(context.kind, r) and scheduling_time(r.get("_claim_until")) is not None
                             and r.get("error_code") in {"CONVERSATION_OUTCOME_UNKNOWN", "CONVERSATION_BINDING_UNAVAILABLE",
                                                         "IMAGE_RESOURCE_UNAVAILABLE"}):
-                        record_unsent_failure(context, r, float(self.clock()))
-                        if context.kind == "text" and self._unopened_listing(db, r, float(self.clock())):
-                            self._resume_unopened_listing(r)
-                        r.update(status="queued", _claim_id=None, _claim_until=0, _executing=False,
-                                 _turn_reserved=False, upstream_unfinished=False,
-                                 _ready_at=float(self.clock()) + 1)
-                        reset_unsent_image_attempt(context.kind, r)
+                        unopened = context.kind == "text" and self._unopened_listing(db, r, float(self.clock()))
+                        if not unopened or self._current_unopened_turn(db, context.owner, context.request_id, r):
+                            record_unsent_failure(context, r, float(self.clock()))
+                            if unopened:
+                                self._resume_unopened_listing(r)
+                            r.update(status="queued", _claim_id=None, _claim_until=0, _executing=False,
+                                     _turn_reserved=False, upstream_unfinished=False,
+                                     _ready_at=float(self.clock()) + 1)
+                            reset_unsent_image_attempt(context.kind, r)
                     self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
             # The durable terminal/unsent transition is now visible to the
             # planner.  Wake independent work before writing the optional
