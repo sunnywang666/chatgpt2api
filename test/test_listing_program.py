@@ -3593,6 +3593,55 @@ def test_stopped_preparation_on_the_new_account_uses_its_saved_cursor(runtime, m
     assert program.ready_keys(store) == [key]
 
 
+@pytest.mark.parametrize("drift", [None, "parent", "different_request", "after_send", "foreign_phase",
+                                   "no_reclaim", "extra_event", "started", "no_expiry", "not_program"])
+def test_expired_preparation_with_an_echoed_parent_resumes_only_the_original_unposted_turn(runtime, drift):
+    from services.pool_admission import record_unsent_failure
+
+    clock, _, store, pool, _, _ = runtime
+    first, stale = stopped_before_first_send(runtime, "stream_open")
+    with store.transaction() as db:
+        original = store.read_receipt(db, "text", OWNER, stale.request_id)
+        parent_id = original["request_parent_message_id"]
+        assert parent_id == first.receipt()["parent_message_id"] == original["parent_message_id"]
+        original["_submission_parent_message_id"] = "changed" if drift == "parent" else parent_id
+        last = original["_execution_timeline"].pop()
+        assert last["stage"] == "execution_claimed"
+        record_unsent_failure(stale, original, clock.now, "AdmissionLost", reason="claim_expired")
+        failure = original["_execution_timeline"][-1]
+        if drift == "different_request":
+            failure["request_ref"] = "other"
+        if drift == "foreign_phase":
+            failure["phase"] = "transport"
+        if drift == "after_send":
+            failure["stage"] = "send_call_started"
+        if drift == "extra_event":
+            original["_execution_timeline"].append({"stage": "response_headers_received"})
+        if drift == "started":
+            original["_submission_started"] = True
+        if drift == "no_expiry":
+            original["_execution_timeline"].pop()
+        if drift == "not_program":
+            original.pop("_listing_program")
+            original.pop("_submission_parent_message_id")
+        if drift != "no_reclaim":
+            original["_execution_timeline"].append(last)
+        store.write_receipt(db, "text", OWNER, stale.request_id, original)
+    claim = pool.claim_next() or pool.claim_next()
+    if drift:
+        assert claim is None
+        assert row(runtime, "text", OWNER, stale.request_id) == original
+        return
+    assert claim and claim.request_id == stale.request_id
+    assert not claim.receipt()["_submission_started"]
+    for field in ("_input_ref", "request_message_id", "request_parent_message_id", "conversation_id",
+                  "provider_binding_id", "provider_account_identity", "_submission_parent_message_id"):
+        assert claim.receipt()[field] == original[field]
+    assert not pool.claim_next()
+    series_answer(runtime, claim)
+    assert program.ready_keys(store) == [original["_product_work_key"]]
+
+
 @pytest.mark.parametrize("phase", ["runner", "stream_open"])
 def test_stopped_preparation_rejoins_same_product_for_its_first_send(runtime, phase):
     from services.request_context import AdmissionLost
