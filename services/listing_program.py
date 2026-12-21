@@ -1317,6 +1317,9 @@ def _legacy_waits(db):
 
 
 def waiting_text_keys(store):
+    # First sends without a physical account belong to ordinary admission.
+    # Only a bound queued turn can lose its model or need an account handoff.
+    # A saved reply still needs its notification regardless of the binding.
     with store.connect() as db:
         return list(_legacy_waits(db)) + [name[len(_PROGRAM):] for name, in db.execute(
             "SELECT t.name FROM task_runtime t JOIN requests r "
@@ -1328,6 +1331,8 @@ def waiting_text_keys(store):
             "AND json_extract(t.value,'$.turns[#-1].kind')='text' "
             "AND (json_extract(r.receipt,'$.status')='queued' "
             "AND json_extract(r.receipt,'$._submission_started')=0 "
+            "AND nullif(json_extract(r.receipt,'$.provider_account_identity'),'') IS NOT NULL "
+            "AND nullif(json_extract(r.receipt,'$.provider_binding_id'),'') IS NOT NULL "
             "OR json_extract(r.receipt,'$.status')='succeeded' "
             "AND (json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))>1 "
             "OR (json_type(r.receipt,'$._turn_end_evidence')='object' "
@@ -1643,10 +1648,14 @@ class ListingExecutor:
         defer_probe = False
         delay = 0
         waiting_probe = False
+        wake_admission = True
         try:
             if not advance_one(self.text, self.images, key, self.rules):
                 waiting_probe = True
-                recover_waiting_text(self.text, key)
+                # A read-only model check did not free or claim a place.
+                # Saved replies notify this executor on commit. A registered
+                # handoff needs ordinary admission immediately.
+                wake_admission = recover_waiting_text(self.text, key)
                 delay = 5
         except MarketUnavailable:
             # Exclude just this product from reservations while prices recover.
@@ -1679,7 +1688,8 @@ class ListingExecutor:
                     self._retry.pop(key, None)
                 self._running.discard(key)
             self.signal.set()
-            admission.wake()
+            if wake_admission:
+                admission.wake()
 
 
 def stop_program(store, db, parent, outcome):

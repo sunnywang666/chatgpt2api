@@ -1097,8 +1097,8 @@ def test_paused_saved_result_only_schedules_its_original_archive_on_resume(runti
     assert program.certificate(store, OWNER, PRODUCT) == saved
 
 
-@pytest.mark.parametrize("answered", [False, True])
-def test_paused_program_leaves_the_scheduler_until_the_same_product_resumes(runtime, monkeypatch, answered):
+@pytest.mark.parametrize("stage", ["unbound", "answered", "bound"])
+def test_paused_program_leaves_the_scheduler_until_the_same_product_resumes(runtime, monkeypatch, stage):
     from test.test_original_procurement_intake import _series_controls
 
     _, _, store, pool, text, images = runtime
@@ -1107,18 +1107,24 @@ def test_paused_program_leaves_the_scheduler_until_the_same_product_resumes(runt
     begin(runtime)
     key, = program.ready_keys(store)
     assert program.advance_one(text, images, key, rules)
-    if answered:
+    if stage != "unbound":
         series_answer(runtime, pool.claim_next())
         assert program.ready_keys(store) == [key]
+        if stage == "bound":
+            assert program.advance_one(text, images, key, rules)
+            assert program.waiting_text_keys(store) == [key]
     else:
-        assert program.waiting_text_keys(store) == [key]
+        # The normal queue owns a first send. There is no account to replace.
+        assert row(runtime, "text", OWNER, ORIGINAL)["status"] == "queued"
+        assert not program.waiting_text_keys(store)
     paused = control.admission_control(identity, PRODUCT, True, 0)["admission_control"]
     assert paused["state"] == "paused"
     with store.connect() as db:
         before = store.runtime(db, program._READY + key)
-        assert bool(before) == answered
+        assert bool(before) == (stage == "answered")
     assert not program.ready_keys(store)
     assert not program.waiting_text_keys(store)
+    assert pool.claim_next() is None
     # Exercise the scheduler, including successive wakeups from unrelated work.
     started, ticks = [], []
     def idle(_):
@@ -1140,12 +1146,14 @@ def test_paused_program_leaves_the_scheduler_until_the_same_product_resumes(runt
     control.admission_control(identity, PRODUCT, False, paused["version"])
     with store.connect() as db:
         assert store.runtime(db, program._READY + key) == before
-    if answered:
+    if stage == "answered":
         assert program.ready_keys(store) == [key]
         assert program.advance_one(text, images, key, rules)
-    else:
+    elif stage == "bound":
         assert program.waiting_text_keys(store) == [key]
-    assert pool.claim_next().request_id == (PRIOR if answered else ORIGINAL)
+    else:
+        assert not program.waiting_text_keys(store)
+    assert pool.claim_next().request_id == (ORIGINAL if stage == "unbound" else PRIOR)
     assert pool.claim_next() is None
 
 
@@ -3070,6 +3078,12 @@ def test_regular_bound_wait_does_not_decode_frozen_photos_or_take_a_writer(runti
     monkeypatch.setattr(text.store, "load_input", unexpected)
     monkeypatch.setattr(text.store, "transaction", unexpected)
     assert program.recover_waiting_text(text, key) is False
+    before = pool.capacity_generation()
+    pool.listing_executor.signal.clear()
+    pool.listing_executor.process(key)
+    assert key not in pool.listing_executor._errors
+    assert pool.listing_executor.signal.is_set()  # more listings can use this worker
+    assert pool.capacity_generation() == before  # the account capacity did not change
 
 
 def test_listing_media_file_restores_each_image_before_original_rules_and_hash_checks(runtime):
