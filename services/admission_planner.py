@@ -16,11 +16,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from bisect import bisect_right
 from math import isfinite
+import re
 from typing import Literal
 
 State = Literal['queued', 'active', 'unknown', 'succeeded', 'failed', 'cancelled']
 _STATES = frozenset({'queued', 'active', 'unknown', 'succeeded', 'failed', 'cancelled'})
 _TERMINAL = frozenset({'succeeded', 'failed', 'cancelled'})
+_CONTROL = re.compile(r'[\x00-\x1f]')
 
 
 class InvalidSnapshot(ValueError):
@@ -28,7 +30,7 @@ class InvalidSnapshot(ValueError):
 
 
 def _name(value: str) -> None:
-    if not isinstance(value, str) or not value or len(value) > 300 or any(ord(c) < 32 for c in value):
+    if not isinstance(value, str) or not value or len(value) > 300 or _CONTROL.search(value):
         raise InvalidSnapshot('invalid identifier')
 
 

@@ -64,6 +64,16 @@ def apply_in_fixture(snapshot, dispatch, *, finish_turn=False):
 
 
 class PlannerTests(unittest.TestCase):
+    def test_identifier_limits_apply_to_every_character_of_a_resource(self):
+        for c in range(32):
+            with self.subTest(c=c), self.assertRaises(InvalidSnapshot):
+                Need('账号 ' + chr(c) + ' 末')
+        name = '账号 \x7f' + '图' * 296
+        self.assertEqual(Need(name).resource, name)
+        for invalid in (None, '', name + 'x'):
+            with self.assertRaises(InvalidSnapshot):
+                Need(invalid)
+
     def test_ready_item_is_selected(self):
         self.assertEqual(choose_next(fixture(),100).dispatch.account, 'account-0')
 

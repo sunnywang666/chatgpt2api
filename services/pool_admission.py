@@ -2635,11 +2635,10 @@ class PoolAdmission:
         """Return proven empty roots whose local turn moved to one child."""
         from services.generation_completion import same_session_retry
         from services.text_task_service import TextTaskService
-        text_receipts = {(owner, request_id): receipt for kind, owner, request_id, receipt in receipts
-                         if kind == "text"}
         released, transferred = set(), set()
         all_receipts = {(kind, owner, request_id): receipt
                         for kind, owner, request_id, receipt in receipts}
+        corrections = {}
         for kind, owner, request_id, receipt in receipts:
             original_id = receipt.get("_same_session_retry_of")
             original = all_receipts.get((kind, owner, original_id))
@@ -2655,15 +2654,14 @@ class PoolAdmission:
                     if previous and image_order_link(previous, receipt):
                         released.add((owner, previous_id))
                         transferred.add((owner, previous_id))
-        corrections = {}
-        for kind, owner, request_id, receipt in receipts:
-            previous_id = receipt.get("_terminal_empty_correction_of")
-            if kind == "text" and isinstance(previous_id, str) and previous_id:
-                corrections.setdefault((owner, previous_id), []).append((request_id, receipt))
+            if kind == "text":
+                previous_id = receipt.get("_terminal_empty_correction_of")
+                if isinstance(previous_id, str) and previous_id:
+                    corrections.setdefault((owner, previous_id), []).append((request_id, receipt))
         for key, candidates in corrections.items():
             if len(candidates) != 1:
                 continue
-            previous = text_receipts.get(key)
+            previous = all_receipts.get(("text", *key))
             evidence = TextTaskService._verified_retryable_empty(previous or {})
             request_id, correction = candidates[0]
             correction_parent = (correction.get("_submission_parent_message_id")
@@ -2753,10 +2751,13 @@ class PoolAdmission:
             # current transaction snapshot; index it once instead of
             # re-decoding the full database for every C while the admission
             # writer is held.
-            missing_node_unfinished = self._missing_node_unfinished_by_conversation(receipts)
+            missing_node_unfinished = None
             missing_node_retry_valid = {}
 
             def valid_missing_node_retry(owner, request_id, receipt):
+                nonlocal missing_node_unfinished
+                if missing_node_unfinished is None:
+                    missing_node_unfinished = self._missing_node_unfinished_by_conversation(receipts)
                 key = (owner, request_id)
                 if key not in missing_node_retry_valid:
                     missing_node_retry_valid[key] = TextTaskService._missing_node_model_rejection_retry(
@@ -2893,8 +2894,14 @@ class PoolAdmission:
         physical_pending = {}
         if not capacity_only:
             for kind, owner, request_id, receipt in receipts:
+                # Completed turns remain available for the proofs above, but
+                # only unfinished turns can fence a physical conversation.
+                if kind == "text" and receipt.get("status") == "succeeded":
+                    continue
+                if not unfinished(kind, receipt) or (owner, request_id) in released_order_heads:
+                    continue
                 key = physical_conversation_key(receipt)
-                if key and unfinished(kind, receipt) and (owner, request_id) not in released_order_heads:
+                if key:
                     physical_pending.setdefault(key, []).append((kind, owner, request_id, receipt))
         # Revalidate the owned completed prefix independently of the newest
         # leaf's queued/sent transition. Only the original slot transfers;
@@ -2986,6 +2993,8 @@ class PoolAdmission:
             active_work_counts = workflow_scheduling.active_work_counts(ordered_receipts)
         for kind, owner, request_id, r in receipts:
             status = r.get("status")
+            if kind == "text" and status == "succeeded" and r.get("upstream_unfinished") != 1:
+                continue
             unknown = unresolved_result(kind, r)
             active = status == "running" or unknown and not r.get("_attempt_finished_at")
             # All receipts above still participate in lineage, conflict and
@@ -3567,6 +3576,10 @@ class PoolAdmission:
     def _recover_claims(self, db, receipts, now):
         from services.text_task_service import TextTaskService
         for kind, owner, request_id, r in receipts:
+            # Saved replies still participate in ordering and lineage checks.
+            # They have neither an open execution wait nor a recoverable claim.
+            if kind == "text" and r.get("status") == "succeeded":
+                continue
             if kind == "image" and retire_unsent_image_failure(r, now):
                 self.store.write_receipt(db, kind, owner, request_id, r)
             # Older expired-unsent recovery cleared the claim but left its
@@ -3819,10 +3832,13 @@ class PoolAdmission:
         # because its original receipt still says queued. Legacy rows without
         # a work projection retain their existing allocation behavior.
         works, _ = workflow_scheduling.state_snapshot(self.store, db)
-        parents = product_work.state_snapshot(self.store, db)
         # The claim projection's leading status expression avoids decoding
-        # completed bodies during bounded metadata discovery as well.
-        for item in self.store.claim_receipts(db, statuses=statuses):
+        # completed bodies. Read only the parents of those same rows here.
+        # The writer later rebuilds the full snapshot for actual allocation.
+        rows = list(self.store.claim_receipts(db, statuses=statuses))
+        keys = {r.get("_product_work_key") for _, _, _, r in rows}
+        parents = product_work.state_snapshot(self.store, db, keys=keys)
+        for item in rows:
             if _send_held(item[3]):
                 continue
             work = works.get(item[3].get("_work_key")) or {}
