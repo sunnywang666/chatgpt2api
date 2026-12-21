@@ -6860,6 +6860,46 @@ class AdmissionTests(unittest.TestCase):
             with self.store.transaction(busy_timeout_secs=.3) as db:
                 self.assertIsNone(self.store.runtime(db, "test-writer"))
 
+    def test_delayed_start_and_slow_commit_do_not_add_a_second_heartbeat_interval(self):
+        self.submit("late-start")
+        claim = self.admission.claim_next()
+        done = threading.Event()
+        duration = self.admission.CLAIM_SECONDS
+        self.clock.now += duration * .75
+        waits = []
+        until = []
+        transaction = self.store.transaction
+
+        @contextmanager
+        def slow_commit(**kwargs):
+            with transaction(**kwargs) as db:
+                yield db
+                if not until:
+                    self.clock.now += duration * .75
+            until.append(claim.receipt()["_claim_until"])
+
+        def advance(seconds):
+            waits.append(seconds)
+            if len(waits) == 3:
+                done.set()
+            self.clock.now += seconds
+            return done.is_set()
+
+        offset = time.monotonic() - self.clock.now
+        timer = SimpleNamespace(monotonic=lambda: offset + self.clock.now)
+        with patch.object(done, "wait", advance), patch.object(self.store, "transaction", slow_commit), \
+                patch("services.pool_admission.time", timer):
+            heart = self.admission._start_claim_heartbeat(claim, done, name="delayed-lease")
+            heart.join(2)
+            done.set()
+            self.assertFalse(heart.is_alive())
+        self.assertEqual(len(until), 2)
+        self.assertEqual(waits[:2], [0, 0])
+        self.assertAlmostEqual(waits[2], duration / 3)
+        self.assertEqual(until[1] - until[0], duration * .75)
+        self.assertEqual(claim.receipt()["_claim_id"], claim.claim)
+        self.assertFalse(claim.receipt()["_submission_started"])
+
     def test_renewal_keeps_fifo_place_until_its_lease_budget_instead_of_rejoining(self):
         # The scheduler loads many waiting receipts in one transaction. A later
         # writer must not overtake a heartbeat on each short SQLite retry tick.

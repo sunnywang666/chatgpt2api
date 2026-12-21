@@ -365,9 +365,18 @@ def current_turn(store, db, owner, source, organization_id, kind, request_id, *,
     return receipt
 
 
-def state_snapshot(store, db):
-    return {key: json.loads(raw) for key, raw in db.execute(
-        "SELECT name,value FROM task_runtime WHERE name LIKE 'product_work:%'")}
+def state_snapshot(store, db, *, keys=None):
+    sql = "SELECT name,value FROM task_runtime WHERE name LIKE 'product_work:%'"
+    if keys is None:
+        return {key: json.loads(raw) for key, raw in db.execute(sql)}
+    wanted = [key for key in keys if isinstance(key, str)]
+    result = {}
+    for offset in range(0, len(wanted), 500):
+        page = wanted[offset:offset + 500]
+        placeholders = ",".join("?" for _ in page)
+        for key, raw in db.execute(sql + f" AND name IN ({placeholders})", page):
+            result[key] = json.loads(raw)
+    return result
 
 
 def _save(store, db, parent):
@@ -469,9 +478,7 @@ def reconcile_paused_admission_slots(store, db, receipts=None, *, now=None, pare
     recovery flags or archive state.
     """
     now = time.time() if now is None else float(now)
-    rows = list(store.receipts(db)) if receipts is None else list(receipts)
-    by_member = {(kind, owner, request_id): receipt
-                 for kind, owner, request_id, receipt in rows if isinstance(receipt, dict)}
+    by_member = None
     changed = 0
     parents = state_snapshot(store, db) if parents is None else parents
     for key, parent in parents.items():
@@ -479,6 +486,10 @@ def reconcile_paused_admission_slots(store, db, receipts=None, *, now=None, pare
         if ("admission_control" not in parent or control["state"] != "pausing"
                 or control["slot_held"] is not True):
             continue
+        if by_member is None:
+            rows = store.receipts(db) if receipts is None else receipts
+            by_member = {(kind, owner, request_id): receipt
+                         for kind, owner, request_id, receipt in rows if isinstance(receipt, dict)}
         members = parent.get("members")
         if not isinstance(members, list) or not members:
             continue
@@ -1433,16 +1444,23 @@ def release_rejected_product_slots(store, db, receipts=None, *, parents=None):
     successor.  `receipts` is the claim transaction's current read set so this
     check cannot miss an attached queued or UNKNOWN member.
     """
-    rows = list(store.receipts(db)) if receipts is None else receipts
+    rows = list(store.receipts(db) if receipts is None else receipts)
+    # Only a model rejection can release a slot here. For each possible
+    # product still examine every sibling, including conflicting extra rows.
+    candidates = {r.get("_product_work_key") for kind, _, _, r in rows
+                  if kind == "text" and isinstance(r, dict) and r.get("error_code") == "MODEL_NOT_FOUND"
+                  and isinstance(r.get("_product_work_key"), str)}
+    if not candidates:
+        return 0
     attached = {}
     for kind, owner, request_id, receipt in rows:
         key = receipt.get("_product_work_key") if isinstance(receipt, dict) else None
-        if isinstance(key, str):
+        if isinstance(key, str) and key in candidates:
             attached.setdefault(key, []).append((kind, owner, request_id, receipt))
     released = 0
     parents = state_snapshot(store, db) if parents is None else parents
     for key, parent in parents.items():
-        if (not isinstance(parent, dict) or parent.get("key") != key
+        if (key not in candidates or not isinstance(parent, dict) or parent.get("key") != key
                 or parent.get("state") != "active" or parent.get("slot_held") is not True
                 or parent.get("results_saved") is not False or parent.get("outcome") is not None
                 or parent.get("cleanup_pending") is not False or parent.get("archive_keys") != []):

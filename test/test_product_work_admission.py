@@ -331,6 +331,68 @@ def test_preparing_products_leave_only_actual_new_places(runtime, image_first):
     assert admission.claim_next().request_id == "third"
 
 
+def test_queued_discovery_only_decodes_parents_needed_by_this_pass(runtime, monkeypatch):
+    _, _, store, admission, _, _ = runtime
+    for rid in ("first", "held", "last"):
+        text_submit(runtime, rid, product=rid)
+    with store.transaction() as db:
+        key = store.read_receipt(db, "text", "owner-a", "held")["_product_work_key"]
+        parent = store.runtime(db, key)
+        store.set_runtime(db, key, {**parent, "state": "paused"})
+        store.set_runtime(db, "product_work:unrelated", {"state": "archived", "marker": "unrelated-saved-parent"})
+    decoded = []
+    loads = json.loads
+
+    def observe(value, *args, **kwargs):
+        if "unrelated-saved-parent" in value:
+            decoded.append(value)
+        return loads(value, *args, **kwargs)
+
+    with store.connect() as db, monkeypatch.context() as patch:
+        patch.setattr(json, "loads", observe)
+        assert [r[2] for r in admission._metadata_receipts(db, ("queued",))] == ["first", "last"]
+        assert not decoded
+        # The actual allocation still takes the ordinary complete parent snapshot.
+        from services.product_work import state_snapshot
+        assert state_snapshot(store, db)["product_work:unrelated"]["state"] == "archived"
+        assert len(decoded) == 1
+        store.set_runtime(db, key, parent)
+        assert [r[2] for r in admission._metadata_receipts(db, ("queued",))] == ["first", "held", "last"]
+        assert len(decoded) == 1
+
+
+def test_claim_does_not_index_missing_node_history_for_an_ordinary_product(runtime, monkeypatch):
+    from services import pool_admission
+    _, _, _, admission, _, _ = runtime
+    text_submit(runtime, "old", product="other")
+    finish(runtime, "text", "owner-a", "old")
+    text_submit(runtime, "first")
+    physical = pool_admission.physical_conversation_key
+
+    def check_pending(row):
+        assert row.get("request_id") != "old"
+        return physical(row)
+
+    monkeypatch.setattr(pool_admission, "physical_conversation_key", check_pending)
+    monkeypatch.setattr(admission, "_missing_node_unfinished_by_conversation",
+                        lambda rows: pytest.fail("no missing-node retry in this queue"))
+    assert admission.claim_next().request_id == "first"
+
+
+def test_parent_discovery_matches_complete_snapshot_across_large_queues(runtime):
+    from services.product_work import state_snapshot
+    store = runtime[2]
+    with store.transaction() as db:
+        for index in range(1_010):
+            store.set_runtime(db, f"product_work:{index}", {"index": index, "state": "active" if index % 2 else "paused"})
+        store.set_runtime(db, "work:unrelated", {"state": "active"})
+        requested = {f"product_work:{i}" for i in range(1_005)} | {"work:unrelated", "product_work:gone", None}
+        full = state_snapshot(store, db)
+        assert len(full) == 1_010
+        assert state_snapshot(store, db, keys=requested) == {k: v for k, v in full.items() if k in requested}
+        assert state_snapshot(store, db, keys=set()) == {}
+
+
 def held_parent(rt, kind, owner, request_id):
     _, _, store, _, _, _ = rt
     with store.transaction() as db:
