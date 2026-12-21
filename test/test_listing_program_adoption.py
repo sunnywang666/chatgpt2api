@@ -1750,7 +1750,7 @@ def test_application_backup_covers_prepared_program_and_answered_media_dependenc
     root = tmp_path / "original"
     store = TaskStore(root / "text_tasks.sqlite3")
     anchor, ref, doc, body = _saved_picture_step(store, source=source, compressed=True)
-    artifacts = {kind: store.save_input({"artifact": kind}) for kind in ("descriptor", "rendered", "output", "market", "prior")}
+    artifacts = {kind: store.save_input({"artifact": kind}) for kind in ("descriptor", "rendered", "output", "market", "prior", "prior_content")}
     # This prepared plan has no attached turn or submission yet.
     second = {**PLAN, "product_ref": "product-work-v1:" + "8" * 64}
     assert second["product_ref"] != PRODUCT
@@ -1763,6 +1763,7 @@ def test_application_backup_covers_prepared_program_and_answered_media_dependenc
             store.set_runtime(db, p._PROGRAM + p._name(OWNER, PRODUCT), {
                 "input": anchor, "output": artifacts["output"], "market": artifacts["market"],
                 "previous_procurement": {"output": artifacts["prior"]},
+                "previous_content": {"output": artifacts["prior_content"]},
                 "turns": [{"descriptor": artifacts["descriptor"], "rendered": artifacts["rendered"]}]})
         for rid in ("first", "second"):
             db.execute("INSERT INTO requests VALUES(?,?,?,?)",
@@ -2441,3 +2442,160 @@ def test_answer_media_contention_keeps_only_local_file_work_until_a_later_tick(r
     assert executor.share_one_answer() and not executor.share_one_answer()
     assert path.stat().st_size < len(data) and store.load_input(path.name) == original
     assert receipt(runtime, *key) == row
+
+
+_GALLERY_SKIP = {"state": "skipped", "code": "DIRECT_LISTING_GALLERY_RETRY_EXHAUSTED"}
+_GALLERY_BLOCK = {"state": "blocked", "code": "POOL_CONTENT_INCOMPLETE"}
+
+
+def blocked_original(runtime, monkeypatch):
+    from test.test_original_procurement_intake import series_answer
+    _, _, store, admission, text, images = runtime
+    plan, original, ids = prepared_original(runtime, monkeypatch, ("gallery", "gallery"))
+    adoption.adopt(store, OWNER, plan, original)
+    follow = ["gallery", "diagnose", "gallery", "diagnose", "gallery"]
+
+    def old_rules(operation, evidence):
+        assert operation == "next"
+        n = len(evidence["receipts"]) - len(ids)
+        if n == len(follow):
+            return _GALLERY_BLOCK
+        return {"state": "next", "step": {"stepId": f"saved-{n}", "stage": follow[n],
+                "prompt": f"Original gallery {n}", "images": []}}
+
+    for _ in range(len(follow) + 1):
+        claim = admission.claim_next()
+        assert claim
+        series_answer(runtime, claim, "[]")
+        key, = p.ready_keys(store)
+        assert p.advance_one(text, images, key, old_rules)
+    assert not p.ready_keys(store)
+    with store.connect() as db:
+        state = store.runtime(db, p._PROGRAM + key)
+        assert not store.runtime(db, key)["admission_control"]["slot_held"]
+    assert state["code"] == _GALLERY_BLOCK["code"] and len(state["turns"]) == 8
+    return key, state
+
+
+def test_gallery_probe_reuses_every_original_and_can_only_skip(runtime, monkeypatch):
+    _, _, store, admission, text, images = runtime
+    key, state = blocked_original(runtime, monkeypatch)
+    assert p.incomplete_procurement_keys(store) == [key]
+    for result in (_GALLERY_BLOCK, {"state": "completed"}, {"state": "market_required"},
+                   {"state": "next", "step": {"stage": "gallery"}}, {**_GALLERY_SKIP, "code": "OTHER"}):
+        assert not p.advance_one(text, images, key, lambda *_: result)
+        with store.connect() as db:
+            assert store.runtime(db, p._PROGRAM + key) == state
+
+    def decide(op, evidence):
+        assert op == "next" and len(evidence["receipts"]) == 8
+        return _GALLERY_SKIP
+
+    assert p.advance_one(text, images, key, decide)
+    assert p.certificate(store, OWNER, PRODUCT)["result"] == _GALLERY_SKIP
+    assert not p.incomplete_procurement_keys(store)
+    assert not p.advance_one(text, images, key, decide)
+    with store.connect() as db:
+        final = store.runtime(db, p._PROGRAM + key)
+        assert final["turns"] == state["turns"]
+        assert final["previous_content"]["output"] == state["output"]
+        assert store.load_input(state["output"]) == _GALLERY_BLOCK
+        assert db.execute("SELECT count(*) FROM requests WHERE owner=?", (OWNER,)).fetchone() == (8,)
+        parent = store.runtime(db, key)
+        assert parent["results_saved"] and not parent["admission_control"]["slot_held"]
+    assert not admission.claim_next()
+
+
+def test_gallery_rechecks_identity_after_rules_and_keeps_a_changed_original(runtime, monkeypatch):
+    _, _, store, _, text, images = runtime
+    key, state = blocked_original(runtime, monkeypatch)
+    for changed in ({"adopted_first": False}, {"code": "OTHER"}, {"turns": state["turns"][:-1]},
+                    {"market": "prior"}, {"status": "waiting"}):
+        assert not p._blocked_gallery({**state, **changed})
+
+    def race(*_):
+        with store.transaction() as db:
+            store.set_runtime(db, p._PROGRAM + key, {**state, "code": "OTHER"})
+        return _GALLERY_SKIP
+
+    with pytest.raises(WorkLifecycleError):
+        p.advance_one(text, images, key, race)
+    with store.connect() as db:
+        assert store.runtime(db, p._PROGRAM + key) == {**state, "code": "OTHER"}
+        assert not store.runtime(db, key).get("results_saved")
+    assert not p.incomplete_procurement_keys(store)
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_executor_finds_the_old_gallery_once_and_respects_pause(runtime, monkeypatch, paused):
+    import threading
+    from test.test_original_procurement_intake import _series_controls
+
+    store, pool, text, images = runtime[2:]
+    key, original = blocked_original(runtime, monkeypatch)
+    control, identity = _series_controls(runtime)
+    if paused:
+        version = control.admission_control(identity, PRODUCT, True, 0)["admission_control"]["version"]
+    started, saved = threading.Event(), threading.Event()
+    discover, archive = p.incomplete_procurement_keys, p._archive_saved
+    calls = []
+
+    def scan(db):
+        keys = discover(db)
+        assert keys == ([] if paused else [key])
+        started.set()
+        return keys
+
+    def close(*args):
+        result = archive(*args)
+        saved.set()
+        return result
+
+    def rules(action, evidence):
+        calls.append((action, len(evidence["receipts"])))
+        return _GALLERY_SKIP
+
+    monkeypatch.setattr(p, "incomplete_procurement_keys", scan)
+    monkeypatch.setattr(p, "_archive_saved", close)
+    pool.listing_executor = p.ListingExecutor(text, images, rules)
+    thread = threading.Thread(target=pool.listing_executor.run)
+    thread.start()
+    try:
+        assert started.wait(3)
+        if paused:
+            assert not calls
+            control.admission_control(identity, PRODUCT, False, version)
+        assert saved.wait(5), pool.listing_executor._errors
+        assert calls == [("next", 8)]
+        with store.connect() as db:
+            final = store.runtime(db, p._PROGRAM + key)
+            assert final["status"] == "skipped" and final["turns"] == original["turns"]
+        assert not pool.claim_next()
+    finally:
+        pool.stop(timeout=3)
+        thread.join(3)
+        pool._stop.clear()
+        assert not thread.is_alive()
+
+@pytest.mark.parametrize('corruption', ['not_saved', 'wrong_owner_binding', 'changed_original'])
+def test_gallery_probe_keeps_unsaved_or_misbound_original_without_sending(runtime, monkeypatch, corruption):
+    from test.test_product_work_admission import update_receipt
+    _, _, store, admission, text, images = runtime
+    key, state = blocked_original(runtime, monkeypatch)
+    # The non-tail original is checked by the whole-chain verifier, not just
+    # by the last-turn eligibility test.
+    rid = state['turns'][2]['rid']
+    if corruption == 'not_saved':
+        update_receipt(runtime, 'text', OWNER, rid, status='running')
+    elif corruption == 'wrong_owner_binding':
+        update_receipt(runtime, 'text', OWNER, rid, _product_work_key='product_work:wrong')
+    else:
+        update_receipt(runtime, 'text', OWNER, rid, content='a different retained answer')
+    called = []
+    with pytest.raises(WorkLifecycleError):
+        p.advance_one(text, images, key, lambda *args: called.append(args) or _GALLERY_SKIP)
+    assert called == []
+    with store.connect() as db:
+        assert store.runtime(db, p._PROGRAM + key) == state
+        assert db.execute('SELECT count(*) FROM requests WHERE owner=?', (OWNER,)).fetchone() == (8,)
+    assert not admission.claim_next()

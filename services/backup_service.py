@@ -660,6 +660,7 @@ class BackupService:
                             for field in ("input", "market", "output"):
                                 add_input(plan.get(field))
                             add_input(plan.get("previous_procurement", {}).get("output"))
+                            add_input(plan.get("previous_content", {}).get("output"))
                             for turn in plan.get("turns", []):
                                 add_input(turn.get("descriptor"))
                                 add_input(turn.get("rendered"))

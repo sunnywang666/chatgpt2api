@@ -74,6 +74,8 @@ def _turn_ids(entry):
 
 
 _MISSING_DECISION = "DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID"
+_INCOMPLETE_CONTENT = "POOL_CONTENT_INCOMPLETE"
+_GALLERY_SKIP = {"state": "skipped", "code": "DIRECT_LISTING_GALLERY_RETRY_EXHAUSTED"}
 _CLARIFY = "source-facts:clarify"
 
 
@@ -92,18 +94,31 @@ def _original_block(state):
             and len(state["turns"]) == len(state["procurement_turns"]) and _all_original_batches(state))
 
 
+def _blocked_gallery(state):
+    # Discovery only. The same rules that produced each descriptor must
+    # independently prove exhaustion from the original answers.
+    turns = state and state.get("turns")
+    return bool(turns and state.get("status") == "blocked" and state.get("code") == _INCOMPLETE_CONTENT
+                and state.get("adopted_first") is True and "market" not in state and "previous_content" not in state
+                and all(t["kind"] == "text" for t in turns)
+                and [t["stage"] for t in turns[-4:]] == ["diagnose", "gallery", "diagnose", "gallery"])
+
+
 def incomplete_procurement_keys(store):
-    # Once per rules process, revisit earlier unanswered decisions. The
-    # calculator rereads the original before any new text can be registered.
+    # Once per rules process, also revisit adopted gallery decisions. A
+    # gallery probe may only certify a skip, never register another turn.
     with store.connect() as db:
         return [name[len(_PROGRAM):] for name, in db.execute(
             "SELECT t.name FROM task_runtime t JOIN task_runtime p ON p.name=substr(t.name,?) "
             "WHERE t.name GLOB 'listing_program:*' AND json_extract(t.value,'$.status')='blocked' "
-            "AND json_extract(t.value,'$.code')=? "
-            "AND json_array_length(t.value,'$.turns')=json_array_length(t.value,'$.procurement_turns') "
+            "AND ((json_extract(t.value,'$.code')=? "
+            "AND json_array_length(t.value,'$.turns')=json_array_length(t.value,'$.procurement_turns')) "
+            "OR (json_extract(t.value,'$.code')=? AND json_extract(t.value,'$.adopted_first')=1 "
+            "AND json_extract(t.value,'$.turns[#-1].stage')='gallery' "
+            "AND json_extract(t.value,'$.turns[#-2].stage')='diagnose')) "
             "AND json_extract(p.value,'$.state')='active' "
             "AND coalesce(json_extract(p.value,'$.admission_control.state'),'active')='active' "
-            "ORDER BY t.rowid DESC", (len(_PROGRAM) + 1, _MISSING_DECISION))]
+            "ORDER BY t.rowid DESC", (len(_PROGRAM) + 1, _MISSING_DECISION, _INCOMPLETE_CONTENT))]
 
 
 def _current(store, db, key, state, *, reservation_account=None):
@@ -342,7 +357,7 @@ def on_saved(db, kind, owner, rid, row, store=None):
     from services.task_store import TaskStore
     key = row["_product_work_key"]
     state = TaskStore.runtime(db, _PROGRAM + key)
-    if _original_block(state) and state["owner"] == owner and rid in _turn_ids(state["turns"][-1]):
+    if (_original_block(state) or _blocked_gallery(state)) and state["owner"] == owner and rid in _turn_ids(state["turns"][-1]):
         # The normal admission resume notifies this exact committed tail.
         # Keep the old outcome in place until the follow-up actually registers.
         if db.listing_probe_keys is None:
@@ -908,7 +923,8 @@ def _clean(store, name, record, field):
     # Never remove a retained original when a commit acknowledgement was lost.
     with store.connect() as db:
         saved = store.runtime(db, record) or {}
-    if saved.get(field) != name and saved.get("previous_procurement", {}).get(field) != name and not any(
+    if all(record.get(field) != name for record in
+           (saved, saved.get("previous_procurement", {}), saved.get("previous_content", {}))) and not any(
             name in (turn.get("descriptor"), turn.get("rendered")) for turn in saved.get("turns", [])):
         (store.input_dir / name).unlink(missing_ok=True)
 
@@ -1278,27 +1294,34 @@ def advance_one(text, images, key, rules):
         state = store.runtime(db, _PROGRAM + key)
         finish_only = state and state["status"] in ("completed", "skipped")
         review = _original_block(state)
+        gallery = _blocked_gallery(state)
         if finish_only:
             if not store.runtime(db, _READY + key):
                 return False
-        elif _current(store, db, key, {**state, "status": "ready"} if review else state):
+        elif _current(store, db, key, {**state, "status": "ready"} if review or gallery else state):
             rows = _verify_chain(store, db, key, state)
         else:
             return False
     if finish_only:
         return _archive_saved(text, images, state)
-    if review:
+    if review or gallery:
         prior = store.load_input(state["output"])
-        _require(prior == {"state": "blocked", "code": _MISSING_DECISION} and _digest(prior) == state["output_digest"])
+        _require(prior == {"state": "blocked", "code": state["code"]} and _digest(prior) == state["output_digest"])
     envelope = store.load_input(state["input"])
     _require(_digest(envelope) == state["digest"] and envelope["product_ref"] == state["ref"]
              and envelope["program_id"] == state["id"])
+    if gallery:
+        adopted = envelope["input"].get("procurement", {}).get("preparedContent", {}).get("steps")
+        if not adopted or adopted[-1].get("stage") != "gallery":
+            return False
     sources = _sources(envelope["media"])
     receipts = _history(store, key, state, rows, sources, rules)
     now = _now()
     body = _evidence(store, state, envelope, receipts, now)
     result = rules("next", body)
     _require(type(result) is dict)
+    if gallery and result != _GALLERY_SKIP:
+        return False
     if review:
         step = result.get("step")
         if (result.get("state") != "next" or type(step) is not dict or step.get("stage") != "diagnose"
@@ -1321,8 +1344,10 @@ def advance_one(text, images, key, rules):
     try:
         with store.transaction() as db:
             live = store.runtime(db, _PROGRAM + key)
-            _require(live == state and _current(store, db, key, live))
+            _require(live == state and _current(store, db, key, {**live, "status": "ready"} if gallery else live))
             _verify_chain(store, db, key, live)
+            if gallery:
+                state["previous_content"] = {k: state.pop(k) for k in ("code", "evaluated_at", "output", "output_digest")}
             state.update(status=status, output=name, output_digest=_digest(result), evaluated_at=now)
             if "code" in result:
                 state["code"] = result["code"]
