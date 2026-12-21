@@ -1391,6 +1391,15 @@ class TextTaskService:
         # reader which did not prove a terminal result this time.
         recovered = recovered if isinstance(recovered, dict) else {}
         ended = recovered.get(TURN_END_EVIDENCE_FIELD)
+        # A listing clarification can be accepted under its one replacement
+        # user node. Verify this GET against that node, keeping the original
+        # ID and the one-use marker intact in the stored receipt.
+        if (current.get("_listing_program") and not current.get("_supersedes_request_id")
+                and current.get("_missing_successor_resume")):
+            target = cls._missing_successor_recovery_receipt(current)
+            if target is not None:
+                target.pop("_missing_successor_resume")
+                current = target
         compatibility_recheck = cls._completed_reserved_original_recheck(
             {**current, "recovery_claim_id": None, "recovery_claimed_at": None,
              "recovery_lease_until": None}, now=updated.get("updated_at"),
@@ -7522,9 +7531,10 @@ class TextTaskService:
         return float(started) if type(started) in (int, float) and math.isfinite(started) else now
 
     @classmethod
-    def _missing_successor_recovery_receipt(cls, receipt):
+    def _missing_successor_recovery_receipt(cls, receipt, *, saved_result=False):
         marker = cls._missing_successor_attempt(receipt)
-        if not marker or marker["state"] != "submitted":
+        if not marker or (marker["state"] != "submitted" and not (
+                saved_result and marker["state"] == "recovered" and marker.get("result_source") == "replacement")):
             return None
         # The exact new user node is the only acceptable post-send recovery
         # target.  Keep the original receipt unchanged so its old node remains
@@ -7697,32 +7707,37 @@ class TextTaskService:
                 raise ConversationBindingError("retained successor input unavailable", code="CHAT_MISSING_SUCCESSOR_INPUT_UNAVAILABLE") from None
             if marker:
                 return self._public(receipt)
-            now = self._now()
-            parent = receipt.get("_submission_parent_message_id") or receipt.get("parent_message_id")
-            marker = {
-                "version": 1, "attempt": 1, "state": "reserved",
-                "request_message_id": str(uuid.uuid4()),
-                "original_request_message_id": receipt["request_message_id"],
-                "submission_parent_message_id": parent,
-                "accepted_at": now,
-                "prior": deepcopy(receipt),
-            }
-            updated = {**receipt, "status": "queued", "boot": self.boot, "updated_at": now,
-                       "_submission_started": False, "_turn_reserved": False, "_executing": False,
-                       "_claim_id": None, "_claim_until": None,
-                       "_execution_wait_ended_at": None, "_attempt_finished_at": None,
-                       "_attempt_reason": None, "recovery_no_result_reads": 0,
-                       "recovery_attempt": 0, "recovery_next_at": None,
-                       "recovery_error_code": None, "recovery_phase": None,
-                       "recovery_retry_after_seconds": None, "recovery_reason": None,
-                       "recovery_last_read_error": None,
-                       "recovery_requires_new_conversation": False,
-                       "_missing_successor_resume": marker}
-            updated["_execution_timeline"] = [*(receipt.get("_execution_timeline") or []),
-                                                {"stage": "missing_successor_resume_reserved", "at": now}][-EXECUTION_TIMELINE_LIMIT:]
-            self.store.write_receipt(db, "text", owner, request_id, updated)
+            updated = self._reserve_missing_message(db, owner, request_id, receipt)
         self.admission.wake()
         return self._public(updated)
+
+    def _reserve_missing_message(self, db, owner, request_id, receipt):
+        """Keep the frozen request and its previous evidence under the same ID."""
+        now = self._now()
+        parent = receipt.get("_submission_parent_message_id") or receipt.get("parent_message_id")
+        marker = {
+            "version": 1, "attempt": 1, "state": "reserved",
+            "request_message_id": str(uuid.uuid4()),
+            "original_request_message_id": receipt["request_message_id"],
+            "submission_parent_message_id": parent,
+            "accepted_at": now,
+            "prior": deepcopy(receipt),
+        }
+        updated = {**receipt, "status": "queued", "boot": self.boot, "updated_at": now,
+                   "_submission_started": False, "_turn_reserved": False, "_executing": False,
+                   "_claim_id": None, "_claim_until": None,
+                   "_execution_wait_ended_at": None, "_attempt_finished_at": None,
+                   "_attempt_reason": None, "recovery_no_result_reads": 0,
+                   "recovery_attempt": 0, "recovery_next_at": None,
+                   "recovery_error_code": None, "recovery_phase": None,
+                   "recovery_retry_after_seconds": None, "recovery_reason": None,
+                   "recovery_last_read_error": None,
+                   "recovery_requires_new_conversation": False,
+                   "_missing_successor_resume": marker}
+        updated["_execution_timeline"] = [*(receipt.get("_execution_timeline") or []),
+                                            {"stage": "missing_successor_resume_reserved", "at": now}][-EXECUTION_TIMELINE_LIMIT:]
+        self.store.write_receipt(db, "text", owner, request_id, updated)
+        return updated
 
     @staticmethod
     def _known_unsent_terminal_empty_correction(receipt, now):
@@ -7965,6 +7980,11 @@ class TextTaskService:
                 body = {**body, "_bound_unsent_retry_original": original,
                         "_bound_unsent_retry_completed_turns":
                             lambda original=original: self._unsent_retry_completed_turns(owner, original)}
+            if missing_attempt and not receipt.get("_supersedes_request_id"):
+                # A program clarification has no predecessor request to
+                # supersede. Check its *own* original node both on opening
+                # the bound chat and immediately before the one allowed POST.
+                body = {**body, "_supersedes_request_message_id": receipt["request_message_id"]}
             if receipt.get("_supersedes_request_id"):
                 with self.store.transaction() as db:
                     previous = self._validate_supersede(self.store, db, owner, receipt, self._now())
@@ -8106,7 +8126,7 @@ class TextTaskService:
                 result = editable_file_task_service.run_admitted(body)
             else:
                 result = self.runner(body, on_cursor=progress)
-            if receipt.get("_supersedes_request_id"):
+            if receipt.get("_supersedes_request_id") or missing_attempt:
                 result = {**result, "upstream_outcome": "completed", "error_code": None, "waiting": None}
             missing_result_source = (result.pop("_missing_successor_result_source", "replacement")
                                      if missing_attempt else None)
@@ -8120,6 +8140,10 @@ class TextTaskService:
                 # marker, leaving the canonical successor's history intact.
                 result.pop("request_parent_message_id", None)
                 result.pop("_submission_parent_message_id", None)
+                if missing_result_source == "original" and receipt.get("_listing_program"):
+                    # Reservation clears this flag for the replacement. A
+                    # verified late original belongs to the earlier POST.
+                    result["_submission_started"] = missing_attempt["prior"]["_submission_started"]
             context = current_request.get()
             if (claim and context is not None
                     and (context.kind, context.owner, context.request_id, context.claim)
@@ -8153,6 +8177,8 @@ class TextTaskService:
                 # original-ID recovery rather than labelling the historic
                 # UNKNOWN as an unsent failure or queuing another dispatch.
                 self._mark_missing_successor_recovered(owner, request_id, "original")
+                if receipt.get("_listing_program"):
+                    cursor["_submission_started"] = missing_attempt["prior"]["_submission_started"]
                 self._update(owner, request_id, status="unknown",
                              error_code="CONVERSATION_OUTCOME_UNKNOWN", upstream_outcome="unknown",
                              _turn_reserved=False, _executing=False,
