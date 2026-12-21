@@ -330,7 +330,9 @@ class AccountRequestClock:
             entry = {"owner": owner, "until": expires}
             queue.append(entry)
             changed = True
-        elif (entry["until"] < now + max(0, delay) + 5
+        # Renew at the boundary too. A reader polling every five seconds
+        # would otherwise wake on its expiry and lose its place.
+        elif (entry["until"] <= now + max(0, delay) + 5
               or deadline is not None and entry["until"] > deadline):
             entry["until"] = expires
             changed = True
@@ -1603,11 +1605,9 @@ def reserve_account_original_read(account, owner, *, allow_new=True, diagnostic=
             other = next((entry for entry in queue
                           if entry["owner"].startswith(_ORIGINAL_READ_OWNER_PREFIX)
                           and entry["owner"] != owner), None)
-            # A previously queued bounded preaccept ticket must not prevent
-            # the existing ordinary head from consuming its already-due turn.
-            # Conversely, an ordinary reader cannot jump ahead of that ticket.
-            own_is_head = bool(queue and queue[0]["owner"] == owner)
-            if other is not None and not allow_wait_behind and not own_is_head:
+            # A later preaccept reader must not evict an existing reader
+            # waiting behind a preflight. Only block new ordinary tickets.
+            if own is None and other is not None and not allow_wait_behind:
                 return deferred("fifo_other", account_clock_prefix=key[:12], ticket_state="other",
                                 ticket_retained=False)
             if own is None and not allow_new:
@@ -1630,17 +1630,7 @@ def reserve_account_original_read(account, owner, *, allow_new=True, diagnostic=
             ticket_deadline = (now + min(30.0, bounded_wait)
                                if bounded_wait is not None and allow_wait_behind else
                                (now + bounded_wait if bounded_wait is not None else None))
-            if own is not None and ticket_deadline is not None and allow_wait_behind:
-                # `_ordinary_read_turn` renews when less than five seconds
-                # remain.  A due ticket at exactly that boundary would
-                # otherwise expire before the advanced caller's next five-
-                # second physical-read poll.
-                lease_until = min(now + due_seconds + 30.0, ticket_deadline)
-                if own["until"] <= now + 5.0:
-                    own["until"] = lease_until
-                    clock.ordinary_read_wait_until = max(entry["until"] for entry in clock.ordinary_read_queue)
-                    clock._save()
-            first = clock._ordinary_read_turn(owner, now, max(0.0, ready - now), deadline=ticket_deadline)
+            first = clock._ordinary_read_turn(owner, now, due_seconds, deadline=ticket_deadline)
             if not first:
                 position = next((index + 1 for index, entry in enumerate(clock.ordinary_read_queue)
                                  if entry["owner"] == owner), None)

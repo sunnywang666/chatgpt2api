@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from services.account_request_pacing import AccountRequestClock
+from services import account_request_pacing as pacing
 from services.config import config
 from services.request_context import executing
 from services.openai_backend_api import OpenAIBackendAPI as _PreparedActualBackend
@@ -16,6 +17,44 @@ from test import test_image_thread_continuity as _prepared_images
 
 prepared_authority_runtime = _prepared_images.runtime
 _PREPARED_SOURCE = _prepared_images.SOURCE
+
+
+@pytest.mark.parametrize("poll", [1, 5])
+def test_waiting_original_keeps_its_fifo_position_across_other_reads(monkeypatch, poll):
+    now = [1000.0]
+    clock = AccountRequestClock("synthetic")
+    monkeypatch.setattr(pacing.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(pacing, "_clock_for_account", lambda _: ("synthetic", clock))
+    monkeypatch.setattr(pacing, "account_pacing_snapshot", lambda *a, **kw: {"next_at": now[0]})
+    account = {"account_id": "synthetic"}
+    old, later = "original-result:old", "original-result:later"
+
+    def reserve(owner, **opts):
+        return pacing.reserve_account_original_read(account, owner, **opts)
+
+    def preflight():
+        with clock.lock:
+            assert clock._ordinary_read_turn("preflight", now[0], 0, deadline=now[0] + 30)
+
+    preflight()
+    assert not reserve(old)
+    assert not reserve(later, allow_wait_behind=True, max_ticket_wait_seconds=720)
+    for tick in range(poll, 66, poll):
+        now[0] = 1000.0 + tick
+        preflight()
+        state = {}
+        assert not reserve(old, allow_new=False, diagnostic=state)
+        assert state["reason"] == "fifo_not_head" and state["fifo_position"] == 2
+        assert not reserve(later, allow_wait_behind=True, max_ticket_wait_seconds=720)
+        assert not reserve("original-result:extra")
+        assert [e["owner"] for e in clock.ordinary_read_queue] == ["preflight", old, later]
+    with clock.lock:
+        clock._release_ordinary_read("preflight")
+        clock.next_request = now[0] + 60
+    assert not reserve(old)
+    assert [e["owner"] for e in clock.ordinary_read_queue] == [old, later]
+    now[0] += 60
+    assert reserve(old)
 
 
 class Response:
