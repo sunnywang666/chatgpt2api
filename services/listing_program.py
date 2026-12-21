@@ -1648,10 +1648,14 @@ class ListingExecutor:
         defer_probe = False
         delay = 0
         waiting_probe = False
+        wake_admission = True
         try:
             if not advance_one(self.text, self.images, key, self.rules):
                 waiting_probe = True
-                recover_waiting_text(self.text, key)
+                # A read-only model check did not free or claim a place.
+                # Saved replies notify this executor on commit. A registered
+                # handoff needs ordinary admission immediately.
+                wake_admission = recover_waiting_text(self.text, key)
                 delay = 5
         except MarketUnavailable:
             # Exclude just this product from reservations while prices recover.
@@ -1684,7 +1688,8 @@ class ListingExecutor:
                     self._retry.pop(key, None)
                 self._running.discard(key)
             self.signal.set()
-            admission.wake()
+            if wake_admission:
+                admission.wake()
 
 
 def stop_program(store, db, parent, outcome):

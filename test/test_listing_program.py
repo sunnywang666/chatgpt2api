@@ -3078,6 +3078,12 @@ def test_regular_bound_wait_does_not_decode_frozen_photos_or_take_a_writer(runti
     monkeypatch.setattr(text.store, "load_input", unexpected)
     monkeypatch.setattr(text.store, "transaction", unexpected)
     assert program.recover_waiting_text(text, key) is False
+    before = pool.capacity_generation()
+    pool.listing_executor.signal.clear()
+    pool.listing_executor.process(key)
+    assert key not in pool.listing_executor._errors
+    assert pool.listing_executor.signal.is_set()  # more listings can use this worker
+    assert pool.capacity_generation() == before  # the account capacity did not change
 
 
 def test_listing_media_file_restores_each_image_before_original_rules_and_hash_checks(runtime):
