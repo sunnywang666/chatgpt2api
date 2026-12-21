@@ -194,3 +194,76 @@ def input_fields(payload):
     if payload.get("model", "gpt-image-2") != "gpt-image-2" or int(payload.get("n") or 1) != 1:
         raise ImageThreadError("IMAGE_THREAD_MODEL_UNSUPPORTED", status=400)
     return {"image_thread_id": thread, **({"edit_source_task_id": source, "edit_source_index": index} if source else {})}
+
+
+def _listing_check(condition):
+    if not condition:
+        raise ValueError("invalid listing picture reference")
+
+
+def listing_pictures(body, kind, digest):
+    """Only inline images in an immutable original can supply another turn."""
+    if kind == "plan":
+        from services.listing_program import _digest
+        _listing_check(body.get("program_id") and _digest(body) == digest)
+        ref = body["product_ref"]
+        pictures = [item["data"] for item in body["media"]]
+    else:
+        _listing_check(kind == "text" and body.get("client_request_id") and text_request_hash(body) == digest)
+        ref = body["product_work"]["product_ref"]
+        pictures = [url["url"] for url in listing_image_urls(body)
+                    if isinstance(url["url"], str) and url["url"].startswith("data:image/")]
+    _listing_check(isinstance(ref, str) and ref and all(isinstance(p, str) and p.startswith("data:image/")
+                                                       and ";base64," in p for p in pictures))
+    return ref, pictures
+
+
+def listing_image_urls(body):
+    for message in body.get("messages", []):
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url" and isinstance(part.get("image_url"), dict):
+                    yield part["image_url"]
+
+
+def restore_listing_step(record, read_original, unpack, limit):
+    """Resolve references only at image positions. Never fetch or resubmit a request."""
+    import base64
+
+    try:
+        _listing_check(isinstance(record, list) and len(record) == 6)
+        source_kind, name, source_hash, kind, request_hash, packed = record
+        ref, pictures = listing_pictures(read_original(name), source_kind, source_hash)
+        body = unpack(packed)
+        expanded = 0
+
+        def image(index):
+            nonlocal expanded
+            _listing_check(type(index) is int and 0 <= index < len(pictures))
+            value = pictures[index]
+            expanded += len(value)
+            _listing_check(expanded <= limit)
+            return value
+
+        if kind == "text":
+            _listing_check(body["product_work"]["product_ref"] == ref and body.get("client_request_id"))
+            for slot in listing_image_urls(body):
+                if not isinstance(slot["url"], str):
+                    slot["url"] = image(slot["url"])
+            actual = text_request_hash(body)
+        else:
+            _listing_check(kind == "image")
+            payload = body["payload"]
+            _listing_check(payload["_product_work"]["product_ref"] == ref)
+            for pos, item in enumerate(payload["images"]):
+                _listing_check(isinstance(item, tuple) and len(item) == 3)
+                if not isinstance(item[0], bytes):
+                    url = image(item[0])
+                    _listing_check(url.startswith("data:" + item[2] + ";base64,"))
+                    payload["images"][pos] = (base64.b64decode(url.split(",", 1)[1], validate=True), *item[1:])
+            actual = _request_hash(body["mode"], payload)
+        _listing_check(expanded and actual == request_hash)
+        return body
+    except (TypeError, AttributeError, KeyError, IndexError) as exc:
+        raise ValueError("invalid listing picture reference") from exc
