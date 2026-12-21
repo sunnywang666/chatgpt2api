@@ -102,6 +102,7 @@ on:
       - services/original_procurement.py
       - services/listing_sequence.py
       - services/listing_program.py
+      - services/listing_media.py
       - services/listing_program_adoption.py
       - scripts/review_original_procurement.py
       - scripts/compact_listing_inputs.py

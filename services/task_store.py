@@ -764,6 +764,7 @@ class _ReceiptConnection(sqlite3.Connection):
     product_keys = None
     listing_ready = False
     listing_probe_keys = None
+    listing_answers = None
 
 
 def _product_changed(db, kind, owner, request_id, receipt):
@@ -780,6 +781,12 @@ def _product_changed(db, kind, owner, request_id, receipt):
                     and isinstance(account, str) and account and not receipt.get("_recovery_paused")
                     and not receipt.get("_send_hold") and receipt.get("_route") != "codex"
                     and (receipt.get("content") if kind == "text" else receipt.get("data")))
+    if (source == "internal:listing" and can_continue and receipt.get("_input_ref")
+            and receipt.get("_submission_started") is True and not receipt.get("_executing")
+            and not receipt.get("_turn_reserved")):
+        if db.listing_answers is None:
+            db.listing_answers = {}
+        db.listing_answers[kind, owner, request_id] = receipt["_product_work_key"]
     if source == "internal:listing" and receipt.get("_listing_program"):
         if db.in_transaction and can_continue:
             from services.listing_program import on_saved
@@ -802,6 +809,7 @@ class _LocalWriteOrder:
         self.product_listeners = {}
         self.listing_signal = threading.Event()
         self.listing_result_keys = set()
+        self.listing_answers = None
         # Only bridge the live response-to-next-turn gap. No reservation
         # survives a restart, a listener disconnect or an abandoned tail.
         self.turn_handoffs = {}
@@ -1074,6 +1082,11 @@ class TaskStore:
             self._local_order.listing_signal.set()
         if changes := getattr(db, "product_keys", None):
             self._local_order.committed(changes)
+        if answers := getattr(db, "listing_answers", None):
+            with self._local_order.condition:
+                if self._local_order.listing_answers is not None:
+                    self._local_order.listing_answers.update(answers)
+                    self._local_order.listing_signal.set()
 
     @contextmanager
     def transaction(self, *, busy_timeout_secs=30.0, writer_deadline=None, cancelled=None):

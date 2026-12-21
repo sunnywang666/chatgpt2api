@@ -2,7 +2,8 @@
 
 Run with python -m scripts.compact_listing_inputs from the deployed pool, only
 after its rollback image also reads gzip. Dry run by default. No task service is
-started. SQLite is read-only. Never retire a file or share it across requests.
+started. SQLite is read-only. The answered modes replace matching pictures
+only after a saved reply and require a rollback version that reads listing_step.
 """
 import argparse
 from collections import Counter
@@ -28,6 +29,18 @@ def _require(condition):
 
 
 def _selection(db, kind, after, count):
+    if kind in ("answered-text", "answered-image"):
+        if kind == "answered-text":
+            sql = """SELECT rowid, 'text', owner, id FROM requests WHERE rowid>?
+                     AND json_extract(receipt,'$._source')='internal:listing'
+                     AND json_extract(receipt,'$.status')='succeeded'
+                     AND json_type(receipt,'$._product_work')='object' ORDER BY rowid LIMIT ?"""
+        else:
+            sql = """SELECT rowid, 'image', json_extract(receipt,'$.owner_id'), json_extract(receipt,'$.id')
+                     FROM image_requests WHERE rowid>? AND json_extract(receipt,'$._source')='internal:listing'
+                     AND json_extract(receipt,'$.status')='success'
+                     AND json_type(receipt,'$._product_work')='object' ORDER BY rowid LIMIT ?"""
+        return db.execute(sql, (after, count)).fetchall()
     if kind == "plan":
         sql = """SELECT rowid, name, json_extract(value,'$.input'), json_extract(value,'$.digest'),
                         json_extract(value,'$.owner'), json_extract(value,'$.id'), json_extract(value,'$.ref')
@@ -164,7 +177,11 @@ def compact(path, *, kind, after=0, count=16, apply=False):
         folder = os.open(store.input_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             for row in rows:
-                action, difference = _one(db, store, kind, row, folder, apply)
+                if kind in ("answered-text", "answered-image"):
+                    from services.listing_media import share
+                    action, difference = share(store, db, row[1:], folder, apply=apply)
+                else:
+                    action, difference = _one(db, store, kind, row, folder, apply)
                 result[action] += 1
                 result["file_bytes_saved" if apply else "possible_bytes"] += difference
         finally:
@@ -176,7 +193,7 @@ def compact(path, *, kind, after=0, count=16, apply=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
-    parser.add_argument("--kind", required=True, choices=["plan", "text"])
+    parser.add_argument("--kind", required=True, choices=["plan", "text", "answered-text", "answered-image"])
     parser.add_argument("--after", type=int, default=0)
     parser.add_argument("--count", type=int, default=16)
     parser.add_argument("--apply", action="store_true")

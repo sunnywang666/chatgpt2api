@@ -1448,6 +1448,56 @@ class ListingExecutor:
         self._waiting_probe = set()
         self._errors = {}
         self.signal = text.store._local_order.listing_signal
+        order = text.store._local_order
+        with order.condition:
+            if order.listing_answers is None:
+                order.listing_answers = {}
+
+    def share_one_answer(self):
+        """Only consume committed answers. A file failure must not retry the model."""
+        order = self.text.store._local_order
+        with order.condition:
+            if not order.listing_answers:
+                return False
+            turn = next(iter(order.listing_answers))
+            key = order.listing_answers.pop(turn)
+        try:
+            from services.listing_media import share_saved
+            share_saved(self.text.store, turn)
+        except Exception as exc:
+            if isinstance(exc, BlockingIOError) or (
+                isinstance(exc, sqlite3.OperationalError)
+                and getattr(exc, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            ):
+                # Leave only the file work at the back of the queue. Yield
+                # until the next scheduler tick instead of spinning on it.
+                with order.condition:
+                    order.listing_answers.setdefault(turn, key)
+                return False
+            from utils.log import logger
+            logger.warning({"event": "listing_input_retained", "reason": type(exc).__name__})
+        return True
+
+    def _share_saved(self):
+        while not self.text.admission._stop.is_set() and self.share_one_answer():
+            pass
+
+    def _has_active_answer(self):
+        order = self.text.store._local_order
+        with order.condition:
+            if not order.listing_answers:
+                return False
+            turn, key = next(iter(order.listing_answers.items()))
+        # A pause can commit between the reply and the next scheduler tick.
+        with self.text.store.connect(busy_timeout_secs=0.05) as db:
+            parent = self.text.store.runtime(db, key)
+        if parent and admission_control(parent)["state"] == "active":
+            return True
+        with order.condition:
+            order.listing_answers.pop(turn, None)
+            if order.listing_answers:
+                self.signal.set()
+        return False
 
     def deferred(self):
         with self.text.admission._worker_lock:
@@ -1459,6 +1509,7 @@ class ListingExecutor:
         admission = self.text.admission
         outstanding = None
         rules_socket = None
+        sharing = None
         last_ready = last_waiting = None
         next_lane = 0
         while not admission._stop.is_set():
@@ -1538,6 +1589,13 @@ class ListingExecutor:
                     self._waiting_probe.discard(key)
                     with self.text.store._local_order.condition:
                         self.text.store._local_order.listing_result_keys.discard(key)
+            # Dispatch normal work first. Parsing a large plan must not delay
+            # unrelated products. Join this worker on shutdown like the others.
+            try:
+                if not (sharing and sharing.is_alive()) and self._has_active_answer():
+                    sharing = admission._start_worker("listing-saved-pictures", self._share_saved)
+            except (sqlite3.Error, ValueError, OSError):
+                pass  # The committed answer stays pending until the next tick.
             # Also discover commits made by a different service process.
             self.signal.wait(1.0)
 
