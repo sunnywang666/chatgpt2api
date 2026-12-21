@@ -170,7 +170,7 @@ class WaitingRequest:
                 _name(value)
         if self.product_created_at is not None:
             _number(self.product_created_at)
-        if self.product_lane not in {None, 'new', 'continuation', 'program', 'program_start'}:
+        if self.product_lane not in {None, 'new', 'continuation', 'program', 'program_start', 'program_resume'}:
             raise InvalidSnapshot('invalid product lane')
         _unique_needs(self.needs)
 
@@ -534,6 +534,11 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
     primary = [request for request in pending if request.product_lane in {None, 'continuation', 'program_start'}]
     fresh_products = [request for request in pending if request.product_lane == 'new']
     dispatch = scan(program_order(programs))
+    if dispatch is None:
+        # A completed product's final step advances the ordinary rotation
+        # towards new work. Give already answered programs their next free
+        # place first. This grants no reservation while waiting.
+        dispatch = scan(rotation([r for r in pending if r.product_lane == 'program_resume']))
     if dispatch is None:
         dispatch = scan(rotation(primary))
     if dispatch is None:

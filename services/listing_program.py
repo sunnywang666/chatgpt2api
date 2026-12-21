@@ -207,6 +207,24 @@ def owns_program_place(store, db, parents, kind, owner, rid, row):
     return bool(parent and admission_control(parent)["slot_held"])
 
 
+def resumes_program(store, db, parents, kind, owner, rid, row, texts):
+    """An adopted product can have answers before its first physical claim."""
+    parent = _program_member(store, db, parents, kind, owner, rid, row)
+    if not parent or not row.get("provider_account_identity"):
+        return False
+    # Every program starts with procurement text. Reuse the scheduler's
+    # metadata, including a successful replacement if the first was retired.
+    for member in parent["members"][:-1]:
+        if not isinstance(member, dict) or member.get("owner") != owner or member.get("kind") != "text":
+            continue
+        previous = texts.get((owner, member.get("request_id")))
+        if (previous and previous.get("status") == "succeeded"
+                and previous.get("_product_work_key") == parent["key"]
+                and previous.get("_listing_program") == parent["_listing_program"]):
+            return True
+    return False
+
+
 # Same finite intervals as the existing procurement original-GET sequence.
 # The account pool owns the next step of a program, so no client queues a
 # dependent request or checks the stopped original on its behalf.

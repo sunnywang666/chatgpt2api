@@ -2723,7 +2723,7 @@ class PoolAdmission:
                     if db is not None and not capacity_only and not dashboard else {})
         program_places = {}
         if self.listing_executor is not None and db is not None:
-            from services.listing_program import continuation_places, owns_program_place
+            from services.listing_program import continuation_places, owns_program_place, resumes_program
             program_places = continuation_places(self.store, db, product_state, self.listing_executor.deferred())
         if inspected_series is not None:
             from services.listing_sequence import protect_just_committed
@@ -3171,9 +3171,11 @@ class PoolAdmission:
                     bound = r.get("provider_account_identity")
                     current_product = bool(product_created_at is not None and control["slot_held"] and bound
                                            and product_key in last_products.get(bound, [])[-product_limit:])
-                    if (self.listing_executor is not None and db is not None and r.get("_listing_program")
-                            and owns_program_place(self.store, db, product_state, kind, owner, request_id, r)):
-                        product_lane = "program"
+                    if self.listing_executor is not None and db is not None and r.get("_listing_program"):
+                        if owns_program_place(self.store, db, product_state, kind, owner, request_id, r):
+                            product_lane = "program"
+                        elif resumes_program(self.store, db, product_state, kind, owner, request_id, r, text_receipts):
+                            product_lane = "program_resume"
                     elif current_product and not r.get("_listing_program"):
                         # An older, individually registered step can continue on
                         # the same free account. This affects ordering only: no
