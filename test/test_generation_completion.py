@@ -13,9 +13,10 @@ from fastapi.testclient import TestClient
 
 from api.external_images import external_image_boundary
 from services.generation_completion import GenerationCompletionService, CompletionError
-from services.image_task_service import ImageTaskService
+from services.image_task_service import ImageTaskService, _request_hash as held_image_hash
 from services.request_context import current_request, AdmissionLost, executing
 from services.work_lifecycle import WorkLifecycleService, WorkLifecycleError, ensure_work
+from test.test_product_work_admission import runtime, receipt as held_image_receipt
 from test.test_unknown_turn_recovery import migration
 from test.test_stalled_text_diagnostics import incomplete_reader
 
@@ -1834,3 +1835,368 @@ def test_async_original_transport_failure_does_not_restart_from_background(stopp
     service.text.admission.wake.assert_not_called()
     service.images.generation_handler.assert_not_called()
     service.images.edit_handler.assert_not_called()
+
+
+# A previously accepted listing stays on the same physical image request.
+def setup_held_image_failure(runtime):
+    clock, _, store, admission, text, images = runtime
+    images.submit_generation({'id':'admin','role':'admin','_trusted_source':'internal:listing'},
+        client_task_id='original',prompt='synthetic',model='gpt-image-2',size=None,
+        client_conversation_id='image-original',product_work={'product_ref':'product-work-v1:'+('a'*64),'step_ref':'direct-listing.content.image:00000000-0000-4000-8000-000000000004'})
+    with store.transaction() as db:
+        row=store.read_receipt(db,'image','admin','original')
+        body=store.load_input(row['_input_ref'])
+        payload=body['payload']
+        fields={'provider_binding_id':'binding-0','provider_account_identity':'account-0',
+                'client_conversation_id':'image-original','conversation_id':'conversation-original',
+                'parent_message_id':'saved-prior-parent'}
+        payload.update(fields,retain_conversation=True)
+        row.update(fields,request_message_id='request-message',_input_ref=store.save_input(body),
+            request_hash=held_image_hash(body['mode'],payload),status='error',error_code='RESULT_UNRECOVERABLE',
+            upstream_outcome='not_submitted',_submission_started=False,upstream_submission_started=False,
+            upstream_unfinished=False,recovery_retryable=True,recovery_requires_new_conversation=False,
+            _claim_id='expired-claim',_claim_until=clock.now-1,_executing=False,_turn_reserved=False,
+            last_recovery_failure={'type':'ImageGenerationError','phase':'upload_image_reference','status_code':502,'at':clock.now-2},
+            _execution_timeline=[{'stage':'accepted','at':clock.now-10},
+                {'stage':'execution_claimed','at':clock.now-5},
+                {'stage':'task_finished','task_status':'failed','image_count':0,'at':clock.now-2}])
+        row.pop('_automatic_generation_recovery',None)
+        p=store.runtime(db,row['_product_work_key'])
+        prior={'request_id':'previous','_product_work_key':p['key'], '_source':'internal:listing',
+               '_product_work':{'product_ref':'product-work-v1:'+('a'*64),'step_ref':'copy'},'status':'succeeded',
+               'upstream_outcome':'completed','upstream_unfinished':False,'_submission_started':True,
+               'content':'synthetic saved answer', **fields}
+        db.execute('INSERT INTO requests VALUES(?,?,?,?)',('admin','previous','synthetic',json.dumps(prior)))
+        p['members'].insert(0,{'kind':'text','owner':'admin','request_id':'previous','step_ref':'copy'})
+        p.update(state='active',slot_held=True,admission_control={'state':'active','version':0,'slot_held':True},
+            active_session={'request_id':'previous','product_version':1,'session_epoch':0,
+                **{k:fields[k] for k in ('provider_binding_id','provider_account_identity','client_conversation_id')}})
+        store.set_runtime(db,p['key'],p)
+        store.write_receipt(db,'image','admin','original',row)
+    svc=GenerationCompletionService(text,images,WorkLifecycleService(text,images,clock=clock),clock=clock)
+    admission.generation_completion=svc
+    return svc
+
+
+def test_retained_legacy_same_id_one_attempt_and_restart(runtime):
+    svc=setup_held_image_failure(runtime); before=held_image_receipt(runtime,'image','admin','original')
+    svc.process_one()
+    after=held_image_receipt(runtime,'image','admin','original')
+    assert after['status']=='queued' and after['_input_ref']==before['_input_ref']
+    assert after['request_hash']==before['request_hash'] and after['conversation_id']==before['conversation_id']
+    assert after['_completion']['bound_retry'] is True and after['_completion']['same_request_retry'] is True
+    assert after['_completion']['max_extra_requests']==0 and 'replacement_id' not in after['_completion']
+    assert sum(e['stage']=='not_submitted_retry_queued' for e in after['_execution_timeline'])==1
+    svc.process_one(); later=held_image_receipt(runtime,'image','admin','original')
+    assert later['status']=='queued' and later['_input_ref']==after['_input_ref']
+    assert sum(e['stage']=='not_submitted_retry_queued' for e in later['_execution_timeline'])==1
+
+
+def test_second_unsent_failure_does_not_auto_retry_again(runtime):
+    svc=setup_held_image_failure(runtime); svc.process_one()
+    _,_,store,_,_,_=runtime
+    with store.transaction() as db:
+        r=store.read_receipt(db,'image','admin','original')
+        r.update(status='error',error_code='RESULT_UNRECOVERABLE',_claim_id='second-expired',
+                 _claim_until=runtime[0].now-1,_executing=False,_turn_reserved=False,
+                 upstream_outcome='not_submitted',_submission_started=False,
+                 upstream_submission_started=False,upstream_unfinished=False)
+        store.write_receipt(db,'image','admin','original',r)
+    runtime[0].now+=31
+    svc.process_one(); after=held_image_receipt(runtime,'image','admin','original')
+    assert after['status']=='error' and after['_completion']['state']=='needs_attention'
+    assert sum(e['stage']=='not_submitted_retry_queued' for e in after['_execution_timeline'])==1
+    svc.process_one(); assert held_image_receipt(runtime,'image','admin','original')==after
+
+@pytest.mark.parametrize('mutate',[
+    'retain_true','retain_missing','manual_disabled','paused','suppressed','manual_version','hold','hold_version',
+    'live_claim','executing','sent','send_sequence','output','child','wrong_account','wrong_conversation',
+    'wrong_parent_message','other_tail','parent_paused','slot_lost','malformed_active_session','bad_hash','missing_input',
+    'old_completion','finished','attempt_reason','thread_handoff','program','unknown','no_retry',
+    'prior_same_id_retry','wrong_prior_conversation','prior_unsaved',
+    'wrong_parent_version','wrong_active_member','wrong_requested_account','malformed_control_version',
+    'prior_live','prior_unknown','prior_missing','upstream_call','forward','image_thread',
+    'other_program','quota_pending','retired_pending','not_502','wrong_phase',
+])
+def test_no_automatic_retry_for_uncertain_or_manually_controlled_rows(runtime, mutate):
+    svc=setup_held_image_failure(runtime); _,_,store,_,_,_=runtime
+    with store.transaction() as db:
+        r=store.read_receipt(db,'image','admin','original'); p=store.runtime(db,r['_product_work_key'])
+        if mutate=='retain_true': r['retain_receipt']=True
+        elif mutate=='retain_missing': r.pop('retain_receipt',None)
+        elif mutate=='manual_disabled': r['_automatic_generation_recovery']=False
+        elif mutate=='paused': r['_recovery_paused']=True
+        elif mutate=='suppressed': r['_recovery_suppressed']=True
+        elif mutate=='manual_version': r['_recovery_control_version']=1
+        elif mutate=='hold': r['_send_hold']=True
+        elif mutate=='hold_version': r['_send_hold_version']=1
+        elif mutate=='live_claim': r['_claim_until']=runtime[0].now+30
+        elif mutate=='executing': r['_executing']=True
+        elif mutate=='sent': r['_execution_timeline'].insert(1,{'stage':'send_call_started','at':runtime[0].now-3})
+        elif mutate=='send_sequence': r['_send_sequence']=1
+        elif mutate=='output': r['_pending_image_output']={'x':True}
+        elif mutate=='child': r['_completion_of']='other'
+        elif mutate=='wrong_account': p['active_session']['provider_account_identity']='other'
+        elif mutate=='wrong_conversation': r['conversation_id']='other'
+        elif mutate=='wrong_parent_message': r['parent_message_id']='other'
+        elif mutate=='other_tail': p['members'].append({**p['members'][-1],'request_id':'other'})
+        elif mutate=='parent_paused': p['admission_control']['state']='paused'
+        elif mutate=='slot_lost': p['admission_control']['slot_held']=False
+        elif mutate=='malformed_active_session': p['active_session']='bad'
+        elif mutate=='bad_hash': r['request_hash']='wrong'
+        elif mutate=='missing_input': r['_input_ref']='missing.json'
+        elif mutate=='old_completion': r['_completion']={'state':'needs_attention','allow_unconfirmed_retry':False,'next_at':None}
+        elif mutate=='finished': r['_attempt_finished_at']=runtime[0].now-1
+        elif mutate=='attempt_reason': r['_attempt_reason']='COMPLETION_ORIGINAL_ONLY'
+        elif mutate=='thread_handoff': r['_retired_image_handoff']={'original_id':'other'}
+        elif mutate=='program': r['_listing_program']='other'
+        elif mutate=='unknown': r['upstream_outcome']='unknown'
+        elif mutate=='no_retry': r['recovery_retryable']=False
+        elif mutate=='wrong_parent_version': p['active_session']['product_version']=2
+        elif mutate=='wrong_active_member': p['active_session']['request_id']='other'
+        elif mutate=='wrong_requested_account': r['_requested_account_identity']='other'
+        elif mutate=='malformed_control_version': r['_recovery_control_version']=False
+        elif mutate=='upstream_call': r['_upstream_call_count']=1
+        elif mutate=='forward': r['_forward_protocol']='other'
+        elif mutate=='image_thread': r['_image_thread']={'id':'other'}
+        elif mutate=='other_program': p['_listing_program']='other'
+        elif mutate=='quota_pending': p['_quota_pending']='other'
+        elif mutate=='retired_pending': p['_retired_image_pending']='other'
+        elif mutate=='not_502': r['last_recovery_failure']['status_code']=503
+        elif mutate=='wrong_phase': r['last_recovery_failure']['phase']='stream_image_generation'
+        elif mutate=='prior_same_id_retry': r['_execution_timeline'].insert(1,{'stage':'not_submitted_retry_queued'})
+        elif mutate in ('wrong_prior_conversation','prior_unsaved','prior_live','prior_unknown','prior_missing'):
+            prior=store.read_receipt(db,'text','admin','previous')
+            if mutate=='wrong_prior_conversation': prior['conversation_id']='other'
+            elif mutate=='prior_unsaved': prior['status']='unknown'
+            elif mutate=='prior_live': prior['_executing']=True
+            elif mutate=='prior_unknown': prior['upstream_outcome']='unknown'
+            if mutate=='prior_missing': db.execute("DELETE FROM requests WHERE owner='admin' AND id='previous'")
+            else: store.write_receipt(db,'text','admin','previous',prior)
+        store.set_runtime(db,p['key'],p); store.write_receipt(db,'image','admin','original',r)
+    before=held_image_receipt(runtime,'image','admin','original')
+    svc.process_one()
+    assert held_image_receipt(runtime,'image','admin','original')==before
+
+
+@pytest.mark.parametrize('phase',['chat_requirements','prepare_conversation','upload_image_reference'])
+def test_each_of_three_proved_502_pre_send_phases_is_supported(runtime,phase):
+    svc=setup_held_image_failure(runtime); _,_,store,_,_,_=runtime
+    with store.transaction() as db:
+        row=store.read_receipt(db,'image','admin','original')
+        row['last_recovery_failure']['phase']=phase
+        store.write_receipt(db,'image','admin','original',row)
+    svc.process_one()
+    assert held_image_receipt(runtime,'image','admin','original')['status']=='queued'
+
+
+def test_stopped_admission_never_starts_legacy_retry(runtime):
+    svc=setup_held_image_failure(runtime); before=held_image_receipt(runtime,'image','admin','original')
+    runtime[3]._stop.set(); svc.process_one()
+    assert held_image_receipt(runtime,'image','admin','original')==before
+
+
+def setup_prior_image_chain(runtime):
+    service=setup_held_image_failure(runtime); _,_,store,_,_,_=runtime
+    base='direct-listing:00000000-0000-4000-8000-000000000001:123:'+('a'*32)
+    rid=base+':retry:2'; oldstep='direct-listing.content.image:00000000-0000-4000-8000-000000000002'
+    newstep='direct-listing.content.image:00000000-0000-4000-8000-000000000003'
+    with store.transaction() as db:
+        row=store.read_receipt(db,'image','admin','original'); parent=store.runtime(db,row['_product_work_key'])
+        prior=store.read_receipt(db,'text','admin','previous');prior['_sequence']=10
+        store.write_receipt(db,'text','admin','previous',prior)
+        body=store.load_input(row['_input_ref']);body['payload']['_product_work']['step_ref']=newstep
+        row.update(id=rid,_sequence=12,binding_status='bound',_product_work=body['payload']['_product_work'],
+                   _input_ref=store.save_input(body),request_hash=held_image_hash(body['mode'],body['payload']))
+        old=copy.deepcopy(row); old['id']=base; old['_sequence']=11
+        oldbody=copy.deepcopy(body);oldbody['payload']['_product_work']['step_ref']=oldstep
+        old['_product_work']=oldbody['payload']['_product_work'];old['_input_ref']=store.save_input(oldbody)
+        old['request_hash']=held_image_hash(oldbody['mode'],oldbody['payload'])
+        parent['members'][-1]={'kind':'image','owner':'admin','request_id':rid,'step_ref':newstep}
+        parent['members'].insert(-1,{'kind':'image','owner':'admin','request_id':base,'step_ref':oldstep})
+        store.set_runtime(db,parent['key'],parent)
+        store.write_receipt(db,'image','admin',base,old)
+        store.write_receipt(db,'image','admin',rid,row)
+        db.execute('DELETE FROM image_requests WHERE task_key=?',('admin:original',))
+    return service,base,rid
+
+
+def test_prior_unsent_image_exact_frozen_chain_retries_original_id(runtime):
+    svc,base,rid=setup_prior_image_chain(runtime)
+    old=held_image_receipt(runtime,'image','admin',base)
+    svc.process_one()
+    after=held_image_receipt(runtime,'image','admin',rid)
+    assert after['status']=='queued' and after['_completion']['bound_retry'] is True
+    assert after['_completion']['same_request_retry'] is True and after['id']==rid
+    assert held_image_receipt(runtime,'image','admin',base)==old
+
+
+@pytest.mark.parametrize('change',['prior_sent','prior_live','prior_output','prior_hash','prior_cursor',
+    'prior_different_input','prior_wrong_sequence','prior_missing','current_wrong_suffix','prior_retry_marker'])
+def test_prior_image_conflict_does_not_auto_retry(runtime,change):
+    svc,base,rid=setup_prior_image_chain(runtime); clock,_,store,_,_,_=runtime
+    with store.transaction() as db:
+        old=store.read_receipt(db,'image','admin',base)
+        if change=='prior_sent': old['_submission_started']=True
+        elif change=='prior_live': old['_claim_until']=clock.now+60
+        elif change=='prior_output': old['result_file_ids']=['output']
+        elif change=='prior_hash': old['request_hash']='wrong'
+        elif change=='prior_cursor': old['conversation_id']='other'
+        elif change=='prior_wrong_sequence': old['_sequence']=20
+        elif change=='prior_retry_marker': old['_completion']={'state':'checking_original'}
+        elif change=='prior_different_input':
+            body=store.load_input(old['_input_ref']);body['payload']['prompt']='different'
+            old['_input_ref']=store.save_input(body);old['request_hash']=held_image_hash(body['mode'],body['payload'])
+        elif change=='current_wrong_suffix':
+            parent=store.runtime(db,old['_product_work_key']);parent['members'][-2]['request_id']='unrelated'
+            store.set_runtime(db,parent['key'],parent)
+        if change=='prior_missing': db.execute('DELETE FROM image_requests WHERE task_key=?',('admin:'+base,))
+        else: store.write_receipt(db,'image','admin',base,old)
+    before=held_image_receipt(runtime,'image','admin',rid);svc.process_one()
+    assert held_image_receipt(runtime,'image','admin',rid)==before
+
+
+def test_auto_original_claim_passes_existing_before_send(runtime):
+    svc=setup_held_image_failure(runtime);svc.process_one()
+    assert held_image_receipt(runtime,'image','admin','original')['status']=='queued'
+    claim=runtime[3].claim_next()
+    assert claim and claim.request_id=='original', {k:v for k,v in held_image_receipt(runtime,'image','admin','original').items() if k in ('status','error_code','waiting','_attempt_reason','_completion','_claim_until','_turn_reserved')}
+    claim.before_send()
+    assert held_image_receipt(runtime,'image','admin','original')['_submission_started'] is True
+
+
+def test_auto_prior_image_original_claim_passes_existing_before_send(runtime):
+    svc,base,rid=setup_prior_image_chain(runtime);svc.process_one()
+    claim=runtime[3].claim_next()
+    assert claim and claim.request_id==rid
+    claim.before_send()
+    assert held_image_receipt(runtime,'image','admin',rid)['_submission_started'] is True
+
+
+def test_truncated_history_with_legacy_no_send_proof_resumes_once(runtime):
+    svc=setup_held_image_failure(runtime); clock,_,store,_,_,_=runtime
+    with store.transaction() as db:
+        row=store.read_receipt(db,'image','admin','original')
+        row['_execution_timeline']=[{'stage':'execution_claimed','at':clock.now-100+i} for i in range(31)] + [
+            {'stage':'task_finished','task_status':'failed','image_count':0,'at':clock.now-2}]
+        store.write_receipt(db,'image','admin','original',row)
+    svc.process_one(); after=held_image_receipt(runtime,'image','admin','original')
+    assert after['status']=='queued' and after['_completion']['same_request_retry'] is True
+    assert sum(e['stage']=='not_submitted_retry_queued' for e in after['_execution_timeline'])==1
+
+
+@pytest.mark.parametrize('first',['automatic','named','simultaneous'])
+def test_auto_and_existing_bound_retry_never_allocate_or_send_twice(runtime,first):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    svc=setup_held_image_failure(runtime); _,_,store,admission,_,_=runtime
+    def auto(): svc.process_one()
+    def named(): return svc.start('image',{'id':'admin','role':'admin'},'original',trusted_bound_retry=True)
+    if first=='automatic': auto(); named()
+    elif first=='named': named(); auto()
+    else:
+        barrier=Barrier(2)
+        def run(fn): barrier.wait(); return fn()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            left=pool.submit(run,auto); right=pool.submit(run,named)
+            left.result();right.result()
+    after=held_image_receipt(runtime,'image','admin','original')
+    assert after['status']=='queued' and after['_completion']['same_request_retry'] is True
+    assert sum(e['stage']=='not_submitted_retry_queued' for e in after['_execution_timeline'])==1
+    with store.connect() as db:
+        assert db.execute('SELECT count(*) FROM image_requests').fetchone()[0]==1
+    claim=admission.claim_next(); assert claim and claim.request_id=='original'
+    assert admission.claim_next() is None
+    claim.before_send()
+    observed=held_image_receipt(runtime,'image','admin','original')
+    assert observed['_submission_started'] is True
+    assert sum(e['stage']=='not_submitted_retry_queued' for e in observed['_execution_timeline'])==1
+
+
+@pytest.mark.parametrize('previous_image',[False,True])
+def test_auto_resume_and_concurrent_original_observation_send_once(runtime, monkeypatch, previous_image):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from api import task_results
+    if previous_image:
+        svc,base,rid=setup_prior_image_chain(runtime)
+        original_prior=held_image_receipt(runtime,'image','admin',base)
+    else:
+        svc=setup_held_image_failure(runtime); rid='original'
+    _,_,store,admission,_,images=runtime
+    monkeypatch.setattr(task_results,'image_task_service',images)
+    monkeypatch.setattr(task_results,'require_identity',lambda *a,**k:{'id':'admin','role':'admin'})
+    monkeypatch.setattr(task_results,'require_image_policy',lambda *a,**k:None)
+    monkeypatch.setattr(task_results,'is_external',lambda *a,**k:False)
+    app=FastAPI();app.include_router(task_results.create_router());client=TestClient(app)
+    barrier=Barrier(2)
+    def background(): barrier.wait(); svc.process_one()
+    def observer():
+        barrier.wait()
+        return [client.get('/api/task-results/image/'+rid) for _ in range(8)]
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        a=threads.submit(background); b=threads.submit(observer)
+        a.result(); assert all(result.status_code==200 for result in b.result())
+    sends=[]
+    def handler(ctx,body):
+        ctx.before_send_with_marker()
+        sends.append(ctx.request_id)
+        admission.update_claim(ctx,status='success',upstream_submission_started=True,
+            upstream_outcome='generated',upstream_unfinished=False,data=[{'b64_json':'eA=='}],
+            result_file_ids=['synthetic'],parent_message_id='image-answer',_executing=False,_turn_reserved=False)
+    admission.register('image',handler)
+    claim=admission.claim_next(); assert claim and claim.request_id==rid
+    admission.execute(claim)
+    svc.process_one()
+    assert sends==[rid] and admission.claim_next() is None
+    saved=held_image_receipt(runtime,'image','admin',rid)
+    assert saved['status']=='success' and saved['_completion']['selected_id']==rid
+    if previous_image: assert held_image_receipt(runtime,'image','admin',base)==original_prior
+    assert sum(e['stage']=='send_call_started' for e in saved['_execution_timeline'])==1
+    with store.connect() as db:
+        assert db.execute('SELECT count(*) FROM image_requests').fetchone()[0]==(2 if previous_image else 1)
+
+
+def test_auto_retry_does_not_switch_when_original_account_unavailable(runtime):
+    svc=setup_held_image_failure(runtime); _,accounts,_,admission,_,_=runtime
+    assert accounts.delete_accounts(['fixture-token-0'])['removed']==1
+    svc.process_one()
+    after=held_image_receipt(runtime,'image','admin','original')
+    assert after['status']=='queued' and after['provider_account_identity']=='account-0'
+    assert admission.claim_next() is None
+    still=held_image_receipt(runtime,'image','admin','original')
+    assert still['_submission_started'] is False and still['provider_account_identity']=='account-0'
+
+
+@pytest.mark.parametrize(('shape','phase'),[
+    ('d8c7-text','upload_image_reference'),
+    ('2671-text','chat_requirements'),
+    ('2bf9-image-retry','prepare_conversation'),
+])
+def test_legacy_missing_active_session_still_proves_original_through_send_guard(runtime,shape,phase):
+    if shape=='2bf9-image-retry':
+        svc,base,rid=setup_prior_image_chain(runtime)
+        previous=held_image_receipt(runtime,'image','admin',base)
+    else:
+        svc=setup_held_image_failure(runtime);rid='original'
+    _,_,store,admission,_,_=runtime
+    with store.transaction() as db:
+        row=store.read_receipt(db,'image','admin',rid)
+        row['last_recovery_failure']['phase']=phase
+        # Original legacy receipt history was truncated, retaining a valid
+        # original claimed/failed tail but no initial acceptance record.
+        row['_execution_timeline']=[{'stage':'execution_claimed','at':runtime[0].now-100+i} for i in range(31)] + [
+            {'stage':'task_finished','task_status':'failed','image_count':0,'at':runtime[0].now-2}]
+        parent=store.runtime(db,row['_product_work_key']);parent.pop('active_session',None)
+        store.set_runtime(db,parent['key'],parent);store.write_receipt(db,'image','admin',rid,row)
+    svc.process_one()
+    after=held_image_receipt(runtime,'image','admin',rid)
+    assert after['status']=='queued' and after['_completion']['same_request_retry'] is True
+    claim=admission.claim_next(); assert claim and claim.request_id==rid
+    claim.before_send_with_marker()
+    after=held_image_receipt(runtime,'image','admin',rid)
+    assert after['_submission_started'] is True
+    assert sum(e['stage']=='send_call_started' for e in after['_execution_timeline'])==1
+    if shape=='2bf9-image-retry': assert held_image_receipt(runtime,'image','admin',base)==previous

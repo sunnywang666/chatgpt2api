@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 import time
 import uuid
 
@@ -1028,6 +1029,139 @@ class GenerationCompletionService:
         # investigation; the admin-bound retry command deliberately may not.
         return not_sent
 
+    def _legacy_held_image_retry(self, db, owner, rid, row, now):
+        """One same-ID attempt for a proved old admin listing image only.
+
+        Missing an automatic marker is not permission for admin/ordinary or
+        explicitly disabled recovery. The original bound-admin contract,
+        active product place, physical session and untouched input must agree.
+        """
+        from services.product_work import (_claims, _key, _saved_current_session_result, admission_control,
+                                           current_product_session)
+        from services.task_store import proven_unsent_image_failure
+
+        failure = row.get('last_recovery_failure')
+        if (owner != 'admin' or row.get('retain_receipt') is not False or '_automatic_generation_recovery' in row
+                or '_completion' in row or row.get('_completion_of') or row.get('_retired_image_handoff')
+                or row.get('_listing_program') or row.get('_forward_protocol') or row.get('_forward')
+                or row.get('_image_thread') or row.get('_confirmed_terminal_successor')
+                or row.get('_source') != 'internal:listing'
+                or row.get('_route', 'chat') != 'chat' or row.get('owner_id') != owner or row.get('id') != rid
+                or row.get('model') != 'gpt-image-2' or row.get('mode') not in ('generate', 'edit')
+                or not isinstance(failure, dict) or failure.get('status_code') != 502
+                or failure.get('phase') not in ('chat_requirements', 'prepare_conversation', 'upload_image_reference')
+                or row.get('_turn_reserved') is not False or row.get('_attempt_finished_at')
+                or row.get('_attempt_reason') or row.get('recovery_requires_new_conversation') is not False
+                or (row.get('_recovery_control_version') is not None and
+                    (type(row['_recovery_control_version']) is not int or row['_recovery_control_version'] != 0))
+                or (row.get('_send_hold_version') is not None and
+                    (type(row['_send_hold_version']) is not int or row['_send_hold_version'] != 0))
+                or not proven_unsent_image_failure(row, now)
+                or not self._bound_image_retry_candidate(row, now)
+                or (row.get('_upstream_call_count') is not None and
+                    (type(row['_upstream_call_count']) is not int or row['_upstream_call_count'] != 0))
+                or any(event.get('stage') == 'not_submitted_retry_queued'
+                       for event in row['_execution_timeline'])
+                or not all(isinstance(row.get(k), str) and row[k] for k in
+                           ('request_message_id','conversation_id','parent_message_id',
+                            'provider_binding_id','provider_account_identity','client_conversation_id'))):
+            return False
+        work = row.get('_product_work')
+        if (not isinstance(work, dict) or not isinstance(work.get('product_ref'), str)
+                or not re.fullmatch(r'product-work-v1:[a-f0-9]{64}', work['product_ref'])
+                or not isinstance(work.get('step_ref'), str)
+                or not re.fullmatch(r'direct-listing\.content\.image:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', work['step_ref'])):
+            return False
+        key = _key('internal:listing', owner, work['product_ref'])
+        parent = self.store.runtime(db, key)
+        if (row.get('_product_work_key') != key or not isinstance(parent, dict)
+                or parent.get('key') != key or parent.get('owner') != owner
+                or parent.get('source') != 'internal:listing' or parent.get('product_ref') != work['product_ref']
+                or parent.get('state') != 'active' or parent.get('slot_held') is not True
+                or parent.get('_listing_program') or parent.get('_quota_pending') or parent.get('_retired_image_pending')
+                or admission_control(parent)['state'] != 'active' or not admission_control(parent)['slot_held']
+                or parent.get('fairness') != work.get('fairness')
+                or row.get('_requested_account_identity') not in (None, row['provider_account_identity'])
+                or not current_product_session(parent, row) or len(parent.get('members') or []) < 2
+                or parent['members'][-1] != {'kind':'image', 'owner':owner, 'request_id':rid,
+                                               'step_ref':work.get('step_ref')}):
+            return False
+        active = parent.get('active_session')
+        if active is not None and (not isinstance(active, dict)
+                or active.get('product_version') != parent.get('version', 1)
+                or not any(m.get('owner') == owner and m.get('request_id') == active.get('request_id')
+                           for m in parent.get('members', []) if isinstance(m, dict))):
+            return False
+        # The previous physical image may be an older, explicitly unsent
+        # :retry:N attempt. It does not advance the text cursor. Recover the
+        # same ordered chain already recognized by listing adoption; do not
+        # infer a retry from matching account or cursor alone.
+        cursor = len(parent['members']) - 2
+        earlier = []
+        while cursor >= 0 and isinstance(parent['members'][cursor], dict) and parent['members'][cursor].get('kind') == 'image':
+            member = parent['members'][cursor]
+            if member.get('owner') != owner or not isinstance(member.get('request_id'), str):
+                return False
+            old = self.store.read_receipt(db, 'image', owner, member['request_id'])
+            if not old or not proven_unsent_image_failure(old, now):
+                return False
+            earlier.insert(0, (member, old))
+            cursor -= 1
+        if cursor < 0:
+            return False
+        previous = parent['members'][cursor]
+        if (not isinstance(previous, dict) or previous.get('kind') != 'text'
+                or previous.get('owner') != owner or not isinstance(previous.get('request_id'), str)):
+            return False
+        prior = self.store.read_receipt(db, 'text', owner, previous['request_id'])
+        saved_prior = _saved_current_session_result(prior)
+        if (not saved_prior or prior.get('_product_work_key') != key
+                or prior.get('_source') != 'internal:listing'
+                or (prior.get('_product_work') or {}).get('step_ref') != previous.get('step_ref')
+                or any(prior.get(k) != row[k] for k in ('provider_binding_id','provider_account_identity',
+                        'client_conversation_id','conversation_id','parent_message_id'))):
+            return False
+        if earlier:
+            match = re.fullmatch(r'(direct-listing:[a-f0-9-]{36}:[0-9]{1,32}:[a-f0-9]{32}):retry:([1-9][0-9]*)', rid)
+            if (not match or int(match.group(2)) != len(earlier) + 1 or len(earlier) > 63
+                    or [m['request_id'] for m, _ in earlier] !=
+                       [match.group(1) if i == 1 else match.group(1) + ':retry:' + str(i)
+                        for i in range(1, len(earlier) + 1)]):
+                return False
+            try:
+                from services.listing_program_adoption import _check_edits
+                _check_edits(self.store, parent, earlier,
+                             {'request_id':rid, 'step_ref':work['step_ref']}, row, prior)
+            except (WorkLifecycleError, KeyError, ValueError, TypeError, OSError):
+                return False
+        for member in parent['members'][:-1]:
+            if (not isinstance(member, dict) or member.get('owner') != owner
+                    or member.get('kind') not in ('text', 'image')
+                    or not isinstance(member.get('request_id'), str)):
+                return False
+            other = self.store.read_receipt(db, member['kind'], owner, member['request_id'])
+            if (not other or other.get('_product_work_key') != key or _claims(other)
+                    or other.get('upstream_unfinished') or other.get('upstream_outcome') == 'unknown'):
+                return False
+        if row.get('_work_key'):
+            related = self.store.runtime(db, row['_work_key'])
+            if not isinstance(related, dict) or related.get('state') != 'active':
+                return False
+        try:
+            body = self._load_verified_input(db, 'image', owner, rid, row)
+            payload = body['payload']
+            identity = body.get('identity')
+            if (not isinstance(identity, dict) or identity.get('id') != owner
+                    or identity.get('role') != 'admin' or identity.get('external_image_client') is True
+                    or not isinstance(payload, dict)
+                    or not all(payload.get(k) == row[k] for k in (
+                    'provider_binding_id','provider_account_identity','client_conversation_id',
+                    'conversation_id','parent_message_id'))):
+                return False
+        except (CompletionError, KeyError, TypeError, ValueError):
+            return False
+        return True
+
     def start(self, kind, identity, request_id, *, allow_unconfirmed_retry=False,
               retry_not_sent_failure_at=None, original_only=False, read_only_original=False,
               trusted_bound_retry=False):
@@ -1932,6 +2066,7 @@ class GenerationCompletionService:
         from services.image_quota_successor import eligible_original, readable_reservation
         continuations = []
         listing_quota = []
+        legacy_image_wake = False
         # Account withdrawal is a separate local, never-sent proof; it does
         # not reinterpret a queued task as a quota failure or retry UNKNOWN.
         admission = getattr(self.text, "admission", None)
@@ -1987,6 +2122,16 @@ class GenerationCompletionService:
         with self.store.transaction() as db:
             for kind, owner, rid, row in self.store.claim_receipts(
                     db, statuses=("unknown", "failed", "error"), include_pending_completion=True):
+                if (kind == 'image' and not legacy_image_wake and stop is not None and not stop.is_set()
+                        and self._legacy_held_image_retry(db, owner, rid, row, float(self.clock()))):
+                    now = float(self.clock())
+                    row['_completion'] = {'state':'checking_original', 'started_at':now,
+                        'allow_unconfirmed_retry':False, 'max_extra_requests':0, 'next_at':now,
+                        'bound_retry':True}
+                    self._queue_not_sent(row, row['_completion'], now, 'image')
+                    self.store.write_receipt(db, kind, owner, rid, row)
+                    legacy_image_wake = True
+                    continue
                 if (kind == "image" and row.get("_retired_image_handoff") and row.get("status") == "error"
                         and stop is not None and not stop.is_set()
                         and self._resume_retired_upload(db, owner, rid, row, float(self.clock()))):
@@ -2048,6 +2193,8 @@ class GenerationCompletionService:
                             and due <= float(self.clock())
                             and ((child is None and not state.get("registered_id")) or eligible_original(child))):
                         continuations.append((owner, rid, state["replacement_id"]))
+        if legacy_image_wake:
+            self.text.admission.wake()
         for owner, rid in listing_quota:
             try:
                 with self.store.connect() as db:
