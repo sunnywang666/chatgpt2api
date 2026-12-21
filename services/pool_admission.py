@@ -4125,7 +4125,10 @@ class PoolAdmission:
             # Keep completed result bodies out of the writer-held claim path.
             # claim_receipts rehydrates only active/linked dependencies; public
             # reads and all writes still use canonical full receipts.
-            receipts = self.store.claim_receipts(db)
+            # A SQLite step for every historical row repeatedly yields the
+            # interpreter while we own the writer. Use the same bounded pages
+            # as the resource view, freshly read in this claim transaction.
+            receipts = self.store.claim_receipts(db, dashboard=True)
             # Quarantine contradictory legacy queues before either scheduling expiry
             # or the planner can reinterpret them as permission for a first send.
             for kind, owner, request_id, r in receipts:
@@ -4137,7 +4140,7 @@ class PoolAdmission:
             self._recover_claims(db, receipts, now)
             # Both reconcilers mutate the same parent objects they persist.
             # No out-of-transaction metadata is reused for this decision.
-            product_state = product_work.state_snapshot(self.store, db)
+            product_state = self.store.dashboard_runtime(db, "product_work:%")
             product_work.reconcile_paused_admission_slots(self.store, db, receipts, now=now, parents=product_state)
             bind_waiting_threads(self.store, db, receipts)
             from services.text_task_service import bind_waiting_public_sessions
