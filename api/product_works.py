@@ -239,6 +239,27 @@ class AdoptProductWork(BaseModel):
     members: list[AdoptMember] = Field(min_length=1, max_length=200)
 
 
+def _retired_text_write(store, db, owner, receipt):
+    """Route the saved physical turn back to the caller's original write."""
+    from services.listing_program import retired_turn_id
+    from services.text_account_handoff import FIELD, QUEUED_MODE, order_link
+
+    original_id = receipt.get("_supersedes_request_id")
+    if (not isinstance(original_id, str) or not original_id or receipt.get("_listing_program")
+            or (receipt.get(FIELD) or {}).get("mode") != QUEUED_MODE
+            or receipt.get("request_id") != retired_turn_id(original_id)):
+        return None
+    original = store.read_receipt(db, "text", owner, original_id)
+    if (original and original.get("status") == "cancelled"
+            and original.get("error_code") == "PRODUCT_WORK_STEP_CANCELLED"
+            and original.get("_submission_started") is False and original.get("upstream_outcome") == "not_sent"
+            and original.get("upstream_unfinished") is False and not original.get("_executing")
+            and not original.get("_turn_reserved") and original.get("_product_work") == receipt.get("_product_work")
+            and order_link(original, receipt)):
+        return original_id
+    return None
+
+
 def _ready_turns(store, identity, owner, source, organization_id, keys, *, include_waiting=False):
     from api.task_events import receipt_state
     from services.product_work import current_turn
@@ -288,6 +309,10 @@ def _ready_turns(store, identity, owner, source, organization_id, keys, *, inclu
                                          receipt["_product_work"]["step_ref"])
                     if match:
                         turn["write_attempt_id"] = match[1]
+                elif not archived and state["result_ready"] and receipt.get("_supersedes_request_id"):
+                    original_id = _retired_text_write(store, db, owner, receipt)
+                    if original_id:
+                        turn["write_attempt_id"] = original_id
                 ready.append(turn)
             except (HTTPException, ValueError, TypeError, AttributeError, KeyError, WorkLifecycleError):
                 # One malformed legacy receipt cannot suppress other products.
