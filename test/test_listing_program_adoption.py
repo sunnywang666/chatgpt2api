@@ -1752,6 +1752,117 @@ def _rich_listing_plan(monkeypatch):
     monkeypatch.setitem(PLAN["media"][0], "data", "data:image/png;base64," + base64.b64encode(picture).decode())
 
 
+def test_program_picture_encoding_leaves_the_receipt_writer_available(runtime, monkeypatch):
+    import sqlite3
+    from services import task_store
+    from test.test_listing_program import begin, next_turn
+
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    begin(runtime)
+    encode = task_store._dump_input
+    observations = []
+
+    def observe(handle, packed, **kwargs):
+        if kwargs["compact"]:
+            with sqlite3.connect(store.path, timeout=0) as other:
+                other.execute("BEGIN IMMEDIATE")
+                assert not other.execute("SELECT 1 FROM requests WHERE owner=? AND id=?",
+                                         (OWNER, ORIGINAL)).fetchone()
+                observations.append(set(store.input_dir.iterdir()))
+        return encode(handle, packed, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_store, "_dump_input", observe)
+        claim = next_turn(runtime)
+    assert len(observations) == 1 and claim.request_id == ORIGINAL
+    name = receipt(runtime, "text", OWNER, ORIGINAL)["_input_ref"]
+    path = store.input_dir / name
+    assert path not in observations[0]
+    body = store.load_input(name)
+    assert body["client_request_id"] == ORIGINAL
+    assert path.read_bytes() == (store.input_dir / store.save_input(body, listing_turn=True)).read_bytes()
+
+
+def test_pause_during_program_encoding_leaves_no_turn_file_and_resumes_once(runtime, monkeypatch):
+    from services import task_store
+    from test.test_listing_program import PRIOR, begin, next_turn, series_answer
+    from test.test_original_procurement_intake import _series_controls
+
+    _rich_listing_plan(monkeypatch)
+    _, _, store, pool, text, images = runtime
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    control, identity = _series_controls(runtime)
+    key, = p.ready_keys(store)
+    files = set(store.input_dir.iterdir())
+    encode = task_store._dump_input
+    paused = {}
+
+    def pause(handle, packed, **kwargs):
+        result = encode(handle, packed, **kwargs)
+        if kwargs["compact"]:
+            paused.update(control.admission_control(identity, PRODUCT, True, 0)["admission_control"])
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_store, "_dump_input", pause)
+        with pytest.raises(WorkLifecycleError, match="LISTING_PROGRAM_CONFLICT"):
+            p.advance_one(text, images, key, rules)
+    assert paused["state"] == "paused" and not p.ready_keys(store)
+    assert set(store.input_dir.iterdir()) == files
+    with store.connect() as db:
+        assert not store.read_receipt(db, "text", OWNER, PRIOR)
+    control.admission_control(identity, PRODUCT, False, paused["version"])
+    assert next_turn(runtime).request_id == PRIOR
+    assert pool.claim_next() is None
+
+
+def test_program_turn_sync_failure_rolls_back_member_and_can_resume(runtime, monkeypatch):
+    import errno
+    import os
+    import stat
+    from test.test_listing_program import begin, next_turn
+
+    _rich_listing_plan(monkeypatch)
+    store, pool, text, images = runtime[2:]
+    begin(runtime)
+    key, = p.ready_keys(store)
+    files = set(store.input_dir.iterdir())
+    sync = os.fsync
+
+    def disk_full(fd):
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size > 4096:
+            raise OSError(errno.ENOSPC, "turn sync")
+        return sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", disk_full)
+        with pytest.raises(OSError, match="turn sync"):
+            p.advance_one(text, images, key, rules)
+    assert set(store.input_dir.iterdir()) == files
+    assert p.ready_keys(store) == [key] and pool.claim_next() is None
+    with store.connect() as db:
+        assert not store.read_receipt(db, "text", OWNER, ORIGINAL)
+    assert next_turn(runtime).request_id == ORIGINAL
+    assert pool.claim_next() is None
+
+
+def test_program_turn_streams_when_prompt_exceeds_encoding_buffer(runtime, monkeypatch):
+    from services import task_store
+    store = runtime[2]
+    monkeypatch.setattr(task_store, "_TURN_BUFFER_LIMIT", 512 * 1024)
+    body = {"picture": "data:image/png;base64," + "x" * (256 * 1024), "prompt": "z" * (300 * 1024)}
+    files = set(store.input_dir.iterdir()) if store.input_dir.exists() else set()
+    write = store.listing_turn_writer(body)
+    assert not store.input_dir.exists() or set(store.input_dir.iterdir()) == files
+    name = write()
+    assert store.load_input(name) == body
+    original = store.input_dir / store.save_input(body, listing_turn=True)
+    assert (store.input_dir / name).read_bytes() == original.read_bytes()
+
+
 @pytest.mark.parametrize("expanded", [False, True])
 def test_saved_turns_share_original_media_only_after_the_answer_and_keep_every_stage(runtime, monkeypatch, expanded):
     import json

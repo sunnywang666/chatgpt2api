@@ -7028,7 +7028,8 @@ class TextTaskService:
         raise WorkLifecycleError("PROCUREMENT_ORIGINAL_UNPROVEN")
 
     def _submit_prepared(self, owner, body, *, source=None, _resume_absent_successor=False,
-                         _original_procurement=None, _series=None, _series_next=None, _activation=None):
+                         _original_procurement=None, _series=None, _series_next=None, _activation=None,
+                         _program_turn=False):
         from services.durable_forward import dispatch_model
         from services.workflow_scheduling import normalize_scheduling
         if "_scheduling" in body:
@@ -7070,6 +7071,7 @@ class TextTaskService:
                     raise WorkLifecycleError("PRODUCT_WORK_LEGACY_REQUIRED", 400)
 
         request_id, request_hash = self._submission_identity(owner, body)
+        write_turn = self.store.listing_turn_writer(body) if _program_turn else None
         receipt = {"request_id": request_id, "client_conversation_id": body["client_conversation_id"],
                    "_route": body.get("_route", "chat"), "_operation": body.get("_operation", "text"),
                    "_forward_protocol": "editable_file" if body.get("_editable") else (body.get("_forward") or {}).get("protocol"),
@@ -7201,10 +7203,10 @@ class TextTaskService:
                 assigned_sequence = self.store.next_sequence(db)
                 if expected_native_sequence is not None and assigned_sequence != expected_native_sequence:
                     raise ConversationBindingError("native no-final acceptance order changed", code="CHAT_SUPERSEDE_INVALID")
-                retained = (_activation["inputs"][0] if _activation is not None
-                            else self.store.save_input(body, listing_turn=source == "internal:listing"))
-                receipt.update({"_input_ref": retained,
-                                "_sequence": assigned_sequence,
+                if write_turn is None:
+                    receipt["_input_ref"] = (_activation["inputs"][0] if _activation is not None
+                                             else self.store.save_input(body, listing_turn=source == "internal:listing"))
+                receipt.update({"_sequence": assigned_sequence,
                                 "_source": source or "key:" + owner,
                                 "_input_bytes": _retained_size(body),
                                 "_turn_reserved": False,
@@ -7274,6 +7276,11 @@ class TextTaskService:
                 if parent is None:
                     ensure_work(self.store, db, "text", owner, request_id, receipt,
                                 source=receipt["_source"], scheduling=receipt.get("_scheduling"))
+                # A pause or a newer answer may have won while encoding.
+                # Only publish this private input after the existing member checks.
+                if write_turn is not None:
+                    receipt["_input_ref"] = write_turn()
+                    write_turn = None
                 self.store.insert_text_request(db, owner, request_id, request_hash, receipt)
                 if _original_procurement is not None or _activation is not None:
                     from services.original_procurement import spend_scope
