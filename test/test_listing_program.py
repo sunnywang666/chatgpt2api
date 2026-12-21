@@ -11,6 +11,7 @@ from services.product_work import ProductWorkService
 from services.work_lifecycle import WorkLifecycleError
 from test.test_original_procurement_intake import OWNER, ORIGINAL, PRIOR, JOB, PRODUCT, FAIR, SOURCE, make_turn, series_answer
 from test.test_product_work_admission import runtime, receipt as row, update_receipt, text_submit
+from test.test_bound_text_archive import bound_chat
 
 IMAGE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 SHA = hashlib.sha256(IMAGE).hexdigest()
@@ -2978,6 +2979,151 @@ def _ask_missing_evidence(action, body):
     assert body["receipts"][-1]["result"] == "I received the last batch."
     return {"state": "next", "step": {"stage": "diagnose", "stepId": "source-facts:clarify",
                                       "images": [], "prompt": "Return the missing judgments only."}}
+
+
+def _rejected_judgment(runtime):
+    clock, _, store, pool, text, images = runtime
+    key = _unfinished_judgment(runtime)
+    assert program.advance_one(text, images, key, _ask_missing_evidence)
+    claim = pool.claim_next()
+    claim.before_send()
+    rid = claim.request_id
+    r = row(runtime, "text", OWNER, rid)
+    update_receipt(runtime, "text", OWNER, rid, status="failed", error_code="RESULT_UNRECOVERABLE",
+                   upstream_outcome="unknown", _submission_started=True, _submission_parent_message_id=r["parent_message_id"],
+                   _execution_wait_ended_at=clock.now, _attempt_finished_at=clock.now,
+                   _attempt_reason="ORIGINAL_REQUEST_MESSAGE_NOT_FOUND", recovery_reason="REQUEST_MESSAGE_NOT_FOUND",
+                   _turn_reserved=False, _executing=False, _claim_id=None, _claim_until=None, recovery_next_at=None,
+                   recovery_no_result_reads=3, original_failure_phase="stream_open", original_exception_category="http",
+                   original_upstream_request_stage="conversation", original_http_status=413,
+                   _execution_timeline=[{"stage": name, "at":clock.now} for name in (
+                       "accepted","execution_claimed","send_guard_passed","send_call_started",
+                       "response_headers_received","task_finished")])
+    clock.now += 350
+    return key, rid, row(runtime, "text", OWNER, rid)
+
+
+def test_only_the_rejected_clarification_can_resume_once(runtime):
+    _, _, store, pool, text, _ = runtime
+    one_slot(runtime)
+    key, rid, before = _rejected_judgment(runtime)
+    assert program.waiting_text_keys(store) == [key]
+    with ThreadPoolExecutor(2) as threads:
+        assert sorted(threads.map(lambda _: program.recover_waiting_text(text, key), range(2))) == [False, True]
+    reserved = row(runtime, "text", OWNER, rid)
+    assert reserved["_missing_successor_resume"]["prior"] == before
+    assert reserved["_input_ref"] == before["_input_ref"]
+    assert reserved["request_message_id"] == before["request_message_id"]
+    assert pool._claim_held(key).request_id == rid
+    assert not program.recover_waiting_text(text, key)
+    assert not pool.claim_next()
+
+
+@pytest.mark.parametrize("change", [
+    {"original_http_status": 200}, {"original_failure_phase":"cursor_read"}, {"recovery_no_result_reads":2},
+    {"_attempt_reason":"ORIGINAL_RESULT_NO_FINAL"}, {"recovery_reason":"REQUEST_RESULT_NOT_FOUND"},
+    {"_recovery_paused":True}, {"recovery_claim_id":"reader"}, {"_send_hold":True},
+    {"_recovery_claim_id":"private-read"}, {"data":["output"]}, {"result_file_ids":["asset"]},
+    {"_supersedes_request_id":"other"}, {"provider_account_identity":"another"},
+    {"_execution_timeline":[{"stage":"send_call_started"},{"stage":"first_output"}]},
+    {"parent_message_id":"another"}, {"_missing_successor_resume":{}}, {"content":"late answer"},
+])
+def test_rejected_clarification_excludes_other_stops(runtime, change):
+    key, rid, _ = _rejected_judgment(runtime)
+    update_receipt(runtime, "text", OWNER, rid, **change)
+    before = row(runtime, "text", OWNER, rid)
+    assert not program.recover_waiting_text(runtime[4], key)
+    assert row(runtime, "text", OWNER, rid) == before
+    assert not runtime[3].claim_next()
+
+
+@pytest.mark.parametrize("late", ["none", "initial", "before_send", "unavailable", "lost_response"])
+def test_rejected_clarification_checks_the_bound_chat_before_any_send(runtime, bound_chat, monkeypatch, late):
+    import services.conversation_binding_service as binding
+    from services.request_context import current_request
+    from test.test_unknown_turn_recovery import document
+    _, _, store, pool, text, _ = runtime
+    key, rid, before = _rejected_judgment(runtime)
+    assert program.recover_waiting_text(text, key)
+    parent = before["parent_message_id"]
+    chat = before["conversation_id"]
+    bound_chat.accounts.get_bound_account_identity.return_value = before["provider_account_identity"]
+    sent, reads = [], []
+
+    def get(backend, conversation, **kwargs):
+        assert conversation == chat
+        reads.append(len(sent))
+        if late == "unavailable":
+            raise TimeoutError
+        if late == "initial" or (late == "before_send" and len(reads) > 1):
+            value = document(before)
+            value["mapping"][before["request_message_id"]]["parent"] = parent
+            value["mapping"][value["current_node"]]["message"]["content"]["parts"] = ["original answer"]
+            return {**value, "is_archived":False}
+        return deepcopy(bound_chat.document)
+
+    bound_chat.document = {"conversation_id":chat, "is_archived":False, "current_node":parent,
+        "mapping":{parent:{"message":{"id":parent, "author":{"role":"assistant"},
+                                      "status":"finished_successfully", "end_turn":True}}}}
+
+    def events(backend, **kwargs):
+        assert kwargs["conversation_id"] == chat and kwargs["parent_message_id"] == parent
+        assert kwargs["messages"] == store.load_input(before["_input_ref"])["messages"]
+        backend.text_pre_send_check(None)
+        current_request.get().before_send()
+        attempt = backend.text_request_message_id
+        sent.append(attempt)
+        assert row(runtime, "text", OWNER, rid)["_missing_successor_resume"]["state"] == "submitted"
+        backend.text_cursor_callback({"request_parent_message_id":parent,"_submission_parent_message_id":parent})
+        result = document({**before, "request_message_id":attempt})
+        result["mapping"][attempt]["parent"] = parent
+        result["mapping"][result["current_node"]]["message"]["content"]["parts"] = ["fresh answer"]
+        bound_chat.document = {**result, "is_archived": False}
+        if late == "lost_response":
+            raise TimeoutError("after confirmed POST")
+        yield {"type":"conversation.delta", "conversation_id":chat, "delta":"fresh answer"}
+
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", get)
+    monkeypatch.setattr(binding, "conversation_events", events)
+    text.runner = bound_chat.service.complete_text
+    pool.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    pool.execute(pool.claim_next())
+    found = row(runtime, "text", OWNER, rid)
+    marker = found["_missing_successor_resume"]
+    assert found["request_message_id"] == before["request_message_id"]
+    assert found["provider_account_identity"] == before["provider_account_identity"]
+    assert marker["prior"] == before and not program.recover_waiting_text(text, key)
+    assert sent == ([marker["request_message_id"]] if late in ("none", "lost_response") else []), (reads, found.get("error_code"))
+    if late in ("none", "initial"):
+        assert found["status"] == "succeeded", (found.get("error_code"), reads)
+        assert found["content"] == ("fresh answer" if late == "none" else "original answer")
+        assert program.ready_keys(store) == [key], {k:found.get(k) for k in (
+            "_submission_started","_upstream_terminal","_turn_end_evidence","_claim_id","_claim_until",
+            "parent_message_id","request_parent_message_id","_execution_wait_ended_at","upstream_outcome")}
+    elif late in ("before_send", "lost_response"):
+        assert found["status"] == "unknown"
+        if late == "before_send":
+            assert marker["result_source"] == "original"
+        else:
+            assert marker["state"] == "submitted" and not pool.claim_next()
+        def read_original(receipt):
+            assert receipt["request_message_id"] == (before if late == "before_send" else marker)["request_message_id"]
+            return binding.ConversationBindingService._read_text_request_result(
+                None, receipt, document=get(None, chat))
+        text.recovery_reader = read_original
+        assert text.read(OWNER, rid)["status"] == "succeeded"
+        answer = row(runtime, "text", OWNER, rid)
+        from services.listing_sequence import listing_text_ended
+        assert answer["_turn_reserved"] is False
+        assert answer["request_message_id"] == before["request_message_id"]
+        assert answer["_missing_successor_resume"]["state"] == "recovered"
+        assert listing_text_ended(answer), {k: answer.get(k) for k in ("_turn_end_evidence", "_upstream_terminal",
+            "request_message_id", "parent_message_id", "request_parent_message_id", "_submission_started",
+            "upstream_outcome","error_code","_executing","_turn_reserved","_claim_id","upstream_unfinished")}
+        assert program.ready_keys(store) == [key]
+        assert not pool.claim_next()
+    else:
+        assert found["status"] == "queued" and marker["state"] == "reserved"
 
 
 def test_missing_judgment_continues_original_chat_once_and_can_refresh_prices(runtime):

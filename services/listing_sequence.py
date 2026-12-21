@@ -287,7 +287,12 @@ def listing_text_ended(row):
                                                  row.get("request_parent_message_id"))):
         return False
     from services.text_task_service import TextTaskService
-    verified, error, _, _ = TextTaskService._safe_recovery_result(row, row)
+    # A rejected clarification retains the first message ID for audit, but
+    # a recovered answer must end the exact user node that was accepted.
+    target = row
+    if row.get("_listing_program") and row.get("_missing_successor_resume"):
+        target = TextTaskService._missing_successor_recovery_receipt(row, saved_result=True) or row
+    verified, error, _, _ = TextTaskService._safe_recovery_result(row, target)
     return not error and bool((verified or {}).get("_turn_end_evidence"))
 
 

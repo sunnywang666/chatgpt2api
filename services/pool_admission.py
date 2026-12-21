@@ -4193,7 +4193,9 @@ class PoolAdmission:
                     or row.get("_work_key") or row.get("_scheduling") or row.get("_forward_protocol")
                     or row.get("_supersedes_incomplete") or row.get("_completion_of")
                     or row.get("_retired_image_reservation") or row.get("_confirmed_terminal_successor")
-                    or row.get("_missing_successor_resume") or row.get("_image_thread_waiting_reason")
+                    or (row.get("_missing_successor_resume") and
+                        (kind != "text" or not row.get("_listing_program") or row.get("_supersedes_request_id")))
+                    or row.get("_image_thread_waiting_reason")
                     or row.get("_public_previous_waiting") or original_send_uncertain(kind, row)
                     or expected_send_count(row) != 1):
                 continue
@@ -5241,15 +5243,22 @@ class PoolAdmission:
                             self.store, db, context.owner, r, now):
                         raise AdmissionLost("missing-node retry ordering changed before send")
                     missing_node_image_id = r[TextTaskService.MISSING_NODE_RETRY_FIELD]
+            if context.kind == "text" and "_missing_successor_resume" in r:
+                from services.text_task_service import TextTaskService
                 missing_attempt = TextTaskService._missing_successor_attempt(r)
-                if "_missing_successor_resume" in r and missing_attempt is None:
-                    raise AdmissionLost("missing-successor resend marker is invalid")
-                if missing_attempt:
-                    if missing_attempt["state"] != "reserved":
-                        raise AdmissionLost("missing-successor resend was already consumed")
-                    r["_missing_successor_resume"] = {
-                        **missing_attempt, "state": "submitted", "submitted_at": now,
-                    }
+                if not missing_attempt or missing_attempt["state"] != "reserved":
+                    raise AdmissionLost("missing-successor resend has no unused reservation")
+                if not r.get("_supersedes_request_id"):
+                    from services.listing_program import current_waiting_text
+                    if (not r.get("_listing_program") or not r.get("_product_work_key")
+                            or not current_waiting_text(self.store, db, context.owner, context.request_id, r)
+                            or not TextTaskService._unsent_missing_successor(r)
+                            or not TextTaskService._workbench_derived_mode_eligible(
+                                missing_attempt["prior"], "413_request_missing", now)):
+                        raise AdmissionLost("rejected listing message changed before send")
+                r["_missing_successor_resume"] = {
+                    **missing_attempt, "state": "submitted", "submitted_at": now,
+                }
             if context.kind == "text" and (r.get("_codex_rejected_retry_of")
                                            or getattr(context, "expected_codex_rejected_retry", None)):
                 from services.codex_text_fallback import validate_rejected_retry_before_send

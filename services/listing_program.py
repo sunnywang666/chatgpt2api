@@ -1351,6 +1351,12 @@ def waiting_text_keys(store):
             "AND json_extract(r.receipt,'$._submission_started')=0 "
             "AND nullif(json_extract(r.receipt,'$.provider_account_identity'),'') IS NOT NULL "
             "AND nullif(json_extract(r.receipt,'$.provider_binding_id'),'') IS NOT NULL "
+            "OR (json_extract(r.receipt,'$.status')='failed' "
+            "AND json_extract(r.receipt,'$.original_http_status')=413 "
+            "AND json_extract(r.receipt,'$.recovery_reason')='REQUEST_MESSAGE_NOT_FOUND' "
+            "AND json_extract(r.receipt,'$._attempt_reason')='ORIGINAL_REQUEST_MESSAGE_NOT_FOUND' "
+            "AND json_type(r.receipt,'$._missing_successor_resume') IS NULL "
+            "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify') "
             "OR json_extract(r.receipt,'$.status')='succeeded' "
             "AND (json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))>1 "
             "OR (json_type(r.receipt,'$._turn_end_evidence')='object' "
@@ -1407,6 +1413,57 @@ def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
             checks[offer.account] = min(checks.get(offer.account, due), due)
 
 
+def _rejected_clarification(text, key, state, old):
+    """A rejected clarification is the same pending step, never another product or question."""
+    from services.account_exit import _key as archive_key
+
+    turns, owner = state["turns"], state["owner"]
+    tail = turns[-1]
+    rid = tail["rid"]
+    reads = old.get("recovery_no_result_reads")
+    if (len(turns) < 2 or tail.get("step") != _CLARIFY or tail.get("stage") != "diagnose"
+            or tail.get("quota_ids") or old.get("request_id") != rid or old.get("_product_work_key") != key
+            or not text._stopped_missing_successor(old)
+            or not text._workbench_derived_mode_eligible(old, "413_request_missing", text._now())
+            or type(reads) is not int or reads < text.UNRECOVERABLE_QUALIFIED_READS
+            or "_missing_successor_resume" in old
+            or any(old.get(k) for k in ("_claim_id", "recovery_claim_id", "_recovery_claim_id", "_text_account_handoff",
+                     "_supersedes_request_id", "_archived_account_exit", "_send_hold", "_upstream_terminal",
+                     "_turn_end_evidence", "content", "result", "data", "result_file_ids", "result_sediment_ids",
+                     "_retry_cursor", "upstream_unfinished"))):
+        return False
+    timeline = old["_execution_timeline"]
+    if (not all(isinstance(e, dict) for e in timeline)
+            or sum(e.get("stage") == "send_call_started" for e in timeline) != 1
+            or any(e.get("stage") in ("first_output", "artifact_saved") for e in timeline)):
+        return False
+    # Only this text-only prompt may be reused. No attachment or earlier
+    # round is sent again. Read the immutable input outside the writer.
+    store = text.store
+    body = store.load_input(old["_input_ref"])
+    step = store.load_input(tail["descriptor"])
+    if (not isinstance(body, dict) or not isinstance(step, dict) or _digest(step) != tail["descriptor_digest"]
+            or step.get("stepId") != _CLARIFY or step.get("images")
+            or body.get("messages") != [{"role":"user", "content":_prompt_parts(step["prompt"], [])}]
+            or body.get("product_work") != old.get("_product_work") or body.get("supersedes_request_id")
+            or any(body.get(k) != old.get(k) or not body.get(k) for k in (*_CURSOR, "client_conversation_id"))
+            or old.get("_submission_parent_message_id") not in (None, body["parent_message_id"])):
+        return False
+    with store.transaction() as db:
+        row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?", (owner, rid)).fetchone()
+        if (not row or json.loads(row[1]) != old or text._submission_identity(owner, body) != (rid, row[0])
+                or text.admission._stop.is_set() or store.runtime(db, _PROGRAM + key) != state
+                or not current_waiting_text(store, db, owner, rid, old)
+                or not owns_program_place(store, db, None, "text", owner, rid, old)
+                or store.runtime(db, archive_key(old))):
+            return False
+        prior = _verify_chain(store, db, key, {**state, "turns":turns[:-1]})[-1]
+        if any(prior.get(k) != body[k] for k in (*_CURSOR, "client_conversation_id")):
+            return False
+        text._reserve_missing_message(db, owner, rid, old)
+    return True
+
+
 def recover_waiting_text(text, key):
     """Move an unsent turn inside the pool. The caller never chooses an account."""
     store = text.store
@@ -1432,6 +1489,8 @@ def recover_waiting_text(text, key):
             old = store.read_receipt(db, "text", owner, ids[-1])
             from services.account_exit import _key as archive_key
             archived = old and store.runtime(db, archive_key(old))
+    if state and len(ids) == 1 and old and old.get("status") == "failed" and not archived:
+        return _rejected_clarification(text, key, state, old)
     if state and len(ids) == 1 and old and old.get("status") == "succeeded":
         # A final may be saved after the startup pass or while the original
         # sender is still retiring. Reuse the same local notification once
@@ -1675,6 +1734,8 @@ class ListingExecutor:
                 # handoff needs ordinary admission immediately.
                 wake_admission = recover_waiting_text(self.text, key)
                 delay = 5
+                if wake_admission and admission.listing_executor is self and admission._thread is not None:
+                    admission.continue_held(key)
             elif admission.listing_executor is self and admission._thread is not None:
                 # The next turn is durable. Continue it here without waiting
                 # for unrelated first sends or their model discovery to finish.
