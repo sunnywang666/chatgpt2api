@@ -3506,14 +3506,26 @@ class PoolAdmission:
         before_stop.pop("upstream_outcome")
         if original_send_uncertain("text", before_stop):
             return False
+        return self._current_unopened_turn(db, owner, request_id, r)
+
+    def _current_unopened_turn(self, db, owner, request_id, r):
         parent = self.store.runtime(db, r["_product_work_key"])
         # The active session identifies an account, not the saved reply
         # that precedes this request. Check the cursor after a switch too.
         if len(parent.get("members", [])) > 1:
             previous = parent["members"][-2]
             saved = self.store.read_receipt(db, previous["kind"], owner, previous["request_id"])
-            if (not saved or saved.get("status") != ("succeeded" if previous["kind"] == "text" else "success")
-                    or saved.get("_product_work_key") != r["_product_work_key"] or previous.get("owner") != owner
+            if (not saved or saved.get("_product_work_key") != r["_product_work_key"]
+                    or previous.get("owner") != owner):
+                return False
+            if r.get("_text_account_handoff"):
+                # The first turn on a replacement account starts a new chat.
+                # Its predecessor is the replaced request, not a saved reply.
+                from services.text_account_handoff import order_link
+                if (previous["kind"] != "text" or not order_link(saved, r)
+                        or r.get("conversation_id") or r.get("request_parent_message_id")):
+                    return False
+            elif (saved.get("status") != ("succeeded" if previous["kind"] == "text" else "success")
                     or any(not r.get(field) or r[field] != saved.get(field) for field in (
                     "client_conversation_id", "provider_binding_id", "provider_account_identity", "conversation_id"))
                     or not saved.get("parent_message_id")
@@ -3573,6 +3585,8 @@ class PoolAdmission:
                     self.store.write_receipt(db, kind, owner, request_id, r)
                 continue
             if deadline > now:
+                continue
+            if unopened and not self._current_unopened_turn(db, owner, request_id, r):
                 continue
             if not unopened and original_send_uncertain(kind, r):
                 _retain_uncertain_original(kind, owner, request_id, r)
@@ -5531,13 +5545,15 @@ class PoolAdmission:
                     if (not original_send_uncertain(context.kind, r) and scheduling_time(r.get("_claim_until")) is not None
                             and r.get("error_code") in {"CONVERSATION_OUTCOME_UNKNOWN", "CONVERSATION_BINDING_UNAVAILABLE",
                                                         "IMAGE_RESOURCE_UNAVAILABLE"}):
-                        record_unsent_failure(context, r, float(self.clock()))
-                        if context.kind == "text" and self._unopened_listing(db, r, float(self.clock())):
-                            self._resume_unopened_listing(r)
-                        r.update(status="queued", _claim_id=None, _claim_until=0, _executing=False,
-                                 _turn_reserved=False, upstream_unfinished=False,
-                                 _ready_at=float(self.clock()) + 1)
-                        reset_unsent_image_attempt(context.kind, r)
+                        unopened = context.kind == "text" and self._unopened_listing(db, r, float(self.clock()))
+                        if not unopened or self._current_unopened_turn(db, context.owner, context.request_id, r):
+                            record_unsent_failure(context, r, float(self.clock()))
+                            if unopened:
+                                self._resume_unopened_listing(r)
+                            r.update(status="queued", _claim_id=None, _claim_until=0, _executing=False,
+                                     _turn_reserved=False, upstream_unfinished=False,
+                                     _ready_at=float(self.clock()) + 1)
+                            reset_unsent_image_attempt(context.kind, r)
                     self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
             # The durable terminal/unsent transition is now visible to the
             # planner.  Wake independent work before writing the optional

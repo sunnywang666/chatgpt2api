@@ -1951,7 +1951,7 @@ def test_text_handoff_keeps_more_than_eight_proved_turns(runtime, monkeypatch):
     assert [ref["request_id"] for ref in child["_text_account_handoff"]["context_refs"]] == ids[:-1]
 
 
-def answered_after_account_removal(runtime, monkeypatch, adopt_group=False):
+def answered_after_account_removal(runtime, monkeypatch, adopt_group=False, *, before_answer=None):
     import time
     from datetime import datetime
     from services import account_service as account_module
@@ -2008,6 +2008,8 @@ def answered_after_account_removal(runtime, monkeypatch, adopt_group=False):
         saved = row(runtime, "text", OWNER, child.request_id)
         assert [e["request_id"] for e in saved["_text_account_handoff"]["context_refs"]] == ids[:-1]
         assert len(store.load_input(saved["_input_ref"])["messages"]) == 2 * len(ids) - 1
+    if before_answer:
+        child = before_answer(child)
     series_answer(runtime, child)
     program.recover_waiting_text(text, key)
     assert program.ready_keys(store) == [key]
@@ -3180,6 +3182,63 @@ def stop_preparing_turn(runtime, old, phase):
         assert r["upstream_outcome"] == "unknown" and r["_submission_started"] is False
         store.write_receipt(db, "text", OWNER, second.request_id, r)
     return second
+
+
+@pytest.mark.parametrize("exit_path", ["claim_expired", "sender_exited"])
+@pytest.mark.parametrize("drift", [None, "request_parent_message_id", "conversation_id", "program_tail"])
+def test_recovering_an_unissued_turn_uses_only_the_current_reply_and_tail(runtime, exit_path, drift):
+    clock, _, store, pool, _, _ = runtime
+    begin(runtime)
+    first = next_turn(runtime)
+    series_answer(runtime, first)
+    old = next_turn(runtime)
+    observed = []
+
+    def interrupted(context, *_):
+        observed.append(context.request_id)
+        fault = dict(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN",
+                     original_failure_phase="runner", original_exception_category="other",
+                     upstream_unfinished=False)
+        if drift == "program_tail":
+            key = "listing_program:" + context.receipt()["_product_work_key"]
+            with store.transaction() as db:
+                state = store.runtime(db, key)
+                state["turns"][-1]["rid"] = "replacement"
+                store.set_runtime(db, key, state)
+        elif drift:
+            fault[drift] = "other"
+        update_receipt(runtime, "text", OWNER, context.request_id, **fault)
+
+    if exit_path == "sender_exited":
+        pool.register("text", interrupted)
+        pool.execute(old)
+    else:
+        interrupted(old)
+    assert observed == [old.request_id]
+    clock.now += pool.CLAIM_SECONDS + 1
+    claim = pool.claim_next() or pool.claim_next()
+    if drift:
+        assert claim is None
+        assert row(runtime, "text", OWNER, old.request_id)["status"] == "unknown"
+    else:
+        assert claim and claim.request_id == old.request_id and claim.claim != old.claim
+        assert claim.receipt()["request_parent_message_id"] == "response-" + first.request_id
+        assert claim.receipt()["_submission_started"] is False
+
+
+def test_unissued_handoff_starts_a_fresh_conversation_after_its_claim_expires(runtime, monkeypatch):
+    clock, _, _, pool, _, _ = runtime
+
+    def recover(child):
+        update_receipt(runtime, "text", OWNER, child.request_id, status="unknown",
+                       error_code="CONVERSATION_OUTCOME_UNKNOWN", original_failure_phase="runner",
+                       original_exception_category="other", upstream_unfinished=False)
+        clock.now += pool.CLAIM_SECONDS + 1
+        claim = pool.claim_next() or pool.claim_next()
+        assert claim and claim.request_id == child.request_id and claim.claim != child.claim
+        return claim
+
+    answered_after_account_removal(runtime, monkeypatch, before_answer=recover)
 
 
 @pytest.mark.parametrize("session_pointer", [False, True])
