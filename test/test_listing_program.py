@@ -2296,7 +2296,13 @@ def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypa
     clock, accounts, store, pool, text, images = runtime
     child, pending_id, key, other, ids, engine = answered_after_account_removal(runtime, monkeypatch, adopt_group)
     notice = _program_snapshot(store, OWNER, SOURCE, FAIR["organization_id"], [("text", child.request_id)], {})[0][key]
-    assert notice == {"program_id": ORIGINAL, "product_ref": PRODUCT, "state": "ready"}
+    expected = {"program_id": ORIGINAL, "product_ref": PRODUCT, "state": "ready"}
+    if adopt_group == "prepared":
+        # The provider switched accounts, but the observer still belongs to
+        # the original Content write, never the new physical child.
+        assert pending_id != child.request_id
+        expected["prepared_content_write_id"] = pending_id
+    assert notice == expected
     if adopt_group:
         assert program.advance_one(text, images, key, engine)
         following = pool.claim_next()
