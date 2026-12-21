@@ -1,7 +1,8 @@
 """Independent data and fake time; these are not production capacity samples."""
-import json
 import hashlib
+import json
 import multiprocessing
+import sqlite3
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -17,7 +18,8 @@ from services.account_service import AccountService
 from services.account_request_pacing import AccountRequestClock
 from services.model_service import ModelRoute
 from services.storage.json_storage import JSONStorageBackend
-from services.task_store import ReceiptProjection, SendHoldRejected, TaskStore
+from utils.log import logger
+from services.task_store import LocalWriterBusy, ReceiptProjection, SendHoldRejected, TaskStore
 from services.pool_admission import PoolAdmission
 from services.request_context import current_request, AdmissionLost, executing
 from services.text_task_service import TextTaskService
@@ -7805,6 +7807,80 @@ class AdmissionTests(unittest.TestCase):
             self.store.set_text_send_hold("happy", "deadline", False, expected_version=1)
         receipt = self.read("text", "happy", "deadline")
         self.assertEqual((receipt["status"], receipt["error_code"]), ("failed", "WAIT_DEADLINE_EXCEEDED"))
+
+
+class WriterDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = TaskStore(Path(self.temp.name) / 'tasks.sqlite')
+        self.store.initialize()
+
+    def test_fast_commit_and_rollback_are_unchanged_and_silent(self):
+        with patch.object(logger, 'info') as warning, patch.object(time, 'perf_counter', return_value=10.0):
+            with self.store.transaction() as db:
+                db.execute('INSERT INTO requests VALUES(?,?,?,?)', ('owner', 'rid', 'h', '{}'))
+            with self.assertRaisesRegex(ValueError, 'private value'):
+                with self.store.transaction() as db:
+                    db.execute('UPDATE requests SET receipt=?', ('{"status":"changed"}',))
+                    raise ValueError('private value')
+            with self.store.connect() as db:
+                self.assertEqual(db.execute('SELECT receipt FROM requests').fetchone()[0], '{}')
+            warning.assert_not_called()
+
+    def test_fifo_timeout_and_slow_writer_log_only_safe_metrics(self):
+        entered, release = threading.Event(), threading.Event()
+        errors = []
+        now = [10.0]
+
+        def holder():
+            try:
+                with self.store.transaction():
+                    entered.set()
+                    release.wait(5)
+            except BaseException as exc:
+                errors.append(exc)
+        with patch.object(logger, 'info') as warning, patch.object(time, 'perf_counter', side_effect=lambda: now[0]):
+            t = threading.Thread(target=holder)
+            t.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                with self.assertRaises(LocalWriterBusy):
+                    with self.store.transaction(busy_timeout_secs=.05, writer_deadline=time.monotonic()+.08):
+                        pass
+                now[0] += 1.05
+            finally:
+                release.set()
+                t.join(5)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(errors, [])
+            events = [call.args[0] for call in warning.call_args_list]
+            busy = next(event for event in events if event['error'] == 'local_writer_busy')
+            slow = next(event for event in events if event['error'] is None)
+            self.assertEqual(busy['queue_depth'], 1)
+            self.assertIsNone(busy['begin_ms'])
+            self.assertGreaterEqual(slow['body_ms'], 1000)
+            self.assertIsNotNone(slow['exit_ms'])
+            self.assertEqual(set(busy), {'event', 'caller', 'total_ms', 'connect_ms', 'queue_ms',
+                                         'begin_ms', 'body_ms', 'writer_ms', 'exit_ms', 'queue_depth', 'error'})
+            self.assertFalse(self.store._local_order.turns)
+            with self.store.transaction() as db:
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 0)
+
+    def test_sqlite_busy_has_no_exception_text(self):
+        with sqlite3.connect(self.store.path, isolation_level=None) as blocker:
+            blocker.execute('BEGIN IMMEDIATE')
+            try:
+                with patch.object(logger, 'info') as warning:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        with self.store.transaction(busy_timeout_secs=.05):
+                            pass
+                    event = warning.call_args.args[0]
+                    self.assertEqual(event['error'], 'sqlite_busy_or_locked')
+                    self.assertIsNotNone(event['begin_ms'])
+                    self.assertNotIn('locked', repr({k: v for k, v in event.items() if k != 'error'}))
+            finally:
+                blocker.execute('ROLLBACK')
 
 
 if __name__ == "__main__":
