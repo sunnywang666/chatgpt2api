@@ -817,6 +817,9 @@ def certificate(store, owner, ref):
     """Prove what actually completed. A read may never render a missing asset."""
     key = _name(owner, ref)
     with store.connect() as db:
+        # An archived handoff may be the first read after restart. Only a
+        # read-only snapshot may refresh the account view during verification.
+        db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         state = store.runtime(db, _PROGRAM + key)
         _require(state and state["owner"] == owner and state["ref"] == ref
@@ -1091,6 +1094,7 @@ def _record_market(store, key, state, body, rules):
              (not extra or len(extra) == 1 and extra[0]["kind"] == "text"
               and extra[0]["stage"] == "diagnose" and extra[0]["step"] == _CLARIFY))
     with store.connect() as db:
+        db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         _require(store.runtime(db, _PROGRAM + key) == state and _current(store, db, key, state))
         _verify_chain(store, db, key, state)
@@ -1124,6 +1128,7 @@ def advance_one(text, images, key, rules):
     """Process one acknowledged tail. The rules call holds no DB or account lock."""
     store = text.store
     with store.connect() as db:
+        db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         state = store.runtime(db, _PROGRAM + key)
         finish_only = state and state["status"] in ("completed", "skipped")

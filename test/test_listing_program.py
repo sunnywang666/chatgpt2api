@@ -1869,6 +1869,46 @@ def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypa
         else:
             assert following and following.request_id == ids[2]
         assert row(runtime, "text", OWNER, following.request_id)["provider_account_identity"] == other
+    else:
+        # The first scheduler read after restart has not yet seen a normal
+        # account operation. Only the recipient exists in the account file.
+        def reopen():
+            monkeypatch.setattr(account_module, "account_service", account_module.AccountService(accounts.storage))
+
+        observations = []
+
+        def observe(action, body):
+            if action == "market":
+                observations.append(len(body["receipts"]))
+                return {"state": "observed", "market": {"details": []}}
+            if action == "next" and len(body["receipts"]) == 2 and "market" not in body:
+                # The market preflight takes a separate snapshot after the rules call.
+                reopen()
+                return {"state": "market_required"}
+            return rules(action, body)
+
+        reopen()
+        seen = {ORIGINAL, pending_id, child.request_id}
+        for stage in STEPS[2:]:
+            following = next_turn(runtime, observe)
+            assert following and following.request_id not in seen
+            seen.add(following.request_id)
+            saved = row(runtime, following.kind, OWNER, following.request_id)
+            assert saved["provider_account_identity"] == other
+            (image_answer if stage == "image" else series_answer)(runtime, following)
+        assert next_turn(runtime) is None
+        result = program.certificate(store, OWNER, PRODUCT)
+        assert result["state"] == "completed"
+        assert observations == [2]
+        # Serving the first result read after another restart must not need a
+        # claim or a second conversation to warm the account view either.
+        reopen()
+        assert program.certificate(store, OWNER, PRODUCT) == result
+        assert pool.claim_next() is None
+        assert row(runtime, "text", OWNER, pending_id)["_submission_started"] is False
+        update_receipt(runtime, "text", OWNER, child.request_id, content="different reply")
+        with pytest.raises(WorkLifecycleError, match="LISTING_ORIGINAL_RESULT_CHANGED"):
+            program.certificate(store, OWNER, PRODUCT)
 
 
 @pytest.mark.parametrize("case", ["unknown", "paused", "no_target", "model_unknown", "restored_during_registration"])
