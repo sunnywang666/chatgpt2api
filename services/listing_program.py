@@ -1067,7 +1067,7 @@ def _submit(text, images, key, state, step, sources, envelope, cursor):
                 from services.listing_program_adoption import original_group_turn
                 body = original_group_turn(store, state, envelope, position, body)
             with locking_product_conversations([body], budget_seconds=0.2):
-                text._submit_prepared(state["owner"], body, source=_SOURCE)
+                text._submit_prepared(state["owner"], body, source=_SOURCE, _program_turn=True)
         else:
             _require(media and images is not None)
             identity = {"id": state["owner"], "role": "admin", "_trusted_source": _SOURCE,

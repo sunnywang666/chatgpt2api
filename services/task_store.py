@@ -652,6 +652,7 @@ def _unpack(value):
 # Same upper bound as the listing upload, including every occurrence of
 # an image. The private file can be much smaller than the original request.
 LISTING_STREAM_LIMIT = 256 * 1024 * 1024
+_TURN_BUFFER_LIMIT = 16 * 1024 * 1024
 
 
 def _pack_listing(body):
@@ -681,7 +682,7 @@ def _picture_chars(value):
     return 0
 
 
-def _dump_input(handle, packed, *, ascii_only, compact):
+def _dump_input(handle, packed, *, ascii_only, compact, buffer_limit=None):
     options = dict(ensure_ascii=ascii_only, separators=(",", ":"), allow_nan=False)
     if compact:
         # Base64 carries only six bits per character. Huffman coding removes
@@ -692,6 +693,8 @@ def _dump_input(handle, packed, *, ascii_only, compact):
         for chunk in encoder.iterencode(packed):
             part = chunk.encode()
             size += len(part)
+            if buffer_limit is not None and size > buffer_limit:
+                return False
             if size > LISTING_STREAM_LIMIT:
                 # The previous reader caps expanded gzip, but plain JSON
                 # always retains its existing limits and semantics.
@@ -701,7 +704,7 @@ def _dump_input(handle, packed, *, ascii_only, compact):
             handle.buffer.write(compressor.compress(part))
         else:
             handle.buffer.write(compressor.flush())
-            return
+            return True
     json.dump(packed, handle, **options)
 
 
@@ -1211,12 +1214,27 @@ class TaskStore:
             os.close(directory)
 
     def save_input(self, body, *, ensure_ascii=False, listing_media=False, listing_turn=False):
+        packed = _pack_listing(body) if listing_media else _pack(body)
+        compact = (listing_media or listing_turn) and _picture_chars(body) >= 256 * 1024
+        return self._write_input_file(lambda handle: _dump_input(
+            handle, packed, ascii_only=ensure_ascii or listing_media, compact=compact))
+
+    def listing_turn_writer(self, body):
+        """Encode in memory before joining the receipt writer queue. Publish only on insert."""
+        limit = _TURN_BUFFER_LIMIT
+        if 256 * 1024 <= _picture_chars(body) <= limit:
+            with io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as handle:
+                if _dump_input(handle, _pack(body), ascii_only=False, compact=True, buffer_limit=limit):
+                    data = handle.buffer.getvalue()
+                    return lambda: self._write_input_file(lambda dest: dest.buffer.write(data))
+        # Oversized inputs keep the original streaming path and limits.
+        return lambda: self.save_input(body, listing_turn=True)
+
+    def _write_input_file(self, write):
         if self.input_dir.is_symlink():
             raise ValueError("private input directory is not a real directory")
         self.input_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.input_dir, 0o700)
-        packed = _pack_listing(body) if listing_media else _pack(body)
-        compact = (listing_media or listing_turn) and _picture_chars(body) >= 256 * 1024
         name = uuid.uuid4().hex + ".json"
         with self.input_directory() as directory:
             fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=directory)
@@ -1224,7 +1242,7 @@ class TaskStore:
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     created = os.fstat(fd)
-                    _dump_input(handle, packed, ascii_only=ensure_ascii or listing_media, compact=compact)
+                    write(handle)
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.fsync(directory)
