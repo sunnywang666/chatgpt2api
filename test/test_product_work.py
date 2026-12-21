@@ -973,6 +973,65 @@ def test_get_read_snapshot_releases_transaction_when_projection_raises(runtime, 
         store.set_runtime(db, "product_work:test_after_failed_read", {"released": True})
 
 
+def test_selected_original_with_later_review_retires_sender_only_on_verified_close(runtime):
+    from services.image_task_service import _request_hash
+    service, lifecycle, store, now, calls, _, add = runtime
+    image = add("img", kind="image", conversation="chat", binding_status="bound",
+                _executing=True, _turn_reserved=False, _claim_id="ended", _claim_until=810.,
+                _completion={"state": "result_ready", "bound_retry": True, "same_request_retry": True,
+                             "selected_id": "img", "selected_at": 801., "next_at": None,
+                             "max_extra_requests": 0, "allow_unconfirmed_retry": False},
+                request_message_id="image-request", client_conversation_id="client",
+                upstream_outcome="generated", upstream_unfinished=False,
+                data=[{"b64_json": "aGVsbG8="}], result_file_ids=["saved"])
+    payload = {"prompt": "saved image", "provider_binding_id": "binding", "provider_account_identity": "account",
+               "client_conversation_id": "client", "conversation_id": "chat", "_product_work": image["_product_work"]}
+    image.update(mode="edit", request_hash=_request_hash("edit", payload),
+                 _input_ref=store.save_input({"mode": "edit", "payload": payload, "identity": IDENTITY}))
+    review = add("review", conversation="chat", client_conversation_id="client", _sequence=2,
+                 _submission_parent_message_id="parent-img", request_parent_message_id="parent-img",
+                 request_message_id="review-request", content="approved", binding_status="bound",
+                 _turn_reserved=False, _executing=False, _claim_id="review-ended", upstream_unfinished=False,
+                 _turn_end_evidence={"conversation_id": "chat", "request_message_id": "review-request",
+                                     "final_message_id": "parent-review", "observed_at": 915.})
+
+    def save(i=image, r=review):
+        with store.transaction() as db:
+            store.write_receipt(db, "image", "owner", "img", i)
+            store.write_receipt(db, "text", "owner", "review", r)
+
+    def original():
+        with store.connect() as db:
+            return store.read_receipt(db, "image", "owner", "img")
+
+    for change in ({"_claim_until": 1020.}, {"_claim_until": 950.}, {"_claim_until": None},
+                   {"_turn_reserved": True}, {"recovery_claim_id": "active"}, {"_recovery_paused": True},
+                   {"_completion": None}, {"data": []}, {"request_hash": "wrong"}, {"_input_ref": "missing"},
+                   *({"_completion": {**image["_completion"], key: val}} for key, val in (
+                       ("selected_id", "other"), ("selected_at", 930.), ("state", "pending"),
+                       ("replacement_id", "other"), ("next_at", 999.), ("allow_unconfirmed_retry", True)))):
+        save({**image, **change})
+        with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_TURN_UNFINISHED"):
+            service.close(IDENTITY, "P", results_saved=True)
+        assert original() == {**image, **change}
+    for change in ({"_submission_parent_message_id": "other"}, {"_turn_end_evidence": None},
+                   {"request_parent_message_id": "other"}, {"client_conversation_id": "other"},
+                   {"provider_account_identity": "other"}, {"_executing": True}, {"content": ""}):
+        save(r={**review, **change})
+        with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_TURN_UNFINISHED"):
+            service.close(IDENTITY, "P", results_saved=True)
+        assert original() == image
+    save()
+    before = service.get(IDENTITY, "P")
+    assert not before["blocked_reasons"] and original() == image
+    closed = service.close(IDENTITY, "P", results_saved=True, expected_version=before["version"])
+    assert closed["state"] == "closing" and not closed["admission_control"]["slot_held"]
+    assert original() == {**image, "_claim_id": None, "_claim_until": None, "_executing": False}
+    assert not calls and lifecycle.process_one()
+    assert calls == [("owner", "review", True)]
+    assert service.get(IDENTITY, "P")["state"] == "completed"
+
+
 def unsent_preparation_failure(phase="chat_requirements"):
     return dict(status="error", error_code="RESULT_UNRECOVERABLE", upstream_outcome="not_submitted",
                 _submission_started=False, upstream_submission_started=False, upstream_unfinished=False,
