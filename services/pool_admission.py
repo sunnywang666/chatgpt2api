@@ -719,14 +719,29 @@ def _same_waiting_projection(previous, proposed):
     if not isinstance(previous, dict) or not isinstance(proposed, dict):
         return previous == proposed
 
+    at_observation = object()
+
     def stable(value):
         result = dict(value)
         diagnostics = result.get("admission_diagnostics")
         if isinstance(diagnostics, dict):
-            result["admission_diagnostics"] = {
+            comparable = {
                 key: item for key, item in diagnostics.items()
                 if key not in {"observed_at", "snapshot_revision"}
             }
+            # A full resource with no pacing delay reports next_at=now on
+            # every poll. Compare that clock relative to its own snapshot,
+            # retaining the actual recorded times and all real deadlines.
+            observed = diagnostics.get("observed_at")
+            limits = diagnostics.get("resource_limits")
+            if isinstance(limits, list) and type(observed) in (int, float):
+                comparable["resource_limits"] = [
+                    {**limit, "next_at": at_observation}
+                    if (isinstance(limit, dict) and limit.get("blockers") == ["resource_full"]
+                        and limit.get("next_at_known") is True and limit.get("next_at") == observed)
+                    else limit for limit in limits
+                ]
+            result["admission_diagnostics"] = comparable
         return result
 
     return stable(previous) == stable(proposed)

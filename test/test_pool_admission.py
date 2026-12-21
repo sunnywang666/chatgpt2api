@@ -5593,6 +5593,38 @@ class AdmissionTests(unittest.TestCase):
         writes.assert_not_called()
         self.assertEqual(self.read("text", "happy", "blocked-diagnostic")["waiting"], initial)
 
+    def test_full_turn_poll_preserves_wait_until_capacity_or_real_pacing_changes(self):
+        self.submit("running")
+        running = self.admission.claim_next()
+        running.before_send()
+        self.submit("next")
+        self.assertIsNone(self.admission.claim_next())
+        initial = self.read("text", "happy", "next")["waiting"]
+        details = initial["admission_diagnostics"]
+        self.assertTrue(any(r["next_at"] == details["observed_at"] and r["blockers"] == ["resource_full"]
+                            for r in details["resource_limits"]))
+        with patch.object(self.store, "write_receipt", wraps=self.store.write_receipt) as writes:
+            self.clock.now += 1.25
+            self.assertIsNone(self.admission.claim_next())
+            writes.assert_not_called()
+        self.assertEqual(self.read("text", "happy", "next")["waiting"], initial)
+
+        # A real account deadline changes the blocker even while the turn is full.
+        deadline = self.clock.now + 5
+        self.admission.pacing = lambda account, now: {"next_at": deadline}
+        for extension in (0, 3):
+            deadline += extension
+            self.clock.now += 1
+            self.assertIsNone(self.admission.claim_next())
+            current = self.read("text", "happy", "next")["waiting"]
+            self.assertTrue(any(r.get("next_at") == deadline and "account_or_shared_pacing" in r["blockers"]
+                                for r in current["admission_diagnostics"]["resource_limits"]))
+        running.terminal(True)
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(self.read("text", "happy", "next")["waiting"]["next_check_at"], deadline)
+        self.clock.now = deadline
+        self.assertEqual(self.admission.claim_next().request_id, "next")
+
     def test_large_paused_queue_builds_one_offer_per_account_capability(self):
         """Paused history remains visible, but cannot multiply identical offers."""
         self.write_accounts(4)
