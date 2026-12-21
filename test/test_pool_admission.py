@@ -6964,6 +6964,32 @@ class AdmissionTests(unittest.TestCase):
             claims[1].before_send()
         self.assertFalse(self.calls)
 
+    def test_recording_progress_does_not_replan_but_a_real_turn_release_wakes_waiters(self):
+        self.submit("progress-only", source="internal:listing",
+                    product_work={"product_ref": "progress-product", "step_ref": "progress-copy"})
+        claim = self.admission.claim_next()
+        claim.before_send()
+        self.admission._event.clear()
+        before = self.admission.capacity_generation()
+        stages = ["send_call_started", "response_headers_received", "first_output", "stream_finished"]
+        for stage in stages:
+            claim.record_stage(stage)
+        saved = claim.receipt()
+        self.assertEqual([entry["stage"] for entry in saved["_execution_timeline"][-4:]], stages)
+        self.assertTrue(saved["_turn_reserved"])
+        self.assertEqual(self.admission.capacity_generation(), before)
+        self.assertFalse(self.admission._event.is_set())
+        claim.terminal(True)
+        self.assertFalse(claim.receipt()["_turn_reserved"])
+        self.assertEqual(claim.receipt()["_execution_timeline"][-1]["stage"], "upstream_terminal")
+        self.assertTrue(self.admission._event.is_set())
+        self.assertEqual(self.admission.capacity_generation(), before + 1)
+        self.admission._event.clear()
+        self.admission.update_claim(claim, _execution_timeline=claim.receipt()["_execution_timeline"],
+                                    _executing=False)
+        self.assertTrue(self.admission._event.is_set())
+        self.assertEqual(self.admission.capacity_generation(), before + 2)
+
     def test_claim_renewal_does_not_publish_a_new_product_turn_or_wake_the_planner(self):
         self.submit("lease-only", source="internal:listing",
                     product_work={"product_ref": "lease-product", "step_ref": "lease-source"})

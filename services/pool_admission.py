@@ -4472,7 +4472,10 @@ class PoolAdmission:
                 raise AdmissionLost("original task claim changed")
             r.update(changes)
             self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
-        self.wake()
+        # Only recording a stage does not change the available turns. The
+        # actual release, status change or handoff wakes the planner itself.
+        if changes.keys() != {"_execution_timeline"}:
+            self.wake()
 
     def renew_claim(self, context, *, busy_timeout_secs=None, writer_deadline=None, cancelled=None):
         """Extend a live claim. Return False when its own result already committed."""
