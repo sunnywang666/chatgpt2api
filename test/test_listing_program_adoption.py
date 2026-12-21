@@ -943,6 +943,59 @@ def test_prepared_content_keeps_its_queued_tail_and_every_previous_request(runti
         assert db.execute("SELECT count(*) FROM requests WHERE owner=?", (OWNER,)).fetchone() == (len(ids)+1,)
 
 
+@pytest.mark.parametrize("root", ["batch", "batch-two"])
+@pytest.mark.parametrize("stage", ["gallery", "attributes", "copy", "image"])
+@pytest.mark.parametrize("ready", [True, False])
+def test_adopted_step_gets_the_free_place_before_another_first_turn(runtime, monkeypatch, root, stage, ready):
+    from uuid import uuid4
+    from test.test_listing_program import one_slot, procurement_turns
+    from test.test_product_work_admission import finish
+
+    clock, _, store, pool, text, images = runtime
+    one_slot(runtime)
+    kind = "image" if stage == "image" else "text"
+    if kind == "image":
+        plan, engine, pending = prepared_picture(runtime, monkeypatch)
+    else:
+        stages = ("gallery", "attributes", "copy")
+        plan, engine, ids = prepared_original(runtime, monkeypatch, stages[:stages.index(stage) + 1])
+        pending = ids[-1]
+    adoption.adopt(store, OWNER, plan, engine)
+    if not ready:
+        update_receipt(runtime, kind, OWNER, pending, _ready_at=clock.now + 30)
+
+    # The last claim in this root was a continuation. Charging each step
+    # to the rotation again used to put every new product ahead of this one.
+    fresh = deepcopy(PLAN)
+    ref = "product-work-v1:" + "f" * 64
+    first, second, job = (str(uuid4()) for _ in range(3))
+    fresh.update(product_ref=ref, program_id=first, client_conversation_id="direct-listing-product:" + ref,
+                 procurement_turns=procurement_turns(job, [first, second]))
+    fresh["fairness"]["root_workflow_id"] = root
+    fresh["input"]["content"].update(jobId=job, runId=second)
+    prepared = p.prepare(store, OWNER, fresh)
+    p.activate(store, OWNER, ref, first, prepared["activation_id"])
+    key, = p.ready_keys(store)
+    assert p.advance_one(text, images, key, rules)
+    with store.connect() as db:
+        assert not p.continuation_places(store, db, None, set())
+    claim = pool.claim_next()
+    assert claim and claim.request_id == (pending if ready else first)
+    assert receipt(runtime, "text" if ready else kind, OWNER, first if ready else pending)["status"] == "queued"
+    assert all(receipt(runtime, "text", OWNER, item["requestId"])["status"] == "succeeded"
+               for item in plan["original_prefix"]["receipts"])
+    claim.before_send()
+    if not ready:
+        update_receipt(runtime, "text", OWNER, first, content='{"received":true}', _upstream_terminal=True,
+                       provider_binding_id="binding-0", provider_account_identity="account-0",
+                       conversation_id="fresh-chat", parent_message_id="fresh-reply")
+        finish(runtime, "text", OWNER, first)
+        clock.now += 35
+        key, = p.ready_keys(store)
+        assert p.advance_one(text, images, key, rules)
+        assert pool.claim_next().request_id == second
+
+
 @pytest.mark.parametrize("conflict", ["unconfirmed", "synthetic-prepare", "missing-step", "different-order", "earlier-lease",
                                        "reused-id", "other-product", "claim", "sent", "other-owner", "input", "chat",
                                        "missing-cursor", "altered-reply", "missing-reply", "renamed-stage", "changed-model",
