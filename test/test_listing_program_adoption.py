@@ -1735,3 +1735,323 @@ def test_application_backup_covers_prepared_program_and_answered_media_dependenc
             assert recovered.load_input(filename) == {"artifact": kind}
     with sqlite3.connect(recovered.path) as db:
         assert db.execute("SELECT count(*) FROM requests").fetchone() == (2,)
+
+
+def _rich_listing_plan(monkeypatch):
+    import base64
+    import hashlib
+    from test import test_listing_program as listing
+
+    picture = listing.IMAGE + b"\x91\xb5" * (150 * 1024)
+    digest = hashlib.sha256(picture).hexdigest()
+    # Exercise the actual large-input writer and the public program paths.
+    monkeypatch.setattr(listing, "IMAGE", picture)
+    monkeypatch.setattr(listing, "SHA", digest)
+    monkeypatch.setitem(listing.MEDIA, "sha256", digest)
+    monkeypatch.setitem(PLAN["media"][0], "sha256", digest)
+    monkeypatch.setitem(PLAN["media"][0], "data", "data:image/png;base64," + base64.b64encode(picture).decode())
+
+
+@pytest.mark.parametrize("expanded", [False, True])
+def test_saved_turns_share_original_media_only_after_the_answer_and_keep_every_stage(runtime, monkeypatch, expanded):
+    import json
+    from test import test_listing_program as listing
+    from test.test_listing_program import begin, next_turn, image_answer, series_answer
+    from services.task_store import TaskStore
+    if expanded:
+        monkeypatch.setattr(listing, "STEPS", [*listing.STEPS[:2], "diagnose", "category", *listing.STEPS[2:]])
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    executor = p.ListingExecutor(runtime[4], runtime[5], rules)
+    begin(runtime)
+    saved = {}
+    for stage in listing.STEPS:
+        claim = next_turn(runtime)
+        key = claim.kind, OWNER, claim.request_id
+        original = receipt(runtime, *key)
+        path = store.input_dir / original["_input_ref"]
+        initial = path.read_bytes()
+        saved[path.name] = store.load_input(path.name)
+        assert not executor.share_one_answer()
+        assert path.read_bytes() == initial
+        if stage == "image":
+            image_answer(runtime, claim)
+        else:
+            series_answer(runtime, claim)
+        answered = receipt(runtime, *key)
+        assert executor.share_one_answer()
+        assert not executor.share_one_answer()
+        assert receipt(runtime, *key) == answered
+        assert path.stat().st_size < len(initial) // 2
+        packed = store._packed_input(path.name, json.load)
+        assert packed[0] == "listing_step" and packed[1][0] == "plan"
+        assert TaskStore(store.path).load_input(path.name) == saved[path.name]
+    assert next_turn(runtime) is None
+    assert p.certificate(store, OWNER, PRODUCT)["state"] == "completed"
+    assert len(saved) == len(listing.STEPS)
+    assert all(store.load_input(name) == before for name, before in saved.items())
+
+
+@pytest.mark.parametrize("answer_kind", ["text", "image"])
+def test_saved_input_dry_run_and_page_resume_keep_the_original_receipt(runtime, monkeypatch, answer_kind):
+    import os
+    from scripts.compact_listing_inputs import compact
+    from test.test_listing_program import begin, STEPS, next_turn, image_answer, series_answer
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    begin(runtime)
+    for stage in STEPS:
+        claim = next_turn(runtime)
+        if stage == "image":
+            image_answer(runtime, claim)
+            break
+        series_answer(runtime, claim)
+        if answer_kind == "text":
+            break
+    key = claim.kind, OWNER, claim.request_id
+    before = receipt(runtime, *key)
+    path = store.input_dir / before["_input_ref"]
+    old = path.stat()
+    body = store.load_input(path.name)
+    kind = "answered-" + answer_kind
+    forecast = compact(store.path, kind=kind, count=1)
+    assert forecast["inspected"] == forecast["eligible"] == 1
+    assert forecast["possible_bytes"] > 1024
+    assert old.st_ino == path.stat().st_ino
+    actual = compact(store.path, kind=kind, count=1, apply=True)
+    stat = path.stat()
+    assert actual["shared"] == 1
+    assert actual["file_bytes_saved"] == forecast["possible_bytes"] == old.st_size - stat.st_size
+    assert stat.st_mtime_ns == old.st_mtime_ns and stat.st_ino != old.st_ino
+    assert stat.st_mode == old.st_mode and stat.st_uid == old.st_uid == os.getuid()
+    assert compact(store.path, kind=kind, after=actual["through"], count=1)["inspected"] == 0
+    assert compact(store.path, kind=kind, apply=True)["already_shared"] == 1
+    assert path.stat().st_ino == stat.st_ino
+    assert store.load_input(path.name) == body and receipt(runtime, *key) == before
+
+
+def _legacy_answered_batch(runtime):
+    import base64
+    from test.test_original_procurement_intake import three_turns, series_answer, SOURCE
+    import random
+    data = "data:image/png;base64," + base64.b64encode(random.Random(779).randbytes(20000)).decode()
+    turns = three_turns()
+    for turn in turns:
+        turn["messages"][0]["content"][2]["image_url"]["url"] = data
+    assert runtime[4].submit_procurement_series(OWNER, turns, source=SOURCE)["request_id"] == ORIGINAL
+    for turn in turns[:2]:
+        claim = runtime[3].claim_next()
+        assert claim and claim.request_id == turn["client_request_id"]
+        series_answer(runtime, claim)
+    return turns
+
+
+def test_legacy_answers_use_one_literal_original_and_resume_with_no_program(runtime):
+    from scripts.compact_listing_inputs import compact
+    from test.test_original_procurement_intake import series_answer, SOURCE
+    from services.task_store import TaskStore
+    store = runtime[2]
+    turns = _legacy_answered_batch(runtime)
+    first, second = [receipt(runtime, "text", OWNER, t["client_request_id"]) for t in turns[:2]]
+    anchor = store.input_dir / first["_input_ref"]
+    literal = anchor.read_bytes()
+    body = store.load_input(second["_input_ref"])
+    stats = compact(store.path, kind="answered-text", apply=True)
+    assert stats["shared"] == 1 and stats["not_applicable"] == 1
+    assert anchor.read_bytes() == literal
+    assert TaskStore(store.path).load_input(second["_input_ref"]) == body
+    claim = runtime[3].claim_next()
+    assert claim and claim.request_id == turns[-1]["client_request_id"]
+    series_answer(runtime, claim, '{"result":"final"}')
+    assert compact(store.path, kind="answered-text", apply=True)["shared"] == 1
+    assert runtime[4].submit_procurement_series(OWNER, turns, source=SOURCE)["request_id"] == ORIGINAL
+    assert runtime[3].claim_next() is None
+    assert anchor.read_bytes() == literal
+
+
+@pytest.mark.parametrize("bad", ["queued", "reading", "paused", "unfinished", "unconfirmed", "missing_reply",
+                                 "submitting", "different_owner", "wrong_member", "changed_answer", "wrong_source",
+                                 "wrong_metadata", "wrong_product", "unknown", "manual"])
+def test_only_retired_matching_answers_may_replace_duplicate_pictures(runtime, monkeypatch, bad):
+    from services.listing_media import share_saved
+    from test.test_listing_program import begin, next_turn, series_answer
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    begin(runtime)
+    claim = next_turn(runtime)
+    key = claim.kind, OWNER, claim.request_id
+    if bad != "queued":
+        series_answer(runtime, claim)
+    path = store.input_dir / receipt(runtime, *key)["_input_ref"]
+    old = path.read_bytes()
+    changes = dict(queued={}, reading={"_recovery_claim_id": "in-progress"},
+                   unfinished={"_upstream_terminal": False}, unconfirmed={"_submission_started": False},
+                   missing_reply={"content": ""}, submitting={"_executing": True},
+                   changed_answer={"content": "other"}, wrong_source={"_source": "internal:content"},
+                   unknown={"status": "unknown"}, manual={"manual_result": True})
+    if bad in changes:
+        update_receipt(runtime, *key, **changes[bad])
+    elif bad == "different_owner":
+        key = claim.kind, "another", claim.request_id
+    else:
+        with store.transaction() as db:
+            k = p._name(OWNER, PRODUCT)
+            parent = store.runtime(db, k)
+            if bad == "paused":
+                parent["admission_control"]["state"] = "paused"
+            elif bad == "wrong_member":
+                parent["members"][0]["request_id"] = "another"
+            elif bad == "wrong_metadata":
+                parent["fairness"]["subject_id"] = "another"
+            else:
+                parent["product_ref"] = "other"
+            store.set_runtime(db, k, parent)
+    assert share_saved(store, key) == ("not_applicable", 0)
+    assert path.read_bytes() == old
+
+
+@pytest.mark.parametrize("race", ["target", "source", "answer", "paused", "locked", "links", "wrong_digest"])
+def test_share_preserves_original_on_concurrent_changes(runtime, monkeypatch, race):
+    import os
+    from contextlib import nullcontext
+    from services import listing_media as media
+    from test.test_listing_program import begin, next_turn, series_answer
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    begin(runtime)
+    claim = next_turn(runtime)
+    key = claim.kind, OWNER, claim.request_id
+    series_answer(runtime, claim)
+    target = store.input_dir / receipt(runtime, *key)["_input_ref"]
+    k = p._name(OWNER, PRODUCT)
+    with store.connect() as db:
+        source = store.input_dir / store.runtime(db, p._PROGRAM + k)["input"]
+    original = target.read_bytes()
+    replacement = store.input_dir / store.save_input({"keep": "other"})
+    new = replacement.read_bytes()
+    if race == "links":
+        os.link(target, target.with_suffix(".other"))
+    if race == "wrong_digest":
+        with store.transaction() as db:
+            db.execute("UPDATE requests SET request_hash='wrong' WHERE owner=? AND id=?", key[1:])
+    publish = media._publish
+    def replace(*args):
+        if race == "target":
+            os.replace(replacement, target)
+        elif race == "source":
+            os.replace(replacement, source)
+        elif race == "answer":
+            update_receipt(runtime, *key, content="superseding answer")
+        elif race == "paused":
+            with store.transaction() as db:
+                parent = store.runtime(db, k)
+                parent["admission_control"]["state"] = "paused"
+                store.set_runtime(db, k, parent)
+        return publish(*args)
+    monkeypatch.setattr(media, "_publish", replace)
+    with (store.input_directory() if race == "locked" else nullcontext()):
+        with pytest.raises((ValueError, OSError)):
+            media.share_saved(store, key)
+    assert target.read_bytes() == (new if race == "target" else original)
+    assert not list(store.input_dir.glob("*.partial"))
+
+
+def test_duplicate_pictures_after_commit_only_and_local_failure_never_resubmits(runtime, monkeypatch):
+    from services import listing_media
+    from test.test_listing_program import begin, next_turn, series_answer
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    executor = p.ListingExecutor(runtime[4], runtime[5], rules)
+    begin(runtime)
+    claim = next_turn(runtime)
+    key = claim.kind, OWNER, claim.request_id
+    with pytest.raises(RuntimeError, match="rollback"):
+        with store.transaction() as db:
+            row = store.read_receipt(db, *key)
+            row.update(status="succeeded", content="reply", _turn_reserved=False, _executing=False,
+                       _submission_started=True, provider_account_identity="received")
+            store.write_receipt(db, *key, row)
+            raise RuntimeError("rollback")
+    assert not executor.share_one_answer()
+    series_answer(runtime, claim)
+    old = receipt(runtime, *key)
+    path = store.input_dir / old["_input_ref"]
+    content = path.read_bytes()
+    def interrupted(*args):
+        raise OSError("simulated full disk")
+    monkeypatch.setattr(listing_media, "_publish", interrupted)
+    assert executor.share_one_answer()
+    assert not executor.share_one_answer()
+    assert receipt(runtime, *key) == old and path.read_bytes() == content
+    assert next_turn(runtime).request_id == PLAN["procurement_turns"][1]["request_id"]
+
+
+def test_large_answer_file_work_cannot_hold_the_next_model_turn(runtime, monkeypatch):
+    import threading
+    from services import listing_media
+    from test.test_listing_program import begin, one_slot, series_answer
+    _rich_listing_plan(monkeypatch)
+    pool = one_slot(runtime)
+    in_file = threading.Event()
+    second_sent = threading.Event()
+    let_file_finish = threading.Event()
+    finished = threading.Event()
+    calls = []
+    share = listing_media.share_saved
+
+    def delay(store, turn):
+        in_file.set()
+        assert let_file_finish.wait(10)
+        result = share(store, turn)
+        if result[0] == "shared":
+            finished.set()
+        return result
+
+    def respond(claim, body):
+        calls.append(claim.request_id)
+        if len(calls) == 1:
+            series_answer(runtime, claim)
+        elif len(calls) == 2:
+            claim.before_send()
+            second_sent.set()
+
+    monkeypatch.setattr(listing_media, "share_saved", delay)
+    pool.register("text", respond)
+    begin(runtime)
+    pool.start()
+    try:
+        assert in_file.wait(10)
+        assert second_sent.wait(5)
+        assert not finished.is_set()
+        let_file_finish.set()
+        assert finished.wait(5)
+    finally:
+        let_file_finish.set()
+        pool.stop(timeout=5)
+    assert calls == [t["request_id"] for t in PLAN["procurement_turns"]]
+    assert not pool._workers
+
+
+def test_answered_file_with_distinct_pictures_keeps_only_its_unique_bytes(runtime, monkeypatch):
+    from services.listing_media import share_saved
+    from test.test_listing_program import begin, next_turn, series_answer, STEPS, image_answer
+    from services.task_store import TaskStore
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    begin(runtime)
+    for stage in STEPS:
+        claim = next_turn(runtime)
+        if stage == "image":
+            image_answer(runtime, claim)
+        else:
+            series_answer(runtime, claim)
+    key = claim.kind, OWNER, claim.request_id
+    ref = receipt(runtime, *key)["_input_ref"]
+    path = store.input_dir / ref
+    body = store.load_input(ref)
+    assert share_saved(store, key)[0] == "shared"
+    assert b"data:image/jpeg;base64,b3V0cHV0" in path.read_bytes()
+    assert PLAN["media"][0]["data"].encode() not in path.read_bytes()
+    assert TaskStore(store.path).load_input(ref) == body
+    assert next_turn(runtime) is None
+    assert p.certificate(store, OWNER, PRODUCT)["state"] == "completed"

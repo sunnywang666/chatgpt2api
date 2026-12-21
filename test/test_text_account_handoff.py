@@ -4500,3 +4500,58 @@ def test_queued_transfer_distributes_stably_without_changing_the_eligible_accoun
     assert seen["existing"]["target_account_ref"] == target
     with store.connect() as db:
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
+
+
+@pytest.mark.parametrize("name", ["gallery.review", "content.copy", "content.attributes",
+                                 "procurement.source-facts", "generic.recovery"])
+def test_retired_transfer_removes_only_the_receiving_copy_after_a_reply(h, monkeypatch, name):
+    import base64
+    from services import listing_program as program
+    from services.listing_media import share_saved
+    from services.task_store import TaskStore
+    service, store, _, _, _ = h
+    url = "data:image/png;base64," + base64.b64encode(b"image sample " * 1200).decode()
+    original = service.submit
+
+    def attach(owner, body, **kwargs):
+        if body.get("client_request_id") == "old":
+            body["messages"] = [{"role": "user", "content": [
+                {"type": "text", "text": "write the listing"},
+                {"type": "image_url", "image_url": {"url": url}}]}]
+        return original(owner, body, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "submit", attach)
+        _queued_at_exit(h, name, "before")
+    with store.connect() as db:
+        old = store.read_receipt(db, "text", "owner", "old")
+    worker = program.ListingExecutor(service, None, lambda *_: pytest.fail("unexpected recipe"))
+    service.admission.listing_executor = worker
+    worker.process(old["_product_work_key"])
+    child = service.read_account_handoff("owner", "old", source="internal:listing")["existing"]
+    assert child and child["status"] == "queued"
+    turn = "text", "owner", child["request_id"]
+    with store.connect() as db:
+        new = store.read_receipt(db, *turn)
+    first = store.input_dir / old["_input_ref"]
+    target = store.input_dir / new["_input_ref"]
+    original_bytes, duplicated = first.read_bytes(), target.read_bytes()
+    body = store.load_input(target.name)
+    assert url.encode() in duplicated
+    assert share_saved(store, turn) == ("not_applicable", 0)
+    assert target.read_bytes() == duplicated
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == child["request_id"]
+    service.admission.execute(claim)
+    with store.connect() as db:
+        old = store.read_receipt(db, "text", "owner", "old")
+        new = store.read_receipt(db, *turn)
+    assert not old["_submission_started"] and old["status"] == "cancelled"
+    assert new["status"] == "succeeded" and new["content"] == "new answer"
+    assert share_saved(store, turn)[0] == "shared"
+    assert first.read_bytes() == original_bytes
+    assert url.encode() not in target.read_bytes()
+    assert TaskStore(store.path).load_input(target.name) == body
+    observed = service.read_account_handoff("owner", "old", source="internal:listing")["existing"]
+    assert observed["request_id"] == child["request_id"] and observed["status"] == "succeeded"
+    assert not service.admission.claim_next()

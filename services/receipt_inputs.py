@@ -267,3 +267,36 @@ def restore_listing_step(record, read_original, unpack, limit):
         return body
     except (TypeError, AttributeError, KeyError, IndexError) as exc:
         raise ValueError("invalid listing picture reference") from exc
+
+
+def pack_answered_pictures(original, source, body, kind, request_hash):
+    """Keep every nonmatching image and all prompt/identity fields verbatim."""
+    import base64
+    from copy import deepcopy
+    from services.task_store import _pack
+
+    _, pictures = listing_pictures(original, source[0], source[2])
+    indexes = {}
+    for i, picture in enumerate(pictures):
+        indexes.setdefault(picture, i)
+    compact = deepcopy(body)
+    matches = 0
+    if kind == "text":
+        for slot in listing_image_urls(compact):
+            _listing_check(isinstance(slot["url"], str))
+            if slot["url"] in indexes:
+                slot["url"] = indexes[slot["url"]]
+                matches += 1
+    elif kind == "image":
+        items = compact["payload"].get("images", [])
+        for i, item in enumerate(items):
+            _listing_check(isinstance(item, tuple) and len(item) == 3 and isinstance(item[0], bytes))
+            data = "data:" + item[2] + ";base64," + base64.b64encode(item[0]).decode("ascii")
+            if data in indexes:
+                items[i] = (indexes[data], *item[1:])
+                matches += 1
+    else:
+        raise ValueError("unsupported listing input")
+    if not matches:
+        return None
+    return ["listing_step", [*source, kind, request_hash, _pack(compact)]]
