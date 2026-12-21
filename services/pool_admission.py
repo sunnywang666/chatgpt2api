@@ -700,6 +700,23 @@ def _listing_places(recent, parents):
     return places
 
 
+def _held_listing_turns(store, db):
+    """Read only the current membership of the account places in this snapshot."""
+    recent = store.runtime(db, "fairness", {}).get("products") or {}
+    keys = {key for group in recent.values() for key in group if isinstance(key, str)}
+    parents = product_work.state_snapshot(store, db, keys=keys)
+    tails = {}
+    for account, held in _listing_places(recent, parents).items():
+        for key in held:
+            parent = parents[key]
+            if product_work.admission_control(parent)["state"] != "active":
+                continue
+            tail = (parent.get("members") or [None])[-1]
+            if isinstance(tail, dict) and tail.get("owner") == parent.get("owner"):
+                tails[(account, key)] = (tail.get("kind"), tail.get("owner"), tail.get("request_id"))
+    return tails
+
+
 def account_clock_key(account):
     # Use the identity already owned by AccountRequestClock. Duplicate imports
     # of that upstream identity share both its turn and image constraints.
@@ -1513,6 +1530,7 @@ class PoolAdmission:
         # turn after three successful admissions on their own account. Scans
         # and failed reservations do not consume or reset this volatile budget.
         self._recovery_contributor_streak = {}
+        self._last_read_held_place = set()
         # An initial capacity-recovery head start must not permanently exclude
         # an account that has only released originals and cannot earn a streak.
         self._recovery_contributor_warmup = 0
@@ -1988,6 +2006,7 @@ class PoolAdmission:
             db.execute("BEGIN")
             text_receipts, hashes = self.store.recovery_text_snapshot(db)
             if background:
+                held_turns = _held_listing_turns(self.store, db) if self.listing_executor is not None else {}
                 links = _verified_incomplete_compact_links(text_receipts, hashes)
                 verified_current_incomplete_leaves = _verified_current_incomplete_leaves(links)
                 verified_saved_incomplete_successor_parents = _verified_saved_incomplete_successor_parents(links)
@@ -2110,14 +2129,14 @@ class PoolAdmission:
                     return
         if background:
             self._dispatch_recovery_candidates(
-                candidates.values(), transferred_empty_turns, now,
+                candidates.values(), transferred_empty_turns, now, held_turns=held_turns,
                 verified_current_incomplete_leaves=verified_current_incomplete_leaves,
                 verified_saved_incomplete_successor_parents=verified_saved_incomplete_successor_parents)
         if not background and lifecycle is not None:
             lifecycle.process_one(background=True)
 
     def _dispatch_recovery_candidates(self, candidates, transferred_empty_turns, now,
-                                      *, verified_current_incomplete_leaves=frozenset(),
+                                      *, held_turns=None, verified_current_incomplete_leaves=frozenset(),
                                       verified_saved_incomplete_successor_parents=frozenset()):
         from services.text_task_service import TextTaskService
 
@@ -2161,7 +2180,11 @@ class PoolAdmission:
                 continue
             account = (receipt.get("provider_account_identity") or receipt.get("provider_binding_id")
                        or f"{kind}:{owner}:{request_id}")
-            by_account.setdefault(account, (deque(), deque()))[recovery_priority(candidate)].append(candidate)
+            product = receipt.get("_product_work_key")
+            held = bool(held_turns and isinstance(product, str)
+                        and held_turns.get((account, product)) == (kind, owner, request_id))
+            lane = by_account.setdefault(account, ({}, {}))[recovery_priority(candidate)]
+            lane.setdefault(held, deque()).append(candidate)
         accounts = list(by_account)
         if self._recovery_account_cursor in accounts:
             start = (accounts.index(self._recovery_account_cursor) + 1) % len(accounts)
@@ -2193,12 +2216,24 @@ class PoolAdmission:
                 # Reevaluate after each round so even a single burst-capable scan
                 # cannot admit a fourth contributor ahead of its released original.
                 for account, priority in preferred:
-                    kind, owner, request_id, function, receipt, _ = by_account[account][priority].popleft()
+                    # A held product should not wait behind a whole backlog of
+                    # old GETs. Alternate within this account and priority only,
+                    # keeping due order for each group and the existing 3:1 split.
+                    lane = by_account[account][priority]
+                    turn = (account, priority)
+                    held = True in lane and (False not in lane or turn not in self._last_read_held_place)
+                    kind, owner, request_id, function, receipt, _ = lane[held].popleft()
+                    if not lane[held]:
+                        del lane[held]
                     # Image recovery owns a separate async worker; retain its
                     # one-dispatch-per-scan cadence.
                     if kind == "image" and image_dispatched:
                         continue
                     if self._dispatch_original_read(kind, owner, request_id, function, receipt):
+                        if held:
+                            self._last_read_held_place.add(turn)
+                        else:
+                            self._last_read_held_place.discard(turn)
                         if kind == "image":
                             image_dispatched = True
                         self._recovery_account_cursor = account

@@ -179,11 +179,14 @@ def live_ticket(store, permit):
 
 def original_scope(store, db, owner, rid):
     """Private local recovery admission. A timestamp or 404 never opens it."""
+    permit = _reviewed_scope(store, db, owner, rid)
+    return permit if permit and live_ticket(store, permit) else None
+
+
+def _reviewed_scope(store, db, owner, rid):
     permit = store.runtime(db, _scope_key(rid))
     if (not isinstance(permit, dict) or permit.get("state") != "reviewed"
             or permit.get("owner") != owner or permit.get("request_id") != rid):
-        return None
-    if not live_ticket(store, permit):
         return None
     anchor = store.read_receipt(db, "text", owner, permit["anchor_id"])
     if (not anchor or anchor.get("_source") != _SOURCE or anchor.get("_input_ref") != permit["anchor_input"]
@@ -249,7 +252,10 @@ def preparation(store, db, owner, body, previous_id, prepared_at_ms):
     rid = body["client_request_id"]
     if store.read_receipt(db, "text", owner, rid):
         return None  # Only an exact already-persisted reply can be returned.
-    permit = original_scope(store, db, owner, rid)
+    # An overlapping registration can spend the file before its receipt
+    # becomes visible to this snapshot. The writer returns that exact
+    # receipt or requires a live ticket in verify_original before inserting.
+    permit = _reviewed_scope(store, db, owner, rid)
     _require(permit and (permit["previous_id"], permit["prepared_at_ms"]) == (previous_id, prepared_at_ms)
              and permit["input"] == _signature(_input_identity(body)))
     return permit, _check_aliases(store, db, body)

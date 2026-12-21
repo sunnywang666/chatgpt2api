@@ -3554,6 +3554,58 @@ def stop_claimed_program_text(runtime, claim, *, reason="ORIGINAL_RESULT_NO_FINA
     return old, sent, backend
 
 
+@pytest.mark.parametrize("stopped", [False, True])
+@pytest.mark.usefixtures("program_clocks")
+def test_current_listing_result_get_precedes_older_history_in_its_own_lane(runtime, monkeypatch, stopped):
+    clock, _, store, pool, text, images = runtime
+    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    original, sent, backend = stopped_program_turn(runtime)
+    rid = original["request_id"]
+    account = original["provider_account_identity"]
+    key = original["_product_work_key"]
+    with store.connect() as db:
+        assert key in store.runtime(db, "fairness")["products"][account]
+        assert program.admission_control(store.runtime(db, key))["slot_held"]
+    if not stopped:
+        update_receipt(runtime, "text", OWNER, rid, status="unknown", _attempt_finished_at=None,
+                       _attempt_reason=None, recovery_next_at=clock.now + 300)
+    for i in range(3):
+        other = f"older-{i}"
+        text_submit(runtime, other, owner=OWNER, product=None)
+        update_receipt(runtime, "text", OWNER, other,
+                       provider_account_identity=account, provider_binding_id=original["provider_binding_id"],
+                       conversation_id="other-" + other, request_message_id="message-" + other,
+                       _submission_started=True, _turn_reserved=False, _executing=False,
+                       status="failed" if stopped else "unknown", upstream_outcome="unknown",
+                       error_code="RESULT_UNRECOVERABLE" if stopped else "CONVERSATION_OUTCOME_UNKNOWN",
+                       _execution_wait_ended_at=clock.now if stopped else None, recovery_next_at=clock.now + i)
+    def scan(accept=True):
+        chosen = []
+        def one_slot(kind, owner, request_id, fn, receipt):
+            if chosen:
+                return False
+            chosen.append(request_id)
+            return accept
+        monkeypatch.setattr(pool, "_dispatch_original_read", one_slot)
+        pool.recover_one(background=True)
+        return chosen
+    clock.now += 299
+    assert scan() == ["older-0"]
+    clock.now += 1
+    assert scan(False) == [rid], "the due product must reach the existing read gate first"
+    assert scan() == [rid], "a busy reader never consumes a turn"
+    assert scan() == ["older-0"], "older eligible originals still get a read turn"
+    assert scan() == [rid]
+    # A stale product flag without the account's place cannot provide priority.
+    with store.transaction() as db:
+        fair = store.runtime(db, "fairness")
+        fair["products"][account].remove(key)
+        store.set_runtime(db, "fairness", fair)
+    assert scan() == ["older-0"]
+    assert scan() == ["older-0"]
+    assert sent == [rid] and not backend.session.post.called
+
+
 @pytest.mark.parametrize("reason,status,step", [
     ("ORIGINAL_RESULT_NO_FINAL", "unknown", 0),
     ("ORIGINAL_REQUEST_MESSAGE_NOT_FOUND", "failed", 0),
