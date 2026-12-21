@@ -106,6 +106,8 @@ class Offer:
     ineligible_reasons: tuple[str, ...] = ()
     fresh_after: float | None = None
     quota_refused_at: float | None = None
+    # A Chat turn ends with a model response. The product can outlive it.
+    listing_place: str | None = None
 
     def __post_init__(self) -> None:
         for value in (self.account, self.route, self.model, self.operation):
@@ -156,6 +158,8 @@ class WaitingRequest:
     product_created_at: float | None = None
     # Last product actually claimed on one of this account's physical places.
     current_product: bool = False
+    listing_product: bool = False
+    listing_place_held: bool = False
 
     def __post_init__(self) -> None:
         for value in (self.source, self.route, self.model, self.operation):
@@ -359,6 +363,8 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
     requests = tuple(_deduplicate(snapshot.requests, lambda r: r.ref).values())
     # Malformed capability wiring is an error, not a reason to silently bypass it.
     for offer in offers:
+        if offer.listing_place is not None and offer.listing_place not in resources:
+            raise InvalidSnapshot('offer refers to absent product capacity')
         for need in offer.needs:
             if need.resource not in resources:
                 raise InvalidSnapshot('offer refers to absent resource')
@@ -425,6 +431,8 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
         # behavior for malformed or duplicate demand combinations.
         for offer in matches:
             needs = request.needs + offer.needs
+            if request.listing_product and not request.listing_place_held and offer.listing_place is not None:
+                needs += (Need(offer.listing_place),)
             _unique_needs(needs)
             blockers: set[str] = set()
             future_times: list[float] = []

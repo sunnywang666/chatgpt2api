@@ -674,6 +674,32 @@ def record_unsent_failure(context, receipt, at, error_type=None, reason=None):
     logger.warning({"event": "pool_execution_stage", **entry})
 
 
+def _automatic_listing(parent):
+    return bool(isinstance(parent, dict) and parent.get("source") == "internal:listing"
+                and str(parent.get("product_ref") or "").startswith("product-work-v1:"))
+
+
+def _listing_places(recent, parents):
+    """Only actual claims own a place. Queuing, adopting or restoring a receipt
+    never opens a new place. The previous scheduler's unbounded lifecycle
+    flags cannot turn its entire historical backlog into active products.
+    """
+    places = {}
+    for identity, keys in recent.items():
+        held = []
+        for key in keys:
+            parent = parents.get(key)
+            if (not _automatic_listing(parent) or parent.get("state") != "active"
+                    or parent.get("key") != key or key in held):
+                continue
+            control = product_work.admission_control(parent)
+            if control["slot_held"] and control["state"] in ("active", "pausing"):
+                held.append(key)
+        if held:
+            places[identity] = held
+    return places
+
+
 def account_clock_key(account):
     # Use the identity already owned by AccountRequestClock. Duplicate imports
     # of that upstream identity share both its turn and image constraints.
@@ -690,7 +716,7 @@ _WAITING_RESOURCE_FAMILIES = frozenset({
     "execution_input_bytes", "chat_executor", "image_executor", "codex_server",
     "chat_turn", "image", "codex_turn", "image_thread", "public_chat_previous",
     "completion_work", "product_parent_state", "product_admission_paused", "product_predecessor",
-    "text_setup", "image_setup", "conversation_turn",
+    "text_setup", "image_setup", "conversation_turn", "listing_product",
     "conversation_order", "missing_node_retry", "work_turn", "workflow_slots",
 })
 _WAITING_ELIGIBILITY_CODES = frozenset({
@@ -2719,6 +2745,7 @@ class PoolAdmission:
         product_works = product_state or {}
         product_limit = max(1, int(settings.get("chat_account_concurrency", 1)))
         last_products = cursor.get("products") or {}
+        listing_places = _listing_places(last_products, product_works) if self.listing_executor is not None else {}
         product_handoffs = (self.store.product_handoffs(product_works, now)
                     if db is not None and not capacity_only and not dashboard else {})
         program_places = {}
@@ -3136,6 +3163,8 @@ class PoolAdmission:
             product_lane = None
             product_created_at = None
             current_product = False
+            listing_product = False
+            listing_place_held = False
             product_fair_group = None
             product_fair_source = None
             product_fair_root = None
@@ -3158,6 +3187,7 @@ class PoolAdmission:
                     except (product_work.WorkLifecycleError, KeyError, TypeError):
                         valid_parent = False
                 control = product_work.admission_control(parent) if valid_parent else None
+                listing_product = bool(self.listing_executor is not None and valid_parent and _automatic_listing(parent))
                 if valid_parent and control["state"] != "active":
                     dependency = "product_admission_paused:" + hashlib.sha256(
                         (owner + "\0" + kind + "\0" + request_id).encode()).hexdigest()
@@ -3168,9 +3198,14 @@ class PoolAdmission:
                     product_lane = "continuation"
                     if product_fair_source is not None and source == "internal:listing":
                         product_created_at = scheduling_time(parent.get("created_at"))
-                    bound = r.get("provider_account_identity")
+                    bound = r.get("_requested_account_identity") or r.get("provider_account_identity")
                     current_product = bool(product_created_at is not None and control["slot_held"] and bound
                                            and product_key in last_products.get(bound, [])[-product_limit:])
+                    if listing_product:
+                        # A reduced account limit changes dispatch order, not
+                        # which unfinished products are already in progress.
+                        listing_place_held = product_key in listing_places.get(bound, ())
+                        current_product = listing_place_held and product_key in last_products[bound][-product_limit:]
                     if self.listing_executor is not None and db is not None and r.get("_listing_program"):
                         if owns_program_place(self.store, db, product_state, kind, owner, request_id, r):
                             product_lane = "program"
@@ -3273,7 +3308,8 @@ class PoolAdmission:
                 fair_group=fair_group,
                 fair_subgroup=fair_subgroup,
                 product_lane=product_lane, product_created_at=product_created_at,
-                current_product=current_product,
+                current_product=current_product, listing_product=listing_product,
+                listing_place_held=listing_place_held,
                 ready_at=None if ready_at is None else max(ready_at, scheduling_ready),
                 needs=thread_needs + physical_needs + product_needs + tuple(scheduling_needs) + (Need("execution_input_bytes", max(1, int(r.get("_input_bytes") or 1))),)
                       + ((Need("chat_executor"),) if kind == "text" and route == "chat" and r.get("_operation") != "image" else ())
@@ -3296,6 +3332,7 @@ class PoolAdmission:
             for request in requests if request.state == "queued"
         }))
         scoped_extra_turn = None
+        places_by_clock = {}
         for account in rows:
             identity = str(account.get("provider_account_identity") or "")
             if not identity:
@@ -3307,6 +3344,9 @@ class PoolAdmission:
             plan = self.accounts._normalize_account_type(account.get("type"))
             image_slots = image_capacity(account, settings)
             turn_key, image_key = "chat_turn:" + key, "image:" + key
+            place = "listing_product:" + key
+            places_by_clock.setdefault(key, set()).update(listing_places.get(identity, ()))
+            resources[place] = Resource(place, product_limit, len(places_by_clock[key]), now)
             if program_places:
                 occupied[turn_key] = occupied.get(turn_key, 0) + sum(
                     reserved == identity for reserved in program_places.values())
@@ -3433,7 +3473,7 @@ class PoolAdmission:
                         ineligible.append("model_limit_zero")
                 offers.append(Offer(identity, "chat", model, operation, needs, enabled=bool(enabled),
                                     ineligible_reasons=tuple(dict.fromkeys(ineligible)), fresh_after=fresh_after,
-                                    quota_refused_at=refused_at))
+                                    quota_refused_at=refused_at, listing_place=place))
         if capacity_only and not dashboard:
             return Snapshot(uuid.uuid4().hex, now, now + 1, tuple(resources.values()), (), ())
         if self.text_workers is None:
@@ -3667,7 +3707,7 @@ class PoolAdmission:
             workflow_state = (self.store.dashboard_runtime(db, "work:%"),
                               self.store.dashboard_runtime(db, "workflow_send:%"))
             product_state = self.store.dashboard_runtime(db, "product_work:%")
-            snapshot = self._snapshot(rows, receipts, settings, {}, now, {}, workflow_state, product_state,
+            snapshot = self._snapshot(rows, receipts, settings, {}, now, self.store.runtime(db, "fairness", {}), workflow_state, product_state,
                                       db=db, dashboard=True)
         return now, rows, settings, receipts, workflow_state, product_state, snapshot
 
@@ -3693,7 +3733,8 @@ class PoolAdmission:
             item = {"provider_account_identity": identity, "account_ref": self.accounts.pool_account_ref(account),
                     "enabled": bool(enabled), "status": str(account.get("status") or ""),
                     "chat_eligible": bool(chat_ok)}
-            for name, prefix, usable in (("chat_turn", "chat_turn:", chat_ok), ("image", "image:", chat_ok), ("codex", "codex_turn:", native_ok)):
+            for name, prefix, usable in (("chat_turn", "chat_turn:", chat_ok), ("image", "image:", chat_ok),
+                                         ("codex", "codex_turn:", native_ok), ("listing_product", "listing_product:", chat_ok)):
                 resource = resources.get(prefix + key)
                 if resource is None:
                     item[name] = {"capacity": 0, "occupied": None, "free": None, "dispatchable_now": None}
@@ -3761,12 +3802,15 @@ class PoolAdmission:
                 or product_work.legacy_live_admission(parent, product_members.get(key, ()), now))
             for key, parent in product_state.items() if isinstance(parent, dict)
         )
+        product_capacity = aggregate("listing_product") if self.listing_executor is not None else None
         return {"accounts": result, "settings": settings, "chat_turn": aggregate("chat_turn"), "image": image_summary, "codex": native,
                 "workflows": {"slots_held": sum(bool(w.get("slot_held")) for w in workflow_state[0].values()),
                               "active_work": sum(w.get("state") == "active" for w in workflow_state[0].values()),
                               "paused_work": sum(w.get("state") == "paused" for w in workflow_state[0].values())},
-                "products": {"admission_limited": False,
-                             "slots_total": None, "slots_held": product_held, "slots_free": None,
+                "products": {"admission_limited": product_capacity is not None,
+                             "slots_total": product_capacity["slots_total"] if product_capacity else None,
+                             "slots_held": product_capacity["inflight"] if product_capacity else product_held,
+                             "slots_free": product_capacity["slots_free"] if product_capacity else None,
                              # Existing lifecycle ownership remains observable
                              # separately; archive/history cannot be mistaken
                              # for a product-admission reservation.
@@ -4279,7 +4323,7 @@ class PoolAdmission:
                 if claims and (not turn or turn in used_turns or r.get("_product_work_key") in used_products):
                     break
                 context = self._reserve_dispatch(db, snapshot, pick, r, settings, final_rows,
-                                                 receipts, provisional, bounded_original_saved)
+                                                 receipts, provisional, bounded_original_saved, product_state)
                 if context is None:
                     break
                 claims.append(context)
@@ -4327,12 +4371,12 @@ class PoolAdmission:
             if need.resource.startswith("chat_turn:"):
                 turn = need.resource
             elif (need.resource not in {"execution_input_bytes", "chat_executor", physical}
-                  and not need.resource.startswith("text_setup:")):
+                  and not need.resource.startswith(("text_setup:", "listing_product:"))):
                 return None
         return turn
 
     def _reserve_dispatch(self, db, snapshot, pick, r, settings, final_rows,
-                          receipts, provisional, bounded_original_saved):
+                          receipts, provisional, bounded_original_saved, product_state):
         ref = pick.ref
         count = expected_send_count(r)
         if r.get("status") != "queued" or not r.get("_input_ref") or count is None:
@@ -4455,15 +4499,29 @@ class PoolAdmission:
         selected = next(request for request in snapshot.requests if request.ref == ref)
         if selected.fair_subgroup is not None:
             subgroups[fairness_subgroup_key(pick.source, selected_group)] = fairness_lane(selected.fair_subgroup)
-        # Keep one recent product per configured physical place in the existing
-        # rotation cursor. Other work displaces it as soon as it takes that place.
+        # Reuse the durable per-account product cursor in this same claim
+        # transaction. Only a completed, paused or released product makes
+        # room. An unrelated message must never evict an unfinished product.
         limit = max(1, int(settings.get("chat_account_concurrency", 1)))
         recent = self.store.runtime(db, "fairness", {}).get("products") or {}
-        products = {account: keys[-limit:] for account, keys in recent.items() if account in rows}
+        retained = _listing_places(recent, product_state) if self.listing_executor is not None else {}
+        products = {account: list(keys) if account in rows else retained[account]
+                    for account, keys in recent.items() if account in rows or account in retained}
         if selected.route == "chat":
             product = r.get("_product_work_key") if selected.fair_subgroup is not None else None
-            turns = [key for key in products.get(pick.account, []) if not product or key != product]
-            products[pick.account] = (turns + [product])[-limit:]
+            if selected.listing_product:
+                product = r["_product_work_key"]
+                for keys in products.values():
+                    if product in keys:
+                        keys.remove(product)
+            held = [key for key in retained.get(pick.account, ()) if key != product]
+            other = [key for key in products.get(pick.account, []) if key not in held and key != product]
+            if selected.listing_product:
+                held.append(product)
+            else:
+                other.append(product)
+            spare = max(0, limit - len(held))
+            products[pick.account] = (other[-spare:] if spare else []) + held
         self.store.set_runtime(db, "fairness", {"source": pick.source, "account": pick.account,
                                                   "owners": owners, "groups": groups, "subgroups": subgroups,
                                                   "products": products})

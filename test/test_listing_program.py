@@ -833,6 +833,101 @@ def one_slot(runtime, engine=rules):
     return pool
 
 
+def test_twenty_four_started_programs_keep_product_places_across_wait_and_restart(runtime):
+    """A saved reply frees the transport, not its unfinished product place."""
+    import uuid
+    from collections import Counter
+    from test.test_pool_admission import build
+    from test.test_product_work_admission import finish
+    from services.text_task_service import TextTaskService
+    from services.image_task_service import ImageTaskService
+
+    clock, accounts, store, pool, text, images = runtime
+    with accounts.admission_transaction():
+        for i in (2, 3):
+            accounts._accounts[f"fixture-token-{i}"] = {
+                **accounts._accounts["fixture-token-0"], "access_token": f"fixture-token-{i}",
+                "account_id": f"upstream-{i}", "provider_account_identity": f"account-{i}",
+                "conversation_binding_ids": [f"binding-{i}"],
+            }
+        accounts._save_accounts()
+    settings = {"image_account_concurrency": 6, "codex_max_concurrency": 6,
+                "chat_account_concurrency": 6}
+    pool.settings = lambda: settings
+
+    def engine(_name, body):
+        position = len(body["receipts"])
+        return {"state": "next", "step": {"stage": "procurement",
+            "stepId": "source-facts-batch:1" if position == 0 else "source-facts",
+            "prompt": "Frozen step", "images": [MEDIA],
+            "context": {"poolWatermarkProfile": "none", "sourceImageRef": "wb-1"}}}
+
+    pool.listing_executor = program.ListingExecutor(text, images, engine)
+    entries = []
+    for i in range(26):
+        first, second, job, run = [str(uuid.uuid5(uuid.NAMESPACE_URL, f"slot-{i}-{part}"))
+                                   for part in ("first", "second", "job", "run")]
+        ref = "product-work-v1:" + hashlib.sha256(f"slot-product-{i}".encode()).hexdigest()
+        plan = deepcopy(PLAN)
+        plan.update(program_id=first, product_ref=ref, client_conversation_id="direct-listing-product:" + ref,
+                    procurement_turns=procurement_turns(job, [first, second]))
+        plan["input"]["content"].update(jobId=job, runId=run)
+        prepared = program.prepare(store, OWNER, plan)
+        program.activate(store, OWNER, ref, first, prepared["activation_id"])
+        key = program._name(OWNER, ref)
+        assert program.advance_one(text, images, key, engine)
+        entries.append((key, first, second, ref))
+
+    by_first = {first: (key, second, ref) for key, first, second, ref in entries}
+    claimed_accounts = Counter()
+    for _ in range(24):
+        claim = pool.claim_next()
+        assert claim and claim.request_id in by_first
+        key, second, _ = by_first.pop(claim.request_id)
+        claim.before_send()
+        original = row(runtime, "text", OWNER, claim.request_id)
+        account = original["provider_account_identity"]
+        claimed_accounts[account] += 1
+        update_receipt(runtime, "text", OWNER, claim.request_id, content='{"received":true}',
+                       _upstream_terminal=True, conversation_id="chat-" + claim.request_id,
+                       parent_message_id="response-" + claim.request_id)
+        finish(runtime, "text", OWNER, claim.request_id)
+        clock.now += 5
+        assert program.advance_one(text, images, key, engine)
+        update_receipt(runtime, "text", OWNER, second, _ready_at=clock.now + 10000)
+
+    assert claimed_accounts == {f"account-{i}": 6 for i in range(4)}
+    assert len(by_first) == 2
+    assert pool.claim_next() is None, "25th product started while 24 products remain unfinished"
+    usage = pool.resource_snapshot()["products"]
+    assert (usage["slots_total"], usage["slots_held"], usage["slots_free"]) == (24, 24, 0)
+
+    # A new scheduler reconstructs the same 24 places from durable originals.
+    accounts, store, pool = build(store.path.parent, clock)
+    text = TextTaskService(store.path, admission=pool, clock=clock)
+    images = ImageTaskService(store.path.parent / "images.json", store=store, admission=pool)
+    pool.settings = lambda: settings
+    pool.listing_executor = program.ListingExecutor(text, images, engine)
+    runtime = (clock, accounts, store, pool, text, images)
+    assert pool.claim_next() is None
+
+    # The original successor can use its product place and skip exactly that
+    # product. One of the two waiting first turns may then take the vacancy.
+    key, _, second, _ = next(entry for entry in entries if entry[1] not in by_first)
+    update_receipt(runtime, "text", OWNER, second, _ready_at=clock.now)
+    continuation = pool.claim_next()
+    assert continuation and continuation.request_id == second
+    continuation.before_send()
+    update_receipt(runtime, "text", OWNER, second, content='{"received":true}',
+                   _upstream_terminal=True, parent_message_id="response-" + second)
+    finish(runtime, "text", OWNER, second)
+    clock.now += 5
+    assert program.advance_one(text, images, key, lambda *_: {"state": "skipped", "code": "FIXTURE_SKIP"})
+    admitted = pool.claim_next()
+    assert admitted and admitted.request_id in by_first
+    assert pool.claim_next() is None, "26th product started after only one place was released"
+
+
 def test_no_ten_second_handoff_between_text_image_and_review_and_release_on_completion(runtime):
     pool = one_slot(runtime)
     begin(runtime)
@@ -956,6 +1051,7 @@ def test_expired_backoff_restores_saved_product_priority_before_executor_restart
     series_answer(runtime, first)
     key, = program.ready_keys(runtime[2])
     runtime[4].submit(OWNER, make_turn('competing', ref='product-work-v1:' + 'c' * 64), source=SOURCE)
+    runtime[4].submit(OWNER, make_turn('independent', ref='ordinary-chat-product'), source=SOURCE)
     executor = pool.listing_executor
     # The calculator has failed, but no result is lost and no new request is sent.
     executor.rules = lambda *_: (_ for _ in ()).throw(RuntimeError('calculator unavailable'))
@@ -968,10 +1064,11 @@ def test_expired_backoff_restores_saved_product_priority_before_executor_restart
     assert key not in executor.deferred()
     assert pool.claim_next() is None
     assert program.read(runtime[2], OWNER, PRODUCT)['state'] == 'ready'
-    # A genuine subsequent failure starts a new backoff and releases the place.
+    # Backoff releases transport capacity. A different listing may not start.
     executor.process(key)
     assert key in executor.deferred()
-    assert pool.claim_next().request_id == 'competing'
+    assert pool.claim_next().request_id == 'independent'
+    assert row(runtime, "text", OWNER, "competing")["status"] == "queued"
     # Waiting observations never count as a calculator backoff reservation.
     executor._waiting_probe.add(key)
     assert key not in executor.deferred()
@@ -1215,7 +1312,7 @@ def test_current_product_keeps_the_next_ready_step_when_an_older_program_returns
         series_answer(runtime, first)
         advance()
         update_receipt(runtime, "text", OWNER, PRIOR, _ready_at=clock.now + 300)
-    # A second place, or a wait on the first product, lets the second start.
+    # Only a second place lets another product start.
     other = deepcopy(PLAN)
     ref = "product-work-v1:" + "4" * 64
     head, tail = "8ced4e37-ec3a-42ff-8957-f529db73cac0", "46c37d94-cb25-4977-b91d-14c54c864a8f"
@@ -1228,6 +1325,9 @@ def test_current_product_keeps_the_next_ready_step_when_an_older_program_returns
     prepared = program.prepare(store, OWNER, other)
     assert program.activate(store, OWNER, ref, head, prepared["activation_id"])["state"] == "ready"
     advance()
+    if not shrink:
+        assert pool.claim_next() is None
+        pool.settings = lambda: {**settings, "chat_account_concurrency": 2}
     claim = pool.claim_next()
     assert claim and claim.request_id == head
     if shrink:
@@ -1558,6 +1658,10 @@ def test_listing_missing_model_capacity_releases_new_product_and_resumes_origina
         {"feature_name": "fixture-text", "remaining": 4}, {"feature_name": "image_gen", "remaining": 99}],
         "capacity_observed_at": datetime.fromtimestamp(clock.now, timezone.utc).isoformat(),
         "capacity_used_since_observation": False}, quiet=True)
+    assert pool.claim_next() is None
+    from test.test_original_procurement_intake import _series_controls
+    svc, caller = _series_controls(runtime)
+    assert svc.admission_control(caller, competitor["product_work"]["product_ref"], True, 0)["admission_control"]["state"] == "paused"
     claim = pool.claim_next()
     assert claim and claim.request_id == ORIGINAL
 
@@ -1820,6 +1924,10 @@ def test_listing_bound_text_quota_early_restore_reuses_exact_queued_request(runt
         monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **kw: ("binding-1" if other == "account-1" else "binding-0", other))
         monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", clock.now, None))
         assert program.recover_waiting_text(text, key)
+        assert pool.claim_next() is None
+        from test.test_original_procurement_intake import _series_controls
+        svc, caller = _series_controls(runtime)
+        assert svc.admission_control(caller, competing["product_work"]["product_ref"], True, 0)["admission_control"]["state"] == "paused"
         replacement = pool.claim_next()
         assert replacement and replacement.request_id != PRIOR
         series_answer(runtime, replacement)
@@ -2328,7 +2436,10 @@ def test_program_place_does_not_charge_a_stale_local_save(runtime, stage, condit
     else:
         update_receipt(runtime, stage, OWNER, claim.request_id, _executing=False, _claim_id=None)
     runtime[4].submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
-    assert pool.claim_next().request_id == "competing"
+    runtime[4].submit(OWNER, make_turn("independent", ref="ordinary-chat-product"), source=SOURCE)
+    # The transport is free. A stale local save is not a product terminal.
+    assert pool.claim_next().request_id == "independent"
+    assert row(runtime, "text", OWNER, "competing")["status"] == "queued"
 
 
 @pytest.mark.parametrize("during_save", [True, False])
@@ -2626,9 +2737,10 @@ def test_unstarted_program_gets_a_free_turn_amid_unrelated_legacy_continuations(
 
 
 @pytest.mark.parametrize("ready", [True, False])
-def test_bound_legacy_product_keeps_its_place_across_root_rotation_only_while_ready(runtime, ready):
+@pytest.mark.parametrize("automatic", [True, False])
+def test_bound_legacy_product_keeps_its_place_across_root_rotation(runtime, ready, automatic):
     pool = one_slot(runtime)
-    old = "product-work-v1:" + "a" * 64
+    old = "product-work-v1:" + "a" * 64 if automatic else "ordinary-chat-product"
     runtime[4].submit(OWNER, make_turn("old-start", ref=old), source=SOURCE)
     first = pool.claim_next()
     assert first and first.request_id == "old-start"
@@ -2641,6 +2753,11 @@ def test_bound_legacy_product_keeps_its_place_across_root_rotation_only_while_re
     if not ready:
         update_receipt(runtime, "text", OWNER, "old-next", _ready_at=runtime[0].now + 300)
     claim = pool.claim_next()
+    if automatic and not ready:
+        assert claim is None
+        runtime[0].now += 301
+        claim = pool.claim_next()
+        ready = True
     assert claim and claim.request_id == ("old-next" if ready else ORIGINAL)
     if ready:
         cursor = series_answer(runtime, claim)
@@ -2649,7 +2766,46 @@ def test_bound_legacy_product_keeps_its_place_across_root_rotation_only_while_re
         claim = pool.claim_next()
         assert claim and claim.request_id == "old-third"
         series_answer(runtime, claim)
+        if automatic:
+            from test.test_original_procurement_intake import _series_controls
+            assert pool.claim_next() is None
+            control, identity = _series_controls(runtime)
+            paused = control.admission_control(identity, old, True, 0)
+            assert paused["admission_control"]["state"] == "paused"
         assert pool.claim_next().request_id == ORIGINAL
+
+
+def test_old_listing_without_fairness_keeps_its_place_while_account_is_absent(runtime):
+    clock, accounts, store, pool, text, images = runtime
+    one_slot(runtime)
+    old = "product-work-v1:" + "b" * 64
+    first = make_turn("first-legacy", ref=old)
+    first["product_work"].pop("fairness")
+    text.submit(OWNER, first, source=SOURCE)
+    claim = pool.claim_next()
+    assert claim and claim.request_id == "first-legacy"
+    cursor = series_answer(runtime, claim)
+    # Another account may do independent work during an account list change.
+    with accounts.admission_transaction():
+        original = accounts._accounts.pop("fixture-token-0")
+        accounts._accounts["fixture-token-1"].update(managed_disabled=False, status="正常")
+        accounts._save_accounts()
+    text.submit(OWNER, make_turn("other", ref="ordinary-chat-product"), source=SOURCE)
+    other = pool.claim_next()
+    assert other and other.request_id == "other", row(runtime, "text", OWNER, "other").get("waiting")
+    with accounts.admission_transaction():
+        accounts._accounts["fixture-token-0"] = original
+        accounts._save_accounts()
+    accounts.update_account("fixture-token-1", {"managed_disabled": True}, quiet=True)
+    clock.now += 10
+    begin(runtime)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    assert pool.claim_next() is None
+    following = make_turn("legacy-next", item="source-facts-batch:2", ref=old)
+    following["product_work"].pop("fairness")
+    text.submit(OWNER, {**following, **cursor}, source=SOURCE)
+    assert pool.claim_next().request_id == "legacy-next"
 
 
 def _unfinished_judgment(runtime, code="DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID"):
