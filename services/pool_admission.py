@@ -700,10 +700,14 @@ def _listing_places(recent, parents):
     return places
 
 
-def _held_listing_turns(store, db):
+def _held_listing_turns(store, db, only_key=None):
     """Read only the current membership of the account places in this snapshot."""
     recent = store.runtime(db, "fairness", {}).get("products") or {}
     keys = {key for group in recent.values() for key in group if isinstance(key, str)}
+    if only_key is not None:
+        keys.intersection_update((only_key,))
+        if not keys:
+            return {}
     parents = product_work.state_snapshot(store, db, keys=keys)
     tails = {}
     for account, held in _listing_places(recent, parents).items():
@@ -1261,6 +1265,8 @@ class ExecutionContext:
         self.queued_behind = frozenset()
         self._attempt_timing = {}
         self._send_committed = False
+        self._stream_marker = None
+        self._stream_events = deque(maxlen=EXECUTION_TIMELINE_LIMIT)
         self.preparation_lost = False
         self._renewal_ended = threading.Event()
         self._preparation_until = None
@@ -1341,6 +1347,9 @@ class ExecutionContext:
                                            prepared_authority=prepared_authority, prepared_cursor=prepared_cursor)
         self._send_committed = True
         if entry is not None:
+            if (self.kind == "text" and entry.get("source") == "internal:listing"
+                    and entry.get("operation") == "text"):
+                self._stream_marker = entry
             logger.info({"event": "pool_execution_stage", **entry})
         return entry
 
@@ -1394,18 +1403,13 @@ class ExecutionContext:
     def record_limit(self, evidence):
         self.admission.update_claim(self, rate_limit=evidence)
 
-    def record_stage(self, stage, **extra):
-        """Persist and log a safe stage in the original request timeline."""
-        from utils.upstream_error import safe_upstream_error
-        receipt = self.receipt()
+    def _stage_fields(self, receipt):
         settings = self.admission._settings()
         accepted = next((item.get("at") for item in receipt.get("_execution_timeline", [])
                          if item.get("stage") == "accepted"), receipt.get("created_ts") or receipt.get("created_at"))
         claimed = next((item.get("at") for item in receipt.get("_execution_timeline", [])
                         if item.get("stage") == "execution_claimed"), None)
-        entry = {
-            "stage": str(stage),
-            "at": time.time(),
+        return {
             "request_ref": hashlib.sha256((self.owner + ":" + self.request_id).encode()).hexdigest()[:24],
             "account_ref": safe_account_ref(receipt.get("provider_account_identity")),
             "model": receipt.get("model"),
@@ -1414,6 +1418,27 @@ class ExecutionContext:
             "input_bytes": receipt.get("_input_bytes"),
             "queue_wait_seconds": max(0, claimed - accepted) if type(accepted) in (int, float) and type(claimed) in (int, float) else None,
             "config_revision": settings.get("revision") if isinstance(settings, dict) else None,
+        }
+
+    def append_stream_events(self, receipt):
+        if self._stream_events and receipt.get("_claim_id") == self.claim:
+            receipt["_execution_timeline"] = [
+                *(receipt.get("_execution_timeline") or []), *self._stream_events][-EXECUTION_TIMELINE_LIMIT:]
+            return True
+        return False
+
+    def record_stage(self, stage, **extra):
+        """Do not queue a SQLite write between frames of a live listing reply."""
+        from utils.upstream_error import safe_upstream_error
+        # Only after the actual send marker has committed. The receipt, original
+        # cursor, limits and outcome still use their ordinary durable writes.
+        streaming = self._stream_marker is not None and stage in {
+            "response_headers_received", "first_output", "stream_finished", "stream_handoff"}
+        if not streaming:
+            receipt = self.receipt()
+        entry = {
+            **(self._stream_marker if streaming else self._stage_fields(receipt)),
+            "stage": str(stage), "at": time.time(),
             **{key: value for key, value in extra.items()
                if key in {"status_code", "upstream_request_id", "output_ref", "known", "task_status", "image_count",
                           "stream_end", "sse_data_count", "sse_parse_errors", "sse_error_event", "sse_error_category",
@@ -1428,13 +1453,17 @@ class ExecutionContext:
                 entry["upstream_error"] = detail
         elif stage == "stream_handoff":
             entry.update(_safe_stream_handoff_event_metadata(extra))
-        timeline = list(receipt.get("_execution_timeline") or [])
-        timeline.append(entry)
-        try:
-            self.admission.update_claim(self, _execution_timeline=timeline[-EXECUTION_TIMELINE_LIMIT:])
-        except AdmissionLost:
-            # Telemetry must never turn an expired original into a retry.
-            pass
+        if streaming:
+            self._stream_events.append(entry)
+        else:
+            self.append_stream_events(receipt)
+            timeline = [*(receipt.get("_execution_timeline") or []), entry]
+            try:
+                self.admission.update_claim(self, _execution_timeline=timeline[-EXECUTION_TIMELINE_LIMIT:])
+                self._stream_events.clear()
+            except AdmissionLost:
+                # Telemetry must never turn an expired original into a retry.
+                pass
         # The owner-scoped receipt holds the redacted reason. Global operational
         # logs keep structural evidence only, not even sanitized message text.
         logger.info({"event": "pool_execution_stage", **{k: v for k, v in entry.items() if k != "upstream_error"}})
@@ -2765,7 +2794,7 @@ class PoolAdmission:
         return indexed
 
     def _snapshot(self, rows, receipts, settings, types, now, cursor, workflow_state=None, product_state=None, *, db=None,
-                  capacity_only=False, dashboard=False, inspected_series=None, queued_behind=()):
+                  capacity_only=False, dashboard=False, inspected_series=None, queued_behind=(), continuing=None):
         # Both dashboard views have every original, including UNKNOWN and
         # terminal transfer evidence. Only a live scoped second slot needs
         # the planner's exact queued/bound candidate check.
@@ -2980,7 +3009,7 @@ class PoolAdmission:
             # A planner or dashboard has all terminal evidence. The final
             # send guard has only occupancy; include successful and fresh-
             # session children from the same SQLite snapshot before pruning.
-            filtered = capacity_only and not dashboard
+            filtered = (capacity_only and not dashboard) or continuing is not None
             candidates = self.store.capacity_transfer_candidates(db) if filtered else receipts
             for _, _, _, item in candidates:
                 key = item.get("_product_work_key")
@@ -3365,6 +3394,7 @@ class PoolAdmission:
         offer_variants = tuple(sorted({
             (request.route, request.model, request.operation)
             for request in requests if request.state == "queued"
+            and (continuing is None or request.ref in continuing)
         }))
         scoped_extra_turn = None
         places_by_clock = {}
@@ -3440,6 +3470,8 @@ class PoolAdmission:
             reserved = sorted((*product_handoffs.get(identity, ()), *product_setup.get(key, ())), reverse=True)
             fresh_after = reserved[available-1] if 0 < available <= len(reserved) else None
             for route, model, operation in offer_variants:
+                if continuing is not None and identity not in continuing.values():
+                    continue
                 image_operation = operation == "image" or operation.startswith("image-quota-failover:")
                 excluded = quota_failover_exclusions.get(operation)
                 if route == "codex":
@@ -3485,7 +3517,7 @@ class PoolAdmission:
                         ineligible.append("model_account_not_allowed")
                     needs = (Need(turn_key), Need(image_key), Need(image_setup))
                 else:
-                    route = types.get(model)
+                    route = types.get((identity, model)) if continuing is not None else types.get(model)
                     model_plan_allowed = route is not None and plan in getattr(route, "account_types", route)
                     model_account_allowed = route is not None and self._model_account_matches(account, route)
                     observed = getattr(route, "observed_account_identities", None)
@@ -4127,7 +4159,113 @@ class PoolAdmission:
                             "phase": "claim", "reason": "account_authority_busy"})
             return ()
 
+    def _held_conversations(self, db, only_key=None):
+        """Only the unsent next message of the same live product conversation."""
+        turns = {}
+        now = float(self.clock())
+        for (account, key), (kind, owner, rid) in _held_listing_turns(self.store, db, only_key).items():
+            if kind not in ("text", "image") or not rid:
+                continue
+            row = self.store.read_receipt(db, kind, owner, rid)
+            if (not row or row.get("status") != "queued" or row.get("_product_work_key") != key
+                    or row.get("provider_account_identity") != account or row.get("_route", "chat") != "chat"
+                    or not row.get("provider_binding_id") or not row.get("client_conversation_id")
+                    or not row.get("conversation_id") or not row.get("parent_message_id")
+                    or row.get("_claim_id") or row.get("_executing") or _send_held(row)
+                    or row.get("_work_key") or row.get("_scheduling") or row.get("_forward_protocol")
+                    or row.get("_supersedes_incomplete") or row.get("_completion_of")
+                    or row.get("_retired_image_reservation") or row.get("_confirmed_terminal_successor")
+                    or row.get("_missing_successor_resume") or row.get("_image_thread_waiting_reason")
+                    or row.get("_public_previous_waiting") or original_send_uncertain(kind, row)
+                    or expected_send_count(row) != 1):
+                continue
+            ready_at = scheduling_time(row.get("_ready_at"), missing=0)
+            if ready_at is None or ready_at > now:
+                continue
+            turns[RequestRef(owner, kind, rid)] = (
+                account, key, str(row.get("model") or "auto"), row["provider_binding_id"],
+                row["client_conversation_id"], row["conversation_id"], row["parent_message_id"])
+        return turns
+
+    def _claim_held(self, only_key=None):
+        """Continue on the original account without discovering or assigning another one."""
+        if self.listing_executor is None or self._stop.is_set():
+            return None
+        with self.store.connect() as db:
+            db.execute("BEGIN DEFERRED")
+            pending = self._held_conversations(db, only_key)
+        if not pending:
+            return None
+        types = {}
+        for ref, (account, _, model, *_) in pending.items():
+            if ref.kind == "text" and (account, model) not in types:
+                try:
+                    if self.model_types or model == "auto":
+                        route = self._types(model)
+                    else:
+                        from services.model_service import model_catalog_service
+                        route = model_catalog_service.prepared_bound_model_route_at_send(account, model)
+                except Exception:
+                    # An unavailable directory for one bound model must not
+                    # interrupt ordinary work or grant a different account.
+                    route = None
+                types[account, model] = route
+        if all(ref.kind == "text" and not types[turn[0], turn[2]]
+               for ref, turn in pending.items()):
+            return None
+        rows = self._read_account_authority()
+        with self._settings_guard(), ExitStack() as guard, self.store.transaction() as db:
+            if self._stop.is_set():
+                return None
+            continuing = {ref: turn[0] for ref, turn in self._held_conversations(db, only_key).items()
+                          if pending.get(ref) == turn}
+            if not continuing:
+                return None
+            # Live occupancy and earlier conversation members still count.
+            # Completed, unrelated bodies and the global waiting list do not
+            # need to be reconciled to send this already registered turn.
+            receipts = self.store.claim_receipts(
+                db, statuses=("queued", "not_started", "running", "unknown", "failed", "error"),
+                include_pending_completion=True, include_upstream_unfinished=True,
+                include_turn_corrections=True, dashboard=True)
+            cursor = self.store.runtime(db, "fairness", {})
+            keys = {r.get("_product_work_key") for _, _, _, r in receipts}
+            keys.update(key for group in (cursor.get("products") or {}).values() for key in group)
+            keys.update(name[len("listing_advance:"):] for name, in db.execute(
+                "SELECT name FROM task_runtime WHERE name GLOB 'listing_advance:*'"))
+            parents = product_work.state_snapshot(self.store, db, keys=keys)
+            settings = self._settings()
+            now = float(self.clock())
+            snapshot = self._snapshot(rows, receipts, settings, types, now, cursor,
+                                      workflow_scheduling.state_snapshot(self.store, db), parents,
+                                      db=db, continuing=continuing)
+            pick = choose_next(snapshot, now, continuing=continuing).dispatch
+            if not pick or self._stop.is_set():
+                return None
+            guard.enter_context(self._bounded_account_guard(loaded=True))
+            final_rows = copy.deepcopy(self._rows())
+            if self._stop.is_set() or not self._same_account_authority(rows, final_rows):
+                return None
+            r = self.store.read_receipt(db, pick.ref.kind, pick.ref.owner, pick.ref.request_id)
+            return self._reserve_dispatch(db, snapshot, pick, r, settings, final_rows,
+                                          receipts, (), None, parents)
+
+    def continue_held(self, key):
+        """The normal admission loop can race this call or recover after a restart."""
+        try:
+            claim = self._claim_held(key)
+            if claim is not None:
+                self._launch_claims((claim,))
+        except Exception as exc:
+            # Registration already committed. The ordinary wake follows even
+            # if a local worker could not start or an account became unavailable.
+            logger.warning({"event": "task_admission_unavailable", "layer": "provider",
+                            "phase": "continue_held", **sqlite_diagnostics(exc)})
+
     def _claim_next(self, limit):
+        held = self._claim_held()
+        if held is not None:
+            return (held,)
         inspected_series = None
         if listing_text := getattr(self, "listing_text", None):
             from services.listing_sequence import advance
@@ -4416,7 +4554,7 @@ class PoolAdmission:
         count = expected_send_count(r)
         if r.get("status") != "queued" or not r.get("_input_ref") or count is None:
             return None
-        if bounded_original_saved(ref.kind, ref.owner, r):
+        if bounded_original_saved is not None and bounded_original_saved(ref.kind, ref.owner, r):
             # The root may have succeeded after planning. Leave its child
             # unclaimed for exact-root retirement, never send it.
             return None
@@ -5662,6 +5800,7 @@ class PoolAdmission:
             with self.store.transaction() as db:
                 r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
                 if r and r.get("_claim_id") == context.claim and r.get("status") == "running":
+                    context.append_stream_events(r)
                     if original_send_uncertain(context.kind, r):
                         _retain_uncertain_original(context.kind, context.owner, context.request_id, r)
                     elif scheduling_time(r.get("_claim_until")) is not None:
@@ -5671,6 +5810,7 @@ class PoolAdmission:
                                  _ready_at=float(self.clock()) + 1)
                         reset_unsent_image_attempt(context.kind, r)
                     self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
+            context._stream_events.clear()
         finally:
             if hasattr(context, "_prepared_input_identity"):
                 del context._prepared_input_identity

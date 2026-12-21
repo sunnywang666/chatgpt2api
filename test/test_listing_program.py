@@ -1381,6 +1381,159 @@ def test_current_product_keeps_the_next_ready_step_when_an_older_program_returns
     assert program.read(store, OWNER, ref)["state"] == "completed"
 
 
+@pytest.mark.parametrize("outcome", ["succeeded", "unknown", "different_claim"])
+def test_listing_transport_observations_do_not_wait_for_sqlite_between_frames(runtime, monkeypatch, outcome):
+    from services.request_context import AdmissionLost, executing
+
+    pool = one_slot(runtime)
+    begin(runtime)
+    claim = next_turn(runtime)
+    claim.before_send_with_marker()
+    before = row(runtime, "text", OWNER, ORIGINAL)
+    assert before["_submission_started"] and before["_execution_timeline"][-1]["stage"] == "send_call_started"
+    with executing(claim):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(pool.store, "transaction", lambda **kw: pytest.fail("waited for writer during stream"))
+            claim.record_stage("response_headers_received", status_code=200)
+            claim.record_stage("first_output")
+            claim.record_stage("stream_finished", stream_end="done", sse_data_count=2)
+            claim.record_stage("stream_handoff", handoff_stage="ws_connected", payload="NEVER_SAVE")
+            claim.record_stage("stream_handoff", handoff_stage="ws_subscribed")
+        if outcome == "different_claim":
+            update_receipt(runtime, "text", OWNER, ORIGINAL, _claim_id="different-claim")
+            with pytest.raises(AdmissionLost):
+                runtime[4]._update(OWNER, ORIGINAL, status="unknown")
+            assert row(runtime, "text", OWNER, ORIGINAL)["_execution_timeline"] == before["_execution_timeline"]
+            return
+        runtime[4]._update(OWNER, ORIGINAL, status=outcome, _executing=False, _turn_reserved=False,
+                           **({"content": "saved reply"} if outcome == "succeeded" else {}))
+    claim.record_outcome()
+    result = row(runtime, "text", OWNER, ORIGINAL)
+    assert [e["stage"] for e in result["_execution_timeline"][-7:]] == [
+        "send_call_started", "response_headers_received", "first_output", "stream_finished",
+        "stream_handoff", "stream_handoff", "task_finished"]
+    assert result["_execution_timeline"][-2]["handoff_stage"] == "ws_subscribed"
+    assert "NEVER_SAVE" not in str(result)
+
+
+def test_continuing_reply_does_not_write_its_existing_conversation_again(runtime, monkeypatch):
+    from services.request_context import current_request
+
+    pool = one_slot(runtime)
+    begin(runtime)
+    cursor = series_answer(runtime, next_turn(runtime))
+    claim = next_turn(runtime)
+    assert claim.request_id == PRIOR
+    text = runtime[4]
+    observed = []
+
+    def runner(_body, on_cursor):
+        current_request.get().before_send_with_marker()
+        saved = row(runtime, "text", OWNER, PRIOR)
+        assert saved["conversation_id"] == cursor["conversation_id"]
+        with monkeypatch.context() as scoped:
+            scoped.setattr(text.store, "transaction", lambda **kw: pytest.fail("rewrote an identical cursor"))
+            on_cursor({"conversation_id": saved["conversation_id"]})
+        observed.append(saved["conversation_id"])
+        raise TimeoutError("read interrupted after initial event")
+
+    text.runner = runner
+    pool.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    pool.execute(claim)
+    assert observed == [cursor["conversation_id"]]
+    receipt = row(runtime, "text", OWNER, PRIOR)
+    assert receipt["status"] == "unknown" and receipt["_submission_started"] is True
+    assert receipt["conversation_id"] == cursor["conversation_id"]
+
+
+def test_held_turn_continues_on_its_own_conversation_without_global_allocation(runtime, monkeypatch):
+    pool = one_slot(runtime)
+    begin(runtime)
+    first = next_turn(runtime)
+    cursor = series_answer(runtime, first)
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    runtime[4].submit(OWNER, make_turn("other", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+    runtime[0].now += 70
+    original = pool.store.claim_receipts
+
+    def active_only(db, **kwargs):
+        assert kwargs.get("statuses") is not None, "scanned unrelated completed receipts"
+        return original(db, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pool.store, "claim_receipts", active_only)
+        scoped.setattr(pool, "_metadata_receipts", lambda *_: pytest.fail("returned to global allocation"))
+        scoped.setattr(pool.accounts, "admission_binding", lambda *_: pytest.fail("rebound original account"))
+        claim = pool.claim_next()
+    assert claim and claim.request_id == PRIOR
+    current = row(runtime, "text", OWNER, PRIOR)
+    assert all(current[name] == value for name, value in cursor.items())
+    assert current["client_conversation_id"] == PLAN["client_conversation_id"]
+    assert not current["_submission_started"]
+    claim.before_send()
+    assert row(runtime, "text", OWNER, PRIOR)["_submission_started"]
+    assert pool.claim_next() is None
+
+
+def test_delayed_bound_turn_does_not_start_a_second_writer_before_it_is_due(runtime, monkeypatch):
+    pool = one_slot(runtime)
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    update_receipt(runtime, "text", OWNER, PRIOR, _ready_at=runtime[0].now + 70)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pool.store, "transaction", lambda **kw: pytest.fail("opened writer before due"))
+        assert pool._claim_held(key) is None
+        assert pool._claim_held() is None
+    runtime[0].now += 70
+    assert pool._claim_held(key).request_id == PRIOR
+
+
+def test_saved_reply_launches_its_bound_successor_without_waiting_for_the_main_loop(runtime, monkeypatch):
+    import threading
+    pool = one_slot(runtime)
+    begin(runtime)
+    cursor = series_answer(runtime, next_turn(runtime))
+    key, = program.ready_keys(runtime[2])
+    launches = []
+    monkeypatch.setattr(pool, "_thread", threading.current_thread())
+    monkeypatch.setattr(pool, "_launch_claims", launches.extend)
+    pool.listing_executor.process(key)
+    claim, = launches
+    assert claim.request_id == PRIOR
+    assert all(row(runtime, "text", OWNER, PRIOR)[k] == v for k, v in cursor.items())
+    assert pool.claim_next() is None
+    claim.before_send()
+    assert row(runtime, "text", OWNER, PRIOR)["_submission_started"] is True
+
+
+def test_bound_catalog_failure_does_not_prevent_another_account_working(runtime, monkeypatch):
+    pool = one_slot(runtime)
+    begin(runtime)
+    cursor = series_answer(runtime, next_turn(runtime))
+    key, = program.ready_keys(runtime[2])
+    assert program.advance_one(runtime[4], runtime[5], key, rules)
+    runtime[1].update_account("fixture-token-1", {"managed_disabled": False, "status": "正常"}, quiet=True)
+    other = make_turn("other", ref="product-work-v1:" + "c" * 64)
+    other["model"] = "other-fixture"
+    runtime[4].submit(OWNER, other, source=SOURCE)
+    original = pool._types
+
+    def unavailable(model):
+        if model == "fixture-text":
+            raise TimeoutError
+        return original("fixture-text")
+
+    monkeypatch.setattr(pool, "_types", unavailable)
+    claim = pool.claim_next()
+    assert claim and claim.request_id == "other"
+    current = row(runtime, "text", OWNER, PRIOR)
+    assert current["status"] == "queued" and not current["_submission_started"]
+    assert current["provider_account_identity"] == cursor["provider_account_identity"]
+
+
 def test_queued_next_turn_retains_priority_after_long_wait_and_executor_recreation(runtime):
     pool = one_slot(runtime)
     begin(runtime)

@@ -3423,6 +3423,7 @@ class TextTaskService:
 
     def _update(self, owner, request_id, *, classify_before_send=False,
                 sender_verified_incomplete=None, **changes):
+        flushed = False
         with self.store.final_receipt_write() as remember, self.store.transaction() as db:
             row = db.execute("SELECT receipt,request_hash FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             receipt = json.loads(row[0])
@@ -3555,6 +3556,10 @@ class TextTaskService:
                     changes.pop("original_upstream_response_ids")
                 else:
                     changes["original_upstream_response_ids"] = incoming_ids
+            if (changes.get("status") in {"succeeded", "failed", "unknown", "cancelled"}
+                    and context is not None and getattr(context, "_stream_events", None)
+                    and (context.kind, context.owner, context.request_id) == ("text", owner, request_id)):
+                flushed = context.append_stream_events(receipt)
             receipt = {**receipt, **changes, "updated_at": self._now()}
             if (changes.get("status") == "unknown"
                     and receipt.get("error_code") == "CONVERSATION_OUTCOME_UNKNOWN"
@@ -3570,6 +3575,8 @@ class TextTaskService:
                     and isinstance(receipt.get("content"), str) and receipt["content"].strip()):
                 remember(context, original, receipt, row[1])
             self.store.update_text_result(db, owner, request_id, receipt)
+        if flushed:
+            context._stream_events.clear()
 
     @staticmethod
     def _submission_identity(owner: str, body: dict) -> tuple[str, str]:
@@ -7851,7 +7858,14 @@ class TextTaskService:
                         "parent_message_id": missing_attempt["submission_parent_message_id"],
                         "_missing_successor_original_receipt": missing_attempt["prior"],
                         "_missing_successor_attempt_message_id": missing_attempt["request_message_id"]}
+        saved_conversation = receipt.get("conversation_id")
         def progress(cursor):
+            nonlocal saved_conversation
+            # The first stream event echoes the existing chat id on every
+            # continuation. Do not wait for a writer to store it again.
+            if (claim and not missing_attempt and receipt.get("_listing_program")
+                    and saved_conversation and cursor == {"conversation_id": saved_conversation}):
+                return
             if missing_attempt:
                 self._update_missing_successor_cursor(owner, request_id,
                                                       missing_attempt["request_message_id"], cursor)
@@ -7873,6 +7887,8 @@ class TextTaskService:
                         cursor["_submission_parent_message_id"])
                 cursor = {k: v for k, v in cursor.items() if k != "_submission_parent_message_id"}
             self._update(owner, request_id, **cursor)
+            if "conversation_id" in cursor:
+                saved_conversation = cursor["conversation_id"]
         if body.get("_forward"):
             from services.durable_forward import run
             return run(self, owner, request_id, body)
