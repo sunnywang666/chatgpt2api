@@ -2112,3 +2112,168 @@ def test_answer_publication_skips_snapshots_that_do_not_serialize_commits(runtim
             media.share_saved(store, key)
     assert path.read_bytes() == before
     assert not list(store.input_dir.glob("*.partial"))
+
+
+@pytest.mark.parametrize("mismatch", ["input", "anchor", "old_size", "new_size", "same"])
+def test_answered_page_publishes_only_the_previewed_input(runtime, monkeypatch, mismatch):
+    import os
+    from services import listing_media as media
+    from test.test_listing_program import begin, next_turn, series_answer
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    begin(runtime)
+    claim = next_turn(runtime)
+    key = claim.kind, OWNER, claim.request_id
+    series_answer(runtime, claim)
+    before = receipt(runtime, *key)
+    path = store.input_dir / before["_input_ref"]
+    data = path.read_bytes()
+    with store.connect() as db, store.input_directory() as folder:
+        choice = media._snapshot(db, store, key)
+        action, saved = media.share(store, db, key, folder, apply=False)
+        assert action == "eligible" and saved > 0
+    original, target = len(data), len(data) - saved
+    alternative = None
+    if mismatch == "input":
+        # A change to an equally valid file between preview and selection
+        # used to rewrite the newer file before the caller could detect it.
+        alt = store.save_input(store.load_input(path.name))
+        alternative = store.input_dir / alt
+        alternative.write_bytes(data)
+        assert alternative.read_bytes() == data
+        update_receipt(runtime, *key, _input_ref=alt)
+    elif mismatch == "anchor":
+        with store.transaction() as db:
+            name = p._PROGRAM + p._name(OWNER, PRODUCT)
+            state = store.runtime(db, name)
+            state["input"] = store.save_input(store.load_input(state["input"]), listing_media=True)
+            store.set_runtime(db, name, state)
+    elif mismatch == "old_size":
+        original += 1
+    elif mismatch == "new_size":
+        target -= 1
+    with store.connect() as db:
+        folder = os.open(store.input_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            expected = choice, original, target
+            if mismatch == "same":
+                assert media.share(store, db, key, folder, apply=True, expected=expected) == ("shared", saved)
+            else:
+                with pytest.raises(ValueError):
+                    media.share(store, db, key, folder, apply=True, expected=expected)
+        finally:
+            os.close(folder)
+    if mismatch == "same":
+        assert path.stat().st_size == target
+    else:
+        assert path.read_bytes() == data
+    if alternative is not None:
+        assert alternative.read_bytes() == data
+    assert not list(store.input_dir.glob("*.partial"))
+
+
+def test_committed_answer_survives_a_brief_sqlite_writer_without_restarting_model(runtime, monkeypatch):
+    import sqlite3
+    import threading
+    from contextlib import closing
+    from services import listing_media as media
+    from test.test_listing_program import begin, next_turn, series_answer
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    executor = p.ListingExecutor(runtime[4], runtime[5], rules)
+    begin(runtime)
+    claim = next_turn(runtime)
+    key = claim.kind, OWNER, claim.request_id
+    series_answer(runtime, claim)
+    row = receipt(runtime, *key)
+    path = store.input_dir / row["_input_ref"]
+    size = path.stat().st_size
+    original = store.load_input(path.name)
+    selecting = threading.Event()
+    done = threading.Event()
+    snapshot = media._snapshot
+
+    def observed(*args):
+        selecting.set()
+        return snapshot(*args)
+
+    monkeypatch.setattr(media, "_snapshot", observed)
+    with ThreadPoolExecutor(max_workers=1) as pool, closing(sqlite3.connect(store.path)) as other:
+        other.execute("BEGIN EXCLUSIVE")
+        try:
+            future = pool.submit(executor.share_one_answer)
+            future.add_done_callback(lambda f: done.set())
+            assert selecting.wait(5)
+            done.wait(0.12)
+            assert path.stat().st_size == size
+        finally:
+            other.rollback()
+        assert future.result(timeout=8)
+    assert path.stat().st_size < size and store.load_input(path.name) == original
+    assert receipt(runtime, *key) == row and not executor.share_one_answer()
+    assert next_turn(runtime).request_id == PLAN["procurement_turns"][1]["request_id"]
+
+
+def test_answered_readback_rejects_same_content_from_a_different_source(runtime, monkeypatch):
+    import json
+    from services import listing_media as media
+    from test.test_listing_program import begin, next_turn, series_answer
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    begin(runtime)
+    claim = next_turn(runtime)
+    key = claim.kind, OWNER, claim.request_id
+    series_answer(runtime, claim)
+    path = store.input_dir / receipt(runtime, *key)["_input_ref"]
+    assert media.share_saved(store, key)[0] == "shared"
+    original = store.load_input(path.name)
+    packed = store._packed_input(path.name, json.load)
+    reference = packed[1]
+    assert packed[0] == "listing_step" and reference[0] == "plan"
+    same = store.save_input(store.load_input(reference[1]), listing_media=True)
+    assert same != reference[1]
+    reference[1] = same
+    path.write_text(json.dumps(packed, separators=(",", ":"), ensure_ascii=False))
+    copied = path.read_bytes()
+    assert store.load_input(path.name) == original
+    with pytest.raises(ValueError):
+        media.share_saved(store, key)
+    assert path.read_bytes() == copied
+
+
+@pytest.mark.parametrize("busy", ["directory", "database", "locked"])
+def test_answer_media_contention_keeps_only_local_file_work_until_a_later_tick(runtime, monkeypatch, busy):
+    import sqlite3
+    from contextlib import nullcontext
+    from services import listing_media as media
+    from test.test_listing_program import begin, next_turn, series_answer
+    _rich_listing_plan(monkeypatch)
+    store = runtime[2]
+    executor = p.ListingExecutor(runtime[4], runtime[5], rules)
+    begin(runtime)
+    claim = next_turn(runtime)
+    key = claim.kind, OWNER, claim.request_id
+    series_answer(runtime, claim)
+    row = receipt(runtime, *key)
+    path = store.input_dir / row["_input_ref"]
+    data = path.read_bytes()
+    original = store.load_input(path.name)
+    pending = store._local_order.listing_answers.copy()
+    assert list(pending) == [key]
+    with monkeypatch.context() as first:
+        if busy != "directory":
+            def occupied(*args):
+                exc = sqlite3.OperationalError("temporary contention")
+                exc.sqlite_errorcode = (sqlite3.SQLITE_BUSY if busy == "database" else sqlite3.SQLITE_LOCKED) | 256
+                raise exc
+            first.setattr(media, "share_saved", occupied)
+        with (store.input_directory() if busy == "directory" else nullcontext()):
+            assert not executor.share_one_answer()
+    assert store._local_order.listing_answers == pending
+    assert path.read_bytes() == data and not list(store.input_dir.glob("*.partial"))
+    assert receipt(runtime, *key) == row
+    assert next_turn(runtime).request_id == PLAN["procurement_turns"][1]["request_id"]
+    assert executor._has_active_answer()
+    assert executor.share_one_answer() and not executor.share_one_answer()
+    assert path.stat().st_size < len(data) and store.load_input(path.name) == original
+    assert receipt(runtime, *key) == row

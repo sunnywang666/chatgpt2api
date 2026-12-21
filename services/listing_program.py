@@ -1460,11 +1460,20 @@ class ListingExecutor:
             if not order.listing_answers:
                 return False
             turn = next(iter(order.listing_answers))
-            del order.listing_answers[turn]
+            key = order.listing_answers.pop(turn)
         try:
             from services.listing_media import share_saved
             share_saved(self.text.store, turn)
         except Exception as exc:
+            if isinstance(exc, BlockingIOError) or (
+                isinstance(exc, sqlite3.OperationalError)
+                and getattr(exc, "sqlite_errorcode", 0) & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            ):
+                # Leave only the file work at the back of the queue. Yield
+                # until the next scheduler tick instead of spinning on it.
+                with order.condition:
+                    order.listing_answers.setdefault(turn, key)
+                return False
             from utils.log import logger
             logger.warning({"event": "listing_input_retained", "reason": type(exc).__name__})
         return True

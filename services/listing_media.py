@@ -191,19 +191,28 @@ def _publish(store, db, turn, choice, folder, before, source_stat, encoded):
                 pass
 
 
-def share(store, db, turn, folder, *, apply):
+def share(store, db, turn, folder, *, apply, expected=None):
     """Use a current read-only snapshot. Never rewrite a receipt or its source."""
     choice = _snapshot(db, store, turn)
+    if expected is not None:
+        # A historical preview can pin the exact target and its source.
+        # Do not act on a later, independently valid choice for this turn.
+        check(apply and choice is not None and choice == expected[0])
     if choice is None:
         return "not_applicable", 0
     kind, owner, rid = turn
     name, digest, work, _, source, source_id = choice
     before = _stat(folder, name)
+    if expected is not None:
+        check(before.st_size == expected[1])
     packed = store._packed_input(name, json.load)
     if packed[0] == "listing_step":
-        # A readback always goes through the same decoder as real work.
+        # An identical copy of the source is not the committed dependency.
+        check(len(packed) == 2 and type(packed[1]) is list
+              and packed[1][:5] == [*source, kind, digest])
         body = store.load_input(name)
         _verify(body, kind, owner, rid, work, digest)
+        check(_identity(_stat(folder, name)) == _identity(before))
         return "already_shared", 0
     if before.st_size > LISTING_STREAM_LIMIT:
         return "size", 0
@@ -230,6 +239,8 @@ def share(store, db, turn, folder, *, apply):
         return "no_reduction", 0
     if not apply:
         return "eligible", saved
+    if expected is not None:
+        check(len(encoded) == expected[2])
     _publish(store, db, turn, choice, folder, before, source_stat, encoded)
     check(store.load_input(name) == body)
     return "shared", saved
@@ -246,7 +257,9 @@ def _verify(body, kind, owner, rid, work, digest):
 
 def share_saved(store, turn):
     uri = store.path.absolute().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+    # Only the independent file worker waits for a busy SQLite reader.
+    # It owns no account, send slot, directory lock or scheduler mutex.
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
         db.execute("PRAGMA query_only=ON")
         folder = os.open(store.input_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
