@@ -5593,6 +5593,38 @@ class AdmissionTests(unittest.TestCase):
         writes.assert_not_called()
         self.assertEqual(self.read("text", "happy", "blocked-diagnostic")["waiting"], initial)
 
+    def test_full_turn_poll_preserves_wait_until_capacity_or_real_pacing_changes(self):
+        self.submit("running")
+        running = self.admission.claim_next()
+        running.before_send()
+        self.submit("next")
+        self.assertIsNone(self.admission.claim_next())
+        initial = self.read("text", "happy", "next")["waiting"]
+        details = initial["admission_diagnostics"]
+        self.assertTrue(any(r["next_at"] == details["observed_at"] and r["blockers"] == ["resource_full"]
+                            for r in details["resource_limits"]))
+        with patch.object(self.store, "write_receipt", wraps=self.store.write_receipt) as writes:
+            self.clock.now += 1.25
+            self.assertIsNone(self.admission.claim_next())
+            writes.assert_not_called()
+        self.assertEqual(self.read("text", "happy", "next")["waiting"], initial)
+
+        # A real account deadline changes the blocker even while the turn is full.
+        deadline = self.clock.now + 5
+        self.admission.pacing = lambda account, now: {"next_at": deadline}
+        for extension in (0, 3):
+            deadline += extension
+            self.clock.now += 1
+            self.assertIsNone(self.admission.claim_next())
+            current = self.read("text", "happy", "next")["waiting"]
+            self.assertTrue(any(r.get("next_at") == deadline and "account_or_shared_pacing" in r["blockers"]
+                                for r in current["admission_diagnostics"]["resource_limits"]))
+        running.terminal(True)
+        self.assertIsNone(self.admission.claim_next())
+        self.assertEqual(self.read("text", "happy", "next")["waiting"]["next_check_at"], deadline)
+        self.clock.now = deadline
+        self.assertEqual(self.admission.claim_next().request_id, "next")
+
     def test_large_paused_queue_builds_one_offer_per_account_capability(self):
         """Paused history remains visible, but cannot multiply identical offers."""
         self.write_accounts(4)
@@ -6963,6 +6995,67 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaises(AdmissionLost):
             claims[1].before_send()
         self.assertFalse(self.calls)
+
+    def test_admitted_text_starts_in_claim_and_rechecks_without_a_second_writer(self):
+        self.submit("one-start", source="internal:listing",
+                    product_work={"product_ref": "one-start", "step_ref": "copy"})
+        claim = self.admission.claim_next()
+        started = self.clock()
+        self.clock.now += 2
+        runner = self.text.runner
+        preparations = []
+        with patch.object(self.text.store, "transaction", wraps=self.text.store.transaction) as writer:
+            def prepare(body, on_cursor):
+                preparations.append((writer.call_count, claim.receipt().get("started_at")))
+                return runner(body, on_cursor)
+            self.text.runner = prepare
+            self.admission.execute(claim)
+        self.assertEqual(preparations, [(0, started)])
+        self.assertEqual(claim.receipt()["started_at"], started)
+        self.assertEqual(claim.receipt()["status"], "succeeded")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_admitted_text_rechecks_hold_status_and_claim_before_preparation(self):
+        self.submit("stop-before-prepare")
+        claim = self.admission.claim_next()
+        original = claim.receipt()
+        body = {"_admission_claim": claim.claim}
+        with patch.object(self.text, "runner") as runner:
+            for change in ({"_send_hold": True}, {"status": "queued"}, {"_claim_id": "other"}):
+                with self.subTest(change=change):
+                    with self.store.transaction() as db:
+                        self.store.write_receipt(db, "text", claim.owner, claim.request_id, {**original, **change})
+                    with patch.object(self.text.store, "transaction", wraps=self.text.store.transaction) as writer:
+                        self.text._run(claim.owner, claim.request_id, body)
+                    runner.assert_not_called()
+                    writer.assert_not_called()
+                    self.assertEqual(claim.receipt(), {**original, **change})
+
+    def test_recording_progress_does_not_replan_but_a_real_turn_release_wakes_waiters(self):
+        self.submit("progress-only", source="internal:listing",
+                    product_work={"product_ref": "progress-product", "step_ref": "progress-copy"})
+        claim = self.admission.claim_next()
+        claim.before_send()
+        self.admission._event.clear()
+        before = self.admission.capacity_generation()
+        stages = ["send_call_started", "response_headers_received", "first_output", "stream_finished"]
+        for stage in stages:
+            claim.record_stage(stage)
+        saved = claim.receipt()
+        self.assertEqual([entry["stage"] for entry in saved["_execution_timeline"][-4:]], stages)
+        self.assertTrue(saved["_turn_reserved"])
+        self.assertEqual(self.admission.capacity_generation(), before)
+        self.assertFalse(self.admission._event.is_set())
+        claim.terminal(True)
+        self.assertFalse(claim.receipt()["_turn_reserved"])
+        self.assertEqual(claim.receipt()["_execution_timeline"][-1]["stage"], "upstream_terminal")
+        self.assertTrue(self.admission._event.is_set())
+        self.assertEqual(self.admission.capacity_generation(), before + 1)
+        self.admission._event.clear()
+        self.admission.update_claim(claim, _execution_timeline=claim.receipt()["_execution_timeline"],
+                                    _executing=False)
+        self.assertTrue(self.admission._event.is_set())
+        self.assertEqual(self.admission.capacity_generation(), before + 2)
 
     def test_claim_renewal_does_not_publish_a_new_product_turn_or_wake_the_planner(self):
         self.submit("lease-only", source="internal:listing",

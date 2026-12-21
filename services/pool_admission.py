@@ -719,14 +719,29 @@ def _same_waiting_projection(previous, proposed):
     if not isinstance(previous, dict) or not isinstance(proposed, dict):
         return previous == proposed
 
+    at_observation = object()
+
     def stable(value):
         result = dict(value)
         diagnostics = result.get("admission_diagnostics")
         if isinstance(diagnostics, dict):
-            result["admission_diagnostics"] = {
+            comparable = {
                 key: item for key, item in diagnostics.items()
                 if key not in {"observed_at", "snapshot_revision"}
             }
+            # A full resource with no pacing delay reports next_at=now on
+            # every poll. Compare that clock relative to its own snapshot,
+            # retaining the actual recorded times and all real deadlines.
+            observed = diagnostics.get("observed_at")
+            limits = diagnostics.get("resource_limits")
+            if isinstance(limits, list) and type(observed) in (int, float):
+                comparable["resource_limits"] = [
+                    {**limit, "next_at": at_observation}
+                    if (isinstance(limit, dict) and limit.get("blockers") == ["resource_full"]
+                        and limit.get("next_at_known") is True and limit.get("next_at") == observed)
+                    else limit for limit in limits
+                ]
+            result["admission_diagnostics"] = comparable
         return result
 
     return stable(previous) == stable(proposed)
@@ -4378,6 +4393,10 @@ class PoolAdmission:
                 self.codex._persist_mapping(account["access_token"], "codex_affinities", affinity,
                                             {"state": "bound", "bound_at": now}, required=True)
         r.pop("waiting", None)
+        if ref.kind == "text":
+            # Starting execution and recording the claim are one transition.
+            # The actual upstream send keeps its own marker and timestamp.
+            r["started_at"] = now
         if ref.kind == "image":
             blocked = image_quota_refusals(r)
             if blocked is None:
@@ -4472,7 +4491,10 @@ class PoolAdmission:
                 raise AdmissionLost("original task claim changed")
             r.update(changes)
             self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
-        self.wake()
+        # Only recording a stage does not change the available turns. The
+        # actual release, status change or handoff wakes the planner itself.
+        if changes.keys() != {"_execution_timeline"}:
+            self.wake()
 
     def renew_claim(self, context, *, busy_timeout_secs=None, writer_deadline=None, cancelled=None):
         """Extend a live claim. Return False when its own result already committed."""
