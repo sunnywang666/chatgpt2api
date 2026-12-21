@@ -910,6 +910,81 @@ def test_raw_archive_rechecks_product_adopted_while_waiting(services, monkeypatc
     assert len(archive_owners) == 1 and archive_owners[0].startswith("direct-archive:")
 
 
+@pytest.mark.parametrize("takeover", ["none", "before_claim", "during_read"])
+def test_legacy_cursor_archive_is_durable_before_it_is_confirmed(services, monkeypatch, takeover):
+    from services.account_service import account_service
+    from services.request_context import current_archive_guard, current_archive_read_owner
+    from services.work_lifecycle import direct_archive_read_owner
+    text, images, _ = services
+    monkeypatch.setattr(ai, "require_identity", lambda *a, **k: IDENTITY)
+    monkeypatch.setattr(ai, "text_task_service", text)
+    monkeypatch.setattr(account_service, "get_bound_account_identity", lambda binding: "account")
+    bound = {"provider_binding_id": "binding", "provider_account_identity": "account",
+             "client_conversation_id": "original-client", "conversation_id": "original-chat",
+             "parent_message_id": "original-answer"}
+    if takeover != "none":
+        text.submit("owner", text_body(), source=IDENTITY["_trusted_source"])
+    calls = []
+
+    def archive(payload):
+        assert payload == bound and current_archive_read_owner.get() == direct_archive_read_owner(bound)
+        if takeover == "during_read":
+            text._update("owner", "text-1", **bound)
+        current_archive_guard.get()()
+        calls.append(payload)
+        if len(calls) == 1:
+            return {**bound, "conversation_id": "different-chat", "archived": True}
+        return {**bound, "archived": True}
+
+    monkeypatch.setattr(ai.conversation_binding_service, "archive", archive)
+    app = FastAPI(); app.include_router(ai.create_router())
+    client = TestClient(app)
+    path = "/api/conversation-bindings/archive?defer=true"
+    for _ in range(2):
+        response = client.post(path, json=bound)
+        assert response.status_code == 202 and response.json() == {**bound, "accepted": True}
+    key = "work:" + direct_archive_read_owner(bound)
+    with text.store.connect() as db:
+        queued = text.store.runtime(db, key)
+    assert queued["slot_held"] is False and queued["archive"]["status"] == "pending"
+    assert not calls
+    assert client.post(path, json={**bound, "client_conversation_id": "other"}).status_code == 409
+    if takeover == "before_claim":
+        text._update("owner", "text-1", **bound)
+    now = queued["updated_at"] + 1
+    WorkLifecycleService(text, images, clock=lambda: now).process_one()
+    if takeover != "none":
+        assert not calls and client.post(path, json=bound).status_code == 409
+        return
+    assert calls == [bound]
+    assert client.post(path, json=bound).status_code == 202
+    assert not WorkLifecycleService(text, images, clock=lambda: now).process_one()
+    assert WorkLifecycleService(text, images, clock=lambda: now + 10).process_one()
+    with text.store.connect() as db:
+        assert text.store.runtime(db, key)["archive"]["status"] == "confirmed"
+    replay = client.post(path, json=bound)
+    assert replay.status_code == 202 and replay.json() == {**bound, "accepted": True}
+    assert not WorkLifecycleService(text, images, clock=lambda: now + 600).process_one()
+    assert calls == [bound, bound]
+
+
+def test_queued_legacy_archive_does_not_interrupt_a_new_turn(services, monkeypatch):
+    from services.account_service import account_service
+    from services.work_lifecycle import queue_direct_archive
+    text, images, _ = services
+    monkeypatch.setattr(account_service, "get_bound_account_identity", lambda binding: "account")
+    bound = {"provider_binding_id": "binding", "provider_account_identity": "account",
+             "client_conversation_id": "original-client", "conversation_id": "original-chat",
+             "parent_message_id": "original-answer"}
+    queue_direct_archive(text, "owner", bound)
+    text.submit("owner", text_body(metadata=None), source=IDENTITY["_trusted_source"])
+    text._update("owner", "text-1", **{**bound, "client_conversation_id": "alias"}, status="running")
+    archive = Mock()
+    monkeypatch.setattr(ai.conversation_binding_service, "archive", archive)
+    assert not WorkLifecycleService(text, images).process_one()
+    archive.assert_not_called()
+
+
 def test_unowned_raw_archive_keeps_legacy_behavior(services, monkeypatch):
     from services.request_context import current_archive_guard, current_archive_read_owner
     text, _, _ = services

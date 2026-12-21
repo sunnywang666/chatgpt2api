@@ -1373,16 +1373,21 @@ def _claims(receipt):
 
 def _saved_direct_image_turn(store, parent, member, row):
     """Older direct results skipped the file-ID callback that retired the turn."""
-    if (member.get("kind") != "image" or row.get("_turn_reserved") is not True
+    return (row.get("_turn_reserved") is True and row.get("_executing") is False
+            and not row.get("_completion") and _saved_listing_image(store, parent, member, row))
+
+
+def _saved_listing_image(store, parent, member, row):
+    if (member.get("kind") != "image"
             or parent.get("source") != "internal:listing" or parent.get("state") != "active"
             or parent.get("outcome") or admission_control(parent)["state"] != "active"
             or row.get("id") != member.get("request_id") or row.get("owner_id") != member.get("owner")
             or row.get("status") != "success" or row.get("upstream_outcome") != "generated"
             or row.get("upstream_unfinished") is not False or row.get("_submission_started") is not True
-            or row.get("_executing") is not False or row.get("binding_status") != "bound"
+            or row.get("binding_status") != "bound"
             or any(row.get(field) for field in (
                 "recovery_claim_id", "_recovery_claim_id", "_recovery_paused", "_recovery_suppressed",
-                "_pending_image_result_ids", "_pending_image_output", "_completion", "_completion_of",
+                "_pending_image_result_ids", "_pending_image_output", "_completion_of",
                 "error", "error_code", "recovery_error_code", "recovery_phase"))
             or not all(isinstance(row.get(field), str) and row[field].strip() for field in (
                 "_claim_id", "provider_binding_id", "provider_account_identity", "client_conversation_id",
@@ -1401,6 +1406,43 @@ def _saved_direct_image_turn(store, parent, member, row):
                     and saved_images_available(row))
     except (AttributeError, OSError, ValueError, TypeError, KeyError):
         return False
+
+
+def _reviewed_original_image(store, parent, members, now):
+    """A saved original and its exact later review can outlive the old sender.
+
+    Expiry alone is insufficient. The last turn must have answered from this
+    image's own cursor after that lease ended, with no competing result.
+    """
+    if len(members) < 2 or members[-2][0]["kind"] != "image" or members[-1][0]["kind"] != "text":
+        return False
+    (member, image), (tail, answer) = members[-2:]
+    state = image.get("_completion")
+    if (image.get("_executing") is not True or image.get("_turn_reserved") is not False
+            or not isinstance(state, dict) or state.get("state") != "result_ready"
+            or state.get("selected_id") != member["request_id"] or state.get("next_at") is not None
+            or state.get("bound_retry") is not True or state.get("same_request_retry") is not True
+            or state.get("allow_unconfirmed_retry") is not False or type(state.get("max_extra_requests")) is not int
+            or state["max_extra_requests"] != 0
+            or state.get("replacement_id") or state.get("prepared_input")
+            or any(row.get("_completion_of") == member["request_id"] for _, row in members)
+            or not _advanced_session_terminal(answer, now)
+            or answer.get("request_id") != tail["request_id"] or answer.get("binding_status") != "bound"
+            or answer.get("_submission_parent_message_id") != image.get("parent_message_id")
+            or answer.get("request_parent_message_id") != image.get("parent_message_id")
+            or not all(image.get(k) == answer.get(k) for k in (
+                "conversation_id", "client_conversation_id", "provider_binding_id", "provider_account_identity"))):
+        return False
+    end = answer.get("_turn_end_evidence")
+    if (not isinstance(end, dict) or not end.get("conversation_id")
+            or end["conversation_id"] != answer.get("conversation_id")
+            or not end.get("request_message_id") or end["request_message_id"] != answer.get("request_message_id")
+            or not end.get("final_message_id") or end["final_message_id"] != answer.get("parent_message_id")
+            or end["request_message_id"] == end["final_message_id"]):
+        return False
+    lease, selected, reviewed = image.get("_claim_until"), state.get("selected_at"), end.get("observed_at")
+    return (all(type(t) in (float, int) and math.isfinite(t) and 0 < t <= now for t in (lease, selected, reviewed))
+            and max(lease, selected) < reviewed and _saved_listing_image(store, parent, member, image))
 
 
 def _no_saved_result(kind, receipt):
@@ -3794,6 +3836,14 @@ class ProductWorkService:
                 if saved_turns == "close":
                     self.store.write_receipt(db, "image", member["owner"], member["request_id"], receipt)
             result.append((member, receipt))
+        if saved_turns and _reviewed_original_image(self.store, parent, result, float(self.clock())):
+            member, image = result[-2]
+            # Clear the expired claim in the same transaction as the close.
+            # A late callback must fail its existing claim comparison.
+            image = {**image, "_executing": False, "_claim_id": None, "_claim_until": None}
+            result[-2] = (member, image)
+            if saved_turns == "close":
+                self.store.write_receipt(db, "image", member["owner"], member["request_id"], image)
         return result
 
     def _admission_members(self, db, parent):
