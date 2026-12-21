@@ -3541,6 +3541,45 @@ class AdmissionTests(unittest.TestCase):
                               self.store.dashboard_runtime(db, "workflow_send:%")),
                              workflow_scheduling.state_snapshot(self.store, db))
 
+    def test_claim_reads_history_in_pages_inside_the_live_writer(self):
+        # Count SQLite/Python row crossings instead of timing contending
+        # threads. The caller must still see both ends of every page.
+        with self.store.transaction() as db:
+            for i in range(271):
+                rid = f"saved-{300-i}"
+                saved = {"owner_id": "prior", "status": "succeeded", "request_id": rid,
+                         "content": "saved", "upstream_outcome": "completed"}
+                db.execute("INSERT INTO requests VALUES(?,?,?,?)", ("prior", rid, "hash", json.dumps(saved)))
+                db.execute("INSERT INTO image_requests VALUES(?,?)", ("prior:" + rid, json.dumps(
+                    {**saved, "id": rid, "status": "success", "data": [{"url": rid}]})))
+                key = "product_work:" + rid
+                self.store.set_runtime(db, key, {"key": key, "state": "completed", "members": []})
+        self.submit("first")
+        self.submit("second")
+        txn, snapshot = self.store.transaction, self.admission._snapshot
+        rows, views = [], []
+
+        @contextmanager
+        def count_rows(*args, **kwargs):
+            with txn(*args, **kwargs) as db:
+                def counted(cursor, row):
+                    rows.append(1)
+                    return row
+                db.row_factory = counted
+                yield db
+
+        def inspect(accounts, receipts, settings, types, now, cursor, workflow_state, product_state, **kwargs):
+            views.append(([rid for kind, _, rid, _ in receipts if kind == "text"],
+                          [rid for kind, _, rid, _ in receipts if kind == "image"], set(product_state)))
+            return snapshot(accounts, receipts, settings, types, now, cursor, workflow_state, product_state, **kwargs)
+
+        with patch.object(self.store, "transaction", count_rows), patch.object(self.admission, "_snapshot", inspect):
+            claim = self.admission.claim_next()
+        self.assertEqual(claim.request_id, "first")
+        history = [f"saved-{300-i}" for i in range(271)]
+        self.assertEqual(views, [(history + ["first", "second"], history, {"product_work:" + rid for rid in history})])
+        self.assertLess(len(rows), 128)
+
     def test_dashboard_overlapping_views_share_only_inflight_history(self):
         self.submit("waiting")
         read, wait = self.store.claim_receipts, Future.result
