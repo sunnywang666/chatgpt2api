@@ -74,6 +74,27 @@ def begin(runtime):
     return prepared
 
 
+def test_listing_chat_keeps_attachment_numbers_visible_after_normalization(runtime, monkeypatch):
+    from services.protocol.conversation import normalize_messages
+    other = {**MEDIA, "sourceImageRef": "wb-12", "url": "https://example.invalid/two"}
+    plan = deepcopy(PLAN)
+    plan["media"].append({**other, "data": plan["media"][0]["data"]})
+    monkeypatch.setitem(globals(), "PLAN", plan)
+    begin(runtime)
+
+    def paired(name, body):
+        result = rules(name, body)
+        result["step"]["images"] = [MEDIA, other]
+        return result
+
+    claim = next_turn(runtime, paired)
+    body = runtime[2].load_input(row(runtime, "text", OWNER, claim.request_id)["_input_ref"])
+    normalized = normalize_messages(body["messages"])[-1]["content"]
+    assert [p["data"] for p in normalized if p["type"] == "image"] == [IMAGE, IMAGE]
+    assert normalized[0]["text"].splitlines() == [
+        "Frozen step 0", 'Attached image 1: "wb-1"', 'Attached image 2: "wb-12"']
+
+
 def next_turn(runtime, engine=rules):
     _, _, store, admission, text, images = runtime
     key, = program.ready_keys(store)
@@ -1804,7 +1825,9 @@ def test_listing_bound_text_quota_early_restore_reuses_exact_queued_request(runt
     assert len(program.read(store, OWNER, PRODUCT)["steps"]) == 2
 
 
-def test_text_handoff_after_image_proves_and_retains_saved_image_context(runtime, monkeypatch):
+@pytest.mark.parametrize("review_format", ["original", "explicit", "older_diagnosis"])
+def test_text_handoff_after_image_proves_and_retains_saved_image_context(runtime, monkeypatch, review_format):
+    import json
     import time
     from datetime import datetime, timezone
     from services.account_service import account_service, AccountService
@@ -1815,13 +1838,42 @@ def test_text_handoff_after_image_proves_and_retains_saved_image_context(runtime
         @classmethod
         def now(cls, tz=None): return cls.fromtimestamp(clock.now, tz)
     monkeypatch.setattr("services.owned_accounts.datetime", WallClock)
-    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    schemas = {
+        "diagnose": {"type": "object", "required": ["repairOfStepId", "errorCode", "correction"],
+                     "properties": {"repairOfStepId": {"enum": ["step-2"]}}},
+        "image_review": {"type": "object", "required": ["title_rendered", "evidence"],
+                         "properties": {"evidence": {"type": "string"}}},
+    }
+    if review_format != "original":
+        monkeypatch.setitem(globals(), "STEPS", STEPS[:3] + ["diagnose"] + STEPS[3:])
+
+    def engine(name, body):
+        result = rules(name, body)
+        descriptor = result.get("step", {})
+        if review_format != "original" and descriptor.get("stage") in schemas:
+            descriptor["outputSchema"] = schemas[descriptor["stage"]]
+        return result
+
+    pool.listing_executor = program.ListingExecutor(text, images, engine)
     begin(runtime)
+    sent = []
     for stage in STEPS[:-1]:
-        claim = next_turn(runtime)
+        with monkeypatch.context() as patch:
+            if stage == "diagnose" and review_format == "older_diagnosis":
+                patch.setattr(program, "_format_chat_parts", lambda parts, step: None)
+            claim = next_turn(runtime, engine)
+        if stage != "image":
+            saved = store.load_input(row(runtime, "text", OWNER, claim.request_id)["_input_ref"])
+            parts = saved["messages"][-1]["content"]
+            sent.append(parts)
+            if stage == "diagnose" and review_format == "explicit":
+                assert parts[-1]["type"] == "text"
+                assert json.loads(parts[-1]["text"].split("\n")[-1]) == schemas[stage]
+            else:
+                assert parts[-1]["type"] == "image_url"
         (image_answer if stage == "image" else series_answer)(runtime, claim)
     key, = program.ready_keys(store)
-    assert program.advance_one(text, images, key, rules)
+    assert program.advance_one(text, images, key, engine)
     with store.connect() as db:
         state = store.runtime(db, program._PROGRAM + key)
         review = store.read_receipt(db, "text", OWNER, state["turns"][-1]["rid"])
@@ -1838,6 +1890,11 @@ def test_text_handoff_after_image_proves_and_retains_saved_image_context(runtime
         state = store.runtime(db, program._PROGRAM + key)
         child = store.read_receipt(db, "text", OWNER, state["turns"][-1]["quota_ids"][-1])
     body = store.load_input(child["_input_ref"])
+    prior = [m["content"] for m in body["messages"] if m["role"] == "user"]
+    assert prior[:len(sent)] == sent
+    if review_format != "original":
+        assert json.loads(prior[-1][-1]["text"].split("\n")[-1]) == schemas["image_review"]
+        assert sum(part["type"] == "image_url" for part in prior[-1]) == 2
     assert any(isinstance(message["content"], list) and any(
         part.get("image_url", {}).get("url") == "data:image/png;base64," + base64.b64encode(IMAGE).decode()
         for part in message["content"] if isinstance(part, dict)) for message in body["messages"])

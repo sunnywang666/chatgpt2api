@@ -619,9 +619,14 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
         from services.text_task_service import TextTaskService
         digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, row["request_id"])).fetchone()
         retained = store.load_input(row["_input_ref"])
-        _require(digest and TextTaskService._submission_identity(owner, retained) == (row["request_id"], digest[0])
-                 and retained["messages"][-1] == {"role":"user", "content":parts})
-        messages.extend([{"role":"user", "content":parts}, {"role":"assistant", "content":row["content"]}])
+        _require(digest and TextTaskService._submission_identity(owner, retained) == (row["request_id"], digest[0]))
+        # Keep the exact sent message. Older turns used bare image labels
+        # and adopted turns already carry their original body.
+        message = {"role": "user", "content": parts}
+        if "prepared_input_hash" not in entry and retained["messages"][-1] != message:
+            _format_chat_parts(parts, descriptor)
+        _require(retained["messages"][-1] == message)
+        messages.extend([message, {"role":"assistant", "content":row["content"]}])
         refs.append({"request_id":row["request_id"], "input_hash":digest[0],
                      "result_sha256":hashlib.sha256(row["content"].encode()).hexdigest()})
     body = store.load_input(old["_input_ref"])
@@ -981,6 +986,23 @@ def _attachments(step, sources):
     return media
 
 
+def _format_chat_parts(parts, step):
+    # Chat joins text fragments without a separator and sends the pictures
+    # in a list. Preserve their position even for adjacent similar labels.
+    for index, part in enumerate(parts[1::2], 1):
+        part["text"] = f'\nAttached image {index}: {json.dumps(part["text"], ensure_ascii=False)}'
+    # Only these two prompts leave required fields such as evidence and
+    # repairOfStepId to a separate schema the chat transport cannot see.
+    schema = step.get("outputSchema")
+    if (step["stage"] not in ("image_review", "diagnose") or step["stepId"] == _CLARIFY
+            or not isinstance(schema, dict) or not schema.get("required")):
+        return
+    instruction = ("Describe the visible evidence in the evidence field." if step["stage"] == "image_review"
+                   else "Use the exact failed step ID and error code. Give a concrete correction in one line.")
+    parts.append({"type": "text", "text": "\n" + instruction + " Return only JSON matching this response schema:\n"
+                  + json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)})
+
+
 def _prompt_parts(prompt, media):
     content = [{"type": "text", "text": prompt}]
     for label, mime, raw in media:
@@ -1024,6 +1046,9 @@ def _submit(text, images, key, state, step, sources, envelope, cursor):
         _require(not text.admission._stop.is_set())
         if kind == "text":
             content = _prompt_parts(step["prompt"], media)
+            frozen_group = position < len(turns) and "original_series_activation" in envelope
+            if not frozen_group:
+                _format_chat_parts(content, step)
             body = dict(client_request_id=rid, client_conversation_id=client, **cursor,
                         model=(envelope["copy_model"] if step["stage"] in ("attributes", "copy", "category")
                                else "gpt-5-6-instant" if step["stage"] == "diagnose" and step["stepId"] != _CLARIFY
@@ -1032,7 +1057,7 @@ def _submit(text, images, key, state, step, sources, envelope, cursor):
                                          else "standard"),
                         product_work=work,
                         messages=[{"role": "user", "content": content}])
-            if position < len(turns) and "original_series_activation" in envelope:
+            if frozen_group:
                 from services.listing_program_adoption import original_group_turn
                 body = original_group_turn(store, state, envelope, position, body)
             with locking_product_conversations([body], budget_seconds=0.2):
