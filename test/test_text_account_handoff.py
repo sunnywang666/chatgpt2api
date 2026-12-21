@@ -4307,6 +4307,8 @@ def test_pool_moves_unsent_legacy_text_without_a_workbench_post(h, name):
     child = offer["existing"]
     assert child["target_account_ref"] == target and child["status"] == "queued"
     assert child["request_id"] == program.retired_turn_id("old")
+    assert _wait_hint(store, child["request_id"]) == [
+        {"kind": "text", "request_id": child["request_id"], "waiting": True}]
     assert not program.waiting_text_keys(store)
     runner.process(key)
     claim = service.admission.claim_next()
@@ -4322,6 +4324,30 @@ def test_pool_moves_unsent_legacy_text_without_a_workbench_post(h, name):
         assert new["_supersedes_request_id"] == "old" and new["_product_work_key"] == key
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 3
     assert service.read_account_handoff("owner", "old", source="internal:listing")["existing"]["status"] == "succeeded"
+    # The worker owns only the original write. It must be able to find it
+    # both from a live event and after reconnecting to the saved tail.
+    from services.product_work import pending_turn_page
+    replay = pending_turn_page(store, "owner", "internal:listing", "org", "")
+    assert [(k, rid) for _, k, rid in replay] == [("text", child["request_id"])]
+    assert _wait_hint(store, "old") == []
+    assert _wait_hint(store, child["request_id"]) == [
+        {"kind": "text", "request_id": child["request_id"], "write_attempt_id": "old", "result_ready": True}]
+    if name == "content.copy":
+        from api.product_works import _retired_text_write
+        from services.text_account_handoff import FIELD
+        with store.connect() as db:
+            assert _retired_text_write(store, db, "other", new) is None
+            for diff in ({"_listing_program": "other"}, {"_supersedes_request_id": "elsewhere"},
+                         {"request_id": program.retired_turn_id("another")},
+                         {FIELD: {**new[FIELD], "mode": "unavailable_session"}},
+                         {FIELD: {**new[FIELD], "target_account_identity": "other"}}):
+                assert _retired_text_write(store, db, "owner", {**new, **diff}) is None
+            for diff in ({"_submission_started": True}, {"upstream_outcome": "unknown"},
+                         {"_turn_reserved": True}, {"status": "queued"},
+                         {"_product_work": {**old["_product_work"], "step_ref": "other"}}):
+                store.write_receipt(db, "text", "owner", "old", {**old, **diff})
+                assert _retired_text_write(store, db, "owner", new) is None
+            db.rollback()
 
 
 @pytest.mark.parametrize("change", ["no_archive", "disabled_only", "rejoin", "sending", "held",
