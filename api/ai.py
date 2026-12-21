@@ -1,11 +1,10 @@
 from __future__ import annotations
-import hashlib
-import json
 import sqlite3
 from typing import Literal
 
 from api.product_works import ProductWorkInput, product_identity
-from services.work_lifecycle import WorkLifecycleError
+from services.work_lifecycle import (WorkLifecycleError, direct_archive_read_owner, queue_direct_archive,
+                                     require_direct_conversation)
 
 from api.recovery_control import RecoveryControlRequest, update_recovery_control
 from api.send_hold_control import SendHoldRequest, update_send_hold
@@ -614,37 +613,32 @@ def create_router() -> APIRouter:
 
     @router.post("/api/conversation-bindings/archive")
     async def archive_bound_conversation(body: ConversationArchiveRequest,
-            authorization: str | None = Header(default=None)):
+            authorization: str | None = Header(default=None), defer: bool = False):
         identity = require_identity(authorization)
         if identity.get("role") != "admin":
             raise HTTPException(404, detail={"code": "TASK_NOT_FOUND"})
         payload = body.model_dump()
 
         def require_legacy_conversation():
-            from services.work_lifecycle import _same_conversation
             with text_task_service.store.connect() as db:
-                if any(receipt.get("_product_work_key") and _same_conversation(receipt, payload)
-                       for _, _, _, receipt in text_task_service.store.receipts(db)):
-                    raise WorkLifecycleError("PRODUCT_WORK_REQUIRED")
+                require_direct_conversation(text_task_service.store, db, payload)
 
         def archive_legacy_conversation():
             from services.product_work import locking_product_conversations
             from services.request_context import guarding_archive
-            # Use physical identity, not the caller's client-session alias.
             # Product attachment cannot commit halfway through this archive.
-            archive_read_owner = "direct-archive:" + hashlib.sha256(json.dumps({
-                "provider_account_identity": payload["provider_account_identity"],
-                "provider_binding_id": payload["provider_binding_id"],
-                "conversation_id": payload["conversation_id"],
-                "parent_message_id": payload["parent_message_id"],
-                "archived": True,
-            }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            archive_read_owner = direct_archive_read_owner(payload)
             with locking_product_conversations([payload], budget_seconds=ARCHIVE_OPERATION_BUDGET_SECONDS):
                 require_legacy_conversation()
                 with guarding_archive(require_legacy_conversation, read_owner=archive_read_owner):
                     return conversation_binding_service.archive(payload)
 
         try:
+            if defer:
+                # A replay acknowledges the same durable intent, never a
+                # potentially stale assertion about current remote state.
+                await run_in_threadpool(queue_direct_archive, text_task_service, identity["id"], payload)
+                return JSONResponse(status_code=202, content={**payload, "accepted": True})
             return await run_in_threadpool(archive_legacy_conversation)
         except WorkLifecycleError as exc:
             raise HTTPException(status_code=exc.status, detail={"code": exc.code}) from exc

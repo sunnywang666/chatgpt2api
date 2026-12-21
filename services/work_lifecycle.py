@@ -188,7 +188,64 @@ def _projection(work):
                 "cleanup_pending": bool(work.get("cleanup_pending"))} if work.get("completion_result_id") else {})}
 
 
+def direct_archive_read_owner(payload):
+    # Keep the physical read owner used by synchronous archives. A different
+    # client alias must not buy a second read of the same upstream turn.
+    return "direct-archive:" + hashlib.sha256(json.dumps({
+        "provider_account_identity": payload["provider_account_identity"],
+        "provider_binding_id": payload["provider_binding_id"],
+        "conversation_id": payload["conversation_id"],
+        "parent_message_id": payload["parent_message_id"],
+        "archived": True,
+    }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def require_direct_conversation(store, db, payload):
+    if any(receipt.get("_product_work_key") and _same_conversation(receipt, payload)
+           for _, _, _, receipt in store.product_work_conversation_receipts(db, payload)):
+        raise WorkLifecycleError("PRODUCT_WORK_REQUIRED")
+
+
+def _require_idle_direct_conversation(store, db, payload):
+    # This check is for the asynchronous consumer. Accepted material must
+    # stay available even if another ordinary turn is still finishing.
+    members = [r for _, _, _, r in store.conversation_receipts(db, [payload]) if _same_conversation(r, payload)]
+    if any(r.get("_product_work_key") for r in members):
+        raise WorkLifecycleError("PRODUCT_WORK_REQUIRED")
+    if any(_blocked(r, members=members) for r in members):
+        raise WorkLifecycleError("WORK_TURN_UNFINISHED")
+
+
+def queue_direct_archive(text, owner, payload):
+    """Persist only the cursor of a completed legacy conversation. No AI slot."""
+    from services.account_service import account_service
+    if text.admission is None:
+        raise WorkLifecycleError("WORK_REQUIRES_DURABLE_ADMISSION", 503)
+    if account_service.get_bound_account_identity(payload["provider_binding_id"]) != payload["provider_account_identity"]:
+        raise WorkLifecycleError("CONVERSATION_BINDING_MISMATCH")
+    request_id = direct_archive_read_owner(payload)
+    key = "work:" + request_id
+    with text.store.transaction() as db:
+        require_direct_conversation(text.store, db, payload)
+        current = text.store.runtime(db, key)
+        if current is not None:
+            if current.get("_direct_archive") != payload or current.get("owner") != owner:
+                raise WorkLifecycleError("CONVERSATION_BINDING_MISMATCH")
+            return
+        now = time.time()
+        save_work(text.store, db, {
+            "key": key, "owner": owner, "kind": "text", "work_ref": payload["client_conversation_id"],
+            "last_request_id": request_id, "_direct_archive": payload,
+            "state": "completed", "slot_held": False, "updated_at": now, "version": 1,
+            "archive": {"status": "pending", "desired": True, "request_id": request_id,
+                        "requested_at": now, "next_at": now, "version": 1, "attempts": 0},
+        })
+    text.admission.wake()
+
+
 def _archive_read_owner(work):
+    if work.get("_direct_archive"):
+        return direct_archive_read_owner(work["_direct_archive"])
     return hashlib.sha256(f"{work['key']}:{work['archive']['version']}".encode()).hexdigest()
 
 
@@ -379,7 +436,11 @@ class WorkLifecycleService:
                     a = candidate.get("archive") or {}
                     if a.get("status") in {"pending", "unknown", "running"} and due <= now:
                         try:
-                            if candidate.get("_product_archive_parent"):
+                            if candidate.get("_direct_archive"):
+                                receipt = candidate["_direct_archive"]
+                                _require_idle_direct_conversation(self.store, db, receipt)
+                                current, blocked = candidate, False
+                            elif candidate.get("_product_archive_parent"):
                                 product = self._product_service()
                                 receipt, current, members = product.load_archive_target(db, candidate)
                                 blocked = not product.archive_turns_ready(db, candidate, members)
@@ -493,7 +554,11 @@ class WorkLifecycleService:
                             or active.get("claim") != claim or active.get("desired") is not archive["desired"]
                             or (deadline := scheduling_time(active.get("claim_until"))) is None or deadline <= now):
                         raise WorkLifecycleError("WORK_ARCHIVE_CLAIM_LOST")
-                    if current.get("_product_archive_parent"):
+                    if work.get("_direct_archive"):
+                        if current.get("_direct_archive") != work["_direct_archive"]:
+                            raise WorkLifecycleError("WORK_ARCHIVE_CLAIM_LOST")
+                        _require_idle_direct_conversation(self.store, db, work["_direct_archive"])
+                    elif current.get("_product_archive_parent"):
                         self._product_service().load_archive_target(db, current)
                     active["claim_until"] = now + 300
                     save_work(self.store, db, current)
@@ -504,7 +569,15 @@ class WorkLifecycleService:
                 from services.request_context import guarding_archive
                 with guarding_archive(check_and_renew_archive, read_owner=_archive_read_owner(work),
                                       request_key=work["owner"] + ":" + request_id, work_key=work["key"]):
-                    if work.get("_product_archive_parent"):
+                    if work.get("_direct_archive"):
+                        from services.conversation_binding_service import conversation_binding_service
+                        from services.product_work import locking_product_conversations
+                        payload = work["_direct_archive"]
+                        with locking_product_conversations([payload], budget_seconds=ARCHIVE_OPERATION_BUDGET_SECONDS):
+                            check_and_renew_archive()
+                            result = conversation_binding_service.archive(payload)
+                        valid = all(result.get(k) == v for k, v in payload.items())
+                    elif work.get("_product_archive_parent"):
                         service = self.text if work["kind"] == "text" else self.images
                         from services.product_work import locking_product_conversations
                         with locking_product_conversations(
