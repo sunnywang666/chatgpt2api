@@ -4378,6 +4378,10 @@ class PoolAdmission:
                 self.codex._persist_mapping(account["access_token"], "codex_affinities", affinity,
                                             {"state": "bound", "bound_at": now}, required=True)
         r.pop("waiting", None)
+        if ref.kind == "text":
+            # Starting execution and recording the claim are one transition.
+            # The actual upstream send keeps its own marker and timestamp.
+            r["started_at"] = now
         if ref.kind == "image":
             blocked = image_quota_refusals(r)
             if blocked is None:

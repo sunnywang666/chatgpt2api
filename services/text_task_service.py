@@ -7810,19 +7810,22 @@ class TextTaskService:
         # root in its durable receipt, even though this one upstream attempt
         # is sent from that predecessor's verified no-final tail.
         preserve_submission_parent = False
-        with self.store.transaction() as db:
+        claim = body.get("_admission_claim")
+        # Admission already committed running and its start time. Re-read
+        # after input preparation to see a hold or a superseded claim.
+        with (self.store.connect() if claim else self.store.transaction()) as db:
             row = db.execute("SELECT receipt FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
             receipt = json.loads(row[0])
-            claim = body.get("_admission_claim")
             if receipt.get("_send_hold") is True:
                 return
             if claim:
                 if receipt.get("_claim_id") != claim or receipt["status"] != "running":
                     return
-            elif receipt["status"] != "queued" or receipt["boot"] != self.boot:
-                return
-            receipt = {**receipt, "status": "running", "started_at": self._now()}
-            self.store.update_text_result(db, owner, request_id, receipt)
+            else:
+                if receipt["status"] != "queued" or receipt["boot"] != self.boot:
+                    return
+                receipt = {**receipt, "status": "running", "started_at": self._now()}
+                self.store.update_text_result(db, owner, request_id, receipt)
             if receipt.get("_requested_account_identity"):
                 body = {**body, "_requested_account_identity": receipt["_requested_account_identity"]}
             if receipt.get("_public_session_ref"):
@@ -7877,7 +7880,7 @@ class TextTaskService:
                 context.gallery_recognition_chain = chain
             if receipt.get("_advanced_session"):
                 from services.advanced_session_successor import reuse_allocated_child_binding
-                # Validate outside the initial write transaction so a rejected
+                # Validate after the initial receipt check so a rejected
                 # execution copy follows the normal durable failure path.
                 body = reuse_allocated_child_binding(body, receipt)
             if receipt.get("_same_session_retry_of"):

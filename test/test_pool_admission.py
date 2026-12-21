@@ -6964,6 +6964,41 @@ class AdmissionTests(unittest.TestCase):
             claims[1].before_send()
         self.assertFalse(self.calls)
 
+    def test_admitted_text_starts_in_claim_and_rechecks_without_a_second_writer(self):
+        self.submit("one-start", source="internal:listing",
+                    product_work={"product_ref": "one-start", "step_ref": "copy"})
+        claim = self.admission.claim_next()
+        started = self.clock()
+        self.clock.now += 2
+        runner = self.text.runner
+        preparations = []
+        with patch.object(self.text.store, "transaction", wraps=self.text.store.transaction) as writer:
+            def prepare(body, on_cursor):
+                preparations.append((writer.call_count, claim.receipt().get("started_at")))
+                return runner(body, on_cursor)
+            self.text.runner = prepare
+            self.admission.execute(claim)
+        self.assertEqual(preparations, [(0, started)])
+        self.assertEqual(claim.receipt()["started_at"], started)
+        self.assertEqual(claim.receipt()["status"], "succeeded")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_admitted_text_rechecks_hold_status_and_claim_before_preparation(self):
+        self.submit("stop-before-prepare")
+        claim = self.admission.claim_next()
+        original = claim.receipt()
+        body = {"_admission_claim": claim.claim}
+        with patch.object(self.text, "runner") as runner:
+            for change in ({"_send_hold": True}, {"status": "queued"}, {"_claim_id": "other"}):
+                with self.subTest(change=change):
+                    with self.store.transaction() as db:
+                        self.store.write_receipt(db, "text", claim.owner, claim.request_id, {**original, **change})
+                    with patch.object(self.text.store, "transaction", wraps=self.text.store.transaction) as writer:
+                        self.text._run(claim.owner, claim.request_id, body)
+                    runner.assert_not_called()
+                    writer.assert_not_called()
+                    self.assertEqual(claim.receipt(), {**original, **change})
+
     def test_recording_progress_does_not_replan_but_a_real_turn_release_wakes_waiters(self):
         self.submit("progress-only", source="internal:listing",
                     product_work={"product_ref": "progress-product", "step_ref": "progress-copy"})
