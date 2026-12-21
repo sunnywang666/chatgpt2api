@@ -141,6 +141,59 @@ def test_newer_unrelated_job_cannot_authorize_a_missing_original(runtime, http, 
     wake.assert_not_called()
 
 
+@pytest.mark.parametrize("commit", [True, False])
+def test_original_overlapping_ticket_consumption_uses_the_committed_receipt_only(
+        runtime, monkeypatch, commit):
+    from threading import Event
+    from services import original_procurement as intake
+    from services.work_lifecycle import WorkLifecycleError
+
+    body = original(runtime)
+    approve_fixture(runtime, body)
+    store = runtime[4].store
+    spent, observed = Event(), Event()
+    spend, lookup = intake.spend_scope, store.runtime
+    wake = Mock()
+    monkeypatch.setattr(runtime[3], "wake", wake)
+
+    def hold_commit(*args):
+        spend(*args)
+        spent.set()
+        assert observed.wait(5)
+        if not commit:
+            raise WorkLifecycleError("PROCUREMENT_ORIGINAL_UNPROVEN")
+
+    def observe_snapshot(db, name, default=None):
+        value = lookup(db, name, default)
+        if spent.is_set() and not observed.is_set() and name == intake._scope_key(ORIGINAL):
+            assert value["state"] == "reviewed"
+            assert not intake.live_ticket(store, value)
+            observed.set()
+        return value
+
+    monkeypatch.setattr(intake, "spend_scope", hold_commit)
+    monkeypatch.setattr(store, "runtime", observe_snapshot)
+
+    def submit():
+        return runtime[4].admit_original_procurement(
+            OWNER, body["turn"], source=SOURCE, previous_id=body["previous_request_id"],
+            prepared_at_ms=body["prepared_at_ms"])
+
+    with ThreadPoolExecutor(2) as threads:
+        first = threads.submit(submit)
+        assert spent.wait(5)
+        other = threads.submit(submit)
+        for reply in (first, other):
+            if commit:
+                assert reply.result()["request_id"] == ORIGINAL
+            else:
+                with pytest.raises(WorkLifecycleError, match="PROCUREMENT_ORIGINAL_UNPROVEN"):
+                    reply.result()
+    assert observed.is_set()
+    assert wake.call_count == int(commit)
+    assert bool(read(runtime, "text", OWNER, ORIGINAL)) is commit
+
+
 @pytest.mark.parametrize("previous", [False, True])
 def test_one_durable_original_even_for_two_lost_or_concurrent_replies(runtime, http, previous, monkeypatch):
     body = original(runtime, previous)
