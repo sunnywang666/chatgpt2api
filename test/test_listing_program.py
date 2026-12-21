@@ -197,6 +197,8 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
         state = original["_retired_image_reservation"]
         child = store.read_receipt(db, "image", OWNER, state["attempt_id"])
         assert child and child["_listing_program"] == original["_listing_program"]
+    notice = _program_snapshot(store, OWNER, SOURCE, FAIR["organization_id"], [("image", child["id"])], {})[0][key]
+    assert notice == {"program_id": ORIGINAL, "product_ref": PRODUCT, "state": "waiting"}
     claim = pool.claim_next()
     assert claim and claim.request_id == child["id"]
     if after_image.startswith("image_quota"):
@@ -2293,6 +2295,8 @@ def test_text_handoff_from_proven_archived_and_removed_account(runtime, monkeypa
     from services import account_service as account_module
     clock, accounts, store, pool, text, images = runtime
     child, pending_id, key, other, ids, engine = answered_after_account_removal(runtime, monkeypatch, adopt_group)
+    notice = _program_snapshot(store, OWNER, SOURCE, FAIR["organization_id"], [("text", child.request_id)], {})[0][key]
+    assert notice == {"program_id": ORIGINAL, "product_ref": PRODUCT, "state": "ready"}
     if adopt_group:
         assert program.advance_one(text, images, key, engine)
         following = pool.claim_next()
@@ -4254,3 +4258,286 @@ def test_compressed_private_input_validates_the_complete_file_before_use(runtime
     path.write_bytes(data)
     with pytest.raises(ValueError):
         store.load_input(name, read_json=lambda _: pytest.fail("invalid file reached the JSON reader"))
+
+
+def test_program_sse_replays_original_and_completes_without_intermediate_turns(runtime, monkeypatch):
+    import asyncio
+    import json
+    from contextlib import aclosing
+    from types import SimpleNamespace
+    from api import product_works as api
+
+    clock, _, store, admission, text, images = runtime
+    begin(runtime)
+    first = next_turn(runtime)
+    identity = {'id': OWNER, 'role': 'admin', '_trusted_source': SOURCE}
+    monkeypatch.setattr(api, 'require_identity', lambda *args, **kwargs: identity.copy())
+    monkeypatch.setattr(api, 'product_identity', lambda value, request: value)
+    async def connected(): return False
+    request = SimpleNamespace(query_params={'include_programs':'true', 'include_waiting':'true'},
+                              is_disconnected=connected)
+    async def event(stream):
+        frame = await asyncio.wait_for(anext(stream), 3)
+        kind = next((line[7:] for line in frame.splitlines() if line.startswith('event: ')), '')
+        data = next((json.loads(line[6:]) for line in frame.splitlines() if line.startswith('data: ')), {})
+        return kind, data
+    async def receive():
+        async with aclosing(api.product_events(request, 'auth', SimpleNamespace(store=store), OWNER, SOURCE,
+                                               FAIR['organization_id'])) as stream:
+            assert (await event(stream))[0] == 'subscribed'
+            kind, data = await event(stream)
+            assert kind == 'product_program' and data == {'program_id': ORIGINAL, 'product_ref': PRODUCT, 'state': 'waiting'}
+            assert (await event(stream))[0] == 'caught_up'
+            claim=first
+            for stage in STEPS:
+                assert claim is not None
+                if stage == 'image': image_answer(runtime, claim)
+                else: series_answer(runtime, claim)
+                claim = next_turn(runtime)
+            assert claim is None
+            while True:
+                kind,data = await event(stream)
+                assert kind != 'product_step'
+                if kind == 'product_program' and data['state'] == 'completed': break
+            assert data['program_id'] == ORIGINAL and data['product_ref'] == PRODUCT
+    asyncio.run(receive())
+
+
+def test_program_sse_pause_resume_and_terminal_replay(runtime, monkeypatch):
+    import asyncio
+    import json
+    from contextlib import aclosing
+    from types import SimpleNamespace
+    from api import product_works as api
+
+    _, _, store, admission, text, images = runtime
+    begin(runtime)
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    identity = {'id': OWNER, 'role': 'admin', '_trusted_source': SOURCE}
+    monkeypatch.setattr(api, 'require_identity', lambda *a, **k: identity.copy())
+    monkeypatch.setattr(api, 'product_identity', lambda value, request: value)
+    async def connected(): return False
+    request = SimpleNamespace(query_params={'include_programs':'true'}, is_disconnected=connected)
+    service = SimpleNamespace(store=store)
+    async def event(stream):
+        frame = await asyncio.wait_for(anext(stream), 3)
+        return (next((line[7:] for line in frame.splitlines() if line.startswith('event: ')), ''),
+                next((json.loads(line[6:]) for line in frame.splitlines() if line.startswith('data: ')), {}))
+    async def receive():
+        async with aclosing(api.product_events(request, 'auth', service, OWNER, SOURCE, FAIR['organization_id'])) as stream:
+            assert (await event(stream))[0]=='subscribed'
+            assert (await event(stream))[1]['state']=='waiting'
+            assert (await event(stream))[0]=='caught_up'
+            work = ProductWorkService(text, images, clock=text.clock)
+            work.admission_control(identity, PRODUCT, True, 0)
+            kind, data = await event(stream)
+            assert kind=='product_program' and data['state']=='released' and data['program_id']==ORIGINAL
+            work.admission_control(identity, PRODUCT, False, 1)
+            kind, data = await event(stream)
+            assert kind=='product_program' and data['state']=='waiting'
+            claim=admission.claim_next()
+            for stage in STEPS:
+                if stage == 'image': image_answer(runtime,claim)
+                else: series_answer(runtime,claim)
+                claim=next_turn(runtime)
+            assert claim is None
+            while True:
+                kind, data=await event(stream)
+                if kind=='product_program' and data['state']=='completed': break
+        # A reconnect before closure must replay the existing program state.
+        async with aclosing(api.product_events(request, 'auth', service, OWNER, SOURCE, FAIR['organization_id'])) as stream:
+            assert (await event(stream))[0]=='subscribed'
+            kind, data=await event(stream)
+            assert kind=='product_program' and data['state']=='completed' and data['program_id']==ORIGINAL
+    asyncio.run(receive())
+
+
+def test_program_stream_releases_on_real_block_without_a_result(runtime, monkeypatch):
+    import asyncio
+    import json
+    from contextlib import aclosing
+    from types import SimpleNamespace
+    from api import product_works as api
+
+    _, _, store, _, text, images = runtime
+    begin(runtime)
+    first = next_turn(runtime)
+    identity = {'id': OWNER, 'role': 'admin', '_trusted_source': SOURCE}
+    monkeypatch.setattr(api, 'require_identity', lambda *a, **k: identity.copy())
+    monkeypatch.setattr(api, 'product_identity', lambda value, request: value)
+    async def connected(): return False
+    request = SimpleNamespace(query_params={'include_programs':'true'}, is_disconnected=connected)
+    async def event(stream):
+        frame=await asyncio.wait_for(anext(stream),3)
+        return (next((line[7:] for line in frame.splitlines() if line.startswith('event: ')), ''),
+                next((json.loads(line[6:]) for line in frame.splitlines() if line.startswith('data: ')), {}))
+    async def receive():
+        async with aclosing(api.product_events(request,'auth',SimpleNamespace(store=store),OWNER,SOURCE,FAIR['organization_id'])) as stream:
+            assert (await event(stream))[0]=='subscribed'
+            assert (await event(stream))[1]['state']=='waiting'
+            assert (await event(stream))[0]=='caught_up'
+            series_answer(runtime,first)
+            key,=program.ready_keys(store)
+            assert program.advance_one(text,images,key,lambda *args: {'state':'blocked','code':'NEEDS_ATTENTION'})
+            kind,data=await event(stream)
+            assert kind=='product_program' and data=={'program_id':ORIGINAL,'product_ref':PRODUCT,'state':'released'}
+    asyncio.run(receive())
+
+
+def test_program_stream_skipped_wakes_original_not_a_fake_step(runtime, monkeypatch):
+    import asyncio
+    import json
+    from contextlib import aclosing
+    from types import SimpleNamespace
+    from api import product_works as api
+    _,_,store,_,text,images=runtime
+    begin(runtime); first=next_turn(runtime)
+    identity={'id':OWNER,'role':'admin','_trusted_source':SOURCE}
+    monkeypatch.setattr(api,'require_identity',lambda *a,**k:identity.copy())
+    monkeypatch.setattr(api,'product_identity',lambda value,request:value)
+    async def connected(): return False
+    request=SimpleNamespace(query_params={'include_programs':'true'},is_disconnected=connected)
+    async def event(stream):
+        frame=await asyncio.wait_for(anext(stream),3)
+        return (next((l[7:] for l in frame.splitlines() if l.startswith('event: ')),''),
+                next((json.loads(l[6:]) for l in frame.splitlines() if l.startswith('data: ')),{}))
+    async def receive():
+        async with aclosing(api.product_events(request,'auth',SimpleNamespace(store=store),OWNER,SOURCE,FAIR['organization_id'])) as stream:
+            assert (await event(stream))[0]=='subscribed'
+            assert (await event(stream))[1]['state']=='waiting'
+            assert (await event(stream))[0]=='caught_up'
+            series_answer(runtime,first)
+            key,=program.ready_keys(store)
+            assert program.advance_one(text,images,key,lambda *args: {'state':'skipped','code':'NO_MATCH'})
+            kind,data=await event(stream)
+            assert kind=='product_program' and data=={'program_id':ORIGINAL,'product_ref':PRODUCT,'state':'skipped'}
+    asyncio.run(receive())
+
+
+def test_program_ready_notification_follows_commit_and_owner_scope(runtime):
+    _,_,store,_,_,_=runtime
+    begin(runtime); next_turn(runtime)
+    key=program._name(OWNER,PRODUCT)
+    observed=[]; unrelated=[]
+    with store.product_changes(OWNER,SOURCE,observed.append), store.product_changes('other',SOURCE,unrelated.append):
+        with pytest.raises(RuntimeError), store.transaction() as db:
+            state=store.runtime(db,program._PROGRAM+key)
+            program._notify(store,db,key,state)
+            raise RuntimeError('rollback')
+        assert observed==[]
+        with store.transaction() as db:
+            state=store.runtime(db,program._PROGRAM+key)
+            program._notify(store,db,key,state)
+            assert observed==[]
+        assert len(observed)==1 and not unrelated
+
+
+def test_program_notices_require_original_owner_org_and_exact_root(runtime):
+    _,_,store,_,_,_=runtime
+    begin(runtime); first=next_turn(runtime)
+    key=program._name(OWNER,PRODUCT)
+    keys=[('text',first.request_id)]
+    expected={'program_id':ORIGINAL,'product_ref':PRODUCT,'state':'waiting'}
+    assert _program_snapshot(store,OWNER,SOURCE,FAIR['organization_id'],keys,{})[0][key]==expected
+    assert _program_snapshot(store,OWNER,SOURCE,'other-org',keys,{})[0][key] is None
+    assert not _program_snapshot(store,'other-owner',SOURCE,FAIR['organization_id'],keys,{})[0]
+    with store.transaction() as db:
+        parent=store.runtime(db,key)
+        parent['_listing_program']='00000000-0000-4000-8000-000000000000'
+        store.set_runtime(db,key,parent)
+    assert _program_snapshot(store,OWNER,SOURCE,FAIR['organization_id'],keys,{})[0][key] is None
+
+
+@pytest.mark.parametrize('image', [False, True])
+def test_program_notice_follows_the_original_content_write_after_adoption(runtime, monkeypatch, image):
+    from services import listing_program_adoption as adoption
+    from test.test_listing_program_adoption import prepared_original, prepared_picture
+    if image:
+        plan, engine, rid = prepared_picture(runtime, monkeypatch, legacy=True, prior_edits=1)
+    else:
+        plan, engine, ids = prepared_original(runtime, monkeypatch, ('gallery', 'attributes'))
+        rid = ids[-1]
+    store = runtime[2]
+    adoption.adopt(store, OWNER, plan, engine)
+    key = program._name(OWNER, PRODUCT)
+    write = plan['input']['procurement']['preparedContent']['steps'][-1]['requestId']
+    assert (write != rid) == image
+    expected = {'program_id': ORIGINAL, 'product_ref': PRODUCT, 'state': 'waiting',
+                'prepared_content_write_id': write}
+    def notice(kind, request):
+        return _program_snapshot(store, OWNER, SOURCE, FAIR['organization_id'], [(kind, request)], {})[0][key]
+    assert notice('image' if image else 'text', rid) == expected
+    if not image:
+        series_answer(runtime, runtime[3].claim_next(), '{"approved":true}')
+        assert program.advance_one(runtime[4], runtime[5], key, engine)
+        child = runtime[3].claim_next()
+        assert child and child.request_id not in ids
+        assert notice(child.kind, child.request_id) == expected
+
+
+def test_program_only_signal_is_invisible_to_non_opted_stream(runtime, monkeypatch):
+    import asyncio
+    from contextlib import aclosing
+    from types import SimpleNamespace
+    from api import product_works as api
+    _,_,store,_,_,_=runtime
+    begin(runtime); next_turn(runtime)
+    identity={'id':OWNER,'role':'admin','_trusted_source':SOURCE}
+    monkeypatch.setattr(api,'require_identity',lambda *a,**k:identity.copy())
+    monkeypatch.setattr(api,'product_identity',lambda value,request:value)
+    async def connected(): return False
+    request=SimpleNamespace(query_params={},is_disconnected=connected)
+    async def receive():
+        async with aclosing(api.product_events(request,'auth',SimpleNamespace(store=store),OWNER,SOURCE,FAIR['organization_id'])) as stream:
+            assert 'subscribed' in await anext(stream)
+            assert 'caught_up' in await anext(stream)
+            pending=asyncio.create_task(anext(stream)); await asyncio.sleep(0)
+            key=program._name(OWNER,PRODUCT)
+            with store.transaction() as db:
+                state=store.runtime(db,program._PROGRAM+key)
+                program._signal_program(db,key,state)
+            await asyncio.sleep(0.05)
+            assert not pending.done()
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError): await pending
+    asyncio.run(receive())
+
+
+def test_program_stream_waiting_to_ready_does_not_emit_intermediate_product_step(runtime, monkeypatch):
+    import asyncio
+    import json
+    from contextlib import aclosing
+    from types import SimpleNamespace
+    from api import product_works as api
+    _,_,store,_,_,_=runtime
+    begin(runtime); first=next_turn(runtime)
+    identity={'id':OWNER,'role':'admin','_trusted_source':SOURCE}
+    monkeypatch.setattr(api,'require_identity',lambda *a,**k:identity.copy())
+    monkeypatch.setattr(api,'product_identity',lambda value,request:value)
+    async def connected(): return False
+    request=SimpleNamespace(query_params={'include_programs':'true','include_waiting':'true'},is_disconnected=connected)
+    async def event(stream):
+        frame=await asyncio.wait_for(anext(stream),3)
+        return (next((l[7:] for l in frame.splitlines() if l.startswith('event: ')),''),
+                next((json.loads(l[6:]) for l in frame.splitlines() if l.startswith('data: ')),{}))
+    async def receive():
+        async with aclosing(api.product_events(request,'auth',SimpleNamespace(store=store),OWNER,SOURCE,FAIR['organization_id'])) as stream:
+            assert (await event(stream))[0]=='subscribed'
+            assert (await event(stream))[1]['state']=='waiting'
+            assert (await event(stream))[0]=='caught_up'
+            series_answer(runtime,first)
+            kind,data=await event(stream)
+            assert kind=='product_program' and data=={'program_id':ORIGINAL,'product_ref':PRODUCT,'state':'ready'}
+            pending=asyncio.create_task(anext(stream)); await asyncio.sleep(0.05)
+            assert not pending.done()
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError): await pending
+    asyncio.run(receive())
+
+
+def _program_snapshot(store, *args):
+    from api.product_works import _program_notices
+    with store.connect() as db:
+        db.execute("BEGIN")
+        return _program_notices(store, db, *args)

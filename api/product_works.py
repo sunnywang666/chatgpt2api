@@ -260,12 +260,18 @@ def _retired_text_write(store, db, owner, receipt):
     return None
 
 
-def _ready_turns(store, identity, owner, source, organization_id, keys, *, include_waiting=False):
+def _ready_turns(store, identity, owner, source, organization_id, keys, *, include_waiting=False,
+                 program_addresses=None):
     from api.task_events import receipt_state
     from services.product_work import current_turn
     ready = []
     with store.connect() as db:
         db.execute("BEGIN")
+        if program_addresses is not None:
+            # One snapshot prevents a terminal receipt from changing hands
+            # between its program notification and the physical-step decision.
+            notices, suppress = _program_notices(store, db, owner, source, organization_id, keys, program_addresses)
+            keys = [address for address in keys if address not in suppress and address[0] != "program"]
         for kind, request_id in keys:
             try:
                 archived = kind in ("archive:text", "archive:image")
@@ -317,7 +323,48 @@ def _ready_turns(store, identity, owner, source, organization_id, keys, *, inclu
             except (HTTPException, ValueError, TypeError, AttributeError, KeyError, WorkLifecycleError):
                 # One malformed legacy receipt cannot suppress other products.
                 continue
-    return ready
+    return ready if program_addresses is None else (ready, notices)
+
+
+def _program_notices(store, db, owner, source, organization_id, keys, addresses):
+    """Read current program state by the existing product key or receipt key."""
+    from services.listing_program import _PROGRAM, program_notice
+
+    parents, physical = set(), {}
+    for kind, rid in keys:
+        if kind == "program":
+            if isinstance(rid, str) and rid.startswith("product_work:"):
+                parents.add(rid)
+            continue
+        original = kind.removeprefix("archive:")
+        if original not in ("text", "image"):
+            continue
+        try:
+            row = store.read_receipt(db, original, owner, rid)
+        except (ValueError, TypeError, AttributeError, KeyError, WorkLifecycleError):
+            row = None
+        key = row.get("_product_work_key") if isinstance(row, dict) else addresses.get((original, rid))
+        if isinstance(key, str) and key.startswith("product_work:"):
+            parents.add(key)
+            physical[(kind, rid)] = key
+    snapshots = {}
+    for key in parents:
+        try:
+            parent = store.runtime(db, key)
+            state = store.runtime(db, _PROGRAM + key)
+            members = parent.get("members") if isinstance(parent, dict) else None
+            tail = members[-1] if isinstance(members, list) and members else None
+            row = (store.read_receipt(db, tail.get("kind"), owner, tail.get("request_id"))
+                   if isinstance(tail, dict) and tail.get("kind") in ("text", "image")
+                   and isinstance(tail.get("request_id"), str) else None)
+            notice = program_notice(parent, state, row, owner, source, organization_id)
+        except (ValueError, TypeError, AttributeError, KeyError, WorkLifecycleError):
+            notice, tail = None, None
+        snapshots[key] = notice
+        if notice and tail:
+            addresses[(tail["kind"], tail["request_id"])] = key
+    suppress = {item for item, key in physical.items() if snapshots.get(key)}
+    return snapshots, suppress
 
 
 async def product_events(request, authorization, service, owner, source, organization_id):
@@ -328,6 +375,9 @@ async def product_events(request, authorization, service, owner, source, organiz
     loop = asyncio.get_running_loop()
     changed = asyncio.Event()
     include_waiting = getattr(request, "query_params", {}).get("include_waiting") == "true"
+    include_programs = getattr(request, "query_params", {}).get("include_programs") == "true"
+    programs = {}
+    program_addresses = {}
     waiting = {}
     pending = {}
     overflow = False
@@ -335,6 +385,8 @@ async def product_events(request, authorization, service, owner, source, organiz
     def enqueue(keys):
         nonlocal overflow
         for key in keys:
+            if key[0] == "program" and not include_programs:
+                continue
             if key in pending:
                 continue
             if len(pending) >= 512:
@@ -371,13 +423,19 @@ async def product_events(request, authorization, service, owner, source, organiz
                         del pending[key]
                 elif after is not None:
                     replay_due = False
-                    page = await run_in_threadpool(pending_turn_page, service.store, owner, source, organization_id, after)
+                    if include_programs:
+                        page = await run_in_threadpool(pending_turn_page, service.store, owner, source,
+                                                       organization_id, after, include_programs=True)
+                    else:
+                        page = await run_in_threadpool(pending_turn_page, service.store, owner, source, organization_id, after)
                     if not page:
                         after = None
                         yield _event("caught_up", {})
                         continue
                     after = page[-1][0]
                     keys = [(kind, rid) for _, kind, rid in page]
+                    if include_programs:
+                        keys += [("program", key) for key, _, _ in page]
                 else:
                     changed.clear()
                     try:
@@ -385,8 +443,24 @@ async def product_events(request, authorization, service, owner, source, organiz
                     except asyncio.TimeoutError:
                         yield ": product stream connected\n\n"
                     continue
-                turns = await run_in_threadpool(_ready_turns, service.store, current, owner, source,
-                                                organization_id, keys, include_waiting=include_waiting)
+                if include_programs:
+                    turns, snapshots = await run_in_threadpool(_ready_turns, service.store, current, owner, source,
+                                                              organization_id, keys, include_waiting=include_waiting,
+                                                              program_addresses=program_addresses)
+                    for key, notice in snapshots.items():
+                        previous = programs.get(key)
+                        if notice is None:
+                            if previous is not None:
+                                identity()
+                                yield _event("product_program", {**previous, "state": "released"})
+                                programs.pop(key, None)
+                        elif notice != previous:
+                            identity()
+                            programs[key] = notice
+                            yield _event("product_program", notice)
+                else:
+                    turns = await run_in_threadpool(_ready_turns, service.store, current, owner, source,
+                                                    organization_id, keys, include_waiting=include_waiting)
                 # A held receipt, paused product or replaced tail is no
                 # longer returned by current_turn. Retract only a hint that
                 # this very subscription already received. Never turn a

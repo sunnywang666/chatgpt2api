@@ -312,7 +312,7 @@ def _key(source, owner, ref):
     return "product_work:" + hashlib.sha256(raw.encode()).hexdigest()
 
 
-def pending_turn_page(store, owner, source, organization_id, after, limit=32):
+def pending_turn_page(store, owner, source, organization_id, after, limit=32, *, include_programs=False):
     """Rejoin open tails and recent releases after a lost archive event.
     A subscriber reconnects within 240 seconds. The original owner's durable
     archive CHECK also covers an outage longer than this replay window.
@@ -324,12 +324,12 @@ def pending_turn_page(store, owner, source, organization_id, after, limit=32):
                    json_extract(value,'$.members[#-1].request_id')
             FROM task_runtime WHERE name GLOB 'product_work:*' AND name>?
               AND json_extract(value,'$.owner')=? AND json_extract(value,'$.source')=?
-              AND (json_extract(value,'$.state') IN ('active','queued') OR (
+              AND (json_extract(value,'$.state') IN ('active','queued') OR (? AND json_extract(value,'$.state')='closing' AND json_type(value,'$._listing_program')='text') OR (
                    json_extract(value,'$.state')='completed' AND json_extract(value,'$.outcome')='completed'
                    AND json_type(value,'$.updated_at') IN ('real','integer') AND json_extract(value,'$.updated_at')>=?))
               AND coalesce(json_extract(value,'$.admission_control.state'),'active')='active'
               AND coalesce(json_extract(value,'$.fairness.organization_id'),?)=?
-            ORDER BY name LIMIT ?""", (after, owner, source, time.time() - 300, organization_id, organization_id, limit)).fetchall()
+            ORDER BY name LIMIT ?""", (after, owner, source, include_programs, time.time() - 300, organization_id, organization_id, limit)).fetchall()
 
 
 def current_turn(store, db, owner, source, organization_id, kind, request_id, *, archived=False):
