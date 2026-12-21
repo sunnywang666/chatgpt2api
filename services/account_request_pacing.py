@@ -528,6 +528,7 @@ class AccountRequestClock:
         preflight = kwargs.pop("_account_request_preflight", None)
         prepared_authority = kwargs.pop("_account_prepared_authority", None)
         transport_model = kwargs.pop("_account_request_model", None)
+        transport_conversation = kwargs.pop("_account_request_conversation", None)
         if not isinstance(deadline_at, (int, float)) or isinstance(deadline_at, bool):
             deadline_at = None
 
@@ -699,7 +700,20 @@ class AccountRequestClock:
             "conversation_read", "conversation_archive", "conversation_restore"} else None
         read_owner = current_archive_read_owner.get() if archive_guard is not None else None
         original_read_owner = current_original_read_owner.get() if is_conversation_read else None
-        ordinary_owner = (original_read_owner or uuid.uuid4().hex) if is_conversation_read and not read_owner else None
+        # A live product is continuing its own conversation. Its pre-send
+        # check and next message need no place behind background lookups.
+        # Use the same read credit, concurrency, cooldown and send clocks.
+        held = preparing.held_listing_conversation if preparing is not None else None
+        same_account = bool(held and held[0] == self.account_key)
+        live_check = (same_account and binding_read
+                      and raw_path == "/backend-api/conversation/" + held[1] and not parsed_url.query)
+        target_conversation = body.get("conversation_id") if isinstance(body, dict) else transport_conversation
+        live_send = (same_account and (text_preparation or (
+            str(method).upper() == "POST" and target_conversation == held[1]
+            and raw_path in ("/backend-api/conversation", "/backend-api/f/conversation",
+                             "/backend-api/f/conversation/prepare"))))
+        ordinary_owner = ((original_read_owner or uuid.uuid4().hex)
+                          if is_conversation_read and not read_owner and not live_check else None)
         ordinary_registered = False
         read_slot = None
         read_slot_transferred = False
@@ -888,7 +902,7 @@ class AccountRequestClock:
                         self.ordinary_read_wait_until = max((entry["until"] for entry in queue), default=0.0)
                         self._save()
                     archive_busy = self.archive_read_owner and self.archive_read_until > now
-                    if queue and not archive_busy:
+                    if queue and not archive_busy and (not live_send or delay > 0):
                         read_ready = max(self.next_request, self.cooldown_until, self._read_ready(now))
                         if read_ready <= now and self._read_slot_available():
                             delay = max(delay, min(1.0, max(0.1, config.account_request_interval_secs)))
@@ -938,7 +952,10 @@ class AccountRequestClock:
                             if reservation_wait:
                                 retry_check = min(1.0, max(0.1, config.account_request_interval_secs))
                                 read_delay = max(read_delay, min(reservation_wait, retry_check))
-                    elif is_conversation_read:
+                    elif live_check:
+                        if self.archive_read_owner and self.archive_read_until > now:
+                            read_delay = max(read_delay, min(1.0, self.archive_read_until - now))
+                    elif is_conversation_read and ordinary_owner:
                         if self.archive_read_owner and self.archive_read_until > now:
                             read_delay = max(read_delay, self.archive_read_until - now)
                         reservation_deadline = deadline_at

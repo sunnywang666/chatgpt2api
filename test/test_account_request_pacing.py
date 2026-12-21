@@ -611,6 +611,107 @@ class ProductionOrdinaryReadEdgeTests(unittest.TestCase):
             self.original()
         self.advance(delay)
 
+    def _held(self):
+        from unittest.mock import Mock
+        from services.pool_admission import ExecutionContext
+        admission = Mock(CLAIM_SECONDS=300, _stop=threading.Event(), _worker_lock=threading.Lock())
+        admission.clock.side_effect = lambda: self.now[0]
+        admission.before_send.return_value = None
+        ctx = ExecutionContext(admission, "text", "owner", "turn", "claim", claimed_at=self.now[0])
+        ctx.held_listing_conversation = ("account", "active")
+        ctx.wait_during_preparation = self.advance
+        ctx.release_turn = Mock()
+        ctx.record_stage = Mock()
+        ctx.log_fields = lambda: {}
+        return ctx
+
+    def test_held_conversation_preflight_uses_real_read_credit_without_queueing_after_history(self):
+        with self.clock.lock:
+            self.book()
+            self.clock.cooldown_until = 10003
+            self.clock.next_conversation_read = 10007
+            self.clock._save()
+        with executing(self._held()), patch.object(pacing.uuid, "uuid4", return_value=type("U", (), {"hex":"live-query"})):
+            self.clock.request(self.send, "GET", "https://chatgpt.com/backend-api/conversation/active",
+                               _account_request_deadline_monotonic=10020)
+        self.assertEqual(self.sent, [("GET", "active", 10007)])
+        self.assertEqual([r["owner"] for r in self.clock.ordinary_read_queue], ["original-reader"])
+        self.assertGreater(self.clock.next_conversation_read, 10007)
+        with patch.object(pacing.time, "sleep", side_effect=self.advance):
+            self.original()
+        self.assertEqual(self.sent[-1], ("GET", "original", 10067))
+
+    def test_held_conversation_send_does_not_give_its_ready_edge_to_a_history_poll(self):
+        with self.clock.lock:
+            self.book()
+            self.clock._save()
+        ctx = self._held()
+        with executing(ctx):
+            self.clock.request(self.send, "POST", "https://chatgpt.com/backend-api/conversation",
+                               json={"conversation_id": "active"}, _account_request_deadline_monotonic=10005)
+        self.assertEqual(self.sent, [("POST", "conversation", 10000)])
+        self.assertEqual([r["owner"] for r in self.clock.ordinary_read_queue], ["original-reader"])
+        ctx.admission.before_send.assert_called_once()
+
+    def test_held_text_body_and_real_turn_interval_are_both_preserved(self):
+        with self.clock.lock:
+            self.book()
+            self.clock.next_turn = 10004
+            self.clock._save()
+        sent = []
+        def send(method, url, **options):
+            sent.append(options)
+            return self.send(method, url, **options)
+        with executing(self._held()):
+            self.clock.request(send, "POST", "https://chatgpt.com/backend-api/conversation",
+                               data='{"conversation_id":"active"}', _account_request_conversation="active",
+                               _account_request_deadline_monotonic=10009)
+        self.assertEqual(self.sent, [("POST", "conversation", 10004)])
+        self.assertEqual(sent[0]["data"], '{"conversation_id":"active"}')
+        self.assertNotIn("_account_request_conversation", sent[0])
+        self.assertEqual([r["owner"] for r in self.clock.ordinary_read_queue], ["original-reader"])
+
+    def test_held_image_prepare_and_send_use_the_same_chat_and_keep_the_archive_reservation(self):
+        with self.clock.lock:
+            self.book()
+            self.clock.archive_read_owner = "reserved"
+            self.clock.archive_read_until = 10002
+            self.clock._save()
+        ctx = self._held()
+        ctx.kind = "image"
+        with executing(ctx):
+            self.clock.request(self.send, "GET", "https://chatgpt.com/backend-api/conversation/active",
+                               _account_request_deadline_monotonic=10009)
+            for suffix in ("/prepare", ""):
+                self.clock.request(self.send, "POST", "https://chatgpt.com/backend-api/f/conversation"+suffix,
+                                   json={"conversation_id": "active"}, _account_request_deadline_monotonic=10009)
+        self.assertEqual(self.sent, [("GET","active",10002),("POST","prepare",10003),("POST","conversation",10004)])
+        self.assertEqual([r["owner"] for r in self.clock.ordinary_read_queue], ["original-reader"])
+
+    def test_held_conversation_does_not_prioritize_another_chat_or_a_recovery_read(self):
+        for kind in ("different", "recovery", "other_account", "no_claim"):
+            with self.subTest(kind=kind):
+                self.now[0] += 100
+                ctx = self._held()
+                if kind == "other_account":
+                    ctx.held_listing_conversation = ("other", "active")
+                if kind == "no_claim":
+                    ctx.claimed_at = None
+                with self.clock.lock:
+                    self.book()
+                    self.clock._save()
+                name = "different" if kind == "different" else "active"
+                marker = pacing.current_original_read_owner.set("original-result:old" if kind == "recovery" else None)
+                try:
+                    with executing(ctx), patch.object(pacing.time, "sleep", side_effect=self.advance), \
+                            patch.object(pacing.uuid, "uuid4", return_value=type("U", (), {"hex":"other-reader"})), \
+                            self.assertRaises(pacing.AccountRequestDeadlineExceeded):
+                        self.clock.request(self.send, "GET", "https://chatgpt.com/backend-api/conversation/"+name,
+                                           _account_request_deadline_monotonic=self.now[0]+3)
+                finally:
+                    pacing.current_original_read_owner.reset(marker)
+                self.assertEqual(self.sent, [])
+
     def test_ready_original_precedes_generic_http_and_preflight(self):
         for method, path, preflight in [
             ("POST", "conversation", False), ("POST", "files", False),
