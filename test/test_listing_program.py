@@ -1159,6 +1159,99 @@ def test_late_success_during_pause_waits_and_then_uses_the_exact_original_answer
     assert len(program.read(store, OWNER, PRODUCT)["steps"]) == 2
 
 
+@pytest.mark.parametrize("same_batch", [True, False])
+@pytest.mark.parametrize("scenario", ["older_returns", "current_waits", "one_place_left", "peer_claimed"])
+def test_current_product_keeps_the_next_ready_step_when_an_older_program_returns(runtime, same_batch, scenario):
+    from services.pool_admission import PreparedCapacityBusy
+    from test.test_product_work_admission import finish
+
+    ready = scenario != "current_waits"
+    shrink = scenario in ("one_place_left", "peer_claimed")
+    clock, _, store, pool, text, images = runtime
+    one_slot(runtime)
+    settings = pool.settings()
+    if shrink:
+        pool.settings = lambda: {**settings, "chat_account_concurrency": 2}
+    begin(runtime)
+    first = next_turn(runtime)
+    assert first and first.request_id == ORIGINAL
+
+    def advance():
+        key, = program.ready_keys(store)
+        assert program.advance_one(text, images, key, rules)
+
+    if shrink:
+        clock.now += 6
+    else:
+        series_answer(runtime, first)
+        advance()
+        update_receipt(runtime, "text", OWNER, PRIOR, _ready_at=clock.now + 300)
+    # A second place, or a wait on the first product, lets the second start.
+    other = deepcopy(PLAN)
+    ref = "product-work-v1:" + "4" * 64
+    head, tail = "8ced4e37-ec3a-42ff-8957-f529db73cac0", "46c37d94-cb25-4977-b91d-14c54c864a8f"
+    job = "f1116d53-85dd-4535-b0af-c56bfe30e573"
+    other.update(product_ref=ref, program_id=head, client_conversation_id="direct-listing-product:" + ref,
+                 procurement_turns=procurement_turns(job, [head, tail]))
+    if not same_batch:
+        other["fairness"]["root_workflow_id"] = "other"
+    other["input"]["content"].update(jobId=job, runId=tail)
+    prepared = program.prepare(store, OWNER, other)
+    assert program.activate(store, OWNER, ref, head, prepared["activation_id"])["state"] == "ready"
+    advance()
+    claim = pool.claim_next()
+    assert claim and claim.request_id == head
+    if shrink:
+        series_answer(runtime, first)
+        advance()
+
+    def answer_other(current):
+        current.before_send()
+        rid = current.request_id
+        account = row(runtime, "text", OWNER, rid)["provider_account_identity"]
+        update_receipt(runtime, "text", OWNER, rid, content='{"received":true}', _upstream_terminal=True,
+                       provider_binding_id="binding-" + account.rsplit("-", 1)[1], provider_account_identity=account,
+                       conversation_id="second-chat", parent_message_id="response-" + rid)
+        finish(runtime, "text", OWNER, rid)
+        clock.now += 5
+
+    answer_other(claim)
+    clock.now += 305
+    advance()
+    if not ready:
+        update_receipt(runtime, "text", OWNER, tail, _ready_at=clock.now + 60)
+    pool.settings = lambda: settings
+    pool.listing_executor = program.ListingExecutor(text, images, rules)
+    following = pool.claim_next()
+    assert following and following.request_id == (tail if ready else PRIOR)
+    assert row(runtime, "text", OWNER, PRIOR if ready else tail)["status"] == "queued"
+    if not ready:
+        series_answer(runtime, following)
+        return
+    if scenario == "peer_claimed":
+        # A competitor present at selection may have obtained a real place
+        # since. Its live preparation must still count if capacity falls.
+        pool.settings = lambda: {**settings, "chat_account_concurrency": 2}
+        clock.now += 6
+        peer = pool.claim_next()
+        assert peer and peer.request_id == PRIOR
+        pool.settings = lambda: settings
+        with pytest.raises(PreparedCapacityBusy):
+            pool.before_send(following, defer_prepared_capacity=True)
+        assert following.receipt()["_submission_started"] is False
+        return
+    answer_other(following)
+    for stage in STEPS[2:]:
+        claim = next_turn(runtime)
+        assert claim and claim.request_id != PRIOR and claim.kind == ("image" if stage == "image" else "text")
+        if stage == "image":
+            image_answer(runtime, claim)
+        else:
+            answer_other(claim)
+    assert next_turn(runtime).request_id == PRIOR
+    assert program.read(store, OWNER, ref)["state"] == "completed"
+
+
 def test_queued_next_turn_retains_priority_after_long_wait_and_executor_recreation(runtime):
     pool = one_slot(runtime)
     begin(runtime)

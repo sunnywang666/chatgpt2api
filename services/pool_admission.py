@@ -1200,6 +1200,7 @@ class ExecutionContext:
         self.admission, self.kind, self.owner = admission, kind, owner
         self.request_id, self.claim = request_id, claim
         self.claimed_at = claimed_at
+        self.queued_behind = frozenset()
         self._attempt_timing = {}
         self._send_committed = False
         self.preparation_lost = False
@@ -2690,7 +2691,7 @@ class PoolAdmission:
         return indexed
 
     def _snapshot(self, rows, receipts, settings, types, now, cursor, workflow_state=None, product_state=None, *, db=None,
-                  capacity_only=False, dashboard=False, inspected_series=None):
+                  capacity_only=False, dashboard=False, inspected_series=None, queued_behind=()):
         # Both dashboard views have every original, including UNKNOWN and
         # terminal transfer evidence. Only a live scoped second slot needs
         # the planner's exact queued/bound candidate check.
@@ -3022,7 +3023,8 @@ class PoolAdmission:
             # an actual wait. Paused or released parents cannot hold a turn.
             queued_successor = (capacity_only and not dashboard and status == "queued"
                                 and r.get("_submission_started") is False and not r.get("waiting")
-                                and not r.get("_claim_id"))
+                                and not r.get("_claim_id")
+                                and (kind, owner, request_id, r.get("provider_account_identity")) not in queued_behind)
             program_local = (r.get("_listing_program") and self.listing_executor is not None
                              and db is not None and r.get("provider_account_identity")
                              and (queued_successor or (live_claim and (_preparing_chat(r)
@@ -3109,6 +3111,7 @@ class PoolAdmission:
             product_needs = ()
             product_lane = None
             product_created_at = None
+            current_product = False
             product_fair_group = None
             product_fair_source = None
             product_fair_root = None
@@ -3141,12 +3144,13 @@ class PoolAdmission:
                     product_lane = "continuation"
                     if product_fair_source is not None and source == "internal:listing":
                         product_created_at = scheduling_time(parent.get("created_at"))
+                    bound = r.get("provider_account_identity")
+                    current_product = bool(product_created_at is not None and control["slot_held"] and bound
+                                           and product_key in last_products.get(bound, [])[-product_limit:])
                     if (self.listing_executor is not None and db is not None and r.get("_listing_program")
                             and owns_program_place(self.store, db, product_state, kind, owner, request_id, r)):
                         product_lane = "program"
-                    elif (product_created_at is not None and not r.get("_listing_program")
-                          and control["slot_held"] and r.get("provider_account_identity")
-                          and product_key in last_products.get(r["provider_account_identity"], [])[-product_limit:]):
+                    elif current_product and not r.get("_listing_program"):
                         # An older, individually registered step can continue on
                         # the same free account. This affects ordering only: no
                         # hold, timer or capacity is created for a missing step.
@@ -3243,6 +3247,7 @@ class PoolAdmission:
                 fair_group=fair_group,
                 fair_subgroup=fair_subgroup,
                 product_lane=product_lane, product_created_at=product_created_at,
+                current_product=current_product,
                 ready_at=None if ready_at is None else max(ready_at, scheduling_ready),
                 needs=thread_needs + physical_needs + product_needs + tuple(scheduling_needs) + (Need("execution_input_bytes", max(1, int(r.get("_input_bytes") or 1))),)
                       + ((Need("chat_executor"),) if kind == "text" and route == "chat" and r.get("_operation") != "image" else ())
@@ -4354,6 +4359,14 @@ class PoolAdmission:
                                                   "owners": owners, "groups": groups, "subgroups": subgroups,
                                                   "products": products})
         context = ExecutionContext(self, ref.kind, ref.owner, ref.request_id, claim, claimed_at=now)
+        if selected.product_lane == "program":
+            # Queued contenders the scheduler just passed over cannot also
+            # occupy this same place at send time. Still count live claims,
+            # later arrivals, and every reservation against unrelated work.
+            context.queued_behind = frozenset(
+                (q.ref.kind, q.ref.owner, q.ref.request_id, q.bound_account)
+                for q in snapshot.requests if q.state == "queued" and q.product_lane == "program"
+                and q.bound_account == pick.account and q.ref != ref)
         if ref.kind == "image" and physical_conversation_key(r):
             # Keep the exact proof used for this claim. A late original
             # success disappears from occupancy, so occupancy alone cannot
@@ -4978,7 +4991,8 @@ class PoolAdmission:
             if capacity_receipts is not None:
                 def turn_snapshot(active, completed):
                     active.extend(completed)
-                    return self._snapshot(accounts, active, self._settings(), {}, now, {}, db=db, capacity_only=True)
+                    return self._snapshot(accounts, active, self._settings(), {}, now, {}, db=db, capacity_only=True,
+                                          queued_behind=context.queued_behind)
 
                 snapshot = turn_snapshot(capacity_receipts, corrections)
                 if turn_only:
