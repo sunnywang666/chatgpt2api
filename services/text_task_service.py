@@ -482,9 +482,9 @@ class TextTaskService:
         Earlier writers could durably save a recovered answer while retaining
         the original turn reservation but without retaining its terminal
         branch proof.  Content/status are not enough to repair that residue;
-        an ordinary read may only reopen the existing original-result reader
-        when no sender is live, or when an expired sender is durably bound to
-        a saved exact final that still needs one fresh recheck.
+        an ordinary read may only proceed when no sender is live, or when
+        an expired sender is durably bound to a saved exact final. A listing
+        program can use that final locally if the full branch still verifies.
         """
         finite = lambda value: type(value) in (int, float) and math.isfinite(value)
         claim_id, claim_until = receipt.get("_claim_id"), receipt.get("_claim_until")
@@ -525,9 +525,8 @@ class TextTaskService:
         executing = receipt.get("_executing")
         if executing is True:
             # A sender which died after the recovery reader saved its exact
-            # final never ran its finally block. Do not treat that saved proof
-            # as a terminal snapshot: make one new exact read take the next
-            # transition after fencing the expired sender.
+            # final never ran its finally block. Check the original sender
+            # and its lease before retiring it or reading the result again.
             marker = receipt.get("_recovered_final_sender")
             evidence = receipt.get(TURN_END_EVIDENCE_FIELD)
             if (not finite(now) or not isinstance(claim_id, str) or not claim_id
@@ -595,6 +594,27 @@ class TextTaskService:
                 and isinstance(receipt.get("_claim_id"), str) and receipt["_claim_id"]
                 and type(until) in (int, float) and math.isfinite(until)):
             receipt["_claim_until"] = 0
+
+    @classmethod
+    def _retire_expired_saved_listing_final(cls, receipt, now):
+        # The exact original GET already committed a terminal branch and bound
+        # it to this sender. Fence the expired sender in the existing writer;
+        # do not issue another remote read merely to consume that same proof.
+        if (receipt.get("_source") != "internal:listing" or not receipt.get("_listing_program")
+                or receipt.get("_executing") is not True or "_upstream_terminal" in receipt
+                or not cls._completed_reserved_original_recheck(receipt, now)):
+            return False
+        from services.listing_sequence import listing_text_ended
+        # Require the original reader's branch proof, including its exact
+        # request, terminal message and observation time. Never synthesize
+        # a fresh observation here.
+        probe = {**receipt, "_executing": False, "_turn_reserved": False,
+                 "_claim_id": None, "_claim_until": None}
+        if not listing_text_ended(probe):
+            return False
+        receipt.update(_executing=False, _claim_id=None, _claim_until=None)
+        cls._release_verified_original_turn(receipt)
+        return True
 
     @classmethod
     def retire_recovered_final_after_sender_exit(cls, receipt, claim):
@@ -3010,6 +3030,9 @@ class TextTaskService:
                 if self._retire_completed_recovery_claim(previous, now):
                     self.store.update_text_result(db, owner, request_id, previous, expected=row[0])
                     row = (json.dumps(previous),)
+                if self._retire_expired_saved_listing_final(previous, now):
+                    self.store.update_text_result(db, owner, request_id, previous, expected=row[0])
+                    return self._public(previous)
                 if previous.get("_recovery_suppressed") is True:
                     # An explicit operator stop preserves the original
                     # receipt and makes reads observational until the marker is

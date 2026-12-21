@@ -647,3 +647,35 @@ def test_original_read_cannot_restore_identity_changed_during_get(tmp_path, fiel
     assert current.get("_recovered_final_sender") is None
     assert current["status"] == ("succeeded" if saved_success else "unknown")
     assert current.get("content") == ("saved final" if saved_success else None)
+
+
+@pytest.mark.parametrize("change", [
+    {"_claim_until": 2002}, {"provider_account_identity": "different"}, {"content": "different"},
+    {"_claim_id": "different"}, {"parent_message_id": "different"}, {"request_parent_message_id": "final"},
+    {"recovery_claim_id": "reader", "recovery_claimed_at": 1999, "recovery_lease_until": 2010,
+     "recovery_phase": "read_text_request"},
+    {"_recovery_paused": True}, {"_recovery_suppressed": True}, {"_send_hold": True},
+    {"upstream_unfinished": True}, {"_upstream_terminal": False}, {"_recovered_final_sender": None},
+    {"_missing_successor_resume": {"state": "bound"}}, {"manual_result": True},
+    {"_listing_program": None}, {"_source": "external"}, {"_completion": {"state": "waiting"}},
+    {TURN_END_EVIDENCE_FIELD: {"conversation_id": "conversation", "request_message_id": "request",
+                               "final_message_id": "final", "observed_at": "bad"}},
+])
+def test_expired_listing_sender_cannot_release_on_conflicting_or_incomplete_evidence(change):
+    from copy import deepcopy
+    receipt = {
+        "status": "succeeded", "content": "exact saved final", "upstream_outcome": "completed", "error_code": None,
+        "_source": "internal:listing", "_listing_program": "program", "_route": "chat", "_operation": "text",
+        "binding_status": "bound", "_submission_started": True, "_turn_reserved": True, "_executing": True,
+        "_claim_id": "sender", "_claim_until": 2000, "provider_binding_id": "binding",
+        "provider_account_identity": "account", "client_conversation_id": "client", "conversation_id": "conversation",
+        "request_message_id": "request", "parent_message_id": "final", "request_parent_message_id": "parent",
+        TURN_END_EVIDENCE_FIELD: {"conversation_id": "conversation", "request_message_id": "request",
+                                  "final_message_id": "final", "observed_at": 1000},
+    }
+    receipt["_recovered_final_sender"] = TextTaskService._recovered_final_sender_marker(receipt, receipt)
+    assert receipt["_recovered_final_sender"]
+    receipt.update(change)
+    before = deepcopy(receipt)
+    assert not TextTaskService._retire_expired_saved_listing_final(receipt, 2001)
+    assert receipt == before

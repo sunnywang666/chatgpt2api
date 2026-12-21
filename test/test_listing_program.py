@@ -4547,3 +4547,56 @@ def _program_snapshot(store, *args):
     with store.connect() as db:
         db.execute("BEGIN")
         return _program_notices(store, db, *args)
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.usefixtures("program_clocks")
+def test_saved_final_retires_expired_sender_without_second_get(runtime, monkeypatch, background):
+    import threading
+    from types import SimpleNamespace
+    from services.request_context import current_request
+    from services.pool_admission import AdmissionLost
+
+    begin(runtime)
+    claim = next_turn(runtime)
+    sent, backend, _ = interrupted_program_answer(runtime, claim)
+    clock, _, store, pool, text, _ = runtime
+    rid = claim.request_id
+    update_receipt(runtime, "text", OWNER, rid, _executing=True, _turn_reserved=True,
+                   _claim_id="original-sender", _claim_until=clock.now + 10,
+                   _attempt_finished_at=None, _attempt_reason=None, recovery_next_at=None)
+    reads, reader = [], text.recovery_reader
+    text.recovery_reader = lambda r: reads.append(r["request_id"]) or reader(r)
+    assert text.read(OWNER, rid)["status"] == "succeeded"
+    saved = row(runtime, "text", OWNER, rid)
+    assert saved["_recovered_final_sender"]["claim_id"] == "original-sender" and saved["_turn_reserved"] is True
+    assert not program.ready_keys(store)
+    clock.now += 11
+    pool.recoveries["text"] = lambda owner, request_id: text.read(owner, request_id, _scheduled_recovery=True)
+    done, run = threading.Event(), pool._run_original_read
+
+    def marked(*args):
+        try:
+            return run(*args)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(pool, "_run_original_read", marked)
+    pool.pacing = lambda _, now: {"next_at": now}
+    pool.recover_one(background=background)
+    if background:
+        assert done.wait(5)
+    recovered = row(runtime, "text", OWNER, rid)
+    assert recovered["_executing"] is False and recovered["_turn_reserved"] is False and recovered["_claim_id"] is None
+    assert "_recovered_final_sender" not in recovered and recovered["content"] == saved["content"]
+    assert reads == [rid] and sent == [rid] and not backend.session.post.called
+    token = current_request.set(SimpleNamespace(kind="text", owner=OWNER, request_id=rid, claim="original-sender"))
+    try:
+        with pytest.raises(AdmissionLost):
+            text._update(OWNER, rid, content="late overwrite")
+    finally:
+        current_request.reset(token)
+    assert row(runtime, "text", OWNER, rid)["content"] == saved["content"]
+    assert program.ready_keys(store) == [saved["_product_work_key"]]
+    clock.now += 5
+    assert next_turn(runtime).request_id == PRIOR
