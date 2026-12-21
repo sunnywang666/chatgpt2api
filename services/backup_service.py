@@ -641,17 +641,34 @@ class BackupService:
                     with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as source, sqlite3.connect(":memory:") as copy:
                         source.backup(copy)
                         self._add_bytes_to_archive(archive, "data/text_tasks.sqlite3", copy.serialize(), mode=0o600)
+                        included = set()
+
+                        def add_file(name, stream):
+                            if name not in included:
+                                self._add_bytes_to_archive(archive, "data/" + store.input_dir.name + "/" + name,
+                                                           stream.read(), mode=0o600)
+                                included.add(name)
+
+                        def add_input(name):
+                            if name and name not in included:
+                                store.load_input(name, snapshot=add_file)
+
+                        # The plan can exist before its first request. The
+                        # other artifacts belong to the same SQLite snapshot.
+                        for raw, in copy.execute("SELECT value FROM task_runtime WHERE name GLOB 'listing_program:*'"):
+                            plan = json.loads(raw)
+                            for field in ("input", "market", "output"):
+                                add_input(plan.get(field))
+                            add_input(plan.get("previous_procurement", {}).get("output"))
+                            for turn in plan.get("turns", []):
+                                add_input(turn.get("descriptor"))
+                                add_input(turn.get("rendered"))
                         for _, _, _, receipt in store.receipts(copy):
-                            for field in ("_input_ref", "_wire_output"):
-                                name = receipt.get(field)
-                                if not name:
-                                    continue
-                                if field == "_input_ref":
-                                    store.load_input(name)  # validate ownership and the controlled reference
-                                    payload = (store.input_dir / name).read_bytes()
-                                else:
-                                    with store.output_file(name) as handle:
-                                        payload = handle.read(receipt.get("_wire_size", 0))
+                            add_input(receipt.get("_input_ref"))
+                            name = receipt.get("_wire_output")
+                            if name:
+                                with store.output_file(name) as handle:
+                                    payload = handle.read(receipt.get("_wire_size", 0))
                                 self._add_bytes_to_archive(archive, "data/" + store.input_dir.name + "/" + name, payload, mode=0o600)
                             # Completed legacy image slots are immutable private
                             # outputs too; losing them would lose restart input.

@@ -1591,3 +1591,147 @@ def test_cold_volume_restores_prepared_program_before_any_turn_exists(runtime, t
     assert not p.ready_keys(reopened)
     assert p.activate(reopened, OWNER, PRODUCT, ORIGINAL, prepared["activation_id"])["state"] == "ready"
     assert not p.ready_keys(source)
+
+
+def _saved_picture_step(store, *, kind="text", source="plan", compressed=False):
+    """Reader compatibility fixture. A previous deployment still writes full inputs."""
+    import base64
+    import gzip
+    import json
+    from services.receipt_inputs import _request_hash, text_request_hash
+    from services.task_store import _pack
+
+    data = PLAN["media"][0]["data"]
+    raw = base64.b64decode(data.split(",", 1)[1])
+    work = dict(product_ref=PRODUCT, step_ref="review", fairness=PLAN["fairness"])
+    def message(value):
+        return [{"role": "user", "content": [{"type": "text", "text": "图一"},
+                 {"type": "image_url", "image_url": {"url": value}}]}]
+    original = dict(client_request_id=ORIGINAL, product_work=work, messages=message(data))
+    parent = PLAN if source == "plan" else original
+    digest = p._digest(parent) if source == "plan" else text_request_hash(parent)
+    name = store.save_input(parent, listing_media=source == "plan")
+    if kind == "text":
+        body = dict(client_request_id="child", product_work=work, messages=message(data))
+        compact = {**body, "messages": message(0)}
+        target = text_request_hash(body)
+    else:
+        body = dict(mode="edit", identity={"id": OWNER}, payload={"images": [(raw, "one.png", "image/png")],
+                                                                   "_product_work": work, "prompt": "edit"})
+        compact = deepcopy(body)
+        compact["payload"]["images"][0] = (0, "one.png", "image/png")
+        target = _request_hash("edit", body["payload"])
+    saved = store.save_input(body)
+    doc = ["listing_step", [source, name, digest, kind, target, _pack(compact)]]
+    buf = json.dumps(doc, ensure_ascii=True, separators=(",", ":")).encode()
+    (store.input_dir / saved).write_bytes(gzip.compress(buf) if compressed else buf)
+    return name, saved, doc, body
+
+
+@pytest.mark.parametrize("source", ["plan", "text"])
+@pytest.mark.parametrize("kind", ["text", "image"])
+@pytest.mark.parametrize("compressed", [False, True])
+def test_answered_step_reads_original_picture_without_saving_it_again(tmp_path, source, kind, compressed):
+    from pydantic_core import from_json
+    from services.task_store import TaskStore
+    store = TaskStore(tmp_path / "text_tasks.sqlite3")
+    original, name, _, body = _saved_picture_step(store, kind=kind, source=source, compressed=compressed)
+    assert original != name
+    assert PLAN["media"][0]["data"].encode() not in (store.input_dir / name).read_bytes()
+    cold = TaskStore(store.path)
+    assert cold.load_input(name) == body
+    assert cold.load_input(name, read_json=lambda stream: from_json(stream.buffer.read())) == body
+
+
+@pytest.mark.parametrize("bad", ["absent", "cycle", "wrong_file", "different_product", "changed_bytes",
+                                 "changed_hash", "negative", "bool", "out_of_bounds", "chained", "linked"])
+def test_answered_step_never_uses_another_original_or_a_link_chain(tmp_path, bad):
+    import json
+    from services.task_store import TaskStore, _pack, _unpack
+    store = TaskStore(tmp_path / "text_tasks.sqlite3")
+    original, name, doc, _ = _saved_picture_step(store)
+    if bad == "absent":
+        (store.input_dir / original).unlink()
+    elif bad == "cycle":
+        doc[1][1] = name
+    elif bad == "linked":
+        first = store.input_dir / original
+        other = first.with_name("other")
+        first.rename(other)
+        first.symlink_to(other)
+    elif bad == "chained":
+        doc[1][1] = _saved_picture_step(store)[1]
+    elif bad == "wrong_file":
+        doc[1][1] = "../" + original
+    elif bad == "changed_hash":
+        doc[1][4] = "e" * 64
+    elif bad in ("different_product", "changed_bytes"):
+        other = deepcopy(PLAN)
+        if bad == "different_product":
+            other["product_ref"] = "product-work-v1:" + "1" * 64
+        else:
+            other["media"][0]["data"] += "AA"
+        doc[1][1] = store.save_input(other)
+        doc[1][2] = p._digest(other)
+    else:
+        body = _unpack(doc[1][-1])
+        body["messages"][0]["content"][1]["image_url"]["url"] = {
+            "negative": -1, "bool": False, "out_of_bounds": 3}[bad]
+        doc[1][-1] = _pack(body)
+    (store.input_dir / name).write_text(json.dumps(doc))
+    with pytest.raises((OSError, ValueError)):
+        store.load_input(name)
+
+
+
+@pytest.mark.parametrize("source", ["plan", "text"])
+def test_application_backup_covers_prepared_program_and_answered_media_dependencies(tmp_path, monkeypatch, source):
+    import io
+    import json
+    import os
+    import sqlite3
+    import tarfile
+    from services import backup_service
+    from services.task_store import TaskStore
+
+    root = tmp_path / "original"
+    store = TaskStore(root / "text_tasks.sqlite3")
+    anchor, ref, doc, body = _saved_picture_step(store, source=source, compressed=True)
+    artifacts = {kind: store.save_input({"artifact": kind}) for kind in ("descriptor", "rendered", "output", "market", "prior")}
+    # This prepared plan has no attached turn or submission yet.
+    second = {**PLAN, "product_ref": "product-work-v1:" + "8" * 64}
+    assert second["product_ref"] != PRODUCT
+    prepared = store.save_input(second, listing_media=True)
+    orphan = store.save_input({"not": "a task"})
+    with store.transaction() as db:
+        store.set_runtime(db, p._PROGRAM + p._name(OWNER, second["product_ref"]),
+                          dict(input=prepared, turns=[], status="prepared"))
+        if source == "plan":
+            store.set_runtime(db, p._PROGRAM + p._name(OWNER, PRODUCT), {
+                "input": anchor, "output": artifacts["output"], "market": artifacts["market"],
+                "previous_procurement": {"output": artifacts["prior"]},
+                "turns": [{"descriptor": artifacts["descriptor"], "rendered": artifacts["rendered"]}]})
+        for rid in ("first", "second"):
+            db.execute("INSERT INTO requests VALUES(?,?,?,?)",
+                       (OWNER, rid, doc[1][4], json.dumps({"_input_ref": ref})))
+    monkeypatch.setattr(backup_service, "DATA_DIR", root)
+    monkeypatch.setattr(backup_service, "IMAGE_INDEX_FILE", root / "missing-index")
+    tar = backup_service.BackupService()._build_backup_archive({"include": {"image_tasks": True}}, trigger="test")
+    recovered = TaskStore(tmp_path / "restored" / store.path.name)
+    with tarfile.open(fileobj=io.BytesIO(tar), mode="r:gz") as handle:
+        paths = [m for m in handle.getmembers() if m.name.startswith("data/")]
+        assert len(paths) == len(set(m.name for m in paths))
+        for item in paths:
+            assert item.mode == 0o600
+            dest = recovered.path.parent / item.name.removeprefix("data/")
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dest.write_bytes(handle.extractfile(item).read())
+            os.chmod(dest, item.mode)
+    assert recovered.load_input(ref) == body
+    assert recovered.load_input(prepared) == second
+    assert not (recovered.input_dir / orphan).exists()
+    if source == "plan":
+        for kind, filename in artifacts.items():
+            assert recovered.load_input(filename) == {"artifact": kind}
+    with sqlite3.connect(recovered.path) as db:
+        assert db.execute("SELECT count(*) FROM requests").fetchone() == (2,)

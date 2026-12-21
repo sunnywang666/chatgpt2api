@@ -1226,7 +1226,7 @@ class TaskStore:
                 raise
         return name
 
-    def load_input(self, name, *, read_json=json.load):
+    def _packed_input(self, name, read_json, snapshot=None):
         if (not isinstance(name, str) or len(name) != 37 or not name.endswith(".json")
                 or any(c not in "0123456789abcdef" for c in name[:-5]) or self.input_dir.is_symlink()):
             raise ValueError("invalid private input reference")
@@ -1235,7 +1235,27 @@ class TaskStore:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
                 raise ValueError("private input permissions are invalid")
-            return _unpack_input(_read_private_input(handle, read_json))
+            packed = _read_private_input(handle, read_json)
+            if snapshot is not None:
+                # The live path may have been atomically repacked after the
+                # open. Copy bytes from that exact descriptor for the archive.
+                handle.seek(0)
+                snapshot(name, handle.buffer)
+            return packed
+
+    def load_input(self, name, *, read_json=json.load, snapshot=None):
+        packed = self._packed_input(name, read_json, snapshot)
+        if isinstance(packed, list) and packed[:1] == ["listing_step"]:
+            from services.receipt_inputs import restore_listing_step
+            # Read exactly one original. A step cannot point to another
+            # reference, itself, or a partially compacted chain.
+            def source(ref):
+                return _unpack_input(self._packed_input(ref, read_json, snapshot))
+
+            if len(packed) != 2:
+                raise ValueError("invalid listing step")
+            return restore_listing_step(packed[1], source, _unpack, LISTING_STREAM_LIMIT)
+        return _unpack_input(packed)
 
     def create_output(self):
         # Same private directory and durability boundary as accepted inputs.
