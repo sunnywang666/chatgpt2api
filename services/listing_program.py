@@ -1675,6 +1675,10 @@ class ListingExecutor:
                 # handoff needs ordinary admission immediately.
                 wake_admission = recover_waiting_text(self.text, key)
                 delay = 5
+            elif admission.listing_executor is self and admission._thread is not None:
+                # The next turn is durable. Continue it here without waiting
+                # for unrelated first sends or their model discovery to finish.
+                admission.continue_held(key)
         except MarketUnavailable:
             # Exclude just this product from reservations while prices recover.
             delay = 300

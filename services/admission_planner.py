@@ -344,7 +344,7 @@ def after_product_reservation(snapshot: Snapshot, pick: Dispatch, cursor: dict) 
                    last_subgroup_by_group=tuple(cursor["subgroups"].items()))
 
 
-def choose_next(snapshot: Snapshot, now: float) -> Selection:
+def choose_next(snapshot: Snapshot, now: float, *, continuing=None) -> Selection:
     """Return at most one dispatch; the caller MUST reserve it atomically.
 
     None + next_wake_at means wait for the time and/or a state-change signal.
@@ -359,7 +359,8 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
     if now < snapshot.observed_at or now >= snapshot.expires_at:
         return Selection(None, (), None, 'snapshot_stale_or_future')
     resources = _deduplicate(snapshot.resources, lambda r: r.key)
-    offers = tuple(_deduplicate(snapshot.offers, lambda o: o.key).values())
+    offers_by_key = _deduplicate(snapshot.offers, lambda o: o.key)
+    offers = tuple(offers_by_key.values())
     requests = tuple(_deduplicate(snapshot.requests, lambda r: r.ref).values())
     # Malformed capability wiring is an error, not a reason to silently bypass it.
     for offer in offers:
@@ -373,7 +374,11 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
             if need.resource not in resources:
                 raise InvalidSnapshot('request refers to absent resource')
 
-    pending = [r for r in requests if r.state == 'queued']
+    # A continuation already has a product place, an account and a conversation.
+    # Keep all earlier turns as order barriers, but never allocate new work here.
+    pending = [r for r in requests if r.state == 'queued' and
+               (continuing is None or (r.ref in continuing and r.product_lane == 'program'
+                and r.listing_place_held and r.bound_account == continuing[r.ref]))]
     order_head: dict[tuple[str, str], WaitingRequest] = {}
     for request in requests:
         if request.order_group is not None and request.state not in _TERMINAL:
@@ -405,14 +410,18 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
                 wakeups.append(wake)
             return None
 
-        candidates = [o for o in offers
-                      if (o.route, o.model, o.operation) ==
-                      (request.route, request.model, request.operation)
-                      and (request.bound_account is None or request.bound_account == o.account)]
-        matches = [o for o in candidates if o.enabled]
-        account_order = _rotate([o.account for o in matches], snapshot.last_account)
-        position = {name: i for i, name in enumerate(account_order)}
-        matches.sort(key=lambda o: (o.preference, position[o.account]))
+        if request.bound_account:
+            key = (request.bound_account, request.route, request.model, request.operation)
+            original = offers_by_key.get(key)
+            candidates = [original] if original else []
+            matches = candidates if original and original.enabled else []
+        else:
+            candidates = [o for o in offers if (o.route, o.model, o.operation) ==
+                          (request.route, request.model, request.operation)]
+            matches = [o for o in candidates if o.enabled]
+            account_order = _rotate([o.account for o in matches], snapshot.last_account)
+            position = {name: i for i, name in enumerate(account_order)}
+            matches.sort(key=lambda o: (o.preference, position[o.account]))
         possible_wakeups: list[float] = []
         offer_diagnostics: list[OfferDiagnostic] = []
         if not candidates and request.bound_account:
@@ -541,7 +550,7 @@ def choose_next(snapshot: Snapshot, now: float) -> Selection:
     # people/root/text/image rotation. Only its own admitted steps get priority.
     primary = [request for request in pending if request.product_lane in {None, 'continuation', 'program_start'}]
     fresh_products = [request for request in pending if request.product_lane == 'new']
-    dispatch = scan(program_order(programs))
+    dispatch = scan(programs if continuing is not None and len(programs) == 1 else program_order(programs))
     if dispatch is None:
         # A completed product's final step advances the ordinary rotation
         # towards new work. Give already answered programs their next free
