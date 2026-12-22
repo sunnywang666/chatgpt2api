@@ -194,13 +194,29 @@ def test_cross_parent_physical_conversation_and_other_legacy_turn_rejected(runti
         service.close(IDENTITY, "P")
 
 
-def test_canonical_archive_deduplicates_shared_text_image_conversation(runtime):
+def test_canonical_archive_deduplicates_shared_text_image_conversation(runtime, monkeypatch):
     service, lifecycle, _, _, calls, _, add = runtime
     add("text", conversation="shared")
     add("image", kind="image", conversation="shared", _sequence=2)
     assert service.close(IDENTITY, "P")["archive"]["total"] == 1
+    loaded, checked = [], []
+    original_load = type(service).load_archive_target
+    original_check = type(service).archive_turns_ready
+
+    def load(current, db, child):
+        loaded.append(child["key"])
+        return original_load(current, db, child)
+
+    def check(current, db, child, members):
+        checked.append(child["key"])
+        return original_check(current, db, child, members)
+
+    monkeypatch.setattr(type(service), "load_archive_target", load)
+    monkeypatch.setattr(type(service), "archive_turns_ready", check)
     assert lifecycle.process_one()
     assert calls == [("owner", "image", True)]
+    assert len(loaded) >= 2  # claim and subsequent send guard
+    assert checked == loaded
 
 
 def test_source_owner_and_duplicate_step_security(runtime):

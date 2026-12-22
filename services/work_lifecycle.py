@@ -279,7 +279,7 @@ class WorkLifecycleService:
             raise WorkLifecycleError("WORK_SUPERSEDED")
         # Legacy sessions did not have work rows. Include their proven native
         # session members so a prior UNKNOWN is never lost during adoption.
-        rows = list(self.store.receipts(db))
+        rows = self.store.claim_receipts(db, dashboard=True)
         members = [r for k, o, _, r in rows if _same_conversation(r, receipt) or (k == kind and o == owner and (
             r.get("_work_key") == work["key"] or (
                 not r.get("_work_key") and _reference(k, o, r) == work["work_ref"]))) ]
@@ -442,8 +442,10 @@ class WorkLifecycleService:
                                 current, blocked = candidate, False
                             elif candidate.get("_product_archive_parent"):
                                 product = self._product_service()
-                                receipt, current, members = product.load_archive_target(db, candidate)
-                                blocked = not product.archive_turns_ready(db, candidate, members)
+                                # load_archive_target checks every member and archive turn
+                                # in this transaction. The later send guard rechecks it.
+                                receipt, current, _ = product.load_archive_target(db, candidate)
+                                blocked = False
                             else:
                                 receipt, current, members = self._load(db, candidate["kind"], {"id": candidate["owner"]}, a["request_id"])
                                 blocked = any(_blocked(r, members=members) for r in members)

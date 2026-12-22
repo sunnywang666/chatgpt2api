@@ -3630,8 +3630,81 @@ class AdmissionTests(unittest.TestCase):
             claim = self.admission.claim_next()
         self.assertEqual(claim.request_id, "first")
         history = [f"saved-{300-i}" for i in range(271)]
-        self.assertEqual(views, [(history + ["first", "second"], history, {"product_work:" + rid for rid in history})])
+        self.assertEqual(views, [(["first", "second"], [], set())])
         self.assertLess(len(rows), 128)
+        # The full history reader still sees every saved turn, in rowid order,
+        # in the same bounded pages. No evidence was retired by the claim.
+        rows.clear()
+        with count_rows() as db:
+            saved = self.store.claim_receipts(db, dashboard=True)
+            parents = self.store.dashboard_runtime(db, "product_work:%")
+        self.assertEqual([rid for kind, _, rid, _ in saved if kind == "text"], history + ["first", "second"])
+        self.assertEqual([rid for kind, _, rid, _ in saved if kind == "image"], history)
+        self.assertEqual(set(parents), {"product_work:" + rid for rid in history})
+        self.assertLess(len(rows), 128)
+
+    def test_admission_reads_live_siblings_original_cursors_and_uncertain_turns_from_indexes(self):
+        with self.store.transaction() as db:
+            open_key = "product_work:open"
+            paused_key = "product_work:pausing"
+            for key, detail in ((open_key, {"state": "active"}),
+                                (paused_key, {"state": "completed", "admission_control": {"state": "pausing"}}),
+                                ("product_work:closed", {"state": "completed", "slot_held": False})):
+                self.store.set_runtime(db, key, dict(detail, key=key, members=[]))
+
+            def save(kind, rid, owner="old", **fields):
+                row = {"owner_id": owner, "request_id": rid, "id": rid,
+                       "status": "succeeded" if kind == "text" else "success",
+                       "content": "saved answer", "data": [{"url": rid}], **fields}
+                if kind == "text":
+                    db.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, rid, "hash", json.dumps(row)))
+                else:
+                    db.execute("INSERT INTO image_requests VALUES(?,?)", (owner + ":" + rid, json.dumps(row)))
+
+            for kind in ("text", "image"):
+                save(kind, "retired", _product_work_key="product_work:closed",
+                     _claim_id="old", _executing=False, _turn_reserved=False)
+                save(kind, "outside-product", owner="other", client_conversation_id="bound-before-send")
+                save(kind, "active-sibling", _product_work_key=open_key)
+                save(kind, "pausing-sibling", _product_work_key=paused_key)
+                save(kind, "not-retired", _claim_id="ambiguous")
+                save(kind, "old-turn", _turn_reserved=1)
+                save(kind, "saved-recovery", _recovery_claim_id="not-closed")
+                save(kind, "unfinished", upstream_unfinished=True)
+                save(kind, "unknown-outcome", upstream_outcome="unknown")
+                save(kind, "continuation", _same_session_retry_of="unfinished")
+                save(kind, "paused", status="failed" if kind == "text" else "error", _recovery_paused=True)
+                save(kind, "cursor")
+                save(kind, "cursor", owner="unrelated")
+                save(kind, "completion")
+                save(kind, "queued", status="queued", _completion_of="completion",
+                     **({"_previous_request_id": "cursor"} if kind == "text" else
+                        {"_image_thread": {"previous_task_id": "cursor", "edit_source_task_id": "source"}}))
+            save("text", "original")
+            save("text", "successor", _supersedes_request_id="original")
+            save("text", "conflict", _codex_fallback_of="original")
+            save("image", "source")
+            all_rows = self.store.claim_receipts(db, dashboard=True)
+            parents = self.store.admission_products(db)
+            self.assertEqual(set(parents), {open_key, paused_key})
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                rows = self.store.admission_receipts(db, parents, sessions={"bound-before-send"})
+            finally:
+                db.set_trace_callback(None)
+            self.assertEqual([row[:3] for row in rows],
+                             [row[:3] for row in all_rows if row[2] != "retired" and row[1] != "unrelated"])
+            self.assertEqual(next(r["content"] for k, _, rid, r in rows if k == "text" and rid == "cursor"),
+                             "saved answer")
+            tables = {row[0] for row in db.execute(
+                "SELECT rootpage FROM sqlite_master WHERE name IN ('requests','image_requests')")}
+            queries = [sql for sql in statements if sql.startswith("WITH src")]
+            self.assertEqual(len(queries), 2)
+            for sql in queries:
+                plan = list(db.execute("EXPLAIN " + sql))
+                raw = {p[2] for p in plan if p[1] == "OpenRead" and p[3] in tables}
+                self.assertFalse([op for op in plan if op[2] in raw and op[1] in ("Column", "RowData")])
 
     def test_dashboard_overlapping_views_share_only_inflight_history(self):
         self.submit("waiting")

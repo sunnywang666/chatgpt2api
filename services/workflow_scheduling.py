@@ -1,7 +1,6 @@
 """Caller scheduling constraints over original receipts and work lifecycle rows."""
 from datetime import datetime, timezone
 import hashlib
-import json
 import math
 
 from services.admission_planner import Need, Resource
@@ -64,11 +63,8 @@ def prepare_receipt(receipt, scheduling, source):
 
 
 def state_snapshot(store, db):
-    works = {}
-    for key, value in db.execute("SELECT name,value FROM task_runtime WHERE name LIKE 'work:%'"):
-        works[key] = json.loads(value)
-    clocks = {key: json.loads(value) for key, value in db.execute(
-        "SELECT name,value FROM task_runtime WHERE name LIKE 'workflow_send:%'")}
+    works = store.dashboard_runtime(db, "work:%")
+    clocks = store.dashboard_runtime(db, "workflow_send:%")
     return works, clocks
 
 
