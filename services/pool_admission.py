@@ -1606,6 +1606,7 @@ class PoolAdmission:
         # Serialize the last launch with shutdown. The process must not
         # finish while an admitted request is still saving its receipt.
         self._worker_lock = threading.RLock()
+        self._listing_uploads = {}
         self._workers = set()
         # Local hint for speculative preparation only. SQLite and the
         # account guard still decide every actual capacity reservation.
@@ -1673,6 +1674,7 @@ class PoolAdmission:
     def stop(self, *, timeout=2.0):
         with self._worker_lock:
             self._stop.set()
+            self._listing_uploads.clear()
             workers = tuple(self._workers)
             if self.listing_executor is not None:
                 self.listing_executor.signal.set()
@@ -5078,6 +5080,7 @@ class PoolAdmission:
 
     def _reject_before_send(self, context, exc):
         """Release only a known-unsent, still-owned claim. Preserve uncertain results."""
+        retain_uploads = False
         with self.store.transaction() as db:
             r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
             # A deadline can elapse during capacity checks or the
@@ -5131,6 +5134,13 @@ class PoolAdmission:
                              error_code="COMPLETION_ORIGINAL_RECOVERED", waiting=None)
                 self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
                 workflow_scheduling.release_provisional_slot(self.store, db, r)
+                retain_uploads = (not cancelled and diagnostic == "claim_expired"
+                                  and r.get("_submission_started") is False
+                                  and r.get("_source") == "internal:listing"
+                                  and getattr(context, "_listing_uploads", None) is not None)
+        if retain_uploads:
+            from services.listing_uploads import keep_unsent
+            keep_unsent(context)
 
     def _before_send_guard(self, context, *, send_call_started=False):
         # Resolve capability outside account/store locks, then recheck the exact
@@ -5950,6 +5960,7 @@ class PoolAdmission:
             if hasattr(context, "_prepared_input_identity"):
                 del context._prepared_input_identity
             context._prepared_preserved_cursor = None
+            context._listing_uploads = None
             done.set()
             heart.join()
             with self.store.transaction() as db:

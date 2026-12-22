@@ -1320,7 +1320,9 @@ class OpenAIBackendAPI:
                 ext_part = mime.split("/", 1)[1].split("+")[0] if "/" in mime else "png"
                 extension = "jpg" if ext_part == "jpeg" else (ext_part or "png")
                 b64 = base64.b64encode(data).decode("ascii")
-                uploaded.append(self._upload_image(f"data:{mime};base64,{b64}", f"image_{idx}.{extension}"))
+                url, name = f"data:{mime};base64,{b64}", f"image_{idx}.{extension}"
+                resume = getattr(self, "listing_upload", None)
+                uploaded.append(self._upload_image(url, name) if resume is None else resume(self._upload_image, url, name))
             parts: list[Any] = []
             for ref in uploaded:
                 parts.append({
