@@ -3563,6 +3563,7 @@ class ConversationBindingService:
                 backend.text_cursor_callback = on_cursor
             missing_no_final_context = None
             rejected_context = None
+            verified_original = None
             native_no_final_prefix_context = None
             missing_node_context = None
             incomplete_context = None
@@ -3614,7 +3615,7 @@ class ConversationBindingService:
                 backend.text_pre_send_check = check_gallery
             elif body.get("_supersedes_request_message_id"):
                 def check_original(send):
-                    nonlocal missing_node_context
+                    nonlocal missing_node_context, verified_original
                     try:
                         fresh = backend._get_conversation(conversation_id, _send=send)
                     except Exception as exc:
@@ -3622,7 +3623,16 @@ class ConversationBindingService:
                                                        code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from exc
                     if rejected_context:
                         self._check_missing_successor_replacement_absent(fresh, backend.text_request_message_id)
-                        if self._no_final_successor_tail(fresh, body["_missing_successor_original_receipt"]) != rejected_context:
+                        original = body["_missing_successor_original_receipt"]
+                        result = self._read_text_request_result(backend, original, document=fresh)
+                        if (result.get("status") == "succeeded"
+                                or result.get("recovery_reason") == TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value):
+                            # Stop before POST. Keep the exact completed answer from
+                            # this read, or follow the original if it is still running.
+                            if result.get("status") == "succeeded":
+                                verified_original = result
+                            raise ConversationBindingError("original screen answered", code="CHAT_SUPERSEDE_ORIGINAL_FOUND")
+                        if self._no_final_successor_tail(fresh, original) != rejected_context:
                             raise ConversationBindingError("rejected screen changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
                     elif body.get("_missing_node_retry_root_request_message_id"):
                         fresh_context = self._check_missing_node_model_retry(
@@ -3782,6 +3792,9 @@ class ConversationBindingService:
                                     return {**prior_result, "_missing_successor_result_source": "original"}
                                 mapping = document.get("mapping") if isinstance(document, dict) else None
                                 if body.get("_rejected_screen_original"):
+                                    if prior_result.get("recovery_reason") == TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value:
+                                        raise ConversationBindingError("original screen still running",
+                                                                       code="CHAT_SUPERSEDE_ORIGINAL_FOUND")
                                     # Editing the oversized message branches from its original parent.
                                     # The rejected user node must still be the only current leaf.
                                     rejected_context = self._no_final_successor_tail(document, prior)
@@ -4071,6 +4084,8 @@ class ConversationBindingService:
                     "binding_status": "bound",
                 }
             except ConversationBindingError as exc:
+                if exc.code == "CHAT_SUPERSEDE_ORIGINAL_FOUND" and verified_original is not None:
+                    return {**verified_original, "_missing_successor_result_source": "original"}
                 if exc.code == "CONVERSATION_OUTCOME_UNKNOWN" and not exc.original_failure_phase:
                     exc.original_failure_phase = failure_phase
                     exc.original_exception_category = "provider_error"

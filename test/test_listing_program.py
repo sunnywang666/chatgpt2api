@@ -3150,7 +3150,7 @@ def test_screen_wire_must_fit_before_reserving_a_replacement(runtime, monkeypatc
 
 
 
-@pytest.mark.parametrize("late", ["none","initial","before_send","changed","offline","lost"])
+@pytest.mark.parametrize("late", ["none","initial","before_send","running","changed","offline","lost"])
 def test_screen_original_and_all_following_rows_keep_their_material(runtime, bound_chat, monkeypatch, late):
     import json
     import services.conversation_binding_service as binding
@@ -3180,9 +3180,11 @@ def test_screen_original_and_all_following_rows_keep_their_material(runtime, bou
         reads.append(1)
         if late == "offline":
             raise TimeoutError
-        if late == "initial" or late == "before_send" and len(reads)>1:
+        if late == "initial" or late in ("before_send", "running") and len(reads) > 1:
             answer = document(original)
             answer["mapping"][answer["current_node"]]["message"]["content"]["parts"]=['{"received":true}']
+            if late == "running" and len(reads) == 2:
+                answer["mapping"][answer["current_node"]]["message"].update(status="in_progress", end_turn=False)
             return {**answer, "is_archived":False}
         if late=="changed":
             return {**initial, "current_node":"another"}
@@ -3219,14 +3221,20 @@ def test_screen_original_and_all_following_rows_keep_their_material(runtime, bou
     assert len(sent)==int(late in ("none","lost")), (answer.get("error_code"),len(reads),answer["status"])
     assert answer["_missing_successor_resume"]["prior"]==original
     assert store.load_input(answer["_input_ref"])==first
-    if late=="lost":
+    if late in ("lost", "running"):
+        if late == "running":
+            assert answer["status"] == "unknown" and not sent
+            assert answer["_missing_successor_resume"]["result_source"] == "original"
         def recover(receipt):
             return binding.ConversationBindingService._read_text_request_result(None,receipt,document=get(None, "thread"))
         text.recovery_reader=recover
         assert text.read(OWNER,rid)["status"]=="succeeded"
         answer=row(runtime,"text",OWNER,rid)
-    if late in ("initial","none","lost"):
+    if late in ("initial","before_send","running","none","lost"):
         assert answer["status"]=="succeeded", (answer.get("error_code"),len(reads))
+        if late in ("initial", "before_send"):
+            assert answer["_missing_successor_resume"]["result_source"] == "original"
+            assert len(reads) == (1 if late == "initial" else 2)
         assert program.advance_one(text, images, key, _legacy_screen_step)
         follow=pool.claim_next()
         assert follow.request_id==PRIOR
@@ -3250,7 +3258,7 @@ def test_screen_original_and_all_following_rows_keep_their_material(runtime, bou
         assert final["status"]=="succeeded", (final.get("error_code"),len(observed))
         assert store.load_input(final["_input_ref"])==second
         q,=observed
-        if late=="initial":
+        if late in ("initial", "before_send", "running"):
             assert q["task"].endswith("more_images") and not sent
         else:
             assert q["batch"]==2 and q["batchCount"]==2
