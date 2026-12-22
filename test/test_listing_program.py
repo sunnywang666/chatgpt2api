@@ -1449,6 +1449,63 @@ def test_continuing_reply_does_not_write_its_existing_conversation_again(runtime
     assert receipt["conversation_id"] == cursor["conversation_id"]
 
 
+@pytest.mark.parametrize("case", ["unchanged", "replaced_claim", "second", "provider_binding_id",
+                                  "provider_account_identity", "client_conversation_id",
+                                  "conversation_id", "parent_message_id", "extra", "missing"])
+def test_held_turn_only_skips_the_exact_first_cursor_echo(runtime, monkeypatch, case):
+    from services.request_context import AdmissionLost, current_request
+
+    pool = one_slot(runtime)
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    claim = next_turn(runtime)
+    assert claim.request_id == PRIOR
+    text = runtime[4]
+    seen = []
+    writes = []
+
+    def runner(_body, on_cursor):
+        saved = row(runtime, "text", OWNER, PRIOR)
+        keys = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
+                "conversation_id", "parent_message_id")
+        cursor = {key: saved[key] for key in keys}
+        if case in cursor:
+            cursor[case] = "changed"
+        elif case == "extra":
+            cursor["request_parent_message_id"] = "changed"
+        elif case == "missing":
+            del cursor["parent_message_id"]
+        elif case == "replaced_claim":
+            with text.store.transaction() as db:
+                newer = text.store.read_receipt(db, "text", OWNER, PRIOR)
+                newer["_claim_id"] = "other-claim"
+                text.store.write_receipt(db, "text", OWNER, PRIOR, newer)
+        with monkeypatch.context() as scoped:
+            if case == "unchanged":
+                scoped.setattr(text.store, "transaction", lambda **kw: pytest.fail("duplicate cursor write"))
+            else:
+                scoped.setattr(text, "_update", lambda *args, **kw: writes.append(kw))
+            on_cursor(cursor)
+            if case == "second":
+                assert not writes
+                on_cursor(cursor)
+        if case == "replaced_claim":
+            with pytest.raises(AdmissionLost):
+                current_request.get().before_send_with_marker()
+        elif case == "unchanged":
+            current_request.get().before_send_with_marker()
+        seen.append(True)
+        raise TimeoutError("simulated interruption")
+
+    text.runner = runner
+    pool.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    pool.execute(claim)
+    assert seen == [True]
+    assert len(writes) == (0 if case in ("unchanged", "replaced_claim") else 1)
+    if case == "unchanged":
+        assert row(runtime, "text", OWNER, PRIOR)["_submission_started"] is True
+
+
 def test_held_turn_continues_on_its_own_conversation_without_global_allocation(runtime, monkeypatch):
     pool = one_slot(runtime)
     begin(runtime)

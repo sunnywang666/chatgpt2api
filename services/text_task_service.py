@@ -7897,8 +7897,28 @@ class TextTaskService:
                         "_missing_successor_original_receipt": missing_attempt["prior"],
                         "_missing_successor_attempt_message_id": missing_attempt["request_message_id"]}
         saved_conversation = receipt.get("conversation_id")
+        first_progress = True
         def progress(cursor):
-            nonlocal saved_conversation
+            nonlocal saved_conversation, first_progress
+            initial = first_progress
+            first_progress = False
+            # A bound continuation echoes the exact identity and parent we
+            # already read from this claim before opening the conversation.
+            # The actual send still uses the ordinary durable claim fence.
+            bound_fields = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
+                            "conversation_id", "parent_message_id")
+            context = current_request.get()
+            if (initial and claim and not missing_attempt and not preserve_submission_parent
+                    and receipt.get("_source") == "internal:listing" and receipt.get("_listing_program")
+                    and receipt.get("_advanced_session") is None
+                    and not any(receipt.get(k) for k in ("_supersedes_request_id",
+                        "_supersedes_no_final", "_supersedes_incomplete", "_public_session_ref"))
+                    and context is not None and (context.kind, context.owner, context.request_id, context.claim)
+                    == ("text", owner, request_id, claim)
+                    and isinstance(cursor, dict) and set(cursor) == set(bound_fields)
+                    and all(isinstance(receipt.get(k), str) and receipt[k]
+                            and cursor[k] == receipt[k] for k in bound_fields)):
+                return
             # The first stream event echoes the existing chat id on every
             # continuation. Do not wait for a writer to store it again.
             if (claim and not missing_attempt and receipt.get("_listing_program")
