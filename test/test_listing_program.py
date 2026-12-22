@@ -4681,6 +4681,56 @@ def test_saved_final_retires_expired_sender_without_second_get(runtime, monkeypa
     assert next_turn(runtime).request_id == PRIOR
 
 
+def test_first_program_reply_keeps_its_slot_after_the_stream_assigns_the_chat(runtime, tmp_path):
+    import time
+    from services.account_request_pacing import AccountRequestClock
+    from services.request_context import current_request, current_sender_exact_read
+    from test.test_account_request_pacing import Response
+
+    pool = one_slot(runtime)
+    begin(runtime)
+    claim = next_turn(runtime)
+    text = runtime[4]
+    assert claim.held_listing_conversation is None
+    seen = []
+    reads = []
+
+    def runner(_body, on_cursor):
+        sender = current_request.get()
+        sender.before_send_with_marker()
+        saved = row(runtime, "text", OWNER, claim.request_id)
+        account, message = saved["provider_account_identity"], saved["request_message_id"]
+        assert not saved.get("conversation_id")
+        assert not sender.owns_sender_exact_read(account, "new-chat", message)
+        on_cursor({"conversation_id": "new-chat"})
+        seen.append((sender.held_listing_conversation,
+                     sender.owns_sender_exact_read(account, "new-chat", message),
+                     sender.owns_sender_exact_read(account, "another-chat", message),
+                     sender.owns_sender_exact_read(account, "new-chat", "another-message")))
+        clock = AccountRequestClock(saved["_account_resource"][:12], tmp_path / "clock.json")
+        with clock.lock:
+            assert clock._ordinary_read_turn("background", time.monotonic(), 0)
+            clock._save()
+        marker = current_sender_exact_read.set((sender, account, "new-chat", message))
+        try:
+            clock.request(lambda method, url, **kw: reads.append(method) or Response(),
+                          "GET", "https://provider/backend-api/conversation/new-chat",
+                          _account_request_deadline_monotonic=time.monotonic() + 2)
+            reads.extend(item["owner"] for item in clock.ordinary_read_queue)
+        finally:
+            current_sender_exact_read.reset(marker)
+        raise TimeoutError("final read interrupted")
+
+    text.runner = runner
+    pool.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    pool.execute(claim)
+    result = row(runtime, "text", OWNER, claim.request_id)
+    assert seen == [((result["_account_resource"][:12], "new-chat"), True, False, False)]
+    assert reads == ["GET", "background"]
+    assert result["status"] == "unknown" and result["conversation_id"] == "new-chat"
+    assert not pool.claim_next()
+
+
 def test_sent_program_priority_checks_durable_original_and_slot(runtime):
     clock, _, store, pool, _, _ = runtime
     one_slot(runtime)

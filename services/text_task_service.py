@@ -7981,6 +7981,17 @@ class TextTaskService:
                 cursor = {k: v for k, v in cursor.items() if k != "_submission_parent_message_id"}
             self._update(owner, request_id, **cursor)
             if "conversation_id" in cursor:
+                # A new chat has no server ID at claim time. After saving the
+                # stream's first ID, its sender can finish the same exact read
+                # as later turns. The clock still checks the live claim and slot.
+                if (not saved_conversation and claim and receipt.get("_listing_program")
+                        and receipt.get("_source") == "internal:listing"
+                        and isinstance(cursor["conversation_id"], str) and cursor["conversation_id"].strip()
+                        and receipt.get("_account_resource") and context is not None
+                        and (context.kind, context.owner, context.request_id, context.claim)
+                        == ("text", owner, request_id, claim) and context._send_committed
+                        and context.held_listing_conversation is None):
+                    context.held_listing_conversation = (receipt["_account_resource"][:12], cursor["conversation_id"])
                 saved_conversation = cursor["conversation_id"]
         if body.get("_forward"):
             from services.durable_forward import run
