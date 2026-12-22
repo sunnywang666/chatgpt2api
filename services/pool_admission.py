@@ -4697,6 +4697,14 @@ class PoolAdmission:
                 and not _combined_copy_send_evidence(r)):
             firstsend_trial_marker = {**firstsend_target, "expires_at": firstsend_trial["expires_at"],
                                       "revision": settings.get("revision", 0)}
+        # A preparer can lose its lease before it reaches its cleanup.
+        # Give the next owner of this unsent image its own active clock,
+        # including rows already queued by an older process.
+        if (ref.kind == "image" and r.get("_source") == "internal:listing"
+                and r.get("_submission_started") is False
+                and (r.get("active_attempt_started_at") is not None or r.get("active_attempt_deadline_at") is not None)
+                and not original_send_uncertain(ref.kind, r)):
+            reset_unsent_image_attempt(ref.kind, r)
         r.update(status="running", _claim_id=claim, _claim_until=now + self.CLAIM_SECONDS,
                  _turn_reserved=(r.get("_route", "chat") != "chat" or count > 1),
                  _submission_started=False, _executing=True,

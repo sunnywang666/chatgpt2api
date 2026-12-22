@@ -4453,6 +4453,79 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(self.store.input_dir.stat().st_mode & 0o777, 0o700)
         self.assertTrue(all(p.stat().st_mode & 0o777 == 0o600 for p in self.store.input_dir.iterdir()))
 
+    def _submit_listing_edit(self):
+        self.images.submit_edit({"id": "happy", "role": "admin", "_trusted_source": "internal:listing"},
+                                client_task_id="prepared", prompt="one reference", model="gpt-image-2",
+                                size=None, images=[(b"original", "ref.jpg", "image/jpeg")],
+                                client_conversation_id="prepared-session", retain_conversation=True,
+                                provider_binding_id="binding-0", provider_account_identity="account-0")
+
+    def test_requeued_listing_edit_starts_its_budget_at_the_new_active_attempt(self):
+        from types import SimpleNamespace
+        from services.protocol.conversation import _active_poll_timeout
+        from services.image_task_service import IMAGE_ACTIVE_BUDGET_SECONDS
+        self._submit_listing_edit()
+        with self.store.transaction() as db:
+            row = self.store.read_receipt(db, "image", "happy", "prepared")
+            row.update(_submission_started=False, upstream_submission_started=False, upstream_outcome="not_submitted",
+                       active_attempt_started_at=10, active_attempt_deadline_at=310, started_ts=10,
+                       _execution_timeline=[{"stage": "execution_claimed", "at": 10}])
+            self.store.write_receipt(db, "image", "happy", "prepared", row)
+        observations = []
+
+        def edit(payload):
+            progress = payload["progress_callback"]
+            prior = progress.active_deadline_at
+            deadline = progress.start_active_attempt()
+            timeout = _active_poll_timeout(SimpleNamespace(progress_callback=progress), 25)
+            current_request.get().before_send()
+            observations.append((prior, deadline, timeout))
+            return {"data": [{"url": "https://example.invalid/image"}],
+                    "_provider_binding_id": "binding-0", "_provider_account_identity": "account-0",
+                    "_conversation_id": "edit-chat", "_parent_message_id": "edit-message"}
+
+        self.images.edit_handler = edit
+        self.admission.register("image", lambda ctx, body: self.images._run_task(
+            ctx.owner + ":" + ctx.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+        context = self.admission.claim_next()
+        self.admission.execute(context)
+        saved = context.receipt()
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(observations[0], (None, saved["active_attempt_started_at"] + IMAGE_ACTIVE_BUDGET_SECONDS, 25))
+        self.assertEqual(saved["status"], "success")
+        self.assertIsNone(self.admission.claim_next())
+
+    def test_expired_unsent_image_claim_discards_only_the_stale_attempt_clock(self):
+        self._submit_listing_edit()
+        original = self.admission.claim_next()
+        self.assertEqual(original.kind, "image")
+        now = self.clock.now
+        self.admission.update_claim(original, active_attempt_started_at=now,
+                                    active_attempt_deadline_at=now + 300, started_ts=now,
+                                    upstream_submission_started=False, upstream_outcome="not_submitted")
+        before = self.read("image", "happy", "prepared")
+        self.clock.now += 330
+        next_context = self.admission.claim_next()
+        self.assertEqual(next_context.request_id, original.request_id)
+        self.assertNotEqual(next_context.claim, original.claim)
+        after = self.read("image", "happy", "prepared")
+        for field in ("active_attempt_started_at", "active_attempt_deadline_at", "started_ts"):
+            self.assertIsNone(after.get(field), field)
+        for field in ("_input_ref", "client_conversation_id", "provider_account_identity",
+                      "provider_binding_id", "request_message_id", "request_hash"):
+            self.assertEqual(after.get(field), before.get(field), field)
+        with self.assertRaises(AdmissionLost):
+            original.before_send()
+        self.admission.update_claim(next_context, active_attempt_started_at=self.clock.now,
+                                    active_attempt_deadline_at=self.clock.now + 300, started_ts=self.clock.now)
+        next_context.before_send()
+        self.clock.now += 330
+        self.assertIsNone(self.admission.claim_next())
+        submitted = self.read("image", "happy", "prepared")
+        self.assertTrue(submitted["_submission_started"])
+        self.assertEqual(submitted["active_attempt_deadline_at"], now + 630)
+        self.assertEqual(submitted["active_attempt_started_at"], now + 330)
+
     def test_expired_unsent_claim_is_fenced_and_sent_claim_is_unknown(self):
         self.submit("original")
         old = self.admission.claim_next()
