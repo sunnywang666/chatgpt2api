@@ -6746,6 +6746,40 @@ def test_twenty_five_saved_rounds_and_one_clarification_recheck_without_submissi
     assert program.certificate(store,OWNER,PRODUCT)['state']=='skipped'
 
 
+@pytest.mark.parametrize("change", [
+    "bare", "numbered", "different_key", "repeated_key", "different_picture", "different_label",
+    "extra_message", "different_role", "not_adopted", "later_stage", "prepared",
+])
+def test_reconstructed_adopted_turn_keeps_only_the_verified_original_message(change):
+    step = {"stage": "procurement", "stepId": "source-facts-batch:1"}
+    state = {"adopted_first": change != "not_adopted"}
+    entry = {"stage": "copy" if change == "later_stage" else "procurement"}
+    if change == "prepared":
+        entry["prepared_input_hash"] = "already-bound"
+    parts = program._prompt_parts('{"item":2,"refs":["a","b"]}', [("a", "image/png", IMAGE)])
+    saved = deepcopy(parts)
+    if change == "numbered":
+        program._format_chat_parts(saved, step)
+    saved[0]["text"] = '{"refs":["a","b"],"item":2}'
+    if change == "different_key":
+        saved[0]["text"] = '{"refs":["b","a"],"item":2}'
+    if change == "repeated_key":
+        saved[0]["text"] = '{"item":3,"refs":["a","b"],"item":2}'
+    if change == "different_picture":
+        saved[2]["image_url"]["url"] += "other"
+    if change == "different_label":
+        saved[1]["text"] = "b"
+    message = {"role": "assistant" if change == "different_role" else "user", "content": saved}
+    signed = {"messages": [message] * (2 if change == "extra_message" else 1)}
+    prior = deepcopy(signed)
+    if change in ("bare", "numbered"):
+        assert program._retained_message(state, entry, step, parts, signed) == prior["messages"][0]
+    else:
+        with pytest.raises(WorkLifecycleError):
+            program._retained_message(state, entry, step, parts, signed)
+    assert signed == prior
+
+
 @pytest.fixture(scope="module")
 def answered_length_prefixes():
     """Build the same 11 saved replies once per media variant. Never share a live task store."""
@@ -6775,6 +6809,7 @@ def answered_length_prefixes():
     "catalog_expired", "target_catalog_expired", "length_cold", "registered_cold",
     "registered_pause_race", "registered_answer_race", "registered_concurrent",
     "shared_turns", "shared_mixed", "shared_wrong_digest", "shared_other_file", "shared_changed_request",
+    "adopted_order",
 ])
 def test_length_refusal_continues_only_the_unanswered_clarification(
     runtime, monkeypatch, bound_chat, case, answered_length_prefixes,
@@ -6810,20 +6845,33 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
         return {"state": "next", "step": {"stage": "diagnose", "stepId": "source-facts:clarify",
                   "images": [], "prompt": "Using the original evidence, return the missing SKU judgments."}}
     pool.listing_executor = program.ListingExecutor(text, images, engine)
-    if sample not in answered_length_prefixes:
+    adopted = case == "adopted_order"
+    prefix_key = sample, adopted
+    if prefix_key not in answered_length_prefixes:
         import sqlite3
-        begin(runtime)
+        if adopted:
+            from services import listing_program_adoption as adoption
+            first = engine("next", {"receipts": []})["step"]
+            submitted = adoption._inputs(plan, plan["procurement_turns"][0], first, program._sources(plan["media"]), None)
+            # The original HTTP prompt predates JSONB ordering in the restored plan.
+            original_prompt = json.dumps(dict(reversed(list(json.loads(first["prompt"]).items()))))
+            assert original_prompt != first["prompt"]
+            submitted["messages"][0]["content"][0]["text"] = original_prompt
+            text.submit(OWNER, submitted, source="internal:listing")
+            assert adoption.adopt(store, OWNER, plan, engine)["adopted_first"]
+        else:
+            begin(runtime)
         for n in range(11):
-            claim = next_turn(runtime, engine)
+            claim = pool.claim_next() if adopted and n == 0 else next_turn(runtime, engine)
             assert claim and claim.request_id == ids[n]
             series_answer(runtime, claim, last_answer if n == 10 else f"本批次 {n+1} 已保存的原判断。")
         snapshot = sqlite3.connect(":memory:")
         with store.connect() as db:
             db.backup(snapshot)
         inputs = {f.name: f.read_bytes() for f in store.input_dir.iterdir()}
-        answered_length_prefixes[sample] = snapshot, inputs, clock.now
+        answered_length_prefixes[prefix_key] = snapshot, inputs, clock.now
     else:
-        snapshot, inputs, clock.now = answered_length_prefixes[sample]
+        snapshot, inputs, clock.now = answered_length_prefixes[prefix_key]
         with store.connect() as db:
             snapshot.backup(db)
         store.input_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -7111,6 +7159,11 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
     assert child["_text_account_handoff"]["mode"] == "unavailable_new_session"
     assert [x["request_id"] for x in child["_text_account_handoff"]["context_refs"]] == ids
     body = store.load_input(child["_input_ref"])
+    if adopted:
+        assert body["messages"][0] == submitted["messages"][0]
+        assert [m for m in body["messages"][:-1] if m["role"] == "user"] == [
+            store.load_input(r["_input_ref"])["messages"][-1] for r in saved]
+        case = "normal"
     if len(users)==3:
         assert body["messages"][-1]["content"] == program._prompt_parts(before["_missing_successor_resume"]["question"],[])
     else:

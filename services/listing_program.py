@@ -947,6 +947,25 @@ def _text_handoff_id(state, rid):
     return str(uuid.uuid5(uuid.UUID(state["id"]), "text-handoff/" + rid))
 
 
+def _retained_message(state, entry, descriptor, parts, retained):
+    """Recheck the signed turn under the same rules as adoption, then use its exact message."""
+    from services.listing_program_adoption import same_original_message
+    original = retained["messages"][-1]
+    expected = {"role": "user", "content": parts}
+    adopted = (state.get("adopted_first") is True and entry["stage"] == "procurement"
+               and "prepared_input_hash" not in entry and len(retained["messages"]) == 1)
+
+    def matches():
+        return original == expected or adopted and same_original_message(original, expected)
+
+    # Earlier requests used bare image labels. A later turn can use numbered labels.
+    if not matches():
+        _require("prepared_input_hash" not in entry)
+        _format_chat_parts(parts, descriptor)
+        _require(matches())
+    return original
+
+
 def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, departed=False, length=False):
     """Rebuild only this program's proved, completed steps as passive context."""
     from services.product_work import _cancel_unsent_eligible, _cancelled_unsent_step
@@ -1050,12 +1069,7 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
         digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, row["request_id"])).fetchone()
         retained = store.load_input(row["_input_ref"], verified_plan=verified_plan)
         _require(digest and TextTaskService._submission_identity(owner, retained) == (row["request_id"], digest[0]))
-        # Keep the exact sent message. Older turns used bare image labels
-        # and adopted turns already carry their original body.
-        message = {"role": "user", "content": parts}
-        if "prepared_input_hash" not in entry and retained["messages"][-1] != message:
-            _format_chat_parts(parts, descriptor)
-        _require(retained["messages"][-1] == message)
+        message = _retained_message(state, entry, descriptor, parts, retained)
         # Retained inputs are signed templates. Reconstruct what the chat
         # actually saw only after the original template and answer both match.
         if index == 0 and listing_screen.used(row):

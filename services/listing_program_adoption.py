@@ -22,17 +22,26 @@ def _same_initial_request(actual, expected):
     template = expected if set(actual) == set(expected) else http_expected
     if actual == template:
         return True
-    # PostgreSQL JSONB can reorder keys in the first prompt. Ignore that
-    # order only. Keep every byte of the durable input and its original hash.
+    messages = actual.get('messages')
+    return (isinstance(messages, list) and len(messages) == 1
+            and isinstance(template.get('messages'), list) and len(template['messages']) == 1
+            and actual == {**template, 'messages': messages}
+            and same_original_message(messages[0], template['messages'][0]))
+
+
+def same_original_message(actual, expected):
+    """JSONB can reorder the prompt. Keep the original role, attachments and signed bytes."""
+    if actual == expected:
+        return True
     try:
-        actual_prompt = actual['messages'][0]['content'][0]['text']
-        target = template['messages'][0]['content']
-        a, b = _object(actual_prompt), _object(target[0]['text'])
-        if not a or not b or p._digest(a) != p._digest(b):
+        text = actual['content'][0]['text']
+        parts = expected['content']
+        if (not isinstance(text, str) or expected['role'] != 'user' or parts[0].get('type') != 'text'
+                or actual != {**expected, 'content': [{**parts[0], 'text': text}, *parts[1:]]}):
             return False
-        content = [{'type': 'text', 'text': actual_prompt}, *target[1:]]
-        return actual == {**template, 'messages': [{'role': 'user', 'content': content}]}
-    except (IndexError, KeyError, TypeError, ValueError, RecursionError):
+        a, b = _object(text), _object(parts[0]['text'])
+        return bool(a and b and p._digest(a) == p._digest(b))
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
         return False
 
 
