@@ -114,6 +114,148 @@ def image_answer(runtime, claim):
     runtime[0].now += 5
 
 
+def _interrupted_program_upload(runtime, *, finished=False):
+    from services.generation_completion import GenerationCompletionService
+    from services.work_lifecycle import WorkLifecycleService
+
+    clock, _, _, _, text, images = runtime
+    completion = GenerationCompletionService(text, images, WorkLifecycleService(text, images, clock=clock), clock=clock)
+    begin(runtime)
+    for _ in range(5):
+        series_answer(runtime, next_turn(runtime))
+    claim = next_turn(runtime)
+    assert claim.kind == "image"
+    rid = claim.request_id
+    original = row(runtime, "image", OWNER, rid)
+    clock.now += 120
+    at = clock.now - 45
+    failure = {"phase": "upload_image_reference", "type": "ImageGenerationError", "at": at, "status_code": 502}
+    reason = "COMPLETION_ORIGINAL_NOT_RETRYABLE"
+    timeline = original["_execution_timeline"] + [
+        {"stage": "task_finished", "task_status": "failed", "at": at - 55, "image_count": 0},
+        {"stage": "not_submitted_retry_queued", "at": at - 50, "failure": {**failure, "at": at - 55}},
+        {"stage": "execution_claimed", "at": at - 35},
+        {"stage": "pre_submit_failure", "phase": "before_submit", "at": at},
+        {"stage": "execution_claimed", "at": at + 1},
+    ]
+    if finished:
+        timeline.append({"stage": "task_finished", "task_status": "failed", "image_count": 0, "at": at + 5})
+    update_receipt(runtime, "image", OWNER, rid, status="error", error_code="RESULT_UNRECOVERABLE",
+                   recovery_retryable=True, upstream_unfinished=False, upstream_submission_started=False,
+                   _submission_started=False, upstream_outcome="not_submitted", _executing=False, data=[],
+                   _turn_reserved=False, recovery_requires_new_conversation=False, _claim_until=at+10,
+                   last_recovery_failure=failure, _attempt_finished_at=at+20, _attempt_reason=reason,
+                   _execution_timeline=timeline,
+                   _completion={"state": "needs_attention", "reason": reason, "next_at": None,
+                                "started_at": at - 65, "same_request_retry": True, "automatic_failure_retry": True,
+                                "allow_unconfirmed_retry": False, "max_extra_requests": 1})
+    return completion, rid, at
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_program_resumes_failed_reference_upload_on_same_unsent_image_and_completes(runtime, finished):
+    clock, _, store, pool, text, images = runtime
+    completion, rid, stamp = _interrupted_program_upload(runtime, finished=finished)
+    before = row(runtime, "image", OWNER, rid)
+    completion.process_one()
+    queued = row(runtime, "image", OWNER, rid)
+    assert queued["status"] == "queued"
+    assert queued["_completion"]["retried_not_sent_failure_at"] == stamp
+    assert queued["_completion"]["same_request_retry"] is True
+    assert not queued["_completion"].get("replacement_id")
+    assert all(queued.get(k) == before.get(k) for k in
+               ("id", "request_hash", "_input_ref", "client_conversation_id", "_product_work", *program._CURSOR))
+    completion.process_one()
+    assert row(runtime, "image", OWNER, rid)["_execution_timeline"] == queued["_execution_timeline"]
+    claim = pool.claim_next()
+    assert claim and claim.request_id == rid and claim.kind == "image"
+    image_answer(runtime, claim)
+    completion.process_one()
+    review = next_turn(runtime)
+    assert review and review.kind == "text"
+    series_answer(runtime, review)
+    assert next_turn(runtime) is None
+    final = program.certificate(store, OWNER, PRODUCT)
+    assert final["state"] == "completed"
+    assert [step["request_id"] for step in final["steps"]].count(rid) == 1
+    assert final["steps"][-2]["original_sha256"] == SHA
+    assert pool.claim_next() is None
+
+
+def test_program_upload_preserves_retry_after_and_ignores_old_failure_after_restart(runtime):
+    clock = runtime[0]
+    completion, rid, stamp = _interrupted_program_upload(runtime)
+    update_receipt(runtime, "image", OWNER, rid, recovery_retry_after_seconds=180)
+    completion.process_one()
+    assert row(runtime, "image", OWNER, rid)["status"] == "error"
+    clock.now = stamp + 180
+    completion.process_one()
+    queued = row(runtime, "image", OWNER, rid)
+    assert queued["status"] == "queued" and queued["_ready_at"] == clock.now
+    assert queued["_attempt_finished_at"] is None and queued["_attempt_reason"] is None
+    assert queued["_completion"]["retried_not_sent_failure_at"] == stamp
+    # An expired preparation claim without a new upload failure must not
+    # spend another attempt, even after the completion service is rebuilt.
+    reason = "COMPLETION_ORIGINAL_NOT_RETRYABLE"
+    update_receipt(runtime, "image", OWNER, rid, status="error", error_code="RESULT_UNRECOVERABLE",
+                   _attempt_finished_at=clock.now, _attempt_reason=reason, _claim_id="expired", _claim_until=clock.now,
+                   _completion={**queued["_completion"], "state": "needs_attention", "reason": reason, "next_at": None})
+    clock.now += 300
+    from services.work_lifecycle import WorkLifecycleService
+    text, images = runtime[4:]
+    type(completion)(text, images, WorkLifecycleService(text, images, clock=clock), clock=clock).process_one()
+    assert row(runtime, "image", OWNER, rid)["status"] == "error"
+
+
+@pytest.mark.parametrize("case", ["paused", "released", "other_tail", "live_claim", "after_send", "output",
+                                  "unknown", "replacement", "already_retried", "wrong_input", "wrong_cursor",
+                                  "prior_changed", "not_upload", "disabled", "unconfirmed", "forbidden",
+                                  "wrong_account", "suppressed", "stale", "call_count", "delayed"])
+def test_failed_reference_upload_never_restarts_an_unrelated_or_sent_image(runtime, case):
+    clock, _, store, pool, *_ = runtime
+    completion, rid, stamp = _interrupted_program_upload(runtime)
+    failed = row(runtime, "image", OWNER, rid)
+    if case in ("paused", "released", "other_tail"):
+        with store.transaction() as db:
+            key = failed["_product_work_key"]
+            parent = store.runtime(db, key)
+            if case == "paused":
+                parent["admission_control"]["state"] = "paused"
+            elif case == "released":
+                parent["admission_control"]["slot_held"] = False
+            else:
+                parent["members"][-1]["request_id"] = "different-image"
+            store.set_runtime(db, key, parent)
+    elif case == "prior_changed":
+        with store.connect() as db:
+            prior = store.runtime(db, failed["_product_work_key"])["members"][-2]["request_id"]
+        update_receipt(runtime, "text", OWNER, prior, content="different saved reply")
+    else:
+        change = {
+            "live_claim": {"_claim_until": clock.now + 60},
+            "after_send": {"_execution_timeline": [*failed["_execution_timeline"], {"stage": "send_call_started"}]},
+            "output": {"result_file_ids": ["made"]},
+            "unknown": {"upstream_outcome": "unknown"},
+            "replacement": {"_completion": {**failed["_completion"], "replacement_id": "other"}},
+            "already_retried": {"_completion": {**failed["_completion"], "retried_not_sent_failure_at": stamp}},
+            "wrong_input": {"request_hash": "a" * 64},
+            "wrong_cursor": {"parent_message_id": "unrelated"},
+            "not_upload": {"last_recovery_failure": {**failed["last_recovery_failure"], "phase": "download"}},
+            "disabled": {"_automatic_generation_recovery": False},
+            "unconfirmed": {"upstream_submission_started": None},
+            "forbidden": {"last_recovery_failure": {**failed["last_recovery_failure"], "reference_upload_http_status": 403}},
+            "wrong_account": {"_requested_account_identity": "different"},
+            "suppressed": {"_recovery_suppressed": True},
+            "stale": {"last_recovery_failure": {**failed["last_recovery_failure"], "at": stamp-70}},
+            "call_count": {"_upstream_call_count": 1},
+            "delayed": {"last_recovery_failure": {**failed["last_recovery_failure"], "at": clock.now - 1}},
+        }[case]
+        update_receipt(runtime, "image", OWNER, rid, **change)
+    completion.process_one()
+    assert row(runtime, "image", OWNER, rid)["status"] == "error"
+    assert pool.claim_next() is None
+
+
 def test_single_activation_drives_all_ai_steps_without_a_workbench_observer(runtime):
     prepared = begin(runtime)
     requests = []

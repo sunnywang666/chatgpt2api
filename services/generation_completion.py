@@ -2023,6 +2023,87 @@ class GenerationCompletionService:
         except (OSError, ValueError) as error:
             self._quota_registration_error(owner, rid, expected, error)
 
+    def _resume_program_upload(self, db, owner, rid, row, now):
+        """A failed reference upload used no generation. Resume the exact current image."""
+        from services import listing_program as program
+        from services.product_work import admission_control, current_product_session
+        from services.task_store import original_send_uncertain, proven_unsent_image_failure
+
+        state = row.get("_completion")
+        failure = row.get("last_recovery_failure")
+        if (not isinstance(state, dict) or state.get("state") != "needs_attention"
+                or state.get("reason") != "COMPLETION_ORIGINAL_NOT_RETRYABLE"
+                or row.get("_attempt_reason") != state["reason"] or state.get("next_at") is not None
+                or state.get("automatic_failure_retry") is not True or state.get("same_request_retry") is not True
+                or state.get("allow_unconfirmed_retry") is not False
+                or any(state.get(k) for k in ("replacement_id", "selected_id", "registered_id", "prepared_input",
+                                               "quota_history", "quota_failover", "read_only_original", "bound_retry"))
+                or row.get("_automatic_generation_recovery") is not True
+                or row.get("owner_id") != owner or row.get("id") != rid
+                or row.get("_turn_reserved") is not False or row.get("recovery_requires_new_conversation") is not False
+                or row.get("_retired_image_handoff") or row.get("_retired_image_reservation")
+                or row.get("_upstream_call_count") or row.get("_upstream_terminal")
+                or not isinstance(failure, dict) or failure.get("phase") != "upload_image_reference"
+                or failure.get("status_code") != 502
+                or failure.get("reference_upload_http_status") not in (None, 408, 429, 500, 502, 503, 504)):
+            return False
+        stamp = scheduling_time(failure.get("at"))
+        last = scheduling_time(state.get("retried_not_sent_failure_at"), missing=0)
+        delay = scheduling_time(row.get("recovery_retry_after_seconds"), missing=0)
+        if (stamp is None or last is None or stamp <= last or delay is None
+                or stamp + max(self.RECHECK_SECONDS, delay) > now or not self._bound_image_retry_candidate(row, now)):
+            return False
+        # The common proof excludes standalone completion attempts. Only the
+        # same-ID automatic retry above may still own this failed preparation.
+        original = dict(row)
+        del original["_completion"]
+        if not proven_unsent_image_failure(original, now):
+            return False
+        markers = [e for e in row["_execution_timeline"] if e.get("stage") == "not_submitted_retry_queued"]
+        if not markers or (queued_at := scheduling_time(markers[-1].get("at"))) is None or queued_at >= stamp:
+            return False
+        if row.get("_work_key") and (self.store.runtime(db, row["_work_key"]) or {}).get("state") != "active":
+            return False
+        parent = program._program_member(self.store, db, None, "image", owner, rid, row)
+        if (not parent or not admission_control(parent)["slot_held"] or not current_product_session(parent, row)
+                or parent.get("_quota_pending") or parent.get("_retired_image_pending")):
+            return False
+        key = parent["key"]
+        plan = self.store.runtime(db, program._PROGRAM + key)
+        if (not plan or plan.get("status") != "waiting" or plan.get("id") != row["_listing_program"]
+                or plan.get("owner") != owner or len(plan.get("turns") or []) < 2
+                or plan.get("fairness") != parent.get("fairness")):
+            return False
+        previous, tail = plan["turns"][-2:]
+        if (tail.get("stage") != "image" or tail.get("rid") != rid or tail.get("proof")
+                or tail.get("quota_ids") or tail.get("retired_image_id") or previous.get("kind") != "text"):
+            return False
+        try:
+            if program._program_members(plan) != parent["members"]:
+                return False
+            prior = program._turn_result(self.store, db, key, plan, previous)
+            if (not program._finished(prior, "text", key, plan, previous)
+                    or previous.get("proof") != program._proof(prior, "text")):
+                return False
+            body = self._load_verified_input(db, "image", owner, rid, row)
+            payload = body["payload"]
+            if (body["identity"]["id"] != owner or body["identity"]["_trusted_source"] != "internal:listing"
+                    or body["mode"] != row.get("mode") or payload.get("model") != row.get("model")
+                    or row.get("_requested_account_identity") not in (None, row.get("provider_account_identity"))
+                    or payload.get("_product_work") != row["_product_work"]
+                    or any(not row.get(k) or row[k] != prior.get(k) or row[k] != payload.get(k)
+                           for k in (*program._CURSOR, "client_conversation_id"))):
+                return False
+        except (KeyError, ValueError, TypeError, OSError, WorkLifecycleError):
+            return False
+        retry = copy.deepcopy(row)
+        self._queue_not_sent(retry, retry["_completion"], now, "image")
+        if original_send_uncertain("image", retry):
+            return False
+        retry["_completion"]["retried_not_sent_failure_at"] = stamp
+        self.store.write_receipt(db, "image", owner, rid, retry)
+        return True
+
     def _resume_retired_upload(self, db, owner, rid, row, now):
         """A failed local upload has not used the registered image turn."""
         from services.account_exit import covered_by_archive
@@ -2066,7 +2147,7 @@ class GenerationCompletionService:
         from services.image_quota_successor import eligible_original, readable_reservation
         continuations = []
         listing_quota = []
-        legacy_image_wake = False
+        image_wake = False
         # Account withdrawal is a separate local, never-sent proof; it does
         # not reinterpret a queued task as a quota failure or retry UNKNOWN.
         admission = getattr(self.text, "admission", None)
@@ -2122,7 +2203,12 @@ class GenerationCompletionService:
         with self.store.transaction() as db:
             for kind, owner, rid, row in self.store.claim_receipts(
                     db, statuses=("unknown", "failed", "error"), include_pending_completion=True):
-                if (kind == 'image' and not legacy_image_wake and stop is not None and not stop.is_set()
+                if (kind == "image" and row.get("_listing_program") and row.get("status") == "error"
+                        and not image_wake and stop is not None and not stop.is_set()
+                        and self._resume_program_upload(db, owner, rid, row, float(self.clock()))):
+                    image_wake = True
+                    continue
+                if (kind == 'image' and not image_wake and stop is not None and not stop.is_set()
                         and self._legacy_held_image_retry(db, owner, rid, row, float(self.clock()))):
                     now = float(self.clock())
                     row['_completion'] = {'state':'checking_original', 'started_at':now,
@@ -2130,7 +2216,7 @@ class GenerationCompletionService:
                         'bound_retry':True}
                     self._queue_not_sent(row, row['_completion'], now, 'image')
                     self.store.write_receipt(db, kind, owner, rid, row)
-                    legacy_image_wake = True
+                    image_wake = True
                     continue
                 if (kind == "image" and row.get("_retired_image_handoff") and row.get("status") == "error"
                         and stop is not None and not stop.is_set()
@@ -2193,7 +2279,7 @@ class GenerationCompletionService:
                             and due <= float(self.clock())
                             and ((child is None and not state.get("registered_id")) or eligible_original(child))):
                         continuations.append((owner, rid, state["replacement_id"]))
-        if legacy_image_wake:
+        if image_wake:
             self.text.admission.wake()
         for owner, rid in listing_quota:
             try:
