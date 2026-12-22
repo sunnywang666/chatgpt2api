@@ -7808,10 +7808,12 @@ class TextTaskService:
     @classmethod
     def _unsent_missing_successor(cls, receipt):
         """A previously authorized private message is distinct from its stopped predecessor."""
+        from services.listing_screen import rejected
         marker = cls._missing_successor_attempt(receipt)
         if (not marker or marker["state"] != "reserved" or receipt.get("_submission_started") is not False
                 or any(key in marker for key in ("submitted_at", "recovered_at", "result_source"))
-                or not marker.get("accepted_at") or not cls._stopped_missing_successor(marker["prior"])):
+                or not marker.get("accepted_at") or not (cls._stopped_missing_successor(marker["prior"])
+                    or rejected(marker["prior"], marker["accepted_at"]))):
             return False
         prior = marker["prior"]
         if ("_missing_successor_resume" in prior or marker["submission_parent_message_id"] != (
@@ -8037,6 +8039,8 @@ class TextTaskService:
         return self._public(updated)
 
     def _run(self, owner, request_id, body):
+        if "_rejected_screen_original" in body:
+            body = {k: v for k, v in body.items() if k != "_rejected_screen_original"}
         # A model-rejection recovery keeps the rejected predecessor's frozen
         # root in its durable receipt, even though this one upstream attempt
         # is sent from that predecessor's verified no-final tail.
@@ -8141,6 +8145,30 @@ class TextTaskService:
             from services.durable_forward import run
             return run(self, owner, request_id, body)
         try:
+            if (missing_attempt and not receipt.get("_supersedes_request_id")
+                    and missing_attempt["prior"].get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"):
+                from services import listing_screen
+                from services.listing_program import _PROGRAM, _digest, current_waiting_text
+                old = missing_attempt["prior"]
+                with self._db() as db:
+                    db.execute("BEGIN")
+                    state = self.store.runtime(db, _PROGRAM + receipt["_product_work_key"])
+                    if (not listing_screen.rejected(old, self._now())
+                            or not current_waiting_text(self.store, db, owner, request_id, receipt)
+                            or len(state["turns"]) != 1):
+                        raise ConversationBindingError("original screen changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                turn = state["turns"][0]
+                step = self.store.load_input(turn["descriptor"])
+                if _digest(step) != turn["descriptor_digest"]:
+                    raise ConversationBindingError("screen input changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                body = {**body, **{k: old[k] for k in (
+                    "provider_binding_id", "provider_account_identity", "conversation_id")},
+                    "messages": listing_screen.project(body["messages"], step["prompt"], 0, len(state["procurement_turns"])),
+                    "_rejected_screen_original": old}
+            elif (receipt.get("_listing_program") and receipt.get("_product_work_key")
+                  and (receipt.get("_product_work") or {}).get("step_ref", "").startswith("direct-listing.procurement.source-facts:")):
+                from services.listing_screen import continuation
+                body = continuation(self.store, owner, receipt, body)
             if "_gallery_recognition" in receipt:
                 from services.product_work import gallery_recognition_chain
                 with self._db() as db:

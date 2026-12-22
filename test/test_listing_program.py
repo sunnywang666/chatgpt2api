@@ -3050,6 +3050,217 @@ def _ask_missing_evidence(action, body):
                                       "images": [], "prompt": "Return the missing judgments only."}}
 
 
+
+def _legacy_screen_step(name, body):
+    import json
+    result = rules(name, body)
+    i = len(body["receipts"])
+    if i < 2:
+        spec = lambda j: {"skuId": str(j), "specId": str(j), "specification": ('花"蓝' * 320),
+                          "imageRefs": [{"fieldRef":"picture","image":0}]}
+        if not i:
+            instruction = {"task": "direct_listing_procurement_fine_screen",
+                           "rules": ["Use each piece of evidence", "Images arrive in imageBatchCount numbered batches of this same product and conversation. Only batch 1 carries these instructions; each later batch lists its images with link and label. Produce the single final result only after the last batch."],
+                           "source": {"source":"abc"}, "links": [{"offerId":"a","images":[{"attachmentRef":"wb-1"}],
+                           "quoteDefaults":{"currency":"CNY"}, "specs":[spec(j) for j in range(47)]}],
+                           "imageBatchCount":2}
+            q = dict(task="direct_listing_procurement_fine_screen_batch", batch=1, batchCount=2,
+                     instructions=instruction, batchImageRefs=["wb-1"],
+                     responseRule='Do not decide yet. Reply exactly with {"received":true} and wait for the remaining images.')
+        else:
+            q = dict(task="direct_listing_procurement_fine_screen_more_images", batch=2, batchCount=2,
+                     images=[{"attachmentRef":"wb-1","label":"blue"}],
+                     responseRule="This is the last batch. Return the complete combined result described in the batch 1 instructions.")
+        result["step"]["prompt"] = json.dumps(q, ensure_ascii=False, separators=(",",":"))
+    return result
+
+
+def _screen_rejection(runtime, error="你提交的消息过长，请编辑后重新发送。"):
+    clock, _, store, pool, text, _ = runtime
+    begin(runtime)
+    claim = next_turn(runtime, _legacy_screen_step)
+    claim.before_send()
+    rid = claim.request_id
+    first = row(runtime, "text", OWNER, rid)
+    user = first["request_message_id"]
+    stamp = clock.now
+    timeline = [dict(stage=s, at=stamp) for s in ("execution_claimed", "send_call_started",
+                    "response_headers_received", "first_output", "stream_finished", "task_finished")]
+    timeline[2]["status_code"] = 200
+    timeline[4].update(stream_end="done", sse_error_event=True, sse_parse_errors=0,
+                       sse_terminal_assistant_events=0, upstream_error={"message":error})
+    clock.now += 400
+    update_receipt(runtime, "text", OWNER, rid, status="failed",error_code="RESULT_UNRECOVERABLE",
+                   upstream_outcome="unknown", _submission_started=True, _execution_wait_ended_at=stamp,
+                   _attempt_finished_at=stamp, _attempt_reason="ORIGINAL_RESULT_NO_FINAL",
+                   recovery_reason="REQUEST_RESULT_NOT_FOUND", recovery_no_result_reads=4,
+                   _turn_reserved=False, _executing=False, _claim_id=None, _claim_until=None,
+                   _submission_parent_message_id="parent", request_parent_message_id="parent",
+                   conversation_id="thread", parent_message_id=None, _execution_timeline=timeline,
+                   _retry_cursor=dict(conversation_id="thread",request_message_id=user,
+                                      retry_parent_message_id=user,observed_at=clock.now-5))
+    return first["_product_work_key"],rid,row(runtime,"text",OWNER,rid)
+
+
+@pytest.mark.parametrize("conflict", ["none","text","different","late","tool","paused","empty","reader","not_done"])
+def test_only_proven_message_too_long_can_use_the_existing_screen_batches(runtime, conflict):
+    _, _, store, pool, text, _ = runtime
+    key, rid, before = _screen_rejection(runtime, "请重试" if conflict=="different" else "你提交的消息过长，请编辑后重新发送。")
+    if conflict == "text":
+        update_receipt(runtime,"text",OWNER,rid,content=before["_execution_timeline"][-2]["upstream_error"]["message"])
+    if conflict == "late":
+        update_receipt(runtime,"text",OWNER,rid,content='{"received":true}')
+    if conflict == "tool":
+        update_receipt(runtime,"text",OWNER,rid,_retry_cursor={**before["_retry_cursor"],"retry_parent_message_id":"tool"})
+    if conflict == "paused":
+        update_receipt(runtime,"text",OWNER,rid,_recovery_paused=True)
+    if conflict == "empty":
+        update_receipt(runtime,"text",OWNER,rid,_execution_timeline=[])
+    if conflict == "reader":
+        update_receipt(runtime,"text",OWNER,rid,recovery_claim_id="busy")
+    if conflict == "not_done":
+        tl=before["_execution_timeline"]
+        tl[-2]["stream_end"]="eof"
+        update_receipt(runtime,"text",OWNER,rid,_execution_timeline=tl)
+    assert program.recover_waiting_text(text, key) is (conflict == "none")
+    if conflict=="none":
+        saved=row(runtime,"text",OWNER,rid)
+        assert saved["_input_ref"]==before["_input_ref"] and saved["_missing_successor_resume"]["prior"]==before
+        assert not program.recover_waiting_text(text,key)
+        assert pool.claim_next().request_id==rid
+    else:
+        assert not row(runtime,"text",OWNER,rid).get("_missing_successor_resume")
+
+
+def test_screen_wire_must_fit_before_reserving_a_replacement(runtime, monkeypatch):
+    import json
+
+    def oversized_labels(name, body):
+        result = legacy(name, body)
+        raw = json.loads(result["step"]["prompt"])
+        raw["batchImageRefs"] = ["x" * (96 * 1024)]
+        result["step"]["prompt"] = json.dumps(raw, ensure_ascii=False)
+        return result
+
+    legacy = _legacy_screen_step
+    monkeypatch.setitem(globals(), "_legacy_screen_step", oversized_labels)
+    key, rid, before = _screen_rejection(runtime)
+    assert not program.recover_waiting_text(runtime[4], key)
+    assert row(runtime, "text", OWNER, rid) == before
+
+
+
+@pytest.mark.parametrize("late", ["none","initial","before_send","changed","offline","lost"])
+def test_screen_original_and_all_following_rows_keep_their_material(runtime, bound_chat, monkeypatch, late):
+    import json
+    import services.conversation_binding_service as binding
+    from services.request_context import current_request
+    from test.test_unknown_turn_recovery import document
+    from services.listing_screen import distribute, render
+    _, _, store, pool, text, images = runtime
+    key, rid, original = _screen_rejection(runtime)
+    first = store.load_input(original["_input_ref"])
+    first_prompt = first["messages"][0]["content"][0]["text"]
+    assert len(first_prompt.encode()) > 96*1024
+    assert key in program.waiting_text_keys(store)
+    assert program.recover_waiting_text(text, key)
+    assert not program.recover_waiting_text(text, key)
+    assert row(runtime, "text", OWNER, rid)["status"] == "queued"
+    request = original["request_message_id"]
+    sent, reads = [], []
+    bound_chat.accounts.get_bound_account_identity.return_value = original["provider_account_identity"]
+    initial = {"conversation_id":"thread", "is_archived":False, "current_node":request,
+               "mapping":{"parent":{"message":None},request:{"parent":"parent","message":{
+                   "id":request,"author":{"role":"user"},"status":"finished_successfully"}}}}
+    initial["mapping"].pop("parent")
+    bound_chat.document = deepcopy(initial)
+
+    def get(backend, conversation, **kwargs):
+        assert conversation == "thread"
+        reads.append(1)
+        if late == "offline":
+            raise TimeoutError
+        if late == "initial" or late == "before_send" and len(reads)>1:
+            answer = document(original)
+            answer["mapping"][answer["current_node"]]["message"]["content"]["parts"]=['{"received":true}']
+            return {**answer, "is_archived":False}
+        if late=="changed":
+            return {**initial, "current_node":"another"}
+        return deepcopy(bound_chat.document)
+
+    def events(backend, **kwargs):
+        assert (kwargs["conversation_id"],kwargs["parent_message_id"])==("thread","parent")
+        content = kwargs["messages"][0]["content"]
+        assert content[1:]==first["messages"][0]["content"][1:]
+        assert content[0]["text"]==render(distribute(first_prompt,2),first_prompt,0,2)
+        assert len(content[0]["text"].encode()) <= 96*1024
+        backend.text_pre_send_check(None)
+        current_request.get().before_send()
+        user=backend.text_request_message_id
+        assert user != request
+        sent.append(json.loads(content[0]["text"]))
+        backend.text_cursor_callback({"request_parent_message_id":"parent","_submission_parent_message_id":"parent"})
+        completed=document({**original,"request_message_id":user})
+        completed["mapping"][request]=deepcopy(initial["mapping"][request])
+        completed["mapping"][completed["current_node"]]["message"]["content"]["parts"]=['{"received":true}']
+        bound_chat.document={**completed,"is_archived":False}
+        if late=="lost":
+            raise TimeoutError
+        yield {"type":"conversation.delta","conversation_id":"thread","delta":'{"received":true}'}
+
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", get)
+    monkeypatch.setattr(binding, "conversation_events", events)
+    text.runner = bound_chat.service.complete_text
+    pool.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    claim = pool.claim_next()
+    assert claim.request_id==rid
+    pool.execute(claim)
+    answer=row(runtime,"text",OWNER,rid)
+    assert len(sent)==int(late in ("none","lost")), (answer.get("error_code"),len(reads),answer["status"])
+    assert answer["_missing_successor_resume"]["prior"]==original
+    assert store.load_input(answer["_input_ref"])==first
+    if late=="lost":
+        def recover(receipt):
+            return binding.ConversationBindingService._read_text_request_result(None,receipt,document=get(None, "thread"))
+        text.recovery_reader=recover
+        assert text.read(OWNER,rid)["status"]=="succeeded"
+        answer=row(runtime,"text",OWNER,rid)
+    if late in ("initial","none","lost"):
+        assert answer["status"]=="succeeded", (answer.get("error_code"),len(reads))
+        assert program.advance_one(text, images, key, _legacy_screen_step)
+        follow=pool.claim_next()
+        assert follow.request_id==PRIOR
+        later=row(runtime,"text",OWNER,PRIOR)
+        assert later["provider_account_identity"]==original["provider_account_identity"]
+        assert later["conversation_id"]=="thread" and later["parent_message_id"]==answer["parent_message_id"]
+        second=store.load_input(later["_input_ref"])
+        assert json.loads(second["messages"][0]["content"][0]["text"])["task"].endswith("more_images")
+        observed=[]
+        def last_turn(body, on_cursor):
+            assert body["messages"][-1]["content"][1:]==second["messages"][-1]["content"][1:]
+            assert body["parent_message_id"]==answer["parent_message_id"]
+            current_request.get().before_send()
+            observed.append(json.loads(body["messages"][-1]["content"][0]["text"]))
+            return dict(status="succeeded",content='{"done":true}',conversation_id="thread",
+                        parent_message_id="final-reply",provider_account_identity=later["provider_account_identity"],
+                        provider_binding_id=later["provider_binding_id"])
+        text.runner=last_turn
+        pool.execute(follow)
+        final=row(runtime,"text",OWNER,PRIOR)
+        assert final["status"]=="succeeded", (final.get("error_code"),len(observed))
+        assert store.load_input(final["_input_ref"])==second
+        q,=observed
+        if late=="initial":
+            assert q["task"].endswith("more_images") and not sent
+        else:
+            assert q["batch"]==2 and q["batchCount"]==2
+            rows=[s for piece in [*sent,q] for link in piece["links"] for s in link["specs"]]
+            assert rows==json.loads(first_prompt)["instructions"]["links"][0]["specs"]
+            assert q["batchImageRefs"]==["wb-1"]
+    assert not program.recover_waiting_text(text,key)
+
+
+
 def _rejected_judgment(runtime):
     clock, _, store, pool, text, images = runtime
     key = _unfinished_judgment(runtime)

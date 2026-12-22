@@ -23,6 +23,7 @@ import sqlite3
 import time
 import uuid
 
+from services import listing_screen
 from services.product_work import (
     _key, _saved_current_image_result, _saved_current_session_result,
     admission_control, locking_product_conversations, normalize_product_work,
@@ -710,7 +711,8 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
     _require(_digest(envelope) == state["digest"])
     sources = _sources(envelope["media"])
     messages, refs, images = [], [], []
-    for entry, row in zip(prior["turns"], rows, strict=True):
+    screen = None
+    for index, (entry, row) in enumerate(zip(prior["turns"], rows, strict=True)):
         descriptor = store.load_input(entry["descriptor"])
         _require(_digest(descriptor) == entry["descriptor_digest"])
         if "prepared_input_hash" in entry:
@@ -761,6 +763,12 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
         if "prepared_input_hash" not in entry and retained["messages"][-1] != message:
             _format_chat_parts(parts, descriptor)
         _require(retained["messages"][-1] == message)
+        # Retained inputs are signed templates. Reconstruct what the chat
+        # actually saw only after the original template and answer both match.
+        if index == 0 and listing_screen.used(row):
+            screen = descriptor["prompt"]
+        if screen and index < len(state["procurement_turns"]):
+            message, = listing_screen.project([message], screen, index, len(state["procurement_turns"]))
         messages.extend([message, {"role":"assistant", "content":row["content"]}])
         refs.append({"request_id":row["request_id"], "input_hash":digest[0],
                      "result_sha256":hashlib.sha256(row["content"].encode()).hexdigest()})
@@ -1570,16 +1578,21 @@ def waiting_text_keys(store):
             "AND nullif(json_extract(r.receipt,'$.provider_account_identity'),'') IS NOT NULL "
             "AND nullif(json_extract(r.receipt,'$.provider_binding_id'),'') IS NOT NULL "
             "OR (json_extract(r.receipt,'$.status')='failed' "
-            "AND json_extract(r.receipt,'$.original_http_status')=413 "
+            "AND json_type(r.receipt,'$._missing_successor_resume') IS NULL AND ("
+            "json_extract(r.receipt,'$.original_http_status')=413 "
             "AND json_extract(r.receipt,'$.recovery_reason')='REQUEST_MESSAGE_NOT_FOUND' "
             "AND json_extract(r.receipt,'$._attempt_reason')='ORIGINAL_REQUEST_MESSAGE_NOT_FOUND' "
-            "AND json_type(r.receipt,'$._missing_successor_resume') IS NULL "
-            "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify') "
+            "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify' "
+            "OR json_extract(t.value,'$.turns[#-1].step')='source-facts-batch:1' "
+            "AND json_extract(r.receipt,'$._attempt_reason')='ORIGINAL_RESULT_NO_FINAL' "
+            "AND EXISTS (SELECT 1 FROM json_each(r.receipt,'$._execution_timeline') stream "
+            "WHERE json_extract(stream.value,'$.stage')='stream_finished' "
+            "AND json_extract(stream.value,'$.upstream_error.message')=?))) "
             "OR json_extract(r.receipt,'$.status')='succeeded' "
             "AND (json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))>1 "
             "OR (json_type(r.receipt,'$._turn_end_evidence')='object' "
             "AND json_type(r.receipt,'$._upstream_terminal') IS NULL)))",
-            (len(_PROGRAM) + 1,))]
+            (len(_PROGRAM) + 1, listing_screen.MESSAGE_TOO_LONG))]
 
 
 def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
@@ -1629,6 +1642,50 @@ def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
                 continue
             due = stamp.timestamp() + RECHECK_SECONDS
             checks[offer.account] = min(checks.get(offer.account, due), due)
+
+
+def _rejected_screen(text, key, state, old):
+    """Use the existing one-time physical replacement on the same original step."""
+    from services.account_exit import _key as archive_key
+    from services.listing_sequence import _object
+
+    turn, owner = state["turns"][0], state["owner"]
+    rid = turn["rid"]
+    if (len(state["turns"]) != 1 or turn.get("quota_ids") or turn.get("stage") != "procurement"
+            or turn["step"] != "source-facts-batch:1" or rid != old.get("request_id")
+            or not listing_screen.rejected(old, text._now()) or not text._recovery_due(old, text._now())):
+        return False
+    store = text.store
+    step = store.load_input(turn["descriptor"])
+    body = store.load_input(old["_input_ref"])
+    messages = body.get("messages")
+    if (not isinstance(messages, list) or len(messages) != 1 or messages[0].get("role") != "user"
+            or not isinstance(messages[0].get("content"), list) or not messages[0]["content"]
+            or messages[0]["content"][0].get("type") != "text" or _digest(step) != turn["descriptor_digest"]
+            or step["stepId"] != turn["step"] or body.get("product_work") != old.get("_product_work")
+            or body.get("client_conversation_id") != old.get("client_conversation_id")
+            or any(body.get(k) for k in ("supersedes_request_id", "conversation_id", "parent_message_id"))):
+        return False
+    prompt = messages[0]["content"][0]["text"]
+    count = len(state["procurement_turns"])
+    if _digest(_object(prompt)) != _digest(_object(step["prompt"])):
+        return False
+    try:
+        # Check the actual wire size, including the batch's attachment labels,
+        # before consuming the one replacement of the original request.
+        listing_screen.project(messages, step["prompt"], 0, count)
+    except (ValueError, KeyError, TypeError):
+        return False
+    identity = text._submission_identity(owner, body)
+    with store.transaction() as db:
+        row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?", (owner, rid)).fetchone()
+        if (not row or identity != (rid, row[0]) or json.loads(row[1]) != old or text.admission._stop.is_set()
+                or store.runtime(db, _PROGRAM + key) != state or store.runtime(db, archive_key(old))
+                or not current_waiting_text(store, db, owner, rid, old)
+                or not owns_program_place(store, db, None, "text", owner, rid, old)):
+            return False
+        text._reserve_missing_message(db, owner, rid, old)
+    return True
 
 
 def _rejected_clarification(text, key, state, old):
@@ -1708,6 +1765,8 @@ def recover_waiting_text(text, key):
             from services.account_exit import _key as archive_key
             archived = old and store.runtime(db, archive_key(old))
     if state and len(ids) == 1 and old and old.get("status") == "failed" and not archived:
+        if tail["step"] == "source-facts-batch:1":
+            return _rejected_screen(text, key, state, old)
         return _rejected_clarification(text, key, state, old)
     if state and len(ids) == 1 and old and old.get("status") == "succeeded":
         # A final may be saved after the startup pass or while the original

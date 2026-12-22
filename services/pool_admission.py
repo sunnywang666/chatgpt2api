@@ -5290,11 +5290,13 @@ class PoolAdmission:
                     raise AdmissionLost("missing-successor resend has no unused reservation")
                 if not r.get("_supersedes_request_id"):
                     from services.listing_program import current_waiting_text
+                    from services.listing_screen import rejected
                     if (not r.get("_listing_program") or not r.get("_product_work_key")
                             or not current_waiting_text(self.store, db, context.owner, context.request_id, r)
                             or not TextTaskService._unsent_missing_successor(r)
-                            or not TextTaskService._workbench_derived_mode_eligible(
-                                missing_attempt["prior"], "413_request_missing", now)):
+                            or not (TextTaskService._workbench_derived_mode_eligible(
+                                missing_attempt["prior"], "413_request_missing", now)
+                                or rejected(missing_attempt["prior"], now))):
                         raise AdmissionLost("rejected listing message changed before send")
                 r["_missing_successor_resume"] = {
                     **missing_attempt, "state": "submitted", "submitted_at": now,

@@ -3562,6 +3562,7 @@ class ConversationBindingService:
                     or advanced_original or body.get("product_work") is not None):
                 backend.text_cursor_callback = on_cursor
             missing_no_final_context = None
+            rejected_context = None
             native_no_final_prefix_context = None
             missing_node_context = None
             incomplete_context = None
@@ -3619,7 +3620,11 @@ class ConversationBindingService:
                     except Exception as exc:
                         raise ConversationBindingError("original conversation read is temporarily unavailable",
                                                        code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from exc
-                    if body.get("_missing_node_retry_root_request_message_id"):
+                    if rejected_context:
+                        self._check_missing_successor_replacement_absent(fresh, backend.text_request_message_id)
+                        if self._no_final_successor_tail(fresh, body["_missing_successor_original_receipt"]) != rejected_context:
+                            raise ConversationBindingError("rejected screen changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                    elif body.get("_missing_node_retry_root_request_message_id"):
                         fresh_context = self._check_missing_node_model_retry(
                             fresh, conversation_id, parent_message_id,
                             body["_missing_node_retry_root_request_message_id"],
@@ -3776,7 +3781,17 @@ class ConversationBindingService:
                                 if prior_result.get("status") == "succeeded":
                                     return {**prior_result, "_missing_successor_result_source": "original"}
                                 mapping = document.get("mapping") if isinstance(document, dict) else None
-                                if not self._missing_successor_node_absent(
+                                if body.get("_rejected_screen_original"):
+                                    # Editing the oversized message branches from its original parent.
+                                    # The rejected user node must still be the only current leaf.
+                                    rejected_context = self._no_final_successor_tail(document, prior)
+                                    if (rejected_context[0] != prior["request_message_id"]
+                                            or body["_rejected_screen_original"] != prior
+                                            or body["_supersedes_request_message_id"] != prior["request_message_id"]
+                                            or parent_message_id != prior["request_parent_message_id"]):
+                                        raise ConversationBindingError("original screen changed",
+                                                                       code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                                elif not self._missing_successor_node_absent(
                                         mapping, prior.get("request_message_id")):
                                     # The original user node is now visible,
                                     # but has not reached a verified text
@@ -3787,11 +3802,16 @@ class ConversationBindingService:
                                         "original successor appeared before resend",
                                         code="CHAT_SUPERSEDE_ORIGINAL_FOUND",
                                     )
-                                raise ConversationBindingError(
-                                    "original successor appeared before resend",
-                                    code="CHAT_SUPERSEDE_CURSOR_CHANGED",
-                                )
-                        if body.get("_missing_node_retry_root_request_message_id"):
+                                else:
+                                    raise ConversationBindingError(
+                                        "original successor appeared before resend",
+                                        code="CHAT_SUPERSEDE_CURSOR_CHANGED",
+                                    )
+                        if body.get("_rejected_screen_original"):
+                            if not prior or not rejected_context:
+                                raise ConversationBindingError("rejected screen is absent", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                            self._check_missing_successor_replacement_absent(document, backend.text_request_message_id)
+                        elif body.get("_missing_node_retry_root_request_message_id"):
                             missing_node_context = self._check_missing_node_model_retry(
                                 document, conversation_id, parent_message_id,
                                 body["_missing_node_retry_root_request_message_id"],
@@ -3846,7 +3866,8 @@ class ConversationBindingService:
                     if str(document.get("conversation_id") or conversation_id) != conversation_id:
                         raise ConversationBindingError("original conversation identity changed",
                                                        code="CONVERSATION_BINDING_MISMATCH")
-                    if document.get("current_node") != parent_message_id:
+                    current = rejected_context[0] if rejected_context else parent_message_id
+                    if document.get("current_node") != current:
                         raise ConversationBindingError("original product conversation changed", code="CONVERSATION_BINDING_MISMATCH")
                     if document.get("is_archived") is True:
                         try:
