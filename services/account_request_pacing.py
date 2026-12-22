@@ -273,7 +273,11 @@ class AccountRequestClock:
             until = float(entry["until"])
             if not isinstance(entry.get("owner"), str) or not math.isfinite(until):
                 raise ValueError("Invalid saved result read reservation")
-            self.ordinary_read_queue.append({"owner": entry["owner"], "until": until - offset})
+            passes = entry.get("held_passes", 0)
+            if type(passes) is not int or not 0 <= passes <= 3:
+                raise ValueError("Invalid held read precedence")
+            self.ordinary_read_queue.append({"owner": entry["owner"], "until": until - offset,
+                                             **({"held_passes": passes} if passes else {})})
         self.last_read_was_archive = saved.get("last_read_was_archive") is True
         started = saved.get("last_turn_started")
         if started is not None:
@@ -295,7 +299,8 @@ class AccountRequestClock:
                      ordinary_read_wait_until=self.ordinary_read_wait_until + offset,
                      last_read_was_archive=self.last_read_was_archive)
         saved["ordinary_read_queue"] = [
-            {"owner": entry["owner"], "until": entry["until"] + offset}
+            {"owner": entry["owner"], "until": entry["until"] + offset,
+             **({"held_passes": entry["held_passes"]} if entry.get("held_passes") else {})}
             for entry in self.ordinary_read_queue]
         # A late response may save rate-limit state after a newer turn.
         # Keep that turn's exact wall time across offset resampling.
@@ -314,6 +319,31 @@ class AccountRequestClock:
             os.fsync(handle.fileno())
         temporary.replace(self.state_path)
         self._persisted_turn = (self.last_turn_started, saved["last_turn_started"])
+
+    @staticmethod
+    def _held_read_owner(owner):
+        return owner.startswith("held-original-result:")
+
+    def _rebalance_read_queue(self, queue):
+        # Up to three live original reads may precede the oldest ordinary
+        # waiter. Within each lane retain the existing FIFO order. The debt
+        # is stored on the existing ordinary ticket and survives restarts.
+        held = [entry for entry in queue if self._held_read_owner(entry["owner"])]
+        ordinary = [entry for entry in queue if not self._held_read_owner(entry["owner"])]
+        if not ordinary:
+            return held
+        count = max(0, 3 - ordinary[0].get("held_passes", 0))
+        return held[:count] + ordinary[:1] + held[count:] + ordinary[1:]
+
+    def _complete_read_turn(self, owner):
+        if self._held_read_owner(owner):
+            held_index = next((i for i, entry in enumerate(self.ordinary_read_queue)
+                               if entry["owner"] == owner), None)
+            ordinary = next(((i, entry) for i, entry in enumerate(self.ordinary_read_queue)
+                             if not self._held_read_owner(entry["owner"])), None)
+            if held_index is not None and ordinary and held_index < ordinary[0]:
+                ordinary[1]["held_passes"] = min(3, ordinary[1].get("held_passes", 0) + 1)
+        self._release_ordinary_read(owner)
 
     def _ordinary_read_turn(self, owner, now, delay, *, deadline=None):
         # Sleeping outside the send lock is essential, but waking readers must
@@ -336,17 +366,19 @@ class AccountRequestClock:
               or deadline is not None and entry["until"] > deadline):
             entry["until"] = expires
             changed = True
-        self.ordinary_read_queue = queue
-        self.ordinary_read_wait_until = max(entry["until"] for entry in queue)
+        ordered = self._rebalance_read_queue(queue)
+        changed = changed or ordered != queue
+        self.ordinary_read_queue = ordered
+        self.ordinary_read_wait_until = max(entry["until"] for entry in ordered)
         if changed:
             self._save()
-        return queue[0]["owner"] == owner
+        return ordered[0]["owner"] == owner
 
     def _release_ordinary_read(self, owner):
         queue = [entry for entry in self.ordinary_read_queue if entry["owner"] != owner]
         if len(queue) == len(self.ordinary_read_queue):
             return
-        self.ordinary_read_queue = queue
+        self.ordinary_read_queue = self._rebalance_read_queue(queue)
         self.ordinary_read_wait_until = max((entry["until"] for entry in queue), default=0.0)
         self._save()
 
@@ -718,8 +750,9 @@ class AccountRequestClock:
             str(method).upper() == "POST" and target_conversation == held[1]
             and raw_path in ("/backend-api/conversation", "/backend-api/f/conversation",
                              "/backend-api/f/conversation/prepare"))))
-        ordinary_owner = ((original_read_owner or uuid.uuid4().hex)
-                          if is_conversation_read and not read_owner and not live_check else None)
+        ordinary_owner = (("held-original-result:" + uuid.uuid4().hex) if live_check else
+                          (original_read_owner or uuid.uuid4().hex)
+                          if is_conversation_read and not read_owner else None)
         ordinary_registered = False
         read_slot = None
         read_slot_transferred = False
@@ -940,18 +973,17 @@ class AccountRequestClock:
             while True:
                 # This check is read-only and deliberately outside the account
                 # lock. Loss of authority demotes only priority, never the read.
-                if sender_check and live_check and not sender_context.owns_sender_exact_read(*sender[1:]):
-                    live_check = False
-                    ordinary_owner = uuid.uuid4().hex
+                revoked = sender_check and live_check and not sender_context.owns_sender_exact_read(*sender[1:])
                 acquire_with_budget(self.lock)
-                if (sender_check and live_check and (sender_context._renewal_ended.is_set()
-                        or time.monotonic() >= sender_context._sender_exact_until)):
-                    self.lock.release()
-                    live_check = False
-                    ordinary_owner = uuid.uuid4().hex
-                    continue
                 try:
                     now = time.monotonic()
+                    if (sender_check and live_check and (revoked or sender_context._renewal_ended.is_set()
+                            or now >= sender_context._sender_exact_until)):
+                        if ordinary_registered:
+                            self._release_ordinary_read(ordinary_owner)
+                            ordinary_registered = False
+                        live_check = False
+                        ordinary_owner = uuid.uuid4().hex
                     wait_reason = "account_pace"
                     read_delay = max(self.next_request, self.cooldown_until,
                                      self._read_ready(now) if is_conversation_read else 0) - now
@@ -972,6 +1004,17 @@ class AccountRequestClock:
                     elif live_check:
                         if self.archive_read_owner and self.archive_read_until > now:
                             read_delay = max(read_delay, min(1.0, self.archive_read_until - now))
+                        if read_delay > 0 or self.ordinary_read_queue:
+                            # The same FIFO also keeps an active reader's place while it
+                            # sleeps outside the account mutex. An idle clock needs no ticket.
+                            read_delay = min(read_delay, 10.0)
+                            reservation_deadline = now + 30 if deadline_at is None else min(deadline_at, now + 30)
+                            is_head = self._ordinary_read_turn(
+                                ordinary_owner, now, read_delay, deadline=reservation_deadline,
+                            )
+                            ordinary_registered = True
+                            if not is_head:
+                                read_delay = max(read_delay, min(1.0, max(0.1, config.account_request_interval_secs)))
                     elif is_conversation_read and ordinary_owner:
                         if self.archive_read_owner and self.archive_read_until > now:
                             read_delay = max(read_delay, self.archive_read_until - now)
@@ -1211,7 +1254,7 @@ class AccountRequestClock:
                         self.archive_read_owner = None
                         self.archive_read_until = 0.0
                     if ordinary_owner:
-                        self._release_ordinary_read(ordinary_owner)
+                        self._complete_read_turn(ordinary_owner)
                         ordinary_owner = None
                 if is_turn:
                     self.next_turn = now + min(300.0, config.account_message_interval_secs * factor)
