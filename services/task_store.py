@@ -25,6 +25,17 @@ import weakref
 import zlib
 
 
+def _task_caller():
+    frame = sys._getframe(3)
+    module = frame.f_globals.get("__name__", "")
+    function = frame.f_code.co_name
+    del frame
+    return (module + "." + function if isinstance(module, str)
+            and module.startswith(("services.", "api."))
+            and all(part.isidentifier() for part in module.split("."))
+            and function.isidentifier() else "other")
+
+
 class LocalWriterBusy(sqlite3.OperationalError):
     """A same-process receipt writer did not get its turn within the SQLite wait budget."""
 
@@ -1072,11 +1083,24 @@ class TaskStore:
     def connect(self, *, busy_timeout_secs=30.0):
         self.initialize()
         db = self._connect(busy_timeout_secs=busy_timeout_secs)
+        opened = time.perf_counter()
         try:
             with db:
                 yield db
         finally:
             db.close()
+            # A long connection can overlap a writer's COMMIT. This elapsed
+            # time includes callers' work, not necessarily time holding a lock.
+            elapsed = time.perf_counter() - opened
+            if elapsed >= 1.0:
+                try:
+                    caller = _task_caller()
+                    if caller != __name__ + ".transaction":
+                        from utils.log import logger
+                        logger.info({"event": "task_connection_slow", "caller": caller,
+                                     "total_ms": round(elapsed * 1000, 1)})
+                except Exception:
+                    pass
         # Exceptions (including a commit failure) never reach this point.
         if getattr(db, "listing_ready", False):
             self._local_order.listing_signal.set()
@@ -1165,14 +1189,7 @@ class TaskStore:
                     from utils.log import logger
                     # Only inspect the caller on a slow transaction. The
                     # context manager has already released the local writer.
-                    frame = sys._getframe(2)
-                    module = frame.f_globals.get("__name__", "")
-                    function = frame.f_code.co_name
-                    del frame
-                    caller = (module + "." + function if isinstance(module, str)
-                              and module.startswith("services.")
-                              and all(part.isidentifier() for part in module.split("."))
-                              and function.isidentifier() else "other")
+                    caller = _task_caller()
 
                     def ms(start, end):
                         return round(max(0.0, end - start) * 1000, 1) if start is not None else None
@@ -1457,10 +1474,16 @@ class TaskStore:
             yield from json.loads(batch)
 
     @classmethod
-    def dashboard_runtime(cls, db, pattern):
+    def dashboard_runtime(cls, db, pattern, *, keys=None):
         sql = "SELECT rowid,name,value FROM task_runtime WHERE name LIKE ?"
+        values = [pattern]
+        if keys is not None:
+            if not keys:
+                return {}
+            sql += " AND name IN (" + ",".join("?" for _ in keys) + ")"
+            values.extend(keys)
         return {key: json.loads(value) for _, key, value in
-                cls._dashboard_rows(db, sql, (pattern,), "rid,name,value")}
+                cls._dashboard_rows(db, sql, values, "rid,name,value")}
 
     @staticmethod
     def has_text_dependent(db, owner, original_id):
@@ -1547,7 +1570,7 @@ class TaskStore:
         where = (f" WHERE {_RECOVERY_TEXT}=1 OR (owner,id) IN "
                  f"(SELECT owner,{_SUCCESSOR_PARENT} FROM requests INDEXED BY requests_claim_receipt_projection "
                  f"WHERE {_SUCCESSOR_PARENT} IS NOT NULL)")
-        rows = self._projected_receipts(db, where, (), text_only=True)
+        rows = self._projected_receipts(db, where, (), text_only=True, dashboard=True)
         parents = {(owner, parent) for _, owner, _, row in rows
                    if row.get("_supersedes_incomplete") is True
                    and isinstance(parent := row.get("_supersedes_request_id"), str) and parent}
@@ -1618,7 +1641,7 @@ class TaskStore:
 
     def send_guard_receipts(self, db, statuses, *, turn_only=False):
         """Keep the old active order, then append corrections absent from it."""
-        rows = self.claim_receipts(db, statuses=statuses, include_pending_completion=True,
+        rows = self.claim_receipts(db, statuses=statuses, dashboard=True, include_pending_completion=True,
                                    include_upstream_unfinished=True, include_turn_corrections=True,
                                    turn_only=turn_only)
         active, corrections = [], []
@@ -1749,6 +1772,58 @@ class TaskStore:
                                 (json.dumps(receipt), owner, request_id, expected))
         if cursor.rowcount:
             _product_changed(db, "text", owner, request_id, receipt)
+
+    def update_waiting(self, db, changes):
+        """Only queued identities selected by this same writer, in scheduler order."""
+        for offset in range(0, len(changes), 64):
+            page = changes[offset:offset + 64]
+            if len({(k, o, rid) for k, o, rid, _ in page}) != len(page):
+                # Preserve sequential updates if a caller repeats a target.
+                for kind, owner, rid, waiting in page:
+                    row = self.read_receipt(db, kind, owner, rid)
+                    row["waiting"] = waiting
+                    self.write_receipt(db, kind, owner, rid, row)
+                continue
+            saved = {}
+            for kind, table, match in (
+                ("text", "requests", "r.owner=w.who AND r.id=w.rid"),
+                ("image", "image_requests", "r.task_key=w.who||':'||w.rid"),
+            ):
+                keys = [(o, rid) for k, o, rid, _ in page if k == kind]
+                if not keys:
+                    continue
+                # Cap the raw input per page at 4 MiB. Read an unusually large
+                # receipt individually rather than aggregating its whole body.
+                values = ",".join("(?,?)" for _ in keys)
+                raw, = db.execute(
+                    f"WITH w(who,rid) AS (VALUES {values}) "
+                    "SELECT json_group_array(json_array(w.who,w.rid,"
+                    "CASE WHEN length(CAST(r.receipt AS BLOB))<=65536 THEN r.receipt END)) "
+                    f"FROM w CROSS JOIN {table} r WHERE {match}",
+                    [v for key in keys for v in key]).fetchone()
+                originals = {(o, rid): body for o, rid, body in json.loads(raw)}
+                args = []
+                for k, owner, rid, waiting in page:
+                    if k != kind:
+                        continue
+                    body = originals[owner, rid]
+                    if body is None:
+                        continue
+                    row = json.loads(body)
+                    row["waiting"] = waiting
+                    args.extend((owner, rid, json.dumps(row, ensure_ascii=False, separators=(",", ":"))))
+                    saved[k, owner, rid] = row
+                if args:
+                    values = ",".join("(?,?,?)" for _ in range(len(args) // 3))
+                    db.execute(f"WITH w(who,rid,body) AS (VALUES {values}) "
+                               f"UPDATE {table} AS r SET receipt=w.body FROM w WHERE {match}", args)
+            for kind, owner, rid, waiting in page:
+                if (kind, owner, rid) in saved:
+                    _product_changed(db, kind, owner, rid, saved[kind, owner, rid])
+                else:
+                    row = self.read_receipt(db, kind, owner, rid)
+                    row["waiting"] = waiting
+                    self.write_receipt(db, kind, owner, rid, row)
 
     @staticmethod
     def write_receipt(db, kind, owner, request_id, receipt, *, lease_only=False):
