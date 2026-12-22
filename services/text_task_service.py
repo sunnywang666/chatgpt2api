@@ -2350,6 +2350,14 @@ class TextTaskService:
                 # the stop, including their ordinary retry-after evidence.
                 updated.pop("_attempt_finished_at", None)
                 updated.pop("_attempt_reason", None)
+            incomplete_original = (observed and original_result_get_attempted is True
+                                   and completed_read_reason == TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value
+                                   and observed_read_status == "running")
+            resume_live_original = (
+                incomplete_original and current.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"
+                and any(node["status"] in {"in_progress", "running", "pending", "queued"}
+                        and node["end_turn"] is False for node in observation["nodes"])
+            )
             if (current.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"
                     and error_code == "UPSTREAM_OUTCOME_UNKNOWN"
                     and original_result_get_attempted is True
@@ -2475,19 +2483,39 @@ class TextTaskService:
             self._end_execution_wait(updated, now, observed=observed)
             self._end_no_final_recovery(updated, now)
             self._end_stalled_incomplete_recovery(updated, now)
-            if (error_code and updated.get("_attempt_reason") in self._BOUNDED_RECOVERY_STOPS.values()
-                    and recovery_reason in self._BOUNDED_RECOVERY_STOPS
-                    and (updated.get("_attempt_reason") != "ORIGINAL_RESULT_INCOMPLETE" or observed)):
-                updated["recovery_next_at"] = None
             dependent = current.get("_dependent_original_read")
             dependent_read = isinstance(dependent, dict) and dependent.get("claim_id") == claim_id
             lookup = current.get("_listing_original_read")
             program_read = isinstance(lookup, dict) and lookup.get("claim_id") == claim_id
-            if program_read and updated.get("upstream_outcome") == "unknown":
-                # Preserve a longer Retry-After, but do not re-open foreground
-                # execution or revert to the ordinary continuous scan.
-                updated.update(_attempt_finished_at=current["_attempt_finished_at"],
-                               _attempt_reason=current["_attempt_reason"])
+            if (error_code and updated.get("_attempt_reason") in self._BOUNDED_RECOVERY_STOPS.values()
+                    and recovery_reason in self._BOUNDED_RECOVERY_STOPS
+                    and not (program_read and lookup.get("pending") is True)
+                    and (updated.get("_attempt_reason") != "ORIGINAL_RESULT_INCOMPLETE" or observed)):
+                updated["recovery_next_at"] = None
+            if program_read:
+                # Charge only a completed, identity-bound observation. Local
+                # failures retain the original interval and normal retry delay.
+                valid_observation = (
+                    original_result_get_attempted is True
+                    and ((not error_code and observed_read_status in {"succeeded", "failed"})
+                         or error_code == "UPSTREAM_OUTCOME_UNKNOWN"
+                         and completed_read_reason == TextRecoveryReason.REQUEST_RESULT_NOT_FOUND.value
+                         and observed_read_status == "unknown"
+                         and isinstance(recovered, dict)
+                         and recovered.get("conversation_id") == current.get("conversation_id")
+                         or incomplete_original)
+                    or error_code == "CONVERSATION_BINDING_MISMATCH"
+                    and completed_read_reason == TextRecoveryReason.REQUEST_MESSAGE_NOT_FOUND.value
+                    and read_failure is None
+                )
+                updated["_listing_original_read"] = {
+                    "checks": lookup["checks"] + int(bool(valid_observation)),
+                    "at": now if valid_observation else lookup["at"], "claim_id": claim_id,
+                }
+                if updated.get("upstream_outcome") == "unknown" and not resume_live_original:
+                    # Preserve the stopped turn, but keep its retry-after.
+                    updated.update(_attempt_finished_at=current["_attempt_finished_at"],
+                                   _attempt_reason=current["_attempt_reason"])
             if dependent_read and updated.get("upstream_outcome") == "unknown":
                 # This one dependent-triggered GET must not restart the old
                 # automatic read loop even if it observed a running branch.
@@ -3119,9 +3147,16 @@ class TextTaskService:
                         "updated_at": now,
                     }
                     if listing_check:
-                        # Count only a paced, claimed lookup, in its existing transaction.
+                        prior = previous.get("_listing_original_read") or {}
+                        prior_at = prior.get("at", previous["_attempt_finished_at"])
+                        # The former format charged a live claim before GET.
+                        # Its last completed timestamp is unavailable.
+                        if (prior.get("pending") is not True and prior.get("claim_id")
+                                and prior.get("claim_id") == previous.get("recovery_claim_id")):
+                            prior_at = previous["_attempt_finished_at"]
                         recovery_claim[1]["_listing_original_read"] = {
-                            "checks": listing_check[0], "at": now, "claim_id": claim_id,
+                            "checks": listing_check[0] - 1, "at": prior_at,
+                            "claim_id": claim_id, "pending": True,
                         }
                     if _dependent_waiting_id is not None:
                         recovery_claim[1]["_dependent_original_read"] = {

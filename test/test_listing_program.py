@@ -4077,8 +4077,15 @@ def test_program_late_original_checks_are_finite_and_survive_restart(runtime):
     clock, _, store, _, _, _ = runtime
     reads = []
     def read(receipt):
+        from services.conversation_binding_service import ConversationBindingService
         reads.append((receipt["request_id"], clock.now))
-        return {"status": "unknown"}
+        user = receipt["request_message_id"]
+        document = {"conversation_id": receipt["conversation_id"], "current_node": user, "is_archived": False,
+                    "mapping": {user: {"parent": receipt.get("request_parent_message_id") or receipt.get("parent_message_id"),
+                        "message": {"id": user, "author": {"role": "user"}}}}}
+        result = ConversationBindingService._read_text_request_result(None, receipt, document=document)
+        assert result["recovery_reason"] == "REQUEST_RESULT_NOT_FOUND"
+        return result
 
     for i, minutes in enumerate([5, 30, 120, 480]):
         _, _, pool = build(store.path.parent, clock)
@@ -4773,7 +4780,18 @@ def test_stopped_incomplete_expired_claim_unknown_keeps_original_and_sparse_budg
     update_receipt(runtime,"text",OWNER,rid,_executing=False,_claim_id="old-expired",_claim_until=ended-1,
                    recovery_reason="REQUEST_RESULT_INCOMPLETE")
     reads=[]
-    text.recovery_reader=lambda value: reads.append(value["request_id"]) or {"status":"unknown"}
+    def read(value):
+        from services.conversation_binding_service import ConversationBindingService
+        reads.append(value["request_id"])
+        from test.test_unknown_turn_recovery import document
+        doc=document(value)
+        doc["mapping"][value["request_message_id"]]["parent"]=value.get("request_parent_message_id") or value.get("parent_message_id")
+        msg=doc["mapping"][doc["current_node"]]["message"]
+        msg.update(status="in_progress",end_turn=False,channel="analysis",content={"content_type":"text","parts":["thinking"]})
+        result=ConversationBindingService._read_text_request_result(None,value,document=doc)
+        assert result["recovery_reason"] == "REQUEST_RESULT_INCOMPLETE"
+        return result
+    text.recovery_reader=read
     clock.now+=300;pool.recover_one()
     saved=row(runtime,"text",OWNER,rid)
     assert reads==[rid] and saved["_listing_original_read"]["checks"]==1
@@ -4781,3 +4799,222 @@ def test_stopped_incomplete_expired_claim_unknown_keeps_original_and_sparse_budg
     assert saved["_attempt_reason"]=="ORIGINAL_RESULT_INCOMPLETE" and saved["upstream_outcome"]=="unknown"
     pool.recover_one();assert reads==[rid]
     assert not program.ready_keys(store) and sent==[rid] and not backend.session.post.called
+
+
+@pytest.mark.usefixtures('program_clocks')
+def test_failed_original_reads_preserve_bounded_program_read_budget_across_restart(runtime):
+    from services.text_task_service import TextTaskService
+    from test.test_pool_admission import build
+    original,sent,backend=stopped_program_turn(runtime)
+    clock,_,store,_,_,_=runtime
+    calls=[]
+    def unavailable(receipt):
+        calls.append(receipt['request_id'])
+        # Local transport fails before any upstream GET in this synthetic fixture.
+        raise TimeoutError('synthetic pre-GET timeout')
+    for count,seconds in enumerate((300,30,60,120),1):
+        _,_,pool=build(store.path.parent,clock)
+        text=TextTaskService(store.path,admission=pool,clock=clock,recovery_reader=unavailable)
+        pool.pacing=None
+        pool.recoveries['text']=lambda owner,rid:text.read(owner,rid,_scheduled_recovery=True)
+        clock.now+=seconds
+        pool.recover_one()
+        saved=row(runtime,'text',OWNER,ORIGINAL)
+        assert saved['_listing_original_read']['checks']==0
+        assert len(calls)==count and saved['upstream_outcome']=='unknown'
+    clock.now+=7*86400
+    pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert len(calls)==5 and saved['_listing_original_read']['checks']==0
+    assert not program.ready_keys(store) and not backend.session.post.called
+    assert sent==[ORIGINAL] and row(runtime,'text',OWNER,PRIOR) is None
+
+@pytest.mark.usefixtures('program_clocks')
+def test_restart_after_reader_claim_before_get_reuses_last_read(runtime):
+    from services.text_task_service import TextTaskService
+    from test.test_pool_admission import build
+    from test.test_product_work_admission import update_receipt
+    original,sent,backend=stopped_program_turn(runtime)
+    clock,_,store,pool,text,_=runtime
+    ended=clock.now
+    update_receipt(runtime,'text',OWNER,ORIGINAL,_listing_original_read={'checks':3,'at':ended})
+    clock.now+=480*60
+    calls=[]
+    def crash(_):
+        calls.append('before-GET')
+        raise KeyboardInterrupt()
+    text.recovery_reader=crash
+    pool.pacing=None
+    with pytest.raises(KeyboardInterrupt):pool.recover_one()
+    interrupted=row(runtime,'text',OWNER,ORIGINAL)
+    assert interrupted['_listing_original_read']['checks']==3 and interrupted['_listing_original_read']['pending'] is True and interrupted.get('recovery_claim_id')
+    clock.now+=TextTaskService.RECOVERY_LEASE_SECONDS+1
+    _,_,restarted=build(store.path.parent,clock)
+    reads=[]
+    restarted_text=TextTaskService(store.path,admission=restarted,clock=clock,recovery_reader=lambda r:reads.append(r['request_id']))
+    restarted.pacing=None
+    restarted.recoveries['text']=lambda owner,rid:restarted_text.read(owner,rid,_scheduled_recovery=True)
+    restarted.recover_one()
+    assert reads==[ORIGINAL] and calls==['before-GET']
+    assert row(runtime,'text',OWNER,ORIGINAL)['_listing_original_read']['checks']==3
+    assert not program.ready_keys(store) and sent==[ORIGINAL] and not backend.session.post.called
+
+@pytest.mark.parametrize('status',['unknown','failed'])
+@pytest.mark.usefixtures('program_clocks')
+def test_running_original_recheck_revokes_old_no_final_on_program_lane(runtime,status):
+    from services.conversation_binding_service import ConversationBindingService
+    from test.test_unknown_turn_recovery import document
+    original,sent,backend=stopped_program_turn(runtime,reason='ORIGINAL_RESULT_NO_FINAL',status=status)
+    clock,_,store,pool,text,_=runtime
+    final_reader=text.recovery_reader
+    def running(receipt):
+        doc=document(receipt)
+        user=doc['mapping'][receipt['request_message_id']]
+        user['parent']=receipt.get('request_parent_message_id') or receipt['parent_message_id']
+        msg=doc['mapping'][doc['current_node']]['message']
+        msg.update(status='in_progress',end_turn=False,channel='analysis',content={'content_type':'text','parts':['thinking']})
+        result=ConversationBindingService._read_text_request_result(backend,receipt,document=doc)
+        assert result['status']=='running' and result['recovery_reason']=='REQUEST_RESULT_INCOMPLETE'
+        return result
+    text.recovery_reader=running
+    clock.now+=300
+    pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert saved.get('_attempt_reason') is None, {k:saved.get(k) for k in ('_attempt_reason','_attempt_finished_at','recovery_reason','_listing_original_read')}
+    assert saved.get('_attempt_finished_at') is None
+    assert not program.ready_keys(store) and sent==[ORIGINAL] and not backend.session.post.called
+    clock.now=max(clock.now+1,saved['recovery_next_at'])
+    text.recovery_reader=final_reader
+    pool.recover_one()
+    final=row(runtime,'text',OWNER,ORIGINAL)
+    assert final['status']=='succeeded' and final['content']=='{\"received\":true}'
+    assert program.ready_keys(store)==[original['_product_work_key']] and sent==[ORIGINAL]
+
+@pytest.mark.usefixtures('program_clocks')
+def test_foreign_active_current_node_does_not_reopen_or_spend_observation(runtime):
+    from services.conversation_binding_service import ConversationBindingService
+    original,sent,backend=stopped_program_turn(runtime,reason='ORIGINAL_RESULT_NO_FINAL',status='unknown')
+    clock,_,store,pool,text,_=runtime
+    def unrelated(receipt):
+        doc={'conversation_id':receipt['conversation_id'],'current_node':'unrelated',
+             'mapping':{'unrelated':{'parent':None,'message':{'id':'unrelated','author':{'role':'assistant'},
+                'status':'in_progress','end_turn':False,'content':{'content_type':'text','parts':['thinking']}}}}}
+        result=ConversationBindingService._read_text_request_result(backend,receipt,document=doc)
+        assert result['recovery_reason']=='REQUEST_RESULT_INCOMPLETE'
+        assert '_original_result_observation' not in result
+        return result
+    text.recovery_reader=unrelated
+    clock.now+=300;pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert saved['_attempt_reason']=='ORIGINAL_RESULT_NO_FINAL'
+    assert saved['_listing_original_read']['checks']==0
+    assert not program.ready_keys(store) and sent==[ORIGINAL] and not backend.session.post.called
+
+@pytest.mark.usefixtures('program_clocks')
+@pytest.mark.parametrize('stale_incomplete',[False,True])
+def test_rate_limit_preserves_budget_and_exact_retry_after(runtime,stale_incomplete):
+    from test.test_product_work_admission import update_receipt
+    original,sent,backend=stopped_program_turn(runtime,reason='ORIGINAL_RESULT_NO_FINAL' if stale_incomplete else None) if stale_incomplete else stopped_program_turn(runtime)
+    if stale_incomplete:
+        update_receipt(runtime,'text',OWNER,ORIGINAL,recovery_reason='REQUEST_RESULT_INCOMPLETE')
+    clock,_,store,pool,text,_=runtime;calls=[]
+    class RateLimit(Exception):
+        status_code=429
+        retry_after=180
+    def rate(receipt):calls.append(receipt['request_id']);raise RateLimit()
+    text.recovery_reader=rate
+    clock.now+=300;pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert saved['_listing_original_read']['checks']==0 and saved['recovery_next_at']==clock.now+180
+    clock.now+=179;pool.recover_one();assert calls==[ORIGINAL]
+    clock.now+=1;pool.recover_one();assert calls==[ORIGINAL,ORIGINAL]
+    assert not program.ready_keys(store) and sent==[ORIGINAL] and not backend.session.post.called
+
+@pytest.mark.usefixtures('program_clocks')
+def test_old_fourth_inflight_budget_is_recovered_after_upgrade(runtime):
+    from test.test_product_work_admission import update_receipt
+    original,sent,backend=stopped_program_turn(runtime)
+    clock,_,store,pool,text,_=runtime
+    started=clock.now
+    update_receipt(runtime,'text',OWNER,ORIGINAL,_listing_original_read={'checks':4,'at':started,'claim_id':'old-reader'},
+                   recovery_claim_id='old-reader',recovery_claimed_at=started,recovery_lease_until=started+60,
+                   recovery_next_at=started+60)
+    reader=text.recovery_reader;calls=[]
+    text.recovery_reader=lambda r:calls.append(r['request_id']) or reader(r)
+    clock.now+=61;pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert calls==[ORIGINAL] and saved['status']=='succeeded'
+    assert saved['_listing_original_read']['checks']==4
+    assert program.ready_keys(store)==[original['_product_work_key']]
+    assert sent==[ORIGINAL] and not backend.session.post.called
+
+@pytest.mark.usefixtures('program_clocks')
+def test_interrupted_between_valid_reads_keeps_completed_count_and_schedule(runtime):
+    from services.conversation_binding_service import ConversationBindingService
+    original,sent,backend=stopped_program_turn(runtime)
+    clock,_,store,pool,text,_=runtime
+    calls=[]
+    def no_final(receipt):
+        calls.append('observed');user=receipt['request_message_id']
+        doc={'conversation_id':receipt['conversation_id'],'current_node':user,'is_archived':False,
+             'mapping':{user:{'parent':receipt.get('request_parent_message_id') or receipt.get('parent_message_id'),
+                 'message':{'id':user,'author':{'role':'user'}}}}}
+        return ConversationBindingService._read_text_request_result(backend,receipt,document=doc)
+    text.recovery_reader=no_final;clock.now+=300;pool.recover_one()
+    first=row(runtime,'text',OWNER,ORIGINAL);assert first['_listing_original_read']['checks']==1
+    first_at=first['_listing_original_read']['at']
+    def offline(_):calls.append('offline');raise TimeoutError('local timeout')
+    text.recovery_reader=offline;clock.now+=30*60;pool.recover_one()
+    failed=row(runtime,'text',OWNER,ORIGINAL)
+    assert failed['_listing_original_read']['checks']==1 and failed['_listing_original_read']['at']==first_at
+    retry=failed['recovery_next_at'];assert retry>clock.now
+    clock.now=retry-1;pool.recover_one();assert calls==['observed','offline']
+    clock.now=retry;text.recovery_reader=no_final;pool.recover_one()
+    second=row(runtime,'text',OWNER,ORIGINAL)
+    assert second['_listing_original_read']['checks']==2 and second['_listing_original_read']['at']==clock.now
+    clock.now+=120*60-1;pool.recover_one();assert calls==['observed','offline','observed']
+    assert sent==[ORIGINAL] and not backend.session.post.called and not program.ready_keys(store)
+
+@pytest.mark.usefixtures('program_clocks')
+def test_reopened_running_without_progress_obeys_backoff_and_does_not_resend(runtime):
+    from services.conversation_binding_service import ConversationBindingService
+    from test.test_unknown_turn_recovery import document
+    original,sent,backend=stopped_program_turn(runtime,reason='ORIGINAL_RESULT_NO_FINAL',status='unknown')
+    clock,_,store,pool,text,_=runtime
+    calls=[]
+    def running(receipt):
+        calls.append(clock.now)
+        doc=document(receipt)
+        doc['mapping'][receipt['request_message_id']]['parent']=receipt.get('request_parent_message_id') or receipt['parent_message_id']
+        doc['mapping'][doc['current_node']]['message'].update(status='in_progress',end_turn=False,channel='analysis',content={'content_type':'text','parts':['thinking']})
+        return ConversationBindingService._read_text_request_result(backend,receipt,document=doc)
+    text.recovery_reader=running
+    clock.now+=300;pool.recover_one()
+    for _ in range(8):
+        saved=row(runtime,'text',OWNER,ORIGINAL)
+        due=saved.get('recovery_next_at')
+        if due is None:
+            assert saved.get('_attempt_reason')=='ORIGINAL_RESULT_INCOMPLETE'
+            break
+        assert due>clock.now
+        before=len(calls);clock.now=due-1;pool.recover_one();assert len(calls)==before
+        clock.now=due;pool.recover_one()
+    assert all(b>a for a,b in zip(calls,calls[1:]))
+    assert sent==[ORIGINAL] and not backend.session.post.called and not program.ready_keys(store)
+
+@pytest.mark.usefixtures('program_clocks')
+def test_invalid_partial_observation_does_not_reopen_old_no_final(runtime):
+    from services.conversation_binding_service import ConversationBindingService
+    from test.test_unknown_turn_recovery import document
+    original,sent,backend=stopped_program_turn(runtime,reason='ORIGINAL_RESULT_NO_FINAL',status='unknown')
+    clock,_,store,pool,text,_=runtime
+    def invalid_partial(receipt):
+        doc=document(receipt)
+        doc['mapping'][receipt['request_message_id']]['parent']=receipt.get('request_parent_message_id') or receipt['parent_message_id']
+        doc['mapping'][doc['current_node']]['message'].update(status='finished_partial_completion',end_turn=False,channel='analysis',content={'content_type':'text','parts':['thinking']})
+        return ConversationBindingService._read_text_request_result(backend,receipt,document=doc)
+    text.recovery_reader=invalid_partial;clock.now+=300;pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert saved['_attempt_reason']=='ORIGINAL_RESULT_NO_FINAL'
+    assert saved['recovery_next_at'] is None or saved['recovery_next_at'] > clock.now
+    assert not program.ready_keys(store) and sent==[ORIGINAL] and not backend.session.post.called

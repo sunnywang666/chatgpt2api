@@ -295,10 +295,33 @@ def due_program_original(store, db, owner, rid, row, now):
     if not isinstance(prior, dict):
         return None
     count, at = prior.get("checks"), prior.get("at")
-    if (type(count) is not int or not 0 <= count < len(_ORIGINAL_CHECK_MINUTES)
+    if (type(count) is not int or not 0 <= count <= len(_ORIGINAL_CHECK_MINUTES)
             or type(at) not in (int, float) or not 0 < at <= now):
         return None
-    due = max(ended, at) + _ORIGINAL_CHECK_MINUTES[count] * 60
+    # A reader that died after saving its lease never committed an outcome.
+    # The old format incremented before reading; the pending format stores
+    # the number of completed observations instead.
+    if "pending" in prior and prior["pending"] is not True:
+        return None
+    pending = prior.get("pending") is True
+    reader = row.get("recovery_claim_id")
+    started, expires = row.get("recovery_claimed_at"), row.get("recovery_lease_until")
+    interrupted = (isinstance(reader, str) and bool(reader.strip())
+                   and prior.get("claim_id") == reader
+                   and type(started) in (int, float) and type(expires) in (int, float)
+                   and 0 < at <= started <= expires <= now)
+    if pending:
+        if not interrupted:
+            return None
+    elif interrupted and started == at:
+        if count == 0:
+            return None
+        count -= 1
+    else:
+        interrupted = False
+    if count >= len(_ORIGINAL_CHECK_MINUTES):
+        return None
+    due = max(ended, at) if interrupted else max(ended, at) + _ORIGINAL_CHECK_MINUTES[count] * 60
     if due > now:
         return None
     return (count + 1, due) if current_waiting_text(store, db, owner, rid, row) else None
