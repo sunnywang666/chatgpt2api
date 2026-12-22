@@ -6324,7 +6324,8 @@ def test_twenty_five_saved_rounds_and_one_clarification_recheck_without_submissi
 
 
 @pytest.mark.parametrize("case", [
-    "normal", "unavailable", "late", "late_complete", "branch", "changed_answer", "not_held", "no_refusal", "departed",
+    "normal", "no_first_line", "unavailable", "late", "late_complete", "branch", "changed_answer",
+    "not_held", "no_refusal", "departed", "already_saved",
 ])
 def test_length_refusal_continues_only_the_unanswered_clarification(runtime, monkeypatch, bound_chat, case):
     """SSE refusal of the one follow-up: 11 historical turns remain evidence, no resend."""
@@ -6383,6 +6384,10 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
     timeline[4]["status_code"]=200
     timeline[5].update(stream_end="consumer_closed",sse_error_event=True,sse_parse_errors=0,sse_terminal_assistant_events=2,
        upstream_error={"message":"你已达到此对话的长度上限，你可以开始新聊天以继续对话。"})
+    if case != "no_first_line":
+        timeline.insert(5, {"stage":"first_output", "at":stamp})
+    if case == "already_saved":
+        timeline.insert(-1, {"stage":"artifact_saved", "at":stamp})
     update_receipt(runtime,"text",OWNER,rid,status="failed",error_code="RESULT_UNRECOVERABLE",upstream_outcome="unknown",
         _submission_started=True,_submission_parent_message_id=original["parent_message_id"],_execution_wait_ended_at=stamp,
         _attempt_finished_at=stamp,_attempt_reason="ORIGINAL_REQUEST_MESSAGE_NOT_FOUND",recovery_reason="REQUEST_MESSAGE_NOT_FOUND",
@@ -6415,8 +6420,9 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
     monkeypatch.setattr(account_service, "create_text_conversation_binding", create_binding)
     monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", clock.now, None))
     assert key in program.waiting_text_keys(store)
-    if case == "no_refusal":
-        timeline[5]["upstream_error"]["message"] = "transport interrupted"
+    if case in {"no_refusal", "already_saved"}:
+        if case == "no_refusal":
+            timeline[6]["upstream_error"]["message"] = "transport interrupted"
         update_receipt(runtime,"text",OWNER,rid,_execution_timeline=timeline)
         assert not program.recover_waiting_text(text, key, rules=engine)
         return
@@ -6532,7 +6538,7 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
         return
     assert row(runtime,"text",OWNER,rid)==before
     assert len(reads)==(1 if case=="unavailable" else 2), (delivered.get("error_code"),delivered.get("_attempt_reason"))
-    if case!="normal":
+    if case not in {"normal", "no_first_line"}:
         assert sent==[]
         return
     assert sent==[child["request_message_id"]]

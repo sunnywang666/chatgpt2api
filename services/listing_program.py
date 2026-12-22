@@ -690,7 +690,11 @@ def _length_rejected(old):
         return False
     sent = [e for e in events if e.get("stage") in ("send_call_started", "response_headers_received",
                                                    "first_output", "artifact_saved", "stream_finished")]
-    if [e["stage"] for e in sent] != ["send_call_started", "response_headers_received", "stream_finished"]:
+    # Pacing records the first nonempty SSE line, even if it is the error
+    # event itself. It proves transport activity, not a saved assistant answer.
+    if [e["stage"] for e in sent] not in (
+            ["send_call_started", "response_headers_received", "stream_finished"],
+            ["send_call_started", "response_headers_received", "first_output", "stream_finished"]):
         return False
     stream = sent[-1]
     return (sent[1].get("status_code") == 200 and stream.get("sse_error_event") is True
