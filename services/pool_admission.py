@@ -593,6 +593,10 @@ def _image_follows_terminal_missing_message_successor(store, db, owner, image, o
 
 def _legacy_image_missing_message_anchors(store, db, owner, image, now):
     """Return only the old request nodes whose narrow send exception applies."""
+    # The legacy exception excludes either endpoint belonging to product work.
+    # Check the image once, before enumerating unrelated failed requests.
+    if image.get("_product_work_key"):
+        return ()
     physical = physical_conversation_key(image)
     if not physical:
         return ()
@@ -617,11 +621,7 @@ def _missing_node_retry_image_parent(store, db, owner, image_id, now):
     stale frozen parent.
     """
     from services.text_task_service import TextTaskService
-    rows = db.execute(
-        "SELECT receipt FROM requests WHERE owner=? AND "
-        "json_extract(receipt,'$.continue_before_queued_image_id')=?",
-        (owner, image_id),
-    ).fetchall()
+    rows = TaskStore.queued_image_continuations(db, owner, image_id).fetchmany(2)
     if not rows:
         return None
     if len(rows) != 1:

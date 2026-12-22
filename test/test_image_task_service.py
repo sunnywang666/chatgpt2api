@@ -1653,6 +1653,49 @@ class ImageTaskServiceTests(unittest.TestCase):
             restarted = self.make_service(path)
             self.assertNotIn("_first_qualified_image_assets_observed_at", restarted._tasks["owner-1:policy-task"])
 
+    def test_admitted_image_start_and_pacing_never_decode_or_write_unrelated_images(self):
+        for failed in (False, True):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as tmp_dir:
+                path = Path(tmp_dir) / "image_tasks.json"
+                write_policy_task(path)
+                calls = []
+
+                def handler(payload):
+                    progress = payload["progress_callback"]
+                    calls.append(progress.request_message_id)
+                    progress.start_active_attempt()
+                    progress.record_local_pacing_wait(1.0)
+                    if failed:
+                        raise RuntimeError("fixture image failure")
+                    return {"data": [{"url": "https://example.test/image.png"}]}
+
+                service = self.make_service(path, handler)
+                with service.store.transaction() as db:
+                    old = {"id": "other", "owner_id": "owner-1", "status": "success",
+                           "data": [{"b64_json": "unrelated-historical-image" + "a" * 1_000_000}]}
+                    service.store.write_receipt(db, "image", "owner-1", "other", old)
+                loads = json.loads
+                decoded = []
+
+                def watch_history(raw, *args, **kwargs):
+                    if "unrelated-historical-image" in raw:
+                        decoded.append(len(raw))
+                    return loads(raw, *args, **kwargs)
+
+                with mock.patch("services.image_task_service.json.loads", side_effect=watch_history), \
+                        mock.patch.object(service.store, "write_receipt", wraps=service.store.write_receipt) as writes:
+                    service._run_task("owner-1:policy-task", "edit", {"_admission_claim": "claim"},
+                                      {"id": "owner-1", "external_image_client": True}, "gpt-image-2")
+                self.assertEqual(calls, ["original-request"])
+                self.assertEqual(decoded, [])
+                self.assertTrue(writes.call_count)
+                self.assertEqual({call.args[3] for call in writes.call_args_list}, {"policy-task"})
+                with service.store.connect() as db:
+                    task = service.store.read_receipt(db, "image", "owner-1", "policy-task")
+                    self.assertEqual(task["status"], "error" if failed else "success")
+                    self.assertEqual(task["active_local_pacing_wait_secs"], 1.0)
+                    self.assertEqual(service.store.read_receipt(db, "image", "owner-1", "other"), old)
+
     def test_progress_update_reads_current_original_without_loading_or_rewriting_history(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / "image_tasks.json"

@@ -2002,6 +2002,42 @@ class AdmissionTests(unittest.TestCase):
         self.assertTrue(self.read("text", "happy", "ready-to-send")["_submission_started"])
         self.assertEqual(self.read("image", "other-owner", "unrelated-active-image"), other)
 
+    def test_continuation_lookups_only_open_the_matching_full_receipts(self):
+        with self.store.transaction() as db:
+            for owner, rid, fields in (
+                ("a", "primary", {"_supersedes_request_id": "1"}),
+                ("a", "fallback", {"_codex_fallback_of": "1"}),
+                ("a", "both", {"_supersedes_request_id": "1", "_codex_fallback_of": "1"}),
+                ("a", "numeric", {"_supersedes_request_id": 1, "continue_before_queued_image_id": 7}),
+                ("b", "foreign", {"_supersedes_request_id": "1", "continue_before_queued_image_id": "7"}),
+                ("a", "marker", {"continue_before_queued_image_id": "7"}),
+                ("a", "unrelated", {"content": "x" * 1_000_000}),
+            ):
+                raw = json.dumps({"status": "succeeded", "request_id": rid, **fields})
+                db.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, rid, "hash-" + rid, raw))
+            queries = []
+            db.set_trace_callback(queries.append)
+            self.assertEqual(set(self.store.text_successors(db, "a", "1")), {("primary",), ("both",)})
+            rows = self.store.text_successors(db, "a", "1", include_fallback=True, with_receipts=True)
+            self.assertCountEqual([(rid, digest, json.loads(raw)["request_id"]) for rid, digest, raw in rows],
+                                  [(rid, "hash-" + rid, rid) for rid in ("primary", "fallback", "both")])
+            self.assertIsNone(self.store.sole_text_successor(db, "a", "1"))
+            self.assertEqual(self.store.sole_text_successor(db, "b", "1")[:2], ("foreign", "hash-foreign"))
+            self.assertEqual([json.loads(raw)["request_id"] for (raw,) in
+                              self.store.queued_image_continuations(db, "a", "7")], ["marker"])
+            db.set_trace_callback(None)
+            root = db.execute("SELECT rootpage FROM sqlite_master WHERE name='requests'").fetchone()[0]
+            for query in queries:
+                program = list(db.execute("EXPLAIN " + query))
+                tables = {op[2] for op in program if op[1] == "OpenRead" and op[3] == root}
+                # Reading a body is allowed only after seeking the matching row.
+                for op in program:
+                    if op[1] == "Column" and op[2] in tables:
+                        self.assertTrue(any(prev[1] in {"SeekRowid", "DeferredSeek"}
+                                            and (prev[2] == op[2] or prev[4] == op[2])
+                                            for prev in program[:op[0]]), query)
+                        self.assertNotIn("Rewind", [p[1] for p in program if p[2] == op[2]], query)
+
     def test_guard_projection_matches_full_occupancy_filter_and_stays_index_only(self):
         variants = [
             {"status": "queued"}, {"status": "unknown", "_recovery_paused": True},
@@ -2289,6 +2325,21 @@ class AdmissionTests(unittest.TestCase):
             context.before_send()
         self.assertFalse(self.read("text", "happy", "text-next")["_submission_started"])
         self.assertEqual(self.read("image", "other-owner", "legacy-image"), legacy)
+
+    def test_product_image_skips_irrelevant_failed_legacy_history(self):
+        from services.pool_admission import _legacy_image_missing_message_anchors, physical_conversation_key
+        image = dict(_product_work_key="product_work:current", provider_binding_id="binding-0",
+                     provider_account_identity="account-0", conversation_id="legacy-thread",
+                     client_conversation_id="listing")
+        self.assertTrue(physical_conversation_key(image))
+        with self.store.connect() as db, patch.object(self.store, "claim_receipts", return_value=()) as history:
+            self.assertEqual(_legacy_image_missing_message_anchors(
+                self.store, db, "happy", image, self.clock()), ())
+            history.assert_not_called()
+            image.pop("_product_work_key")
+            self.assertEqual(_legacy_image_missing_message_anchors(
+                self.store, db, "happy", image, self.clock()), ())
+            history.assert_called_once_with(db, statuses=("failed",))
 
     def test_legacy_image_uses_only_terminal_missing_message_successor_cursor(self):
         from services.pool_admission import (_image_follows_terminal_missing_message_successor,

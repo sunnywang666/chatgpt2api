@@ -4615,11 +4615,7 @@ class TextTaskService:
                 or cls._submission_identity(owner, parent_body) != (parent_id, parent_row[0])
                 or not cls._supersede_order_link(original, receipt)):
             return False
-        children = db.execute(
-            "SELECT id FROM requests WHERE owner=? AND "
-            "(json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?)",
-            (owner, original_id, original_id),
-        ).fetchall()
+        children = TaskStore.text_successors(db, owner, original_id, include_fallback=True).fetchall()
         return len(children) == 1 and children[0][0] == parent_id
 
     @classmethod
@@ -4699,11 +4695,7 @@ class TextTaskService:
                 or cls._submission_identity(owner, parent_body) != (parent_id, parent_row[0])
                 or not cls._supersede_order_link(original, receipt)):
             return False
-        children = db.execute(
-            "SELECT id FROM requests WHERE owner=? AND "
-            "(json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?)",
-            (owner, original_id, original_id),
-        ).fetchall()
+        children = TaskStore.text_successors(db, owner, original_id, include_fallback=True).fetchall()
         return len(children) == 1 and children[0][0] == parent_id
 
     @classmethod
@@ -4828,11 +4820,7 @@ class TextTaskService:
                 "provider_binding_id", "provider_account_identity", "conversation_id", "parent_message_id",
                 "client_conversation_id", cls.MISSING_NODE_RETRY_FIELD)):
             return False
-        children = db.execute(
-            "SELECT id FROM requests WHERE owner=? AND "
-            "(json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?)",
-            (owner, parent_id, parent_id),
-        ).fetchall()
+        children = TaskStore.text_successors(db, owner, parent_id, include_fallback=True).fetchall()
         return bool((row is None or cls._submission_identity(owner, expected) == (request_id, row[0]))
                     and ((row is None and not children) or (len(children) == 1 and children[0][0] == request_id))
                     and cls._supersede_order_link(parent, receipt))
@@ -4887,16 +4875,8 @@ class TextTaskService:
         except (ImportError, OSError, ValueError, TypeError, KeyError):
             return False
         row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
-        root_children = db.execute(
-            "SELECT id FROM requests WHERE owner=? AND "
-            "(json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?)",
-            (owner, original_id, original_id),
-        ).fetchall()
-        parent_children = db.execute(
-            "SELECT id FROM requests WHERE owner=? AND "
-            "(json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?)",
-            (owner, parent_id, parent_id),
-        ).fetchall()
+        root_children = TaskStore.text_successors(db, owner, original_id, include_fallback=True).fetchall()
+        parent_children = TaskStore.text_successors(db, owner, parent_id, include_fallback=True).fetchall()
         expected_parent = {**original_body, "client_request_id": parent_id,
                            "supersedes_request_id": original_id}
         expected = {**deepcopy(parent_body), "client_request_id": request_id,
@@ -5036,11 +5016,7 @@ class TextTaskService:
                 or any(parent.get(key) is not None for key in ("_claim_until", "recovery_lease_until",
                                                                "_recovery_claim_until"))):
             return None
-        parent_children = db.execute(
-            "SELECT id FROM requests WHERE owner=? AND "
-            "(json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?)",
-            (owner, parent_id, parent_id),
-        ).fetchall()
+        parent_children = TaskStore.text_successors(db, owner, parent_id, include_fallback=True).fetchall()
         if len(parent_children) != 1 or parent_children[0][0] != receipt.get("request_id"):
             return None
         original_id = parent.get("_supersedes_request_id")
@@ -5073,11 +5049,7 @@ class TextTaskService:
                 original.get("request_message_id"), root_parent, parent.get("request_message_id"),
                 receipt.get("request_message_id"), native_parent)):
             return None
-        children = db.execute(
-            "SELECT id FROM requests WHERE owner=? AND "
-            "(json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?)",
-            (owner, receipt["request_id"], receipt["request_id"]),
-        ).fetchall()
+        children = TaskStore.text_successors(db, owner, receipt["request_id"], include_fallback=True).fetchall()
         if children and (len(children) != 1 or children[0][0] != successor_id):
             return None
         sequence = (original.get("_sequence"), parent.get("_sequence"), receipt.get("_sequence"), successor_sequence)
@@ -5810,8 +5782,8 @@ class TextTaskService:
                 reject("CHAT_SUPERSEDE_INVALID")
             if original_body.get("parent_message_id") != successor.get("_submission_parent_message_id"):
                 reject("CHAT_SUPERSEDE_INVALID")
-        other = db.execute("SELECT id FROM requests WHERE owner=? AND id<>? AND (json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?) LIMIT 1",
-                           (owner, successor["request_id"], previous_id, previous_id)).fetchone()
+        other = TaskStore.text_successors(db, owner, previous_id, include_fallback=True,
+                                          exclude_id=successor["request_id"]).fetchone()
         if other:
             reject("CHAT_SUPERSEDE_CONFLICT")
         return previous
@@ -5962,16 +5934,8 @@ class TextTaskService:
                 if (any(type(value) is not int or value <= 0 for value in sequence)
                         or not sequence[0] < sequence[1]):
                     reject()
-                children = db.execute(
-                    "SELECT id FROM requests WHERE owner=? AND "
-                    "(json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?) LIMIT 1",
-                    (owner, original_request_id, original_request_id),
-                ).fetchone()
-                child_children = db.execute(
-                    "SELECT 1 FROM requests WHERE owner=? AND "
-                    "(json_extract(receipt,'$._supersedes_request_id')=? OR json_extract(receipt,'$._codex_fallback_of')=?) LIMIT 1",
-                    (owner, request_id, request_id),
-                ).fetchone()
+                children = TaskStore.text_successors(db, owner, original_request_id, include_fallback=True).fetchone()
+                child_children = TaskStore.text_successors(db, owner, request_id, include_fallback=True).fetchone()
                 if children or child_children:
                     reject("CHAT_QUEUED_SUCCESSOR_CONFLICT")
                 from services.pool_admission import physical_conversation_key, unfinished
@@ -6277,10 +6241,7 @@ class TextTaskService:
             if not self._workbench_derived_mode_eligible(original, marker["mode"], self._now()):
                 reject(self._workbench_derived_ineligibility_code(original, marker["mode"], self._now()))
             if marker["mode"] == "invalid_image_input":
-                children = db.execute(
-                    "SELECT id FROM requests WHERE owner=? AND json_extract(receipt,'$._supersedes_request_id')=?",
-                    (owner, previous_id),
-                ).fetchall()
+                children = TaskStore.text_successors(db, owner, previous_id).fetchall()
                 if children:
                     reject("CHAT_SUPERSEDE_CONFLICT")
             receipt[self._WORKBENCH_DERIVED_MARKER] = self._workbench_derived_marker(
@@ -6594,12 +6555,10 @@ class TextTaskService:
                 or previous.get("upstream_outcome") != "unknown"
                 or previous.get("recovery_reason") != "REQUEST_MESSAGE_NOT_FOUND"):
             return False
-        rows = db.execute("SELECT id,receipt FROM requests WHERE owner=? AND "
-                          "json_extract(receipt,'$._supersedes_request_id')=? LIMIT 2",
-                          (owner, previous_id)).fetchall()
+        rows = TaskStore.text_successors(db, owner, previous_id, with_receipts=True).fetchmany(2)
         if len(rows) != 1:
             return False
-        child = json.loads(rows[0][1])
+        child = json.loads(rows[0][2])
         if (child.get("request_id") != rows[0][0]
                 or child.get("status") != "succeeded" or child.get("upstream_outcome") != "completed"
                 or child.get("_upstream_terminal") is not True or not cls._supersede_order_link(previous, child)):
@@ -6754,12 +6713,10 @@ class TextTaskService:
             db.execute("BEGIN DEFERRED")
             try:
                 digest, original, _retained = eligible_source(self.store, db, owner, original_id)
-                rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
-                                  "json_extract(receipt,'$._supersedes_request_id')=?",
-                                  (owner, original_id)).fetchall()
+                rows = TaskStore.text_successors(db, owner, original_id, with_receipts=True).fetchall()
                 if len(rows) > 1:
                     raise ConversationBindingError("account successor fork", code="CHAT_ACCOUNT_SUCCESSOR_CONFLICT")
-                child = json.loads(rows[0][0]) if rows else None
+                child = json.loads(rows[0][2]) if rows else None
                 if child and not isinstance(child.get(FIELD), dict):
                     raise ConversationBindingError("another successor exists", code="CHAT_ACCOUNT_SUCCESSOR_CONFLICT")
                 if child:
@@ -6794,10 +6751,8 @@ class TextTaskService:
             db.execute("PRAGMA query_only=ON")
             db.execute("BEGIN DEFERRED")
             try:
-                rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
-                                  "json_extract(receipt,'$._supersedes_request_id')=?",
-                                  (owner, original_id)).fetchall()
-                children = [json.loads(raw) for (raw,) in rows]
+                rows = TaskStore.text_successors(db, owner, original_id, with_receipts=True).fetchall()
+                children = [json.loads(raw) for _, _, raw in rows]
                 child = next((item for item in children if isinstance(item.get(FIELD), dict)), None)
                 historical = bool(child and registered_new_session(
                     self.store, db, owner, original_id, child, self._now()))
@@ -6951,10 +6906,8 @@ class TextTaskService:
         with self._db() as db:
             unavailable = payload.get("mode") == UNAVAILABLE_SESSION_MODE
             queued = payload.get("mode") == QUEUED_MODE
-            existing_rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
-                "json_extract(receipt,'$._supersedes_request_id')=?",
-                (owner, original_id)).fetchall()
-            existing_child = next((item for (raw,) in existing_rows
+            existing_rows = TaskStore.text_successors(db, owner, original_id, with_receipts=True).fetchall()
+            existing_child = next((item for _, _, raw in existing_rows
                 if isinstance((item := json.loads(raw)).get(FIELD), dict)
                 and item.get("request_id") == payload["client_request_id"]), None)
             historical = bool(unavailable and existing_child and registered_new_session(
@@ -6980,13 +6933,11 @@ class TextTaskService:
                     _context(self.store, db, owner, parent, payload["context_refs"],
                              allow_codex_fallback=unavailable)
                 _image_context(self.store, db, owner, parent, payload.get("image_task_ids", []))
-            rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
-                              "json_extract(receipt,'$._supersedes_request_id')=?",
-                              (owner, original_id)).fetchall()
+            rows = TaskStore.text_successors(db, owner, original_id, with_receipts=True).fetchall()
             exhausted = (exhausted_prior_child(self.store, db, owner, original_id, self._now(),
                                                historical=historical)
                          if unavailable else None)
-            children = [json.loads(raw) for (raw,) in rows]
+            children = [json.loads(raw) for _, _, raw in rows]
             if len(children) > bool(exhausted) + 1:
                 raise ConversationBindingError("account handoff already exists",
                                                code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
@@ -7093,11 +7044,9 @@ class TextTaskService:
         with self._db() as db:
             digest, old, retained = eligible_source(self.store, db, owner, original_id,
                                                       input_hash=payload["original_input_hash"])
-            rows = db.execute("SELECT receipt FROM requests WHERE owner=? AND "
-                              "json_extract(receipt,'$._supersedes_request_id')=?",
-                              (owner, original_id)).fetchall()
+            rows = TaskStore.text_successors(db, owner, original_id, with_receipts=True).fetchall()
             if rows:
-                child = json.loads(rows[0][0]) if len(rows) == 1 else {}
+                child = json.loads(rows[0][2]) if len(rows) == 1 else {}
                 if (child.get("request_id") == payload["client_request_id"]
                         and child.get(FIELD, {}).get("target_account_ref") == payload["target_account_ref"]):
                     validate(self.store, db, owner, child, self._now(), require_target_current=False)
@@ -7950,8 +7899,7 @@ class TextTaskService:
         previous = self._validate_supersede(self.store, db, owner, receipt, now)
         if previous.get("status") == "succeeded" or previous.get("_upstream_terminal"):
             raise ConversationBindingError("original predecessor recovered", code="CHAT_MISSING_SUCCESSOR_NOT_RESUMABLE")
-        child = db.execute("SELECT 1 FROM requests WHERE owner=? AND json_extract(receipt,'$._supersedes_request_id')=? LIMIT 1",
-                           (owner, request_id)).fetchone()
+        child = TaskStore.text_successors(db, owner, request_id).fetchone()
         if child:
             raise ConversationBindingError("successor already has a child", code="CHAT_MISSING_SUCCESSOR_NOT_RESUMABLE")
         return body, None
@@ -8305,7 +8253,9 @@ class TextTaskService:
                 # The original P remains immutable.  Re-read its receipt and
                 # retained input immediately before the normal binding runner
                 # can inspect B or reach an upstream send.
-                with self.store.transaction() as db:
+                with self.store.connect() as db:
+                    db.execute("PRAGMA query_only=ON")
+                    db.execute("BEGIN DEFERRED")
                     original_id = receipt["_retry_unsent_of"]
                     row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
                                      (owner, original_id)).fetchone()
@@ -8338,7 +8288,11 @@ class TextTaskService:
                 # the bound chat and immediately before the one allowed POST.
                 body = {**body, "_supersedes_request_message_id": receipt["request_message_id"]}
             if receipt.get("_supersedes_request_id"):
-                with self.store.transaction() as db:
+                # The send transaction repeats the proof. Keep just a read
+                # snapshot while checking the retained inputs here.
+                with self.store.connect() as db:
+                    db.execute("PRAGMA query_only=ON")
+                    db.execute("BEGIN DEFERRED")
                     previous = self._validate_supersede(self.store, db, owner, receipt, self._now())
                     no_final_original = None
                     missing_node_original = None

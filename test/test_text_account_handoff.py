@@ -4488,7 +4488,17 @@ def test_retired_child_starts_its_fresh_conversation_at_the_pre_send_boundary(
     service.runner = binding.conversation_binding_service.complete_text
     claim = service.admission.claim_next()
     assert claim and claim.request_id == child["request_id"]
+    validations = []
+    validate = TextTaskService._validate_supersede
+
+    def observe_validation(store, db, *args, **kwargs):
+        validations.append((db.in_transaction, db.execute("PRAGMA query_only").fetchone()[0]))
+        return validate(store, db, *args, **kwargs)
+
+    monkeypatch.setattr(TextTaskService, "_validate_supersede", staticmethod(observe_validation))
     service.admission.execute(claim)
+    assert (True, 1) in validations
+    assert validations[-1] == (True, 0)
     with store.connect() as db:
         old = store.read_receipt(db, "text", "owner", "old")
         new = store.read_receipt(db, "text", "owner", child["request_id"])
