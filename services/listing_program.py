@@ -362,6 +362,13 @@ def due_program_original(store, db, owner, rid, row, now):
     if count >= len(_ORIGINAL_CHECK_MINUTES):
         return None
     due = max(ended, at) if interrupted else max(ended, at) + _ORIGINAL_CHECK_MINUTES[count] * 60
+    # Older reads of a twice-rejected clarification only looked for the
+    # replacement. Use one remaining read to check both IDs, without waiting
+    # hours for a branch that was never examined. Retry-After still wins above.
+    if (due > now and count and "checked_both" not in prior
+            and max(ended, at) + _ORIGINAL_CHECK_MINUTES[0] * 60 <= now
+            and row.get("original_http_status") == 413 and TextTaskService._late_413_original_scope(row)):
+        due = max(ended, at) + _ORIGINAL_CHECK_MINUTES[0] * 60
     if due > now:
         return None
     return (count + 1, due) if current_waiting_text(store, db, owner, rid, row) else None

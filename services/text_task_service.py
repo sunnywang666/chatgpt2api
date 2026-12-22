@@ -2040,7 +2040,7 @@ class TextTaskService:
         self, owner, request_id, claim_id, recovered=None, error_code=None,
         phase=None, recovery_reason=None, retry_after_seconds=None, *, count_unrecoverable=False,
         read_error=None, original_result_get_attempted=False, original_result_get_waited=False,
-        observed_read_status=None, stale_copy_scope=None, late_original_scope=None,
+        observed_read_status=None, stale_copy_scope=None, late_original_scope=None, checked_both=False,
     ):
         now = self._now()
         with self.store.transaction() as db:
@@ -2386,6 +2386,11 @@ class TextTaskService:
             updated = {**current, **changes, "recovery_claim_id": None,
                        "recovery_claimed_at": None, "recovery_lease_until": None,
                        "updated_at": now}
+            # Failing to fetch the document does not refute the previously
+            # observed absence. Keep the failure and its own retry deadline.
+            if (checked_both and error_code and completed_read_reason is None
+                    and current.get("recovery_reason") == TextRecoveryReason.REQUEST_MESSAGE_NOT_FOUND.value):
+                updated["recovery_reason"] = current["recovery_reason"]
             if (current.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
                     and (successor_evidence is not None
                          or (recovered or {}).get("_upstream_terminal") is True
@@ -2559,6 +2564,8 @@ class TextTaskService:
                     "checks": lookup["checks"] + int(bool(valid_observation)),
                     "at": now if valid_observation else lookup["at"], "claim_id": claim_id,
                 }
+                if lookup.get("checked_both") is True or (checked_both and valid_observation):
+                    updated["_listing_original_read"]["checked_both"] = True
                 if updated.get("upstream_outcome") == "unknown" and not resume_live_original:
                     # Preserve the stopped turn, but keep its retry-after.
                     updated.update(_attempt_finished_at=current["_attempt_finished_at"],
@@ -3211,6 +3218,8 @@ class TextTaskService:
                             "checks": listing_check[0] - 1, "at": prior_at,
                             "claim_id": claim_id, "pending": True,
                         }
+                        if prior.get("checked_both") is True:
+                            recovery_claim[1]["_listing_original_read"]["checked_both"] = True
                     if _dependent_waiting_id is not None:
                         recovery_claim[1]["_dependent_original_read"] = {
                             "waiting_request_id": _dependent_waiting_id,
@@ -3218,9 +3227,9 @@ class TextTaskService:
                             "attempt_reason": previous["_attempt_reason"],
                             "claim_id": claim_id,
                         }
-                    self.store.update_text_result(db, owner, request_id, recovery_claim[1])
                     recovery_target = self._missing_successor_recovery_receipt(recovery_claim[1]) or recovery_claim[1]
-                    prior_original = self._late_413_original_scope(previous) if listing_check is not None else None
+                    prior_original = (self._late_413_original_scope(previous)
+                                      if listing_check is not None or _explicit_ended_recheck else None)
                     if prior_original:
                         late_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
                                                (owner, request_id)).fetchone()
@@ -3231,9 +3240,13 @@ class TextTaskService:
                         if late_hash and late_state and late_parent and program.current_waiting_text(
                                 self.store, db, owner, request_id, previous):
                             late_read_scope = (previous, late_hash[0], late_state, late_parent)
+                            # Retain the proven lookup scope across a process
+                            # exit between acquiring this lease and reading.
+                            recovery_claim[1]["recovery_reason"] = previous["recovery_reason"]
                             # Ephemeral only. The successful replacement still
                             # wins; the same GET may also prove a late original.
                             recovery_target = {**recovery_target, "_late_original": prior_original}
+                    self.store.update_text_result(db, owner, request_id, recovery_claim[1])
         if not row:
             return {"request_id": request_id, "status": "not_found"}
         if recovery_claim:
@@ -3292,7 +3305,7 @@ class TextTaskService:
                     recovery_reason, count_unrecoverable=allow_unrecoverable_retry,
                     original_result_get_attempted=True,
                     observed_read_status=recovered.get("status") if isinstance(recovered, dict) else None, stale_copy_scope=stale_copy_scope,
-                    late_original_scope=late_original_scope,
+                    late_original_scope=late_original_scope, checked_both=late_read_scope is not None,
                 )
             except ConversationBindingError as exc:
                 recovery_scan = self._safe_recovery_scan(getattr(exc, "recovery_scan", None))
@@ -3306,6 +3319,7 @@ class TextTaskService:
                     owner, request_id, recovery_claim[0],
                     recovery_evidence or None,
                     error_code=recovery_error_code,
+                    checked_both=late_read_scope is not None,
                     phase=(safe_recovery_read_error(getattr(exc, "recovery_read_error", None)) or {}).get("phase"),
                     read_error=getattr(exc, "recovery_read_error", None),
                     recovery_reason=self._safe_recovery_reason(getattr(exc, "recovery_reason", "")),
@@ -3326,6 +3340,7 @@ class TextTaskService:
                     owner, request_id, recovery_claim[0],
                     error_code=recovery_error_code,
                     phase=recovery_error["phase"], read_error=recovery_error,
+                    checked_both=late_read_scope is not None,
                     retry_after_seconds=retry_after_seconds,
                     recovery_reason=None, count_unrecoverable=allow_unrecoverable_retry,
                     original_result_get_attempted=(

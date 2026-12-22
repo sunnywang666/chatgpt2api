@@ -3241,6 +3241,109 @@ def test_rejected_clarification_reads_both_ids_in_one_document(runtime, bound_ch
             assert not (saved.get("_listing_original_read") or {}).get("pending")
 
 
+@pytest.mark.parametrize("case", ["late", "still_missing", "exhausted", "retry_after", "wrong_header",
+                                  "interrupted", "connection", "limited"])
+def test_original_of_a_rejected_clarification_is_checked_on_the_same_remaining_read(
+        runtime, bound_chat, monkeypatch, case):
+    import services.conversation_binding_service as binding
+    from test.test_unknown_turn_recovery import document
+    key, rid, original, marker = _twice_rejected_clarification(runtime)
+    clock, _, store, pool, text, _ = runtime
+    last = clock.now
+    count = 4 if case == "exhausted" else 2 if case == "still_missing" else 3
+    update_receipt(runtime, "text", OWNER, rid, _listing_original_read={"checks": count, "at": last},
+                   recovery_next_at=last + 900 if case == "retry_after" else None)
+    if case == "wrong_header":
+        timeline = deepcopy(row(runtime, "text", OWNER, rid)["_execution_timeline"])
+        timeline[-2]["status_code"] = 400
+        update_receipt(runtime, "text", OWNER, rid, _execution_timeline=timeline)
+    first, parent = original["request_message_id"], original["parent_message_id"]
+    doc = document(original)
+    doc["is_archived"] = False
+    doc["mapping"][parent] = {"children": [first]}
+    doc["mapping"][first].update(parent=parent, children=[doc["current_node"]])
+    doc["mapping"][doc["current_node"]]["children"] = []
+    doc["mapping"][doc["current_node"]]["message"]["content"]["parts"] = ["late answer"]
+    calls = []
+
+    def read(backend, chat, **kwargs):
+        assert chat == original["conversation_id"]
+        calls.append(chat)
+        if case == "still_missing":
+            return {"conversation_id": chat, "is_archived": False, "current_node": parent,
+                    "mapping": {parent: {"children": []}}}
+        return deepcopy(doc)
+
+    bound_chat.accounts.get_bound_account_identity.return_value = original["provider_account_identity"]
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", read)
+    text.recovery_reader = binding.ConversationBindingService().read_text_request
+    pool.pacing = None  # The synchronous test scheduler uses its native read reservation.
+    pool.recoveries["text"] = lambda owner, request: text.read(owner, request, _scheduled_recovery=True)
+    clock.now = last + 299
+    pool.recover_one()
+    assert not calls
+    clock.now += 1
+    if case in ("interrupted", "connection", "limited"):
+        class RateLimited(Exception):
+            status_code = 429
+            retry_after = 120
+
+        def fail_before_document(target):
+            assert target["_late_original"]["request_message_id"] == first
+            if case == "interrupted":
+                raise SystemExit()
+            raise RateLimited() if case == "limited" else ConnectionError()
+
+        text.recovery_reader = fail_before_document
+        if case == "interrupted":
+            with pytest.raises(SystemExit):
+                text.read(OWNER, rid, _scheduled_recovery=True)
+        else:
+            text.read(OWNER, rid, _scheduled_recovery=True)
+        prior = row(runtime, "text", OWNER, rid)
+        assert prior["_listing_original_read"]["checks"] == 3
+        assert "checked_both" not in prior["_listing_original_read"]
+        assert prior["recovery_reason"] == "REQUEST_MESSAGE_NOT_FOUND"
+        retry = prior["recovery_lease_until"] if case == "interrupted" else prior["recovery_next_at"]
+        assert retry > clock.now
+        if case == "limited":
+            assert retry == clock.now + 120
+        text.recovery_reader = binding.ConversationBindingService().read_text_request
+        clock.now = retry - 1
+        pool.recover_one()
+        assert not calls
+        clock.now = retry
+    pool.recover_one()
+    if case in ("exhausted", "wrong_header", "retry_after"):
+        assert not calls
+        if case == "wrong_header":
+            return
+        if case == "exhausted":
+            # No more scheduled reads. An independently requested recheck
+            # must consider the original in the very same document too.
+            text.read(OWNER, rid, _explicit_ended_recheck=True)
+        else:
+            clock.now = last + 900
+            pool.recover_one()
+    assert calls == [original["conversation_id"]]
+    saved = row(runtime, "text", OWNER, rid)
+    assert saved["_missing_successor_resume"]["request_message_id"] == marker["request_message_id"]
+    assert not pool.claim_next()
+    if case == "still_missing":
+        assert saved["status"] == "failed" and not program.ready_keys(store)
+        assert saved["_listing_original_read"]["checks"] == 3
+        clock.now += 480 * 60 - 1
+        pool.recover_one()
+        assert len(calls) == 1
+        clock.now += 1
+        pool.recover_one()
+        assert len(calls) == 2 and row(runtime, "text", OWNER, rid)["_listing_original_read"]["checks"] == 4
+    else:
+        assert saved["status"] == "succeeded" and saved["content"] == "late answer"
+        assert saved["_missing_successor_resume"]["result_source"] == "original"
+        assert program.ready_keys(store) == [key]
+
+
 def test_only_the_rejected_clarification_can_resume_once(runtime):
     _, _, store, pool, text, _ = runtime
     one_slot(runtime)
