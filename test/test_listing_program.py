@@ -3528,10 +3528,10 @@ def test_screen_original_and_all_following_rows_keep_their_material(runtime, bou
 
 
 
-def _rejected_judgment(runtime):
+def _rejected_judgment(runtime, ask=_ask_missing_evidence):
     clock, _, store, pool, text, images = runtime
     key = _unfinished_judgment(runtime)
-    assert program.advance_one(text, images, key, _ask_missing_evidence)
+    assert program.advance_one(text, images, key, ask)
     claim = pool.claim_next()
     claim.before_send()
     rid = claim.request_id
@@ -3550,8 +3550,327 @@ def _rejected_judgment(runtime):
     return key, rid, row(runtime, "text", OWNER, rid)
 
 
-def _twice_rejected_clarification(runtime):
-    key, rid, original = _rejected_judgment(runtime)
+@pytest.mark.parametrize("case", [
+    "clean", "first", "second", "other_parent", "no_parent", "different_chat", "alias", "orphan",
+    "dangling", "sibling", "archived", "active", "incoming", "parent_alias", "invalid_children",
+    "changed_text", "analysis", "tool", "hidden",
+])
+def test_rejected_question_requires_two_absent_nodes_and_the_same_completed_tail(case):
+    from services.conversation_binding_service import ConversationBindingError, ConversationBindingService
+    prior = {"conversation_id": "chat", "request_message_id": "first",
+             "_missing_successor_resume": {"request_message_id": "second"}, "_submission_parent_message_id": "tail"}
+    parent = {"message": {"id": "tail", "author": {"role": "assistant"},
+                          "status": "finished_successfully", "end_turn": True}, "children": []}
+    parent["message"].update(content={"content_type": "text", "parts": ["known"]}, channel="final", recipient="all")
+    if case == "changed_text":
+        parent["message"]["content"]["parts"] = ["other"]
+    if case == "analysis":
+        parent["message"]["channel"] = "analysis"
+    if case == "tool":
+        parent["message"]["recipient"] = "python"
+    if case == "hidden":
+        parent["message"]["metadata"] = {"is_visually_hidden_from_conversation": True}
+    nodes = {"tail": parent}
+    doc = {"conversation_id": "chat", "is_archived": False, "current_node": "tail", "mapping": nodes}
+    if case in ("first", "second", "incoming"):
+        nodes[case] = {"message": {"id": case}}
+    if case == "other_parent":
+        doc["current_node"] = "other"
+    if case == "no_parent":
+        del nodes["tail"]
+    if case == "different_chat":
+        doc["conversation_id"] = "other"
+    if case in ("alias", "parent_alias"):
+        nodes["alias"] = {"message": {"id": "second" if case == "alias" else "tail"}}
+    if case == "orphan":
+        nodes["other"] = {"parent": "first"}
+    if case == "dangling":
+        nodes["other"] = {"children": ["second"]}
+    if case == "sibling":
+        nodes["other"] = {"parent": "tail"}
+    if case == "archived":
+        doc["is_archived"] = True
+    if case == "active":
+        parent["message"]["end_turn"] = False
+    if case == "invalid_children":
+        parent["children"] = None
+    if case == "clean":
+        ConversationBindingService._check_rejected_question(doc, prior, "incoming", "known")
+    else:
+        with pytest.raises(ConversationBindingError):
+            ConversationBindingService._check_rejected_question(doc, prior, "incoming", "known")
+
+
+def _question_layout(action, body, legacy=False):
+    import json
+    value = _ask_missing_evidence(action, body)
+    question = dict(task="direct_listing_procurement_complete_original_answer", context={"same": "original"},
+                    responseRule="Answer the missing judgments in this conversation.")
+    if legacy:
+        question.update(required=[{"sku": "old-a"}, {"sku": "old-b"}], rules=["Use the original SKU evidence."])
+    value["step"]["prompt"] = json.dumps(question, separators=(",", ":"))
+    return value
+
+
+def _two_413s(runtime):
+    clock, _, store, pool, text, images = runtime
+    key, rid, original, marker = _twice_rejected_clarification(runtime,
+        lambda action, body: _question_layout(action, body, True))
+    update_receipt(runtime, "text", OWNER, rid,
+                   _execution_wait_ended_at=clock.now - 400,
+                   _listing_original_read={"checks": 4, "at": clock.now - 300, "checked_both": True})
+    return key, rid, original, marker
+
+
+@pytest.mark.parametrize("case", [
+    "unread", "pending", "other_http", "prior_output", "existing_result", "inactive",
+    "rebound", "claim", "header_changed", "paused", "same_layout", "other_step", "other_context",
+    "other_task", "empty", "larger", "no_rules", "no_wake", "no_previous_answer",
+])
+def test_shorter_question_requires_same_failed_pair_and_same_question(runtime, case):
+    clock, _, store, pool, text, _ = runtime
+    key, rid, original, _ = _two_413s(runtime)
+    r = row(runtime, "text", OWNER, rid)
+    changes = {
+        "unread": dict(_listing_original_read={"checks": 4, "at": clock.now}),
+        "pending": dict(_listing_original_read={**r["_listing_original_read"], "pending": True}),
+        "other_http": dict(original_http_status=504),
+        "prior_output": dict(_execution_timeline=[*r["_execution_timeline"], dict(stage="first_output", at=clock.now)]),
+        "existing_result": dict(result_file_ids=["already-saved"]),
+        "inactive": dict(_send_hold=True),
+        "rebound": dict(provider_binding_id="other"),
+        "claim": dict(recovery_claim_id="pending", recovery_lease_until=clock.now+30),
+        "paused": dict(_recovery_paused=True),
+        "no_wake": dict(recovery_next_at=clock.now+3600),
+    }.get(case, {})
+    if case == "header_changed":
+        history = deepcopy(r["_execution_timeline"])
+        next(event for event in reversed(history) if event["stage"] == "response_headers_received")["status_code"] = 500
+        changes["_execution_timeline"] = history
+    if case == "no_previous_answer":
+        update_receipt(runtime, "text", OWNER, rid, _missing_successor_resume={**r["_missing_successor_resume"],
+            "prior": {**r["_missing_successor_resume"]["prior"], "conversation_id": "changed"}})
+    if changes:
+        update_receipt(runtime, "text", OWNER, rid, **changes)
+    def calculator(action, body):
+        import json
+        value = _question_layout(action, body, case == "same_layout")
+        if case == "other_step":
+            value["step"]["stepId"] = "other"
+        data = json.loads(value["step"]["prompt"])
+        if case == "other_context":
+            data["context"] = {"same": "other"}
+        if case == "other_task":
+            data["task"] = "other"
+        if case == "empty":
+            data["responseRule"] = ""
+        if case == "larger":
+            data["responseRule"] *= 10
+        value["step"]["prompt"] = json.dumps(data, separators=(",", ":"))
+        return value
+    before = row(runtime, "text", OWNER, rid)
+    assert not program.recover_waiting_text(text, key, rules=None if case == "no_rules" else calculator)
+    assert row(runtime, "text", OWNER, rid) == before
+    assert not pool.claim_next()
+
+
+def test_shorter_question_keeps_the_double_refusal_and_reserves_only_once(runtime):
+    _, _, store, pool, text, _ = runtime
+    key, rid, original, previous = _two_413s(runtime)
+    before = store.load_input(original["_input_ref"])
+    assert key in program.waiting_text_keys(store)
+    assert program.recover_waiting_text(text, key, rules=_question_layout)
+    queued = row(runtime, "text", OWNER, rid)
+    assert queued["status"] == "queued" and text._unsent_missing_successor(queued)
+    marker = queued["_missing_successor_resume"]
+    assert marker["prior"]["_missing_successor_resume"] == previous
+    assert len({marker["request_message_id"], original["request_message_id"], previous["request_message_id"]}) == 3
+    assert queued["_input_ref"] == original["_input_ref"] and store.load_input(queued["_input_ref"]) == before
+    assert not program.recover_waiting_text(text, key, rules=_question_layout)
+    assert pool.claim_next().request_id == rid
+    assert not pool.claim_next()
+
+
+@pytest.mark.parametrize("case", [
+    "sent", "lost", "lost_first", "lost_second", "lost_both", "lost_pending", "lost_current",
+    "early_first", "early_second", "late_first", "late_second",
+    "active_first", "active_second", "active_fork_first", "active_fork_second",
+    "active_other_pending_first", "active_other_pending_second", "active_dangling_first", "active_dangling_second",
+    "ambiguous", "timeout", "different_tail", "reservation_changed",
+    "rules_unavailable", "rules_changed",
+])
+def test_shorter_question_sends_only_after_two_fresh_checks(runtime, bound_chat, monkeypatch, case):
+    import services.conversation_binding_service as binding
+    from services.request_context import current_request
+    from test.test_unknown_turn_recovery import document
+    clock, _, store, pool, text, images = runtime
+    key, rid, original, previous = _two_413s(runtime)
+    first, second = original["request_message_id"], previous["request_message_id"]
+    bound_chat.accounts.get_bound_account_identity.return_value = original["provider_account_identity"]
+    parent, chat = original["parent_message_id"], original["conversation_id"]
+    assert program.recover_waiting_text(text, key, rules=_question_layout)
+    marker = row(runtime, "text", OWNER, rid)["_missing_successor_resume"]
+    outgoing = marker["request_message_id"]
+    if case == "reservation_changed":
+        update_receipt(runtime, "text", OWNER, rid, _missing_successor_resume={**marker, "question": "new question"})
+    def current_rules(action, evidence):
+        if case == "rules_unavailable":
+            raise TimeoutError
+        return _question_layout(action, evidence, case == "rules_changed")
+    pool.listing_executor = program.ListingExecutor(text, images, current_rules)
+    reads, sent = [], []
+    def fresh():
+        return dict(conversation_id=chat, is_archived=False, current_node=parent, mapping={
+            parent: {"children": [], "message": {"id": parent, "author": {"role": "assistant"},
+                     "status": "finished_successfully", "end_turn": True, "channel": "final", "recipient": "all",
+                     "content": {"content_type": "text", "parts": ["I received the last batch."]}}}})
+    def answered(user):
+        value = document({**original, "request_message_id": user})
+        value["is_archived"] = False
+        value["mapping"][user]["parent"] = parent
+        value["mapping"][parent] = {**fresh()["mapping"][parent], "children": [user]}
+        value["mapping"][value["current_node"]]["message"]["content"]["parts"] = ["answer"]
+        return value
+    def get(backend, conversation, **kwargs):
+        assert conversation == chat
+        reads.append(conversation)
+        if sent:
+            return answered(outgoing)
+        if len(reads) == 1 and not case.startswith("early"):
+            return fresh()
+        if case == "timeout":
+            raise TimeoutError
+        if case == "different_tail":
+            value = fresh()
+            value["mapping"][parent]["message"]["content"]["parts"] = ["changed"]
+            return value
+        if case == "ambiguous":
+            value = answered(first)
+            value["mapping"][second] = answered(second)["mapping"][second]
+            return value
+        if case.startswith(("early_", "late_", "active_")):
+            value = answered(first if case.endswith("first") else second)
+            if case.startswith("active_") and len(reads) <= 2:
+                value["mapping"][value["current_node"]]["message"].update(status="in_progress", end_turn=False)
+            elif case.startswith(("active_fork_", "active_other_pending_", "active_dangling_")):
+                other = second if case.endswith("first") else first
+                if "dangling" in case:
+                    value["mapping"]["orphan"] = {"parent": other}
+                else:
+                    peer = answered(other)
+                    tail = peer["current_node"]
+                    if "other_pending" in case:
+                        peer["mapping"][tail]["message"].update(status="in_progress", end_turn=False)
+                    value["mapping"].update({k: peer["mapping"][k] for k in (other, tail)})
+                    value["mapping"][parent]["children"] = [first, second]
+            return value
+        return fresh()
+    def events(backend, **kwargs):
+        assert kwargs["conversation_id"] == chat and kwargs["parent_message_id"] == parent
+        assert backend.text_request_message_id == outgoing
+        assert kwargs["messages"] == [{"role": "user", "content": program._prompt_parts(marker["question"], [])}]
+        backend.text_pre_send_check(None)
+        assert len(reads) == 2
+        current_request.get().before_send()
+        sent.append(outgoing)
+        backend.text_cursor_callback({"request_parent_message_id": parent, "_submission_parent_message_id": parent})
+        if case.startswith("lost"):
+            raise TimeoutError
+        yield {"type": "conversation.delta", "conversation_id": chat, "delta": "answer"}
+
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", get)
+    monkeypatch.setattr(binding, "conversation_events", events)
+    text.runner = bound_chat.service.complete_text
+    pool.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    claim = pool.claim_next()
+    assert claim and claim.request_id == rid
+    pool.execute(claim)
+    result = row(runtime, "text", OWNER, rid)
+    assert sent == ([outgoing] if case == "sent" or case.startswith("lost") else []), (reads, result.get("error_code"))
+    if case.startswith("lost"):
+        assert result["status"] == "unknown"
+        def recover(target):
+            assert target["request_message_id"] == outgoing
+            doc = answered(outgoing)
+            if case == "lost_current":
+                doc["current_node"] = first
+            for user in {"lost_first": [first], "lost_second": [second], "lost_both": [first, second],
+                         "lost_pending": [first]}.get(case, []):
+                branch = answered(user)
+                tail = branch["current_node"]
+                if case == "lost_pending":
+                    branch["mapping"][tail]["message"].update(status="in_progress", end_turn=False)
+                doc["mapping"].update({k: branch["mapping"][k] for k in (user, tail)})
+                doc["mapping"][parent]["children"].append(user)
+            return binding.ConversationBindingService._read_text_request_result(None, target, document=doc)
+        text.recovery_reader = recover
+        observed = text.read(OWNER, rid)
+        result = row(runtime, "text", OWNER, rid)
+        if case == "lost":
+            assert observed["status"] == "succeeded"
+        else:
+            assert observed["status"] != "succeeded" and not result.get("content")
+            assert not program.ready_keys(store) and sent == [outgoing]
+    if case in ("sent", "lost") or case.startswith(("early_", "late_")):
+        assert result["status"] == "succeeded", (result.get("error_code"), reads)
+        assert result["request_message_id"] == first and result["content"] == "answer"
+        assert result["_input_ref"] == original["_input_ref"]
+        winner = first if case.endswith("first") else second if case.endswith("second") else outgoing
+        assert result["parent_message_id"] == "final-" + winner
+        assert program.ready_keys(store) == [key]
+    elif case.startswith("active_"):
+        assert result["status"] == "unknown"
+        assert result["_missing_successor_resume"]["request_message_id"] == second
+        from test.test_pool_admission import build
+        from services.text_task_service import TextTaskService
+        _, reopened, restarted_pool = build(store.path.parent, clock)
+        restarted = TextTaskService(reopened.path, admission=restarted_pool, clock=clock,
+                                    recovery_reader=binding.ConversationBindingService().read_text_request)
+        restarted.read(OWNER, rid, _scheduled_recovery=True)
+        saved = row(runtime, "text", OWNER, rid)
+        assert not sent and len(reads) == 3
+        if case in ("active_first", "active_second"):
+            assert saved["status"] == "succeeded" and program.ready_keys(store) == [key]
+            assert saved["parent_message_id"] == "final-" + (first if case == "active_first" else second)
+        else:
+            assert saved["status"] != "succeeded" and not saved.get("content")
+            assert not program.ready_keys(store)
+    elif case in ("timeout", "rules_unavailable"):
+        assert result["status"] == "queued" and result["_missing_successor_resume"]["request_message_id"] == outgoing
+    else:
+        assert result["status"] != "succeeded"
+    if case in ("rules_changed", "rules_unavailable", "reservation_changed"):
+        assert not reads
+    assert not program.recover_waiting_text(text, key, rules=_question_layout)
+    assert not pool.claim_next()
+
+
+def test_shorter_question_never_reopens_a_third_rejection(runtime):
+    clock, _, store, pool, text, _ = runtime
+    key, rid, _, _ = _two_413s(runtime)
+    assert program.recover_waiting_text(text, key, rules=_question_layout)
+    claim = pool.claim_next()
+    assert claim.request_id == rid
+    claim.before_send()
+    sent = claim.receipt()
+    update_receipt(runtime, "text", OWNER, rid, status="failed", error_code="RESULT_UNRECOVERABLE",
+                   _attempt_finished_at=clock.now, _execution_wait_ended_at=clock.now, _claim_id=None,
+                   _claim_until=None, _turn_reserved=False, _executing=False, upstream_outcome="unknown",
+                   _attempt_reason="ORIGINAL_REQUEST_MESSAGE_NOT_FOUND", recovery_reason="REQUEST_MESSAGE_NOT_FOUND",
+                   recovery_no_result_reads=3, _listing_original_read={"checks": 4, "at": clock.now, "checked_both": True},
+                   _execution_timeline=sent["_execution_timeline"] + [
+                       {"stage": "send_call_started", "at": clock.now},
+                       {"stage": "response_headers_received", "status_code": 413, "at": clock.now},
+                       {"stage": "task_finished", "at": clock.now},
+                   ])
+    clock.now += 7200
+    assert key not in program.waiting_text_keys(store)
+    assert not program.recover_waiting_text(text, key, rules=_question_layout)
+    assert not pool.claim_next()
+
+
+def _twice_rejected_clarification(runtime, ask=_ask_missing_evidence):
+    key, rid, original = _rejected_judgment(runtime, ask)
     clock, _, _, pool, text, _ = runtime
     for entry in original["_execution_timeline"]:
         if entry["stage"] == "response_headers_received":

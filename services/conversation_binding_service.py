@@ -2459,6 +2459,11 @@ class ConversationBindingService:
             key != "parent_message_id"
             or str(receipt[key] or "").strip()
         )}
+        if request_node is not None and any(
+                peer == document.get("current_node") or not ConversationBindingService._clarification_user_absent(mapping, peer)
+                for peer in receipt.get("_clarification_peers", ())):
+            return {**result, "binding_status": "unknown", "status": "running",
+                    "recovery_reason": TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value}
         if request_message_id and request_node is None:
             current_node_id = str(document.get("current_node") or "").strip()
             current_node = mapping.get(current_node_id)
@@ -3408,6 +3413,76 @@ class ConversationBindingService:
             raise ConversationBindingError("replacement successor already appeared", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
 
     @staticmethod
+    def _check_rejected_question(document, prior, outgoing_id, previous_text):
+        """Only a known, childless assistant tail can accept the shorter question.
+
+        checked_both records a lookup, not its result. Check the document
+        again at POST, including unlinked references to either old user ID.
+        """
+        old = prior["_missing_successor_resume"]
+        parent = prior.get("_submission_parent_message_id") or prior["parent_message_id"]
+        first, second = prior["request_message_id"], old["request_message_id"]
+        def refuse():
+            raise ConversationBindingError("clarification branch changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+        if (not isinstance(document, dict) or document.get("is_archived") is not False
+                or len({first, second, parent, outgoing_id}) != 4):
+            refuse()
+        for user in (first, second):
+            ConversationBindingService._check_superseded_original(document, prior["conversation_id"], parent, user)
+        mapping = document["mapping"]
+        message = mapping[parent]["message"]
+        content, metadata = message.get("content"), message.get("metadata") or {}
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if (not isinstance(previous_text, str) or not previous_text.strip()
+                or not isinstance(parts, list) or not all(isinstance(s, str) for s in parts)
+                or "".join(parts).strip() != previous_text.strip() or content.get("content_type") != "text"
+                or not isinstance(metadata, dict) or metadata.get("is_visually_hidden_from_conversation")
+                or message.get("recipient") not in (None, "all") or explicit_final_channel(message) is False
+                or message["author"].get("role") != "assistant" or message.get("end_turn") is not True
+                or message.get("status") != "finished_successfully"
+                or not _unique_review_ids(mapping, parent, outgoing_id)
+                or outgoing_id in mapping):
+            refuse()
+        ids = (first, second, outgoing_id)
+        for node in mapping.values():
+            children = node.get("children", [])
+            if (not isinstance(children, list) or node.get("parent") in ids
+                    or any(not isinstance(child, str) or child in ids for child in children)):
+                refuse()
+
+    @classmethod
+    def _clarification_user_absent(cls, mapping, user):
+        return cls._missing_successor_node_absent(mapping, user) and all(
+            isinstance(node, dict) and node.get("parent") != user
+            and isinstance(node.get("children", []), list) and user not in node.get("children", [])
+            for node in mapping.values())
+
+    @classmethod
+    def _question_preflight(cls, backend, document, body):
+        """Use one fresh tree for both refused IDs and the still-unused shorter form."""
+        prior = body["_missing_successor_original_receipt"]
+        outgoing = body["_missing_successor_attempt_message_id"]
+        first = prior["request_message_id"]
+        second = prior["_missing_successor_resume"]["request_message_id"]
+        mapping = document.get("mapping") if isinstance(document, dict) else None
+        if not isinstance(mapping, dict) or not mapping:
+            raise ConversationBindingError("clarification unavailable", code="CHAT_SUPERSEDE_READ_UNAVAILABLE")
+        cls._check_missing_successor_replacement_absent(document, outgoing)
+        for selected, other in ((first, second), (second, first)):
+            if cls._missing_successor_node_absent(mapping, selected):
+                continue
+            if (not cls._clarification_user_absent(mapping, outgoing)
+                    or not cls._clarification_user_absent(mapping, other)):
+                raise ConversationBindingError("clarification branch changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+            result = cls._late_clarification_result(backend, document, {**prior, "request_message_id": selected}, other)
+            if result is not None:
+                return {**result, "_missing_successor_result_source": "original" if selected == first else "previous"}
+            raise ConversationBindingError("prior clarification present", code=(
+                "CHAT_SUPERSEDE_ORIGINAL_FOUND" if selected == first else "CHAT_SUPERSEDE_REPLACEMENT_FOUND"))
+        cls._check_rejected_question(document, prior, outgoing, body["_rejected_question_parent"])
+        return None
+
+    @staticmethod
     def _check_advanced_session_document(backend, document, original, proof):
         """Recheck the old discussion without moving or restoring its cursor."""
         def reject():
@@ -3621,7 +3696,11 @@ class ConversationBindingService:
                     except Exception as exc:
                         raise ConversationBindingError("original conversation read is temporarily unavailable",
                                                        code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from exc
-                    if rejected_context:
+                    if "_rejected_question_parent" in body:
+                        verified_original = self._question_preflight(backend, fresh, body)
+                        if verified_original is not None:
+                            raise ConversationBindingError("clarification answered", code="CHAT_SUPERSEDE_ORIGINAL_FOUND")
+                    elif rejected_context:
                         self._check_missing_successor_replacement_absent(fresh, backend.text_request_message_id)
                         original = body["_missing_successor_original_receipt"]
                         result = self._read_text_request_result(backend, original, document=fresh)
@@ -3776,7 +3855,11 @@ class ConversationBindingService:
                             on_cursor({"request_parent_message_id": parent_message_id})
                     elif body.get("_supersedes_request_message_id"):
                         prior = body.get("_missing_successor_original_receipt")
-                        if prior:
+                        if "_rejected_question_parent" in body:
+                            result = self._question_preflight(backend, document, body)
+                            if result is not None:
+                                return result
+                        elif prior:
                             # A late result for the original submitted
                             # successor wins over the reserved resend.  The
                             # service keeps both message IDs; do not turn a
@@ -4085,7 +4168,7 @@ class ConversationBindingService:
                 }
             except ConversationBindingError as exc:
                 if exc.code == "CHAT_SUPERSEDE_ORIGINAL_FOUND" and verified_original is not None:
-                    return {**verified_original, "_missing_successor_result_source": "original"}
+                    return {"_missing_successor_result_source": "original", **verified_original}
                 if exc.code == "CONVERSATION_OUTCOME_UNKNOWN" and not exc.original_failure_phase:
                     exc.original_failure_phase = failure_phase
                     exc.original_exception_category = "provider_error"

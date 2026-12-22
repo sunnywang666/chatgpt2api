@@ -3228,6 +3228,19 @@ class TextTaskService:
                             "claim_id": claim_id,
                         }
                     recovery_target = self._missing_successor_recovery_receipt(recovery_claim[1]) or recovery_claim[1]
+                    # After an interrupted read or a restart, the same GET must
+                    # still distinguish all physical IDs of the clarification.
+                    marker = self._missing_successor_attempt(previous)
+                    if (marker and previous.get("_listing_program")
+                            and isinstance(previous.get("_product_work"), dict)
+                            and previous["_product_work"].get("step_ref") == "source-facts:clarify"
+                            and marker["prior"].get("original_http_status") == 413):
+                        ids = [marker["original_request_message_id"], marker["request_message_id"]]
+                        if "question" in marker:
+                            prior = self._missing_successor_attempt(marker["prior"])
+                            ids.append(prior["request_message_id"] if prior else None)
+                        peers = [i for i in ids if i != recovery_target.get("request_message_id")]
+                        recovery_target = {**recovery_target, "_clarification_peers": peers}
                     prior_original = (self._late_413_original_scope(previous)
                                       if listing_check is not None or _explicit_ended_recheck else None)
                     if prior_original:
@@ -7639,7 +7652,7 @@ class TextTaskService:
             "original_request_message_id", "submission_parent_message_id",
             "attempt_submission_parent_message_id",
             "request_parent_message_id", "accepted_at", "submitted_at",
-            "recovered_at", "result_source", "prior",
+            "recovered_at", "result_source", "prior", "question",
         }:
             return None
         if (value.get("version") != 1 or value.get("attempt") != 1
@@ -7659,6 +7672,9 @@ class TextTaskService:
             return None
         attempt_parent = value.get("attempt_submission_parent_message_id")
         if attempt_parent is not None and (not isinstance(attempt_parent, str) or not attempt_parent.strip()):
+            return None
+        if ("question" in value) != ("_missing_successor_resume" in value["prior"]) or (
+                "question" in value and (not isinstance(value["question"], str) or not value["question"].strip())):
             return None
         if value.get("result_source") is not None and value["result_source"] not in {"original", "replacement"}:
             return None
@@ -7686,7 +7702,7 @@ class TextTaskService:
         prior = marker["prior"]
         timeline = receipt.get("_execution_timeline")
         boundary = {"stage": "missing_successor_resume_reserved", "at": marker["accepted_at"]}
-        if (not cls._stopped_missing_successor(prior)
+        if ("_missing_successor_resume" in prior or not cls._stopped_missing_successor(prior)
                 or not cls._workbench_derived_mode_eligible(prior, "413_request_missing", 0)
                 or type(prior.get("recovery_no_result_reads")) is not int
                 or prior["recovery_no_result_reads"] < cls.UNRECOVERABLE_QUALIFIED_READS
@@ -7732,6 +7748,16 @@ class TextTaskService:
             if receipt.get(key) != prior.get(key):
                 return None
         return prior
+
+    @classmethod
+    def _rejected_question_pair(cls, receipt):
+        """Two refused POSTs on one original clarification. Never extend this pair."""
+        seen = receipt.get("_listing_original_read")
+        return (isinstance(seen, dict) and seen.get("checked_both") is True
+                and type(seen.get("checks")) is int and seen["checks"] > 0
+                and "pending" not in seen and not receipt.get("recovery_claim_id")
+                and cls._stopped_missing_successor(receipt)
+                and cls._late_413_original_scope(receipt) is not None)
 
     @classmethod
     def _missing_successor_recovery_receipt(cls, receipt, *, saved_result=False):
@@ -7816,7 +7842,13 @@ class TextTaskService:
                     or rejected(marker["prior"], marker["accepted_at"]))):
             return False
         prior = marker["prior"]
-        if ("_missing_successor_resume" in prior or marker["submission_parent_message_id"] != (
+        if "_missing_successor_resume" in prior and (
+                not cls._rejected_question_pair(prior)
+                or marker["request_message_id"] == prior["_missing_successor_resume"]["request_message_id"]
+                or any(receipt.get(k) != prior.get(k) for k in
+                       ("_listing_program", "_product_work", "_product_work_key", "_source"))):
+            return False
+        if (marker["submission_parent_message_id"] != (
                 prior.get("_submission_parent_message_id") or prior.get("parent_message_id"))
                 or any(receipt.get(key) != prior.get(key) for key in (
                     "request_id", "request_message_id", "_input_ref", "client_conversation_id",
@@ -7915,7 +7947,7 @@ class TextTaskService:
         self.admission.wake()
         return self._public(updated)
 
-    def _reserve_missing_message(self, db, owner, request_id, receipt, *, guided_screen=False):
+    def _reserve_missing_message(self, db, owner, request_id, receipt, *, guided_screen=False, question=None):
         """Keep the frozen request and its previous evidence under the same ID."""
         now = self._now()
         parent = receipt.get("_submission_parent_message_id") or receipt.get("parent_message_id")
@@ -7938,6 +7970,11 @@ class TextTaskService:
                    "recovery_last_read_error": None,
                    "recovery_requires_new_conversation": False,
                    "_missing_successor_resume": marker}
+        if "_missing_successor_resume" in receipt or question is not None:
+            if not self._rejected_question_pair(receipt) or not isinstance(question, str) or not question.strip():
+                raise ConversationBindingError("invalid original clarification", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+            marker["question"] = question
+            updated.pop("_listing_original_read", None)
         if guided_screen:
             updated["_listing_screen_layout"] = 2
         updated["_execution_timeline"] = [*(receipt.get("_execution_timeline") or []),
@@ -8041,8 +8078,8 @@ class TextTaskService:
         return self._public(updated)
 
     def _run(self, owner, request_id, body):
-        if "_rejected_screen_original" in body:
-            body = {k: v for k, v in body.items() if k != "_rejected_screen_original"}
+        if "_rejected_screen_original" in body or "_rejected_question_parent" in body:
+            body = {k: v for k, v in body.items() if k not in ("_rejected_screen_original", "_rejected_question_parent")}
         # A model-rejection recovery keeps the rejected predecessor's frozen
         # root in its durable receipt, even though this one upstream attempt
         # is sent from that predecessor's verified no-final tail.
@@ -8147,7 +8184,24 @@ class TextTaskService:
             from services.durable_forward import run
             return run(self, owner, request_id, body)
         try:
-            if (missing_attempt and not receipt.get("_supersedes_request_id")
+            if missing_attempt and "question" in missing_attempt:
+                from services.listing_program import prepared_short_question
+                from services.work_lifecycle import WorkLifecycleError
+                from http.client import HTTPException
+                try:
+                    prepared = prepared_short_question(self, owner, request_id, receipt, body)
+                except (ConnectionError, TimeoutError, HTTPException, sqlite3.OperationalError) as exc:
+                    raise ConversationBindingError("clarification temporarily unavailable",
+                                                   code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from exc
+                except WorkLifecycleError as exc:
+                    if exc.code != "LISTING_CALCULATOR_UNAVAILABLE":
+                        raise
+                    raise ConversationBindingError("clarification calculator unavailable",
+                                                   code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from exc
+                if not prepared:
+                    raise ConversationBindingError("original clarification changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                body = prepared
+            elif (missing_attempt and not receipt.get("_supersedes_request_id")
                     and missing_attempt["prior"].get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"):
                 from services import listing_screen
                 from services.listing_program import _PROGRAM, _digest, current_waiting_text
@@ -8404,7 +8458,15 @@ class TextTaskService:
                 # marker, leaving the canonical successor's history intact.
                 result.pop("request_parent_message_id", None)
                 result.pop("_submission_parent_message_id", None)
-                if missing_result_source == "original" and receipt.get("_listing_program"):
+                if missing_result_source in ("original", "previous") and "question" in missing_attempt:
+                    # No compact POST occurred. Retain the exact submitted pair
+                    # and bind the answer to the one user node we actually read.
+                    inner = missing_attempt["prior"]["_missing_successor_resume"]
+                    result["_missing_successor_resume"] = {
+                        **inner, "state": "recovered", "recovered_at": self._now(),
+                        "result_source": "replacement" if missing_result_source == "previous" else "original"}
+                    result["_submission_started"] = True
+                elif missing_result_source == "original" and receipt.get("_listing_program"):
                     # Reservation clears this flag for the replacement. A
                     # verified late original belongs to the earlier POST.
                     result["_submission_started"] = missing_attempt["prior"]["_submission_started"]
@@ -8424,7 +8486,7 @@ class TextTaskService:
                 result = {**result, "_claim_until": 0}
             self._update(owner, request_id, **{**result, "status": "succeeded", "finished_at": self._now(),
                                               "_executing": False, "_turn_reserved": False})
-            if missing_attempt:
+            if missing_attempt and "_missing_successor_resume" not in result:
                 self._mark_missing_successor_recovered(owner, request_id, missing_result_source)
             if context is not None and hasattr(context, "record_stage"):
                 context.record_stage("artifact_saved")
@@ -8434,13 +8496,22 @@ class TextTaskService:
                 # _update validates the exception tuple atomically against the
                 # current allocation; never merge an unverified cursor here.
                 cursor = {}
-            if (missing_attempt and exc.code == "CHAT_SUPERSEDE_ORIGINAL_FOUND"):
+            if missing_attempt and (exc.code == "CHAT_SUPERSEDE_ORIGINAL_FOUND" or (
+                    "question" in missing_attempt and exc.code == "CHAT_SUPERSEDE_REPLACEMENT_FOUND")):
                 # The original, already-submitted user node appeared during
                 # the final binding-locked check.  A replacement has not been
                 # sent, so consume this reservation and return to exact
                 # original-ID recovery rather than labelling the historic
                 # UNKNOWN as an unsent failure or queuing another dispatch.
-                self._mark_missing_successor_recovered(owner, request_id, "original")
+                if "question" in missing_attempt:
+                    # The short attempt was never sent. Resume the exact node
+                    # seen in progress, retaining the other ID for audit.
+                    inner = missing_attempt["prior"]["_missing_successor_resume"]
+                    cursor["_missing_successor_resume"] = (
+                        {**inner, "state": "recovered", "recovered_at": self._now(), "result_source": "original"}
+                        if exc.code == "CHAT_SUPERSEDE_ORIGINAL_FOUND" else inner)
+                else:
+                    self._mark_missing_successor_recovered(owner, request_id, "original")
                 if receipt.get("_listing_program"):
                     cursor["_submission_started"] = missing_attempt["prior"]["_submission_started"]
                 self._update(owner, request_id, status="unknown",
