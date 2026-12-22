@@ -1798,15 +1798,18 @@ def advance_one(text, images, key, rules):
                 db.execute("DELETE FROM task_runtime WHERE name=?", (_READY + key,))
                 _signal_program(db, key, state)
             if rows:
-                from services.product_work import _save
-                parent = store.runtime(db, key)
-                # The durable result releases admission now. A crash before
-                # close resumes only the archive, independently of Workbench.
-                parent.update(admission_control={**admission_control(parent), "slot_held": False})
-                _save(store, db, parent)
+                # A crash before close resumes only the archive.
+                _return_place(store, db, store.runtime(db, key))
     finally:
         _clean(store, name, _PROGRAM + key, "output")
     return _archive_saved(text, images, state) if archive else True
+
+
+def _return_place(store, db, parent):
+    """Return execution capacity, never the product's ownership of its history."""
+    from services.product_work import _save
+    parent["admission_control"] = {**admission_control(parent), "slot_held": False}
+    _save(store, db, parent)
 
 
 def ready_keys(store):
@@ -1925,6 +1928,11 @@ def waiting_text_keys(store):
             "OR json_extract(r.receipt,'$.status')='unknown' "
             "AND json_extract(r.receipt,'$.error_code')='CONVERSATION_OUTCOME_UNKNOWN' "
             "AND json_type(r.receipt,'$._claim_id')='text')) "
+            "OR (json_extract(r.receipt,'$.status')='unknown' "
+            "AND json_extract(r.receipt,'$.original_http_status')=422 "
+            "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify' "
+            "AND json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))=2 "
+            "AND json_extract(p.value,'$.admission_control.slot_held')=1) "
             "OR (json_extract(r.receipt,'$.status')='failed' "
             "AND (json_type(r.receipt,'$._missing_successor_resume') IS NULL OR ("
             "json_extract(r.receipt,'$._missing_successor_resume.state')='submitted' "
@@ -2216,6 +2224,94 @@ def _continue_full_chat(text, key, state, old):
         _registering.reset(token)
 
 
+def _declined_transfer(store, db, key, state, child, now):
+    """An unopened, rejected transfer has no assistant turn to occupy an account place.
+
+    Keep the same pending product, session, saved evidence and source request.
+    This decision never retries the rejected body or certifies a business result.
+    """
+    from services.account_exit import _key as archive_key
+    from services.pool_admission import original_turn_ended
+    from services.product_work import _no_saved_result
+    from services.text_task_service import TextTaskService
+
+    tail, owner = state["turns"][-1], state["owner"]
+    cid, rid = child.get("request_id"), tail["rid"]
+    marker = child.get("_text_account_handoff") or {}
+    if (child.get("status") != "unknown" or child.get("upstream_outcome") != "unknown"
+            or child.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
+            or not original_turn_ended("text", child) or child.get("_upstream_terminal")
+            or child.get("original_upstream_error_form") != "validation"
+            or child.get("_submission_started") is not True or not child.get("request_message_id")
+            or child.get("_operation", "text") != "text" or child.get("_public_session_ref")
+            or not isinstance(marker, dict) or marker.get("mode") != "unavailable_new_session"
+            or not isinstance(marker.get("context_refs"), list) or marker.get("image_task_ids")
+            or not all(isinstance(r, dict) for r in marker["context_refs"])
+            or [r.get("request_id") for r in marker["context_refs"]] != [t["rid"] for t in state["turns"][:-1]]
+            or child.get("_executing") is not False or child.get("_turn_reserved") is not False
+            or child.get("_claim_id") is not None and not TextTaskService._provably_expired_execution_claim(child, now)
+            or not _no_saved_result("text", child) or child.get("_expected_sends") != 1
+            or not all(isinstance(child.get(k), str) and child[k].strip() for k in (
+                "provider_binding_id", "provider_account_identity", "request_message_id", "_input_ref"))
+            or any(child.get(k) for k in ("conversation_id", "parent_message_id", "recovery_claim_id",
+                "_recovery_claim_id", "_recovery_paused", "_send_hold", "_turn_end_evidence",
+                "_retry_cursor", "_original_result_observation", "manual_result", "_missing_successor_resume", "_result_wait_ended_at",
+                "upstream_unfinished", "_attempt_finished_at", "_archived_account_exit"))
+            or tail["stage"] != "diagnose" or tail["step"] != _CLARIFY or "proof" in tail
+            or "winner_id" in tail or "market" in state or not _all_original_batches(state)
+            or len(state["turns"]) != len(state["procurement_turns"]) + 1
+            or tail.get("quota_ids") != [rid, cid] or cid != _text_handoff_id(state, rid)):
+        return False
+    events = child.get("_execution_timeline")
+    if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
+        return False
+    wire = [e for e in events if e.get("stage") in ("send_call_started", "response_headers_received",
+            "first_output", "stream_finished", "artifact_saved", "task_finished")]
+    if ([e["stage"] for e in wire] != ["send_call_started", "response_headers_received", "task_finished"]
+            or type(wire[1].get("status_code")) is not int or wire[1]["status_code"] != 422):
+        return False
+    parent = store.runtime(db, key)
+    if (not parent or not current_waiting_text(store, db, owner, cid, child)
+            or state.get("ref") != parent.get("product_ref") or not parent.get("slot_held")
+            or not admission_control(parent)["slot_held"] or parent.get("members") != _program_members(state)
+            or (parent.get("active_session") or {}).get("request_id") != cid
+            or parent.get("outcome") or parent.get("results_saved") or parent.get("cleanup_pending")):
+        return False
+    original = store.read_receipt(db, "text", owner, rid)
+    if (not original or not _length_rejected(original) or store.runtime(db, archive_key(original))
+            or original.get("_source") != _SOURCE or not original.get("conversation_id")
+            or original.get("request_id") != rid or original.get("_recovery_paused") or original.get("_recovery_suppressed")
+            or original.get("_listing_program") != state["id"] or original.get("_product_work_key") != key
+            or original.get("_product_work") != child.get("_product_work")
+            or original.get("provider_account_identity") != child.get("provider_account_identity")
+            or original.get("provider_binding_id") == child.get("provider_binding_id")
+            or any(_turn_ids(t) != [t["rid"]] for t in state["turns"][:-1])):
+        return False
+    # Only plain, already saved text turns can precede this transfer. No
+    # media, reconstruction, model lookup or network operation in the writer.
+    try:
+        _verify_chain(store, db, key, {**state, "turns": state["turns"][:-1]})
+    except WorkLifecycleError:
+        return False
+    return parent
+
+
+def _retire_declined_transfer(text, key, state, child):
+    store, owner, cid = text.store, state["owner"], child["request_id"]
+    with store.transaction() as db:
+        now = text._now()
+        if (text.admission._stop.is_set() or store.runtime(db, _PROGRAM + key) != state
+                or store.read_receipt(db, "text", owner, cid) != child):
+            return False
+        parent = _declined_transfer(store, db, key, state, child, now)
+        if not parent:
+            return False
+        text._record_rejected_turn(child, now, "CONVERSATION_INPUT_REJECTED")
+        store.write_receipt(db, "text", owner, cid, child)
+        _return_place(store, db, parent)
+    return True
+
+
 def _restore_length_child(text, key, state, child):
     """A catalog check or local preparation interrupted a registered first send."""
     from services.account_exit import _key as archive_key
@@ -2290,6 +2386,8 @@ def recover_waiting_text(text, key, *, rules=None):
             from services.account_exit import _key as archive_key
             archived = old and store.runtime(db, archive_key(old))
     if state and len(ids) == 2 and old and old.get("status") in ("failed", "unknown") and not archived:
+        if old.get("_submission_started") is True:
+            return old.get("original_http_status") == 422 and _retire_declined_transfer(text, key, state, old)
         return _restore_length_child(text, key, state, old)
     if state and len(ids) == 1 and old and old.get("status") == "failed" and not archived:
         if tail["step"] == "source-facts-batch:1":

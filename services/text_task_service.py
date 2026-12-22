@@ -1034,12 +1034,16 @@ class TextTaskService:
     def _correct_historical_model_not_found(cls, receipt, now):
         if not cls._historical_model_not_found(receipt, now):
             return False
+        return cls._record_rejected_turn(receipt, now, "MODEL_NOT_FOUND")
+
+    @staticmethod
+    def _record_rejected_turn(receipt, now, code):
         # Keep immutable input, cursor/identity, original diagnostics, timeline,
-        # and prior recovery observations.  This changes only the current local
-        # projection so no future GET can claim a known rejection.
+        # and prior recovery observations. Only the current local projection
+        # changes. The caller has proved the original and retired any sender.
         receipt.update(
             status="failed",
-            error_code="MODEL_NOT_FOUND",
+            error_code=code,
             upstream_outcome="rejected",
             recovery_retryable=False,
             recovery_requires_new_conversation=False,

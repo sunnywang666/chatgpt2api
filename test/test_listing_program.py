@@ -6922,6 +6922,7 @@ def _race_handoff_read_with_claim(monkeypatch, runtime, run):
     "registered_pause_race", "registered_answer_race", "registered_concurrent",
     "registered_lock_order", "execution_lock_order",
     "upload_resume", "upload_expired", "upload_paused", "upload_late",
+    "declined", "declined_ambiguous", "declined_paused", "declined_race",
     "shared_turns", "shared_mixed", "shared_wrong_digest", "shared_other_file", "shared_changed_request",
     "adopted_order", "read_once", "archive_read_once", "archive_input_changed", "archive_binding_changed",
     "registered_expired", "registered_expired_local", "registered_expired_live",
@@ -7279,6 +7280,8 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
     assert child["client_conversation_id"] != before["client_conversation_id"]
     assert child["_text_account_handoff"]["mode"] == "unavailable_new_session"
     assert [x["request_id"] for x in child["_text_account_handoff"]["context_refs"]] == ids
+    if case.startswith("declined"):
+        return _declined_transfer(runtime, case, key, after, child, before)
     body = store.load_input(child["_input_ref"])
     if adopted:
         assert body["messages"][0] == submitted["messages"][0]
@@ -7679,3 +7682,100 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
     assert len(archived)==2 and not lifecycle.process_one()
     assert service.get(identity, PRODUCT)["state"]=="completed"
     assert program.certificate(store, OWNER, PRODUCT)==cert
+
+
+def _declined_transfer(runtime, case, key, state, child, original):
+    """The transport ended before a conversation existed. No assistant reply is missing."""
+    import uuid
+    clock, _, store, pool, text, _ = runtime
+    cid = child["request_id"]
+    timeline = [{"stage": "execution_claimed"}, {"stage": "pre_submit_failure"},
+                {"stage": "execution_claimed"}, {"stage": "send_guard_passed"},
+                {"stage": "send_call_started"}, {"stage": "response_headers_received", "status_code": 422},
+                {"stage": "task_finished"}]
+    rejected = {**child, "status": "unknown", "error_code": "CONVERSATION_OUTCOME_UNKNOWN",
+        "_submission_started": True, "upstream_outcome": "unknown", "_executing": False,
+        "_turn_reserved": False, "_claim_id": "prior-claim", "_claim_until": clock.now - 1,
+        "_execution_timeline": timeline, "original_http_status": 422, "original_exception_category": "http",
+        "original_failure_phase": "stream_open", "original_upstream_request_stage": "conversation",
+        "original_upstream_error_form": "validation", "request_message_id": str(uuid.uuid4()),
+        "request_parent_message_id": str(uuid.uuid4()), "_submission_parent_message_id": str(uuid.uuid4()),
+        "recovery_attempt": 37, "recovery_no_result_reads": 1, "recovery_next_at": clock.now - 1}
+    with store.transaction() as db:
+        parent = store.runtime(db, key)
+        assert parent["admission_control"]["slot_held"]
+        store.write_receipt(db, "text", OWNER, cid, rejected)
+    if case == "declined_ambiguous":
+        for changes in ({"_executing": True}, {"_turn_reserved": True},
+                        {"_claim_until": clock.now + 60}, {"_claim_until": None},
+                        {"upstream_unfinished": True}, {"recovery_claim_id": "reader"},
+                        {"_recovery_paused": True}, {"_recovery_suppressed": True},
+                        {"_send_hold": True}, {"original_upstream_request_stage": "bootstrap"},
+                        {"original_failure_phase": "stream_event"}, {"original_exception_category": "timeout"},
+                        {"original_http_status": 503}, {"original_upstream_error_form": "opaque"},
+                        {"_execution_timeline": timeline[:-2]}, {"_execution_timeline": timeline + timeline},
+                        {"_execution_timeline": [*timeline[:-1], {"stage": "first_output"}, timeline[-1]]},
+                        {"_execution_timeline": [*timeline[:-2], {**timeline[-2], "status_code": 200}, timeline[-1]]},
+                        {"conversation_id": "already-opened"}, {"content": ""}, {"_turn_end_evidence": {"ok": True}},
+                        {"provider_account_identity": "other"}, {"_text_account_handoff": {}},
+                        {"request_message_id": ""}, {"result_file_ids": ["file"]},
+                        {"_expected_sends": 2}, {"_original_result_observation": {"partial": True}},
+                        {"_text_account_handoff": {**child["_text_account_handoff"], "context_refs": []}}):
+            with store.transaction() as db:
+                store.write_receipt(db, "text", OWNER, cid, {**rejected, **changes})
+            assert not program.recover_waiting_text(text, key), changes
+            with store.connect() as db:
+                assert store.runtime(db, key) == parent, changes
+                assert store.read_receipt(db, "text", OWNER, cid) == {**rejected, **changes}
+        with store.transaction() as db:
+            store.write_receipt(db, "text", OWNER, cid, rejected)
+        for rid in (original["request_id"], state["turns"][0]["rid"]):
+            saved = row(runtime, "text", OWNER, rid)
+            for change in ({"recovery_claim_id": "still-reading"}, {"content": "a late reply"}):
+                update_receipt(runtime, "text", OWNER, rid, **change)
+                assert not program.recover_waiting_text(text, key)
+                with store.transaction() as db:
+                    assert store.runtime(db, key) == parent
+                    assert store.read_receipt(db, "text", OWNER, cid) == rejected
+                    store.write_receipt(db, "text", OWNER, rid, saved)
+        return
+    assert key in program.waiting_text_keys(store)
+    if case == "declined_paused":
+        with store.transaction() as db:
+            parent["admission_control"]["state"] = "pausing"
+            store.set_runtime(db, key, parent)
+        assert key not in program.waiting_text_keys(store)
+        assert not program.recover_waiting_text(text, key)
+        with store.connect() as db:
+            assert store.runtime(db, key) == parent
+            assert store.read_receipt(db, "text", OWNER, cid) == rejected
+        return
+    if case == "declined":
+        one_slot(runtime)
+        text.submit(OWNER, make_turn("competing", ref="product-work-v1:" + "c" * 64), source=SOURCE)
+        assert pool.claim_next() is None, "the original still holds the only place until confirmed"
+    if case == "declined_race":
+        with ThreadPoolExecutor(2) as pair:
+            assert sorted(pair.map(lambda _: program.recover_waiting_text(text, key), range(2))) == [False, True]
+    else:
+        assert program.recover_waiting_text(text, key)
+    assert key not in program.waiting_text_keys(store)
+    assert not program.recover_waiting_text(text, key)
+    with store.connect() as db:
+        after = store.runtime(db, key)
+        assert after == {**parent, "admission_control": {**parent["admission_control"], "slot_held": False}}
+        assert store.runtime(db, program._PROGRAM + key) == state
+        assert store.read_receipt(db, "text", OWNER, original["request_id"]) == original
+        result = store.read_receipt(db, "text", OWNER, cid)
+        assert result["upstream_outcome"] == "rejected" and result["status"] == "failed"
+        assert result["error_code"] == "CONVERSATION_INPUT_REJECTED"
+        assert result["recovery_next_at"] is None and not result.get("_claim_id")
+        for name in ("request_id", "_text_account_handoff", "request_message_id", "_input_ref",
+                     "_execution_timeline", "recovery_attempt", "original_http_status", "provider_binding_id"):
+            assert result[name] == rejected[name]
+    if case == "declined":
+        pool.listing_executor = program.ListingExecutor(text, runtime[5], rules)
+        claim = pool.claim_next()
+        assert claim and claim.request_id == "competing"
+        assert claim.receipt()["provider_account_identity"] == original["provider_account_identity"]
+    assert pool.claim_next() is None
