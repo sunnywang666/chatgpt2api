@@ -4,6 +4,7 @@ The workbench supplies the next business message.  The Provider verifies the
 saved context and owns the new binding, request lineage and send guard.  No
 previous message is sent again.
 """
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
@@ -1613,11 +1614,65 @@ def gallery_archive_chain(store, db, parent, old, current, now):
     return chain
 
 
-def validate(store, db, owner, child, now, *, body=None, registering=False,
-             require_target_current=True, closing_review=False, completed_read=False):
+@contextmanager
+def handoff_read(store):
+    """Close the receipt snapshot before inspecting current account authority.
+
+    A concurrent claim holds the account lock through COMMIT. A SQLite reader
+    waiting for that lock would prevent the very same COMMIT. Only the read
+    phase is split. Registration and the final send keep their atomic guards.
+    """
+    pending = []
+
+    def check(protocol, owner, child, now):
+        original = protocol.validate(store, db, owner, child, now, require_target_current=False)
+        pending.append((protocol, original, child))
+        return original
+
+    with store.connect() as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN DEFERRED")
+        yield db, check
+    for protocol, original, child in pending:
+        protocol.check_current_accounts(original, child)
+
+
+def check_current_accounts(old, child, *, registering=False):
     from services.account_service import account_service
     from services.model_service import model_catalog_service
 
+    marker = child[FIELD]
+    unavailable = marker.get("mode") == UNAVAILABLE_SESSION_MODE
+    non_text = _non_text_recognition(old)
+    if not registering and (unavailable or non_text) and child.get("_submission_started") is not True:
+        eligibility = original_bound_model_eligibility(old)
+        same_account = child.get("provider_account_identity") == old["provider_account_identity"]
+        if (same_account and old.get("_length_transfer") and eligibility["state"] == "unknown"
+                and eligibility["reason"] == "catalog_unavailable"):
+            reject("CHAT_SUPERSEDE_READ_UNAVAILABLE")
+        if (unavailable and (not same_account or eligibility["state"] != "eligible")
+                or not unavailable and (same_account and eligibility["state"] != "eligible"
+                    or not same_account and not migration_allowed(eligibility, non_text=non_text))):
+            reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_CHANGED")
+    try:
+        identity = account_service.resolve_public_chat_account(marker["target_account_ref"])
+        account_reason = account_service.inspect_bound_text_model_account(
+            child["provider_binding_id"], identity, old["model"])
+        model_reason, _observed_at, _route = model_catalog_service.inspect_prepared_bound_model(
+            identity, old["model"])
+    except (RuntimeError, ValueError, KeyError):
+        reject("CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
+    if (not registering and child.get("_submission_started") is False and old.get("_length_transfer")
+            and identity == marker["target_account_identity"] and account_reason == "ready"
+            and model_reason == "catalog_unavailable"):
+        reject("CHAT_SUPERSEDE_READ_UNAVAILABLE")
+    if (identity != marker["target_account_identity"] or account_reason != "ready"
+            or model_reason != "listed"):
+        reject("CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
+
+
+def validate(store, db, owner, child, now, *, body=None, registering=False,
+             require_target_current=True, closing_review=False, completed_read=False):
     marker = child.get(FIELD)
     marker_shapes = ({
             "protocol", "original_request_id", "original_input_hash", "child_request_id",
@@ -1687,16 +1742,6 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
                 or not unavailable and (same_account and (not non_text or eligibility["state"] != "eligible")
                     or not same_account and not migration_allowed(eligibility, non_text=non_text))):
             reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_NOT_BLOCKED")
-    elif (non_text or unavailable) and require_target_current and child.get("_submission_started") is not True:
-        eligibility = original_bound_model_eligibility(old)
-        same_account = child.get("provider_account_identity") == old["provider_account_identity"]
-        if (same_account and old.get("_length_transfer") and eligibility["state"] == "unknown"
-                and eligibility["reason"] == "catalog_unavailable"):
-            reject("CHAT_SUPERSEDE_READ_UNAVAILABLE")
-        if (unavailable and (not same_account or eligibility["state"] != "eligible")
-                or not unavailable and (same_account and eligibility["state"] != "eligible"
-                    or not same_account and not migration_allowed(eligibility, non_text=non_text))):
-            reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_CHANGED")
     if not order_link(old, child):
         reject()
     children = TaskStore.text_successors(db, owner, original_id).fetchall()
@@ -1712,21 +1757,7 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
         reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
     _validate_handoff_input(store, db, owner, old, digest, parent, child, body, registering)
     if require_target_current:
-        try:
-            identity = account_service.resolve_public_chat_account(marker["target_account_ref"])
-            account_reason = account_service.inspect_bound_text_model_account(
-                child["provider_binding_id"], identity, old["model"])
-            model_reason, _observed_at, _route = model_catalog_service.inspect_prepared_bound_model(
-                identity, old["model"])
-        except (RuntimeError, ValueError, KeyError):
-            reject("CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
-        if (not registering and child.get("_submission_started") is False and old.get("_length_transfer")
-                and identity == marker["target_account_identity"] and account_reason == "ready"
-                and model_reason == "catalog_unavailable"):
-            reject("CHAT_SUPERSEDE_READ_UNAVAILABLE")
-        if (identity != marker["target_account_identity"] or account_reason != "ready"
-                or model_reason != "listed"):
-            reject("CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
+        check_current_accounts(old, child, registering=registering)
     return old
 
 

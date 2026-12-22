@@ -6789,6 +6789,46 @@ def answered_length_prefixes():
         database.close()
 
 
+def _race_handoff_read_with_claim(monkeypatch, runtime, run):
+    """Hold the account through a concurrent SQLite COMMIT, as in claim_next."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    from threading import Event
+    from services.account_service import account_service
+
+    _, accounts, store, *_ = runtime
+    acquired = Event()
+    writers = []
+    history = program.queued_handoff_context
+
+    def claim():
+        with ExitStack() as guard, store.transaction(busy_timeout_secs=1) as db:
+            store.set_runtime(db, "unrelated-claim", {"ok": True})
+            guard.enter_context(accounts._lock)
+            acquired.set()
+
+    def rebuild(s, db, *args, **kwargs):
+        transfer = history(s, db, *args, **kwargs)
+        if not writers and db.execute("PRAGMA query_only").fetchone()[0]:
+            writers.append(worker.submit(claim))
+            assert acquired.wait(5)
+        return transfer
+
+    def inspect(*_):
+        with accounts._lock:
+            return "ready"
+
+    with ThreadPoolExecutor(1) as worker, monkeypatch.context() as patch:
+        patch.setattr(program, "queued_handoff_context", rebuild)
+        patch.setattr(account_service, "inspect_bound_text_model_account", inspect)
+        result = run()
+        writer, = writers
+        writer.result(timeout=5)
+    with store.connect() as db:
+        assert store.runtime(db, "unrelated-claim") == {"ok": True}
+    return result
+
+
 @pytest.mark.parametrize("case", [
     "normal", "no_first_line", "unavailable", "late", "late_complete", "branch", "changed_answer",
     "not_held", "no_refusal", "departed", "already_saved",
@@ -6808,6 +6848,7 @@ def answered_length_prefixes():
     "registered_new_answer", "registered_changed_input", "registered_foreign_error",
     "catalog_expired", "target_catalog_expired", "length_cold", "registered_cold",
     "registered_pause_race", "registered_answer_race", "registered_concurrent",
+    "registered_lock_order", "execution_lock_order",
     "shared_turns", "shared_mixed", "shared_wrong_digest", "shared_other_file", "shared_changed_request",
     "adopted_order", "read_once", "archive_read_once", "archive_input_changed", "archive_binding_changed",
     "registered_expired", "registered_expired_local", "registered_expired_live",
@@ -7338,6 +7379,7 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
                     assert row(runtime,"text",OWNER,child_id)["status"] == "failed" and not sent and not reads
                     return
         if case not in {"registered_original","registered_target","registered_concurrent","registered_cold",
+                        "registered_lock_order",
                         "registered_expired","registered_expired_local","registered_expired_race"}:
             failed = row(runtime,"text",OWNER,child_id)
             assert not program.recover_waiting_text(text,key,rules=engine)
@@ -7345,7 +7387,10 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
             if case in {"registered_paused","registered_released","registered_foreign_error"}:
                 assert key not in program.waiting_text_keys(store)
             return
-        if case not in {"registered_concurrent","registered_expired_race"}:
+        if case == "registered_lock_order":
+            assert _race_handoff_read_with_claim(monkeypatch, runtime,
+                                                 lambda: program.recover_waiting_text(text, key, rules=engine))
+        elif case not in {"registered_concurrent","registered_expired_race"}:
             assert key in program.waiting_text_keys(store)
             assert program.recover_waiting_text(text,key,rules=engine)
         if case == "registered_cold":
@@ -7386,7 +7431,11 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
         case="normal"
     claim=pool.claim_next()
     assert claim and claim.request_id==child_id
-    pool.execute(claim)
+    if case == "execution_lock_order":
+        _race_handoff_read_with_claim(monkeypatch, runtime, lambda: pool.execute(claim))
+        case = "normal"
+    else:
+        pool.execute(claim)
     delivered=row(runtime,"text",OWNER,child_id)
     if case == "late_complete" or case.startswith(("http_late_", "http_early_")):
         assert not sent and len(reads)==(1 if case.startswith("http_early_") else 2)
