@@ -1944,6 +1944,23 @@ class TextTaskService:
         return meaningful_observation
 
     @classmethod
+    def _original_answer_grew(cls, current, observation):
+        """Only compare output on the same live assistant node of this request."""
+        previous = cls._safe_result_observation(current.get("_original_result_observation"), current)
+        if not previous:
+            return False
+        before = {node["id"]: node for node in previous["nodes"]}
+        for node in observation["nodes"]:
+            old = before.get(node["id"])
+            if (old and old["role"] == node["role"] == "assistant"
+                    and old["content_type"] == node["content_type"]
+                    and not old["end_turn"] and not node["end_turn"]
+                    and node["status"] in {"in_progress", "running"}
+                    and node["text_chars"] > old["text_chars"]):
+                return True
+        return False
+
+    @classmethod
     def _observation_stalled(cls, receipt):
         progress = receipt.get("_result_last_progress_at") or receipt["_result_observation_started_at"]
         return (receipt["_result_no_progress_reads"] >= cls.UNRECOVERABLE_QUALIFIED_READS
@@ -2135,7 +2152,7 @@ class TextTaskService:
                     parent = self.store.runtime(db, current["_product_work_key"])
                     source = self._late_413_original_scope(
                         {**current, "recovery_reason": original["recovery_reason"]},
-                        short_question=bool(missing_attempt and "question" in missing_attempt))
+                        short_question=bool(missing_attempt and "question" in missing_attempt), lookup_only=True)
                     record = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
                     body = self.store.load_input(current["_input_ref"])
                     valid = (same and state == late_original_program and parent == late_original_parent
@@ -2574,7 +2591,14 @@ class TextTaskService:
                 }
                 if lookup.get("checked_both") is True or (checked_both and valid_observation):
                     updated["_listing_original_read"]["checked_both"] = True
-                if updated.get("upstream_outcome") == "unknown" and not resume_live_original:
+                if (incomplete_original and current.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
+                        and updated.get("status") == "unknown" and updated.get("upstream_outcome") == "unknown"
+                        and self._original_answer_grew(current, observation)):
+                    # The proof of a stalled answer is obsolete. Keep the same
+                    # request, read budget and backoff, and let its reader finish.
+                    updated.pop("_attempt_finished_at", None)
+                    updated.pop("_attempt_reason", None)
+                elif updated.get("upstream_outcome") == "unknown" and not resume_live_original:
                     # Preserve the stopped turn, but keep its retry-after.
                     updated.update(_attempt_finished_at=current["_attempt_finished_at"],
                                    _attempt_reason=current["_attempt_reason"])
@@ -3250,7 +3274,7 @@ class TextTaskService:
                         peers = [i for i in ids if i != recovery_target.get("request_message_id")]
                         recovery_target = {**recovery_target, "_clarification_peers": peers}
                     prior_original = (self._late_413_original_scope(
-                                          previous, short_question=bool(marker and "question" in marker))
+                                          previous, short_question=bool(marker and "question" in marker), lookup_only=True)
                                       if listing_check is not None or _explicit_ended_recheck else None)
                     if prior_original:
                         late_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
@@ -6885,12 +6909,25 @@ class TextTaskService:
                 reject()
             return old["model"], old["_queued_transfer"]["messages"]
 
+    def _requeue_verified_handoff(self, db, owner, current):
+        """Retain the same verified, never-sent request and its original binding."""
+        from services.text_account_handoff import review_handoff
+        now = self._now()
+        current.update(status="queued", error_code=None, upstream_outcome="not_sent",
+                       waiting=None, _ready_at=now, _claim_id=None, _claim_until=None)
+        if review_handoff(current):
+            current["_bound_successor_resume_count"] = 1
+        current.pop("finished_at", None)
+        current["_execution_timeline"] = [*current["_execution_timeline"],
+            {"stage": "known_unsent_successor_resumed", "at": now}][-EXECUTION_TIMELINE_LIMIT:]
+        self.store.write_receipt(db, "text", owner, current["request_id"], current)
+
     def submit_account_handoff(self, owner, original_id, payload, *, source, filtered_messages=None):
         """Register one new physical session for the next workbench message."""
         from services.text_account_handoff import (source as handoff_source, _context, _image_context,
             body_from_source, FIELD, validate, _non_text_recognition, original_bound_model_eligibility,
             original_account_target, migration_allowed, UNAVAILABLE_SESSION_MODE, QUEUED_MODE,
-            exhausted_prior_child, registered_new_session, resumable_failed_handoff, review_handoff)
+            exhausted_prior_child, registered_new_session, resumable_failed_handoff)
         from services.account_service import account_service
         from services.product_work import locking_product_conversations
         required = {"client_request_id", "original_input_hash", "target_account_ref",
@@ -6968,15 +7005,7 @@ class TextTaskService:
                                                                code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
                             if resumable_failed_handoff(current, self._now()):
                                 validate(self.store, writer, owner, current, self._now())
-                                current.update(status="queued", error_code=None, upstream_outcome="not_sent",
-                                               waiting=None, _ready_at=self._now(),
-                                               _claim_id=None, _claim_until=None)
-                                if review_handoff(current):
-                                    current["_bound_successor_resume_count"] = 1
-                                current.pop("finished_at", None)
-                                current["_execution_timeline"] = [*current["_execution_timeline"],
-                                    {"stage": "known_unsent_successor_resumed", "at": self._now()}][-EXECUTION_TIMELINE_LIMIT:]
-                                self.store.write_receipt(writer, "text", owner, child["request_id"], current)
+                                self._requeue_verified_handoff(writer, owner, current)
                         self.admission.wake()
                         child = current
                     return {"protocol": "text-account-handoff-v1", "existing": True,
@@ -7666,7 +7695,7 @@ class TextTaskService:
         return float(started) if type(started) in (int, float) and math.isfinite(started) else now
 
     @classmethod
-    def _late_413_original_scope(cls, receipt, *, short_question=False):
+    def _late_413_original_scope(cls, receipt, *, short_question=False, full_chat_replay=False, lookup_only=False):
         """Verify the preceding refusal. A third POST is only an existing shorter question."""
         marker = cls._missing_successor_attempt(receipt)
         if (not marker or marker["state"] != "submitted" or marker.get("result_source") is not None
@@ -7675,6 +7704,12 @@ class TextTaskService:
         prior = marker["prior"]
         timeline = receipt.get("_execution_timeline")
         boundary = {"stage": "missing_successor_resume_reserved", "at": marker["accepted_at"]}
+        # The short question can lose its response after sending. In that
+        # case the stored 413 belongs to its predecessor. Its two siblings
+        # are still useful for reading one late answer from the same GET.
+        interrupted = (lookup_only and short_question and receipt.get("upstream_outcome") == "unknown"
+                       and receipt.get("original_failure_phase") == "runner"
+                       and receipt.get("original_exception_category") == "other")
         if (("_missing_successor_resume" in prior) != short_question
                 or short_question and (not cls._rejected_question_pair(prior)
                     or marker["request_message_id"] == prior["_missing_successor_resume"]["request_message_id"])
@@ -7694,9 +7729,9 @@ class TextTaskService:
                 or receipt.get("recovery_reason") not in ("REQUEST_MESSAGE_NOT_FOUND", "REQUEST_RESULT_INCOMPLETE")
                 or receipt.get("_attempt_reason") != "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
                 or receipt.get("original_http_status") != 413
-                or receipt.get("original_failure_phase") != "stream_open"
-                or (receipt.get("original_exception_category") != "http"
-                    and not (short_question and receipt.get("original_exception_category") == "other"
+                or (not interrupted and receipt.get("original_failure_phase") != "stream_open")
+                or (not interrupted and receipt.get("original_exception_category") != "http"
+                    and not ((short_question or full_chat_replay) and receipt.get("original_exception_category") == "other"
                              and receipt.get("original_upstream_error") in (None, {})))
                 or receipt.get("original_upstream_request_stage") != "conversation"
                 or receipt.get("_submission_started") is not True or receipt.get("_executing") is not False
@@ -7719,7 +7754,14 @@ class TextTaskService:
             headers = [i for i, x in enumerate(events) if x.get("stage") == "response_headers_received"]
             return len(sent) == len(headers) == 1 and sent[0] < headers[0] and events[headers[0]].get("status_code") == 413
         # The nested pair is checked above against its own complete timeline.
-        if (not short_question and not rejected_once(before)) or not rejected_once(after):
+        if interrupted:
+            if any(not isinstance(event, dict) for event in after):
+                return None
+            observed = [event["stage"] for event in after if event.get("stage") in (
+                "send_call_started", "response_headers_received", "first_output", "stream_finished", "artifact_saved")]
+            if observed != ["send_call_started"]:
+                return None
+        elif (not short_question and not rejected_once(before)) or not rejected_once(after):
             return None
         for key in ("request_id", "request_message_id", "_input_ref", "_product_work_key", "_listing_program",
                     "_product_work", "provider_account_identity", "provider_binding_id", "client_conversation_id",

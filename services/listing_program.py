@@ -293,6 +293,71 @@ def resumes_program(store, db, parents, kind, owner, rid, row, texts):
 _ORIGINAL_CHECK_MINUTES = (5, 30, 120, 480)
 
 
+def due_held_image_original(store, db, owner, rid, row, now, *, held=None):
+    """A stopped, unanswered image at the current product step can still arrive late."""
+    from services.generation_completion import original_image_read_blocked
+    from services.pool_admission import _held_listing_turns
+    from services.product_work import current_product_session
+    from services.task_store import image_poll_window
+
+    ended, state = row.get("_attempt_finished_at"), row.get("_completion")
+    key, account = row.get("_product_work_key"), row.get("provider_account_identity")
+    if (type(ended) not in (int, float) or not 0 < ended <= now
+            or not isinstance(state, dict) or state.get("state") != "needs_attention"
+            or state.get("next_at") is not None or state.get("allow_unconfirmed_retry") is not False
+            or state.get("same_request_retry") is not True
+            or any(state.get(k) for k in ("replacement_id", "selected_id", "prepared_input", "quota_history",
+                                          "quota_failover", "read_only_original"))
+            or row.get("status") != "error" or row.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
+            or row.get("_source") != _SOURCE or row.get("id") != rid or row.get("owner_id") != owner
+            or row.get("_route", "chat") != "chat" or row.get("_submission_started") is not True
+            or not row.get("upstream_unfinished") or original_image_read_blocked(row, now)
+            or any(row.get(k) for k in ("_completion_of", "_retired_image_handoff", "_upstream_terminal",
+                    "_forward_protocol", "_image_thread", "_archived_account_exit", "_authoritative_failure_reason",
+                    "data", "result_file_ids", "result_sediment_ids", "_pending_image_result_ids", "_pending_image_output"))
+            or not all(isinstance(row.get(k), str) and row[k].strip() for k in ("client_conversation_id",
+                    "provider_binding_id", "provider_account_identity", "conversation_id", "request_message_id",
+                    "_product_work_key"))):
+        return None
+    if row.get("_listing_program"):
+        if (state.get("reason") != "COMPLETION_SINGLE_OUTPUT_REQUIRED"
+                or row.get("_attempt_reason") not in ("COMPLETION_SINGLE_OUTPUT_REQUIRED", "ORIGINAL_IMAGE_NO_FINAL")
+                or row.get("upstream_submission_started") is not True or row.get("upstream_outcome") != "unknown"):
+            return None
+    elif (state.get("reason") != "COMPLETION_ORIGINAL_END_UNCONFIRMED"
+          or row.get("_attempt_reason") != "ORIGINAL_IMAGE_NO_FINAL" or state.get("bound_retry") is not True
+          or state.get("max_extra_requests") != 0):
+        return None
+    prior = row.get("_listing_original_read", {"checks": 0, "at": ended})
+    if not isinstance(prior, dict):
+        return None
+    count, at = prior.get("checks"), prior.get("at")
+    if (type(count) is not int or not 0 <= count < len(_ORIGINAL_CHECK_MINUTES)
+            or type(at) not in (int, float) or not 0 < at <= now):
+        return None
+    poll, _, _ = image_poll_window(row, now)
+    due = max(ended, at) + _ORIGINAL_CHECK_MINUTES[count] * 60
+    if poll is None or max(due, poll) > now:
+        return None
+    if held is None:
+        held = _held_listing_turns(store, db, key)
+    if held.get((account, key)) != ("image", owner, rid):
+        return None
+    parent = store.runtime(db, key)
+    if (not current_product_session(parent, row) or parent.get("_listing_program") != row.get("_listing_program")
+            or parent["members"][-1].get("step_ref") != (row.get("_product_work") or {}).get("step_ref")):
+        return None
+    if row.get("_listing_program"):
+        program = store.runtime(db, _PROGRAM + key)
+        if (not program or program.get("id") != row["_listing_program"] or program.get("status") != "waiting"
+                or program.get("owner") != owner or not program.get("turns")):
+            return None
+        tail = program["turns"][-1]
+        if (tail.get("kind") != "image" or tail.get("step_ref") != row["_product_work"]["step_ref"]
+                or _turn_ids(tail) != [rid] or tail.get("client", program.get("client")) != row["client_conversation_id"]):
+            return None
+    return count + 1, max(due, poll)
+
 def due_program_original(store, db, owner, rid, row, now):
     """Return the next exact original lookup, never a generation or a new session."""
     from services.pool_admission import unknown_text_result
@@ -699,11 +764,11 @@ def _full_chat_http(old):
         if not isinstance(events, list) or any(not isinstance(e, dict) or e.get("stage") in (
                 "first_output", "stream_finished", "artifact_saved") for e in events):
             return False
-        # Only the final, already shortened POST can have lost its body.
-        # Its 413 headers and the two exact earlier refusals still have to
-        # belong to this question on this chat and parent.
+        # A replay of the identical question can lose its response body,
+        # just like a shortened one. Only the last POST can use its own
+        # headers alone. Every earlier refusal must prove a full chat.
         marker = TextTaskService._missing_successor_attempt(row)
-        header_only = (marker and "question" in marker and detail in (None, {})
+        header_only = (row is old and marker is not None and detail in (None, {})
                        and row.get("original_exception_category") == "other")
         exact = (isinstance(detail, dict) and detail.get("code") == "conversation_too_large"
                  and detail.get("message") == _FULL_CHAT
@@ -717,7 +782,8 @@ def _full_chat_http(old):
                     and sent[1]["stage"] == "response_headers_received" and sent[1].get("status_code") == 413)
         if not marker or not marker.get("submitted_at"):
             return False
-        row = TextTaskService._late_413_original_scope(row, short_question="question" in marker)
+        row = TextTaskService._late_413_original_scope(
+            row, short_question="question" in marker, full_chat_replay=header_only)
         if not row:
             return False
     return False
@@ -930,8 +996,13 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
     rows = _verify_chain(store, db, key, prior)
     _require(rows)
     envelope = store.load_input(state["input"])
-    _require(_digest(envelope) == state["digest"])
+    _require(_digest(envelope) == state["digest"] and envelope.get("program_id") == state["id"]
+             and envelope.get("product_ref") == state["ref"])
     sources = _sources(envelope["media"])
+    # Every shared answer can refer to this same large plan. Reuse just this
+    # invocation's authenticated image order. Each step retains its own hash.
+    verified_plan = (state["input"], state["digest"], envelope["product_ref"],
+                     tuple(item["data"] for item in envelope["media"]))
     messages, refs, images = [], [], []
     screen = None
     for index, (entry, row) in enumerate(zip(prior["turns"], rows, strict=True)):
@@ -944,7 +1015,7 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
             _require(original and original.get("_product_work_key") == key
                      and descriptor.get("originalRequestId") == entry["rid"]
                      and original.get("_listing_program") == state["id"])
-            body = store.load_input(original["_input_ref"])
+            body = store.load_input(original["_input_ref"], verified_plan=verified_plan)
             if entry["kind"] == "image":
                 from services.receipt_inputs import _request_hash
                 _require(_request_hash(body["mode"], body["payload"]) == entry["prepared_input_hash"])
@@ -977,7 +1048,7 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
             continue
         from services.text_task_service import TextTaskService
         digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, row["request_id"])).fetchone()
-        retained = store.load_input(row["_input_ref"])
+        retained = store.load_input(row["_input_ref"], verified_plan=verified_plan)
         _require(digest and TextTaskService._submission_identity(owner, retained) == (row["request_id"], digest[0]))
         # Keep the exact sent message. Older turns used bare image labels
         # and adopted turns already carry their original body.
@@ -994,7 +1065,7 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
         messages.extend([message, {"role":"assistant", "content":row["content"]}])
         refs.append({"request_id":row["request_id"], "input_hash":digest[0],
                      "result_sha256":hashlib.sha256(row["content"].encode()).hexdigest()})
-    body = store.load_input(old["_input_ref"])
+    body = store.load_input(old["_input_ref"], verified_plan=verified_plan)
     from services.text_task_service import TextTaskService
     digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, old["request_id"])).fetchone()
     _require(digest and TextTaskService._submission_identity(owner, body) == (old["request_id"], digest[0]))
@@ -1800,6 +1871,9 @@ def _legacy_waits(db):
             yield key
 
 
+_LENGTH_ACCOUNT_FAILURES = ("CHAT_ACCOUNT_HANDOFF_ORIGINAL_CHANGED", "CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
+
+
 def waiting_text_keys(store):
     # First sends without a physical account belong to ordinary admission.
     # Only a bound queued turn can lose its model or need an account handoff.
@@ -1817,6 +1891,13 @@ def waiting_text_keys(store):
             "AND json_extract(r.receipt,'$._submission_started')=0 "
             "AND nullif(json_extract(r.receipt,'$.provider_account_identity'),'') IS NOT NULL "
             "AND nullif(json_extract(r.receipt,'$.provider_binding_id'),'') IS NOT NULL "
+            "OR (json_extract(r.receipt,'$.status')='failed' "
+            "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify' "
+            "AND json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))=2 "
+            "AND json_extract(p.value,'$.admission_control.slot_held')=1 "
+            "AND json_extract(r.receipt,'$.error_code') IN (?,?) "
+            "AND json_extract(r.receipt,'$.upstream_outcome')='not_sent' "
+            "AND json_type(r.receipt,'$._submission_started')='false') "
             "OR (json_extract(r.receipt,'$.status')='failed' "
             "AND (json_type(r.receipt,'$._missing_successor_resume') IS NULL OR ("
             "json_extract(r.receipt,'$._missing_successor_resume.state')='submitted' "
@@ -1840,7 +1921,7 @@ def waiting_text_keys(store):
             "AND (json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))>1 "
             "OR (json_type(r.receipt,'$._turn_end_evidence')='object' "
             "AND json_type(r.receipt,'$._upstream_terminal') IS NULL)))",
-            (len(_PROGRAM) + 1, _FULL_CHAT, listing_screen.MESSAGE_TOO_LONG))]
+            (len(_PROGRAM) + 1, *_LENGTH_ACCOUNT_FAILURES, _FULL_CHAT, listing_screen.MESSAGE_TOO_LONG))]
 
 
 def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
@@ -2066,12 +2147,24 @@ def _rejected_clarification(text, key, state, old, rules=None):
     return True
 
 
+def _length_model_ready(text, receipt):
+    """A failed turn is absent from normal admission, even after a cold start."""
+    from services.text_account_handoff import original_bound_model_eligibility
+    observed = original_bound_model_eligibility(receipt)
+    if observed.get("reason") == "catalog_unavailable" and not text.admission._stop.is_set():
+        # Use the existing model discovery/cache outside any store transaction.
+        # A route on some other account is not evidence for this conversation.
+        text.admission._types(receipt["model"])
+        observed = original_bound_model_eligibility(receipt)
+    return observed["state"] == "eligible"
+
+
 def _continue_full_chat(text, key, state, old):
     from services.content_filter import check_request, request_text
     from services.text_account_handoff import source, original_account_target, UNAVAILABLE_SESSION_MODE
     owner, rid = state["owner"], old["request_id"]
     target = original_account_target(old)
-    if not target or not text._recovery_due(old, text._now()):
+    if not target or not text._recovery_due(old, text._now()) or not _length_model_ready(text, old):
         return False
     child = _text_handoff_id(state, rid)
     token = _registering.set({"handoff":True, "length":True, "key":key, "state":state, "child":child})
@@ -2094,6 +2187,52 @@ def _continue_full_chat(text, key, state, old):
         return True
     finally:
         _registering.reset(token)
+
+
+def _restore_length_child(text, key, state, child):
+    """A catalog check stopped an already registered question before its first send."""
+    from services.account_exit import _key as archive_key
+    from services.conversation_binding_service import ConversationBindingError
+    from services.text_account_handoff import _idle_failed_handoff, validate
+
+    store, owner, tail = text.store, state["owner"], state["turns"][-1]
+    rid = tail["rid"]
+    if (tail["step"] != _CLARIFY or tail["stage"] != "diagnose" or text.admission._stop.is_set()
+            or not _idle_failed_handoff(child, text._now(), errors=_LENGTH_ACCOUNT_FAILURES)
+            or child.get("conversation_id") or child.get("parent_message_id")
+            or child.get("result_file_ids") or child.get("result_sediment_ids")
+            or child.get("request_id") != _text_handoff_id(state, rid)
+            or tail.get("quota_ids") != [rid, child["request_id"]]
+            or not _length_model_ready(text, child)):
+        return False
+    cid = child["request_id"]
+    with store.connect() as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        original = store.read_receipt(db, "text", owner, rid)
+        parent = store.runtime(db, key)
+        if (not original or not _length_rejected(original)
+                or not current_waiting_text(store, db, owner, cid, child)
+                or not owns_program_place(store, db, None, "text", owner, cid, child)
+                or not text._recovery_due(original, text._now())):
+            return False
+        try:
+            checked = validate(store, db, owner, child, text._now())
+        except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+            return False
+        if not checked.get("_length_transfer"):
+            return False
+    # Only the failed child can change here. Its claim and send paths repeat
+    # the full conversation proof, including the late-answer read.
+    with store.transaction() as db:
+        current = store.read_receipt(db, "text", owner, cid)
+        if (current != child or store.runtime(db, key) != parent or store.runtime(db, _PROGRAM + key) != state
+                or store.read_receipt(db, "text", owner, rid) != original
+                or store.runtime(db, archive_key(original))
+                or text.admission._stop.is_set()):
+            return False
+        text._requeue_verified_handoff(db, owner, current)
+    return True
 
 
 def recover_waiting_text(text, key, *, rules=None):
@@ -2121,6 +2260,8 @@ def recover_waiting_text(text, key, *, rules=None):
             old = store.read_receipt(db, "text", owner, ids[-1])
             from services.account_exit import _key as archive_key
             archived = old and store.runtime(db, archive_key(old))
+    if state and len(ids) == 2 and old and old.get("status") == "failed" and not archived:
+        return _restore_length_child(text, key, state, old)
     if state and len(ids) == 1 and old and old.get("status") == "failed" and not archived:
         if tail["step"] == "source-facts-batch:1":
             return _rejected_screen(text, key, state, old)

@@ -1128,6 +1128,210 @@ def test_twenty_four_started_programs_keep_product_places_across_wait_and_restar
     assert pool.claim_next() is None, "26th product started after only one place was released"
 
 
+def _held_ended_listing_image(runtime, *, legacy=False):
+    from services.generation_completion import GenerationCompletionService
+    from services.work_lifecycle import WorkLifecycleService
+    from test.test_product_work_admission import image_submit
+
+    clock, _, store, pool, text, images = runtime
+    one_slot(runtime)
+    if legacy:
+        image_submit(runtime, "legacy-result", owner=OWNER, source=SOURCE, product=PRODUCT, step="original-image")
+        claim = pool.claim_next()
+    else:
+        begin(runtime)
+        for _ in range(5):
+            series_answer(runtime, next_turn(runtime))
+        claim = next_turn(runtime)
+    assert claim and claim.kind == "image"
+    claim.before_send()
+    original = row(runtime, "image", OWNER, claim.request_id)
+    reason = "COMPLETION_ORIGINAL_END_UNCONFIRMED" if legacy else "COMPLETION_SINGLE_OUTPUT_REQUIRED"
+    finished = clock.now
+    update_receipt(runtime, "image", OWNER, claim.request_id,
+                   status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN", data=[], _claim_until=finished,
+                   upstream_outcome="not_submitted" if legacy else "unknown", upstream_unfinished=True,
+                   upstream_submission_started=not legacy, _submission_started=True, _executing=False, _turn_reserved=False,
+                   _attempt_finished_at=finished, _attempt_reason="ORIGINAL_IMAGE_NO_FINAL" if legacy else reason,
+                   conversation_id=original.get("conversation_id") or "legacy-chat", request_message_id="image-question",
+                   active_attempt_deadline_at=finished, deadline_recovery_started=True, next_poll_at=finished + 5,
+                   _completion={"state": "needs_attention", "reason": reason, "next_at": None, "same_request_retry": True,
+                                "allow_unconfirmed_retry": False, "started_at": finished, "max_extra_requests": int(not legacy),
+                                **({"bound_retry": True} if legacy else {"automatic_failure_retry": True})})
+    completion = GenerationCompletionService(text, images, WorkLifecycleService(text, images, clock=clock), clock=clock)
+    pool.generation_completion = completion
+    return claim.request_id, completion
+
+
+@pytest.mark.parametrize("legacy, result", [(False, "late"), (True, "late"),
+    (False, "not_final"), (False, "foreign"), (False, "other_parent"), (False, "multiple"),
+    (False, "rate_limited"), (True, "not_final")])
+def test_held_ended_image_reads_the_same_late_result_once_and_never_generates(runtime, monkeypatch, legacy, result):
+    from contextlib import nullcontext
+    from services.openai_backend_api import OpenAIBackendAPI
+    from test.test_image_thread_continuity import node, tool_document
+    from unittest.mock import Mock
+    import time
+    import services.image_task_service as image_module
+    from services.account_service import account_service
+    clock, _, store, pool, _, images = runtime
+    rid, completion = _held_ended_listing_image(runtime, legacy=legacy)
+    fake_time = Mock(wraps=time)
+    fake_time.time = clock
+    monkeypatch.setattr(image_module, "time", fake_time)
+    if result == "rate_limited":
+        update_receipt(runtime, "image", OWNER, rid, recovery_no_result_reads=3)
+    before = row(runtime, "image", OWNER, rid)
+    cid = before["conversation_id"]
+    doc, file_id = tool_document(cid, before["request_message_id"], before.get("parent_message_id"))
+    doc["mapping"]["final"] = node("final", "assistant", doc["current_node"], end=True)
+    doc["current_node"] = "final"
+    if result == "not_final":
+        doc["mapping"]["final"]["message"]["end_turn"] = False
+    elif result == "foreign":
+        doc["conversation_id"] = "another-chat"
+    elif result == "other_parent":
+        doc["mapping"][before["request_message_id"]]["parent"] = "another-prompt"
+    elif result == "multiple":
+        parts = doc["mapping"]["image-question-image"]["message"]["content"]["parts"]
+        parts.append({**parts[0], "asset_pointer": "file-service://file_00001111222233334444555566667777"})
+    reads, callbacks, downloads = [], [], []
+
+    class Backend(OpenAIBackendAPI):
+        def __init__(self, **kwargs): pass
+        def _get_conversation(self, conv):
+            reads.append(conv)
+            assert conv == cid
+            if result == "rate_limited" and len(reads) <= 4:
+                error = RuntimeError("come back later")
+                error.status_code, error.retry_after = 429, 3600
+                raise error
+            return doc
+        def _query_backend_tasks(self, **kw): pytest.fail("unrelated task scan")
+        def _poll_image_results(self, *args, **kw): pytest.fail("late result must use only the exact GET")
+        def resolve_conversation_image_urls(self, conv, files, sediments, **kw):
+            assert conv == cid and files == [file_id] and not sediments
+            return ["https://fixture.invalid/late.png"]
+        def download_image_bytes(self, urls):
+            downloads.append(urls)
+            return [IMAGE]
+        def close(self): pass
+
+    def deliver(kind, owner, request_id, fn, receipt):
+        assert (kind, owner, request_id) == ("image", OWNER, rid)
+        callbacks.append(fn)
+        return True
+
+    workers = []
+    monkeypatch.setattr("services.openai_backend_api.OpenAIBackendAPI", Backend)
+    monkeypatch.setattr(account_service, "get_bound_account_identity", lambda key: before["provider_account_identity"])
+    monkeypatch.setattr(account_service, "get_bound_text_access_token", lambda *a, **kw: "fixture")
+    monkeypatch.setattr(account_service, "conversation_binding_lock", lambda *a: nullcontext())
+    monkeypatch.setattr(pool, "_dispatch_original_read", deliver)
+    monkeypatch.setattr(pool, "_start_worker", lambda name, fn, *args: workers.append((fn, args)) or True)
+    pool.recover_one(background=True)
+    assert not callbacks
+    clock.now += 301
+    pool.recover_one(background=True)
+    assert len(callbacks) == 1
+    with ThreadPoolExecutor(max_workers=2) as readers:
+        list(readers.map(lambda _: callbacks[0](OWNER, rid), range(2)))
+    assert len(workers) == 1
+    fn, args = workers.pop()
+    if not legacy and result == "late":
+        # Simulate a lost cleanup write after the image transaction committed.
+        update = pool.update_claim
+        def lose_cleanup(context, **changes):
+            if changes != {"_executing": False}:
+                update(context, **changes)
+        monkeypatch.setattr(pool, "update_claim", lose_cleanup)
+    fn(*args)
+    if result == "rate_limited":
+        for attempt in range(4):
+            failed = row(runtime, "image", OWNER, rid)
+            assert failed["_listing_original_read"] == {"checks": 0, "at": clock.now}
+            assert failed["recovery_retry_after_seconds"] == 3600 and failed["upstream_unfinished"]
+            assert not failed.get("data") and failed["_completion"] == before["_completion"]
+            clock.now += 3599
+            pool.recover_one(background=True)
+            assert len(callbacks) == attempt + 1
+            clock.now += 1
+            pool.recover_one(background=True)
+            assert len(callbacks) == attempt + 2
+            callbacks[-1](OWNER, rid)
+            fn, args = workers.pop()
+            fn(*args)
+    completion.process_one()
+    after = row(runtime, "image", OWNER, rid)
+    assert after["_listing_original_read"] == {"checks": int(result != "foreign"), "at": clock.now}
+    if result not in ("late", "rate_limited"):
+        assert reads == [cid] and not downloads and not after.get("result_file_ids")
+        assert after["status"] == "error" and not after.get("data") and not program.ready_keys(store)
+        assert after["_completion"] == before["_completion"] and after["request_message_id"] == before["request_message_id"]
+        pool.recover_one(background=True)
+        assert len(callbacks) == 1
+        return
+    assert reads == [cid] * (5 if result == "rate_limited" else 1) and len(downloads) == 1
+    assert after["status"] == "success", (after.get("error_code"), after.get("last_recovery_failure"))
+    assert after["parent_message_id"] == "final" and after["result_file_ids"] == [file_id]
+    assert after["_completion"]["selected_id"] == rid
+    assert not after["_completion"].get("replacement_id")
+    for field in ("id", "provider_account_identity", "provider_binding_id", "client_conversation_id",
+                  "conversation_id", "request_message_id", "_input_ref", "request_hash"):
+        assert after[field] == before[field]
+    pool.recover_one(background=True)
+    assert len(callbacks) == len(reads) and not after["_executing"]
+    if not legacy:
+        review = next_turn(runtime)
+        assert review.kind == "text" and row(runtime, "text", OWNER, review.request_id)["parent_message_id"] == "final"
+        series_answer(runtime, review)
+        assert next_turn(runtime) is None
+        assert program.read(store, OWNER, PRODUCT)["state"] == "completed"
+
+
+@pytest.mark.parametrize("change", ["pause", "released", "disabled", "lease", "retry_after", "complete",
+    "replacement", "other_member", "changed_account", "other_step", "no_message", "other_session",
+    "wrong_program", "exhausted", "changed_status"])
+def test_held_ended_image_rechecks_current_product_when_dispatch_is_delayed(runtime, monkeypatch, change):
+    clock, _, store, pool, _, images = runtime
+    rid, _ = _held_ended_listing_image(runtime)
+    clock.now += 301
+    callbacks = []
+    def collect(kind, owner, request_id, callback, _):
+        callbacks.append(callback)
+        return True
+    monkeypatch.setattr(pool, "_dispatch_original_read", collect)
+    pool.recover_one(background=True)
+    assert len(callbacks) == 1
+    with store.transaction() as db:
+        image = store.read_receipt(db, "image", OWNER, rid)
+        key = image["_product_work_key"]
+        parent = store.runtime(db, key)
+        if change == "pause": parent["admission_control"]["state"] = "paused"
+        if change == "released": parent["admission_control"]["slot_held"] = False
+        if change == "disabled": image["_recovery_suppressed"] = True
+        if change == "lease": image["_claim_until"] = clock.now + 60
+        if change == "retry_after":
+            image.update(recovery_retry_after_seconds=3600, next_poll_at=clock.now + 2400,
+                         recovery_error_code="RECOVERY_RATE_LIMITED")
+        if change == "complete": image["_completion"]["selected_id"] = rid
+        if change == "replacement": image["_completion"]["replacement_id"] = "someone"
+        if change == "other_member": parent["members"][-1]["request_id"] = "other"
+        if change == "changed_account": image["provider_account_identity"] = "different"
+        if change == "other_step": image["_product_work"]["step_ref"] = "other-step"
+        if change == "no_message": image["request_message_id"] = ""
+        if change == "other_session": image["client_conversation_id"] = "foreign"
+        if change == "wrong_program": image["_listing_program"] = "another"
+        if change == "exhausted": image["_listing_original_read"] = {"checks": 4, "at": clock.now - 1}
+        if change == "changed_status": image["status"] = "running"
+        store.set_runtime(db, key, parent)
+        store.write_receipt(db, "image", OWNER, rid, image)
+    before = row(runtime, "image", OWNER, rid)
+    monkeypatch.setattr(pool, "_start_worker", lambda *args: pytest.fail("must recheck before a GET"))
+    callbacks[0](OWNER, rid)
+    assert row(runtime, "image", OWNER, rid) == before
+
+
 def test_no_ten_second_handoff_between_text_image_and_review_and_release_on_completion(runtime):
     pool = one_slot(runtime)
     begin(runtime)
@@ -6225,6 +6429,61 @@ def test_running_original_recheck_revokes_old_no_final_on_program_lane(runtime,s
     assert final['status']=='succeeded' and final['content']=='{\"received\":true}'
     assert program.ready_keys(store)==[original['_product_work_key']] and sent==[ORIGINAL]
 
+@pytest.mark.usefixtures("program_clocks")
+@pytest.mark.parametrize("case", ["more", "expired_claim", "unchanged", "shorter", "partial", "other_node", "queued"])
+def test_last_program_read_recognizes_new_output_on_stalled_original(runtime, case):
+    from services.conversation_binding_service import ConversationBindingService
+    from test.test_unknown_turn_recovery import document
+
+    original, sent, backend = stopped_program_turn(runtime, reason="ORIGINAL_RESULT_INCOMPLETE", status="unknown")
+    clock, _, store, pool, text, _ = runtime
+    final_reader, reads = text.recovery_reader, []
+    prior = {"_claim_id": "old-sender", "_claim_until": clock.now - 1} if case == "expired_claim" else {}
+    update_receipt(runtime, "text", OWNER, ORIGINAL, recovery_reason="REQUEST_RESULT_INCOMPLETE", **prior)
+
+    def running(receipt):
+        reads.append(receipt["request_id"])
+        doc = document(receipt)
+        user = doc["mapping"][receipt["request_message_id"]]
+        user["parent"] = receipt.get("request_parent_message_id") or receipt["parent_message_id"]
+        if case == "other_node" and len(reads) == 4:
+            alternate = doc["mapping"].pop(doc["current_node"])
+            doc["current_node"] = alternate["message"]["id"] = "alternate"
+            doc["mapping"]["alternate"] = alternate
+        msg = doc["mapping"][doc["current_node"]]["message"]
+        variant = case if len(reads) == 4 else "unchanged"
+        status = {"partial": "finished_partial_completion", "queued": "queued"}.get(variant, "in_progress")
+        part = {"unchanged": "thinking", "shorter": "th"}.get(variant, "thinking longer")
+        msg.update(status=status, end_turn=False, channel="analysis", content={"content_type": "text", "parts": [part]})
+        return ConversationBindingService._read_text_request_result(backend, receipt, document=doc)
+
+    text.recovery_reader = running
+    for index, minutes in enumerate((5, 30, 120, 480), 1):
+        clock.now += minutes * 60
+        pool.recover_one()
+        saved = row(runtime, "text", OWNER, ORIGINAL)
+        assert reads == [ORIGINAL] * index and saved["_listing_original_read"]["checks"] == index
+    assert not program.ready_keys(store)
+    text.recovery_reader = final_reader
+    if case in {"more", "expired_claim"}:
+        assert not saved.get("_attempt_finished_at")
+        assert saved["recovery_next_at"] > clock.now
+        clock.now = saved["recovery_next_at"] - 1
+        pool.recover_one()
+        assert not program.ready_keys(store)
+        clock.now = saved["recovery_next_at"]
+        pool.recover_one()
+        done = row(runtime, "text", OWNER, ORIGINAL)
+        assert done["status"] == "succeeded" and done["content"] == '{"received":true}'
+        assert program.ready_keys(store) == [original["_product_work_key"]]
+    else:
+        assert saved["_attempt_reason"] == "ORIGINAL_RESULT_INCOMPLETE"
+        clock.now += 24 * 3600
+        pool.recover_one()
+        assert not program.ready_keys(store)
+    assert sent == [ORIGINAL] and not backend.session.post.called
+
+
 @pytest.mark.usefixtures('program_clocks')
 def test_foreign_active_current_node_does_not_reopen_or_spend_observation(runtime):
     from services.conversation_binding_service import ConversationBindingService
@@ -6487,16 +6746,39 @@ def test_twenty_five_saved_rounds_and_one_clarification_recheck_without_submissi
     assert program.certificate(store,OWNER,PRODUCT)['state']=='skipped'
 
 
+@pytest.fixture(scope="module")
+def answered_length_prefixes():
+    """Build the same 11 saved replies once per media variant. Never share a live task store."""
+    snapshots = {}
+    yield snapshots
+    for database, _, _ in snapshots.values():
+        database.close()
+
+
 @pytest.mark.parametrize("case", [
     "normal", "no_first_line", "unavailable", "late", "late_complete", "branch", "changed_answer",
     "not_held", "no_refusal", "departed", "already_saved",
     "http_one", "http_two", "http_three", "http_late_first", "http_late_second", "http_late_short",
     "http_early_first", "http_early_second", "http_early_short",
     "http_read_first", "http_read_second", "http_read_short", "http_read_alias", "http_read_drift",
+    "http_read_runner_first", "http_read_runner_second", "http_read_runner_short",
+    "http_read_runner_alias", "http_read_runner_drift", "http_read_runner_active",
+    "http_read_runner_absent", "http_read_runner_unsent", "http_read_runner_unrelated",
     "http_two_answers", "http_dangling", "http_missing_body", "http_explicit_conflict", "http_last_headers_only",
+    "http_repeat_headers", "http_early_headers_first", "http_late_headers_second",
+    "http_repeat_no_proof", "http_repeat_wrong_header", "http_repeat_conflict",
+    "http_repeat_missing_header", "http_runner_inherited",
     "http_duplicate_id", "http_rebound", "http_output", "http_live_read", "http_wrong_header",
+    "registered_original", "registered_target", "registered_missing_catalog",
+    "registered_sent", "registered_paused", "registered_released", "registered_lease",
+    "registered_new_answer", "registered_changed_input", "registered_foreign_error",
+    "catalog_expired", "target_catalog_expired", "length_cold", "registered_cold",
+    "registered_pause_race", "registered_answer_race", "registered_concurrent",
+    "shared_turns", "shared_mixed", "shared_wrong_digest", "shared_other_file", "shared_changed_request",
 ])
-def test_length_refusal_continues_only_the_unanswered_clarification(runtime, monkeypatch, bound_chat, case):
+def test_length_refusal_continues_only_the_unanswered_clarification(
+    runtime, monkeypatch, bound_chat, case, answered_length_prefixes,
+):
     """SSE refusal of the one follow-up: 11 historical turns remain evidence, no resend."""
     import json, uuid
     from services.account_service import account_service
@@ -6508,7 +6790,10 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
     ids = [ORIGINAL] + [str(uuid.uuid5(uuid.UUID(ORIGINAL), f"length-prior-{i}")) for i in range(1, 11)]
     plan["procurement_turns"] = procurement_turns(JOB, ids)
     media = [{**MEDIA, "sourceImageRef":f"wb-{j}", "url":f"https://example.invalid/{j}"} for j in range(16)]
-    plan["media"] = [{**item, "data":"data:image/png;base64," + base64.b64encode(IMAGE).decode()} for item in media]
+    sample = IMAGE * 80 if case.startswith("shared_") else IMAGE
+    for item in media:
+        item["sha256"] = hashlib.sha256(sample).hexdigest()
+    plan["media"] = [{**item, "data":"data:image/png;base64," + base64.b64encode(sample).decode()} for item in media]
     groups = [media[n*2:n*2+2] if n<5 else [media[n+5]] for n in range(11)]
     assert [x["sourceImageRef"] for group in groups for x in group] == [x["sourceImageRef"] for x in media]
     monkeypatch.setitem(globals(), "PLAN", plan)
@@ -6525,18 +6810,34 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
         return {"state": "next", "step": {"stage": "diagnose", "stepId": "source-facts:clarify",
                   "images": [], "prompt": "Using the original evidence, return the missing SKU judgments."}}
     pool.listing_executor = program.ListingExecutor(text, images, engine)
-    begin(runtime)
-    claims=[]
-    for n in range(11):
-        claim=next_turn(runtime, engine)
-        assert claim and claim.request_id == ids[n]
-        claims.append(claim.request_id)
-        series_answer(runtime, claim, last_answer if n==10 else f"本批次 {n+1} 已保存的原判断。")
+    if sample not in answered_length_prefixes:
+        import sqlite3
+        begin(runtime)
+        for n in range(11):
+            claim = next_turn(runtime, engine)
+            assert claim and claim.request_id == ids[n]
+            series_answer(runtime, claim, last_answer if n == 10 else f"本批次 {n+1} 已保存的原判断。")
+        snapshot = sqlite3.connect(":memory:")
+        with store.connect() as db:
+            db.backup(snapshot)
+        inputs = {f.name: f.read_bytes() for f in store.input_dir.iterdir()}
+        answered_length_prefixes[sample] = snapshot, inputs, clock.now
+    else:
+        snapshot, inputs, clock.now = answered_length_prefixes[sample]
+        with store.connect() as db:
+            snapshot.backup(db)
+        store.input_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name, data in inputs.items():
+            path = store.input_dir / name
+            with path.open("xb") as file:
+                file.write(data)
+            path.chmod(0o600)
     key, = program.ready_keys(store)
     with store.connect() as db:
         state = store.runtime(db, program._PROGRAM+key)
         saved = program._verify_chain(store, db, key, state)
     assert len(saved)==11 and all(x["status"]=="succeeded" for x in saved)
+    assert [x["request_id"] for x in saved] == ids
     assert len({x["provider_account_identity"] for x in saved})==1
     assert {x["conversation_id"] for x in saved}=={"first-chat"}
     for n, prior in enumerate(saved):
@@ -6576,7 +6877,8 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
                       original_exception_category="http", original_upstream_request_stage="conversation",
                       original_upstream_error={"code":"conversation_too_large","message":program._FULL_CHAT},
                       original_upstream_error_form="detail", _execution_timeline=timeline[:3]+headers)
-        for number in range(1, {"http_one":1, "http_two":2}.get(case,3)):
+        repeat = case.startswith("http_repeat_") or case in {"http_early_headers_first", "http_late_headers_second"}
+        for number in range(1, 2 if repeat else {"http_one":1, "http_two":2}.get(case,3)):
             clock.now += 1
             if number == 2:
                 before["_listing_original_read"] = {"checks": 2, "at": clock.now-1, "checked_both": True}
@@ -6592,9 +6894,32 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
             before.pop("_listing_original_read",None)
         if case=="http_missing_body":
             before["_missing_successor_resume"]["prior"]["_missing_successor_resume"]["prior"].pop("original_upstream_error")
-        if case=="http_last_headers_only":
+        if case=="http_last_headers_only" or repeat:
             before["original_upstream_error"] = {}
             before["original_exception_category"] = "other"
+        if repeat:
+            before["recovery_no_result_reads"] = 3
+            # A replay with no body never proves a second invitation to
+            # shorten the question. Only the original full-chat refusal does.
+            assert not text._late_413_original_scope(before)
+            if case == "http_repeat_no_proof":
+                before["_missing_successor_resume"]["prior"].pop("original_upstream_error")
+            if case == "http_repeat_wrong_header":
+                before["_execution_timeline"][-1] = {**headers[-1], "status_code":429}
+            if case == "http_repeat_conflict":
+                before["original_upstream_error"] = {"code":"invalid_image"}
+            if case == "http_repeat_missing_header":
+                before["_execution_timeline"].pop()
+        if case == "http_runner_inherited" or case.startswith("http_read_runner_"):
+            # The last reservation inherited the prior error but the latest
+            # send did not receive its own headers.
+            before.update(original_failure_phase="runner", original_exception_category="other")
+            before["_execution_timeline"].pop()
+            if case == "http_read_runner_unsent":
+                before["_execution_timeline"].pop()
+            if case == "http_read_runner_unrelated":
+                before["_missing_successor_resume"]["prior"]["conversation_id"]="unrelated"
+            assert not program._length_rejected(before)
         if case=="http_explicit_conflict":
             before["original_upstream_error"]={"code":"invalid_image"}
         if case=="http_duplicate_id":
@@ -6611,7 +6936,8 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
             store.write_receipt(db,"text",OWNER,rid,before)
         clock.now += 350
         if case in {"http_missing_body", "http_explicit_conflict", "http_duplicate_id", "http_rebound",
-                    "http_output", "http_live_read", "http_wrong_header"}:
+                    "http_output", "http_live_read", "http_wrong_header", "http_repeat_no_proof",
+                    "http_repeat_wrong_header", "http_repeat_conflict", "http_repeat_missing_header", "http_runner_inherited"}:
             assert not program._length_rejected(before)
             assert not program.recover_waiting_text(text,key,rules=engine)
             assert not pool.claim_next()
@@ -6631,17 +6957,22 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
     if case.startswith("http_read_"):
         import services.conversation_binding_service as binding
         from test.test_unknown_turn_recovery import document
-        selected = users[{"http_read_first":0,"http_read_short":2}.get(case,1)]
+        selected = users[{"first":0,"short":2}.get(case.split("_")[-1],1)]
         calls = []
         def lookup(backend, conversation, **kwargs):
             calls.append(conversation)
+            if case=="http_read_runner_absent":
+                return deepcopy(doc)
             late = {**document({**before,"request_message_id":selected}), "is_archived":False}
             late["mapping"][parent] = {**doc["mapping"][parent],"children":[selected]}
             late["mapping"][selected]["parent"] = parent
             late["mapping"][late["current_node"]]["message"]["content"]["parts"]=["late decision"]
-            if case=="http_read_alias":
+            if case.endswith("_alias"):
                 late["mapping"]["another"]={"message":{"id":users[0],"author":{"role":"user"}}}
-            if case=="http_read_drift":
+            if case=="http_read_runner_active":
+                late["mapping"][users[2]]={"parent":parent,"message":{"id":users[2],"author":{"role":"user"}}}
+                late["mapping"][parent]["children"].append(users[2])
+            if case.endswith("_drift"):
                 update_receipt(runtime,"text",OWNER,rid,provider_account_identity="someone-else")
             return late
         bound_chat.accounts.get_bound_account_identity.return_value=bound
@@ -6651,8 +6982,12 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
         assert calls==["first-chat"]
         answer=row(runtime,"text",OWNER,rid)
         assert not pool.claim_next()
-        if case in {"http_read_alias","http_read_drift"}:
+        if case.endswith(("_alias","_drift","_active","_absent","_unsent","_unrelated")):
             assert answer["status"]!="succeeded" and not program.ready_keys(store)
+            if case.startswith("http_read_runner_"):
+                assert not program._length_rejected(answer)
+                assert not program.recover_waiting_text(text,key,rules=engine)
+                assert not pool.claim_next()
             return
         assert answer["status"]=="succeeded" and program.ready_keys(store)==[key]
         assert answer["_turn_end_evidence"]["request_message_id"]==selected
@@ -6708,7 +7043,61 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
             assert store.runtime(db, program._PROGRAM + key) == waiting
         assert pool.claim_next() is None
         return
+    if case.startswith("shared_"):
+        from services.listing_media import share_saved
+        with store.connect() as db:
+            current = store.runtime(db, program._PROGRAM + key)
+            parent = store.runtime(db, key)
+            expected = program.queued_handoff_context(store, db, OWNER, before, parent, length=True)
+        for turn_id in ids[::2] if case == "shared_mixed" else ids:
+            assert share_saved(store, ("text", OWNER, turn_id))[0] == "shared"
+        load = store._packed_input
+        opened = []
+        def count_input(name, *args):
+            value = load(name, *args)
+            opened.append(name)
+            if name == saved[2]["_input_ref"]:
+                assert value[0] == "listing_step"
+                if case == "shared_wrong_digest":
+                    value[1][2] = "0" * 64
+                elif case == "shared_other_file":
+                    value[1][1] = current["turns"][0]["descriptor"]
+                elif case == "shared_changed_request":
+                    value[1][4] = "1" * 64
+            return value
+        with monkeypatch.context() as patch, store.connect() as db:
+            patch.setattr(store, "_packed_input", count_input)
+            if case in {"shared_wrong_digest", "shared_other_file", "shared_changed_request"}:
+                with pytest.raises(ValueError, match="invalid listing picture reference"):
+                    program.queued_handoff_context(store, db, OWNER, before, parent, length=True)
+                return
+            assert program.queued_handoff_context(store, db, OWNER, before, parent, length=True) == expected
+            assert opened.count(current["input"]) == 1
+            snap = {}
+            store.load_input(saved[2]["_input_ref"], snapshot=lambda name, stream: snap.setdefault(name, stream.read()),
+                             verified_plan=(current["input"], current["digest"], PRODUCT, ()))
+            assert set(snap) == {current["input"], saved[2]["_input_ref"]}
+            assert all(data == (store.input_dir / name).read_bytes() for name, data in snap.items())
+            assert program.queued_handoff_context(store, db, OWNER, before, parent, length=True) == expected
+            assert opened.count(current["input"]) == 3
+        case = "normal"
+    def cold_directory():
+        calls = []
+        get_types = pool._types
+        def inspect(*_):
+            return ("listed", clock.now, None) if calls else ("catalog_unavailable", None, None)
+        def renew(model):
+            calls.append(model)
+            return get_types(model)
+        monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", inspect)
+        monkeypatch.setattr(pool, "_types", renew)
+        return calls
+    if case == "length_cold":
+        refreshes = cold_directory()
     assert program.recover_waiting_text(text, key, rules=engine)
+    if case == "length_cold":
+        assert refreshes == [before["model"]]
+        case = "normal"
     assert not program.recover_waiting_text(text, key, rules=engine)
     with store.connect() as db:
         after = store.runtime(db, program._PROGRAM + key)
@@ -6780,6 +7169,108 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
     monkeypatch.setattr(binding,"conversation_events",events)
     text.runner=bound_chat.service.complete_text
     pool.register("text", lambda ctx, raw:text._run(ctx.owner,ctx.request_id,raw))
+    if case.startswith("registered_"):
+        # A previous process registered the correct new chat but could not
+        # verify the account at execution time. Nothing reached the wire.
+        why = ("CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE" if case == "registered_target"
+               else "CHAT_ACCOUNT_HANDOFF_ORIGINAL_CHANGED")
+        history = [{"stage": part, "at": clock.now}
+                   for part in ("accepted", "execution_claimed", "pre_submit_failure", "task_finished")]
+        if case == "registered_sent":
+            history.insert(-1, {"stage": "send_call_started", "at": clock.now})
+        if case == "registered_foreign_error":
+            why = "CHAT_ACCOUNT_HANDOFF_CONFLICT"
+        update_receipt(runtime, "text", OWNER, child_id, status="failed", error_code=why,
+                       upstream_outcome="not_sent", _submission_started=False, _claim_id=None,
+                       _claim_until=0, _executing=False, _turn_reserved=False, finished_at=clock.now,
+                       _execution_timeline=history)
+        if case in {"registered_paused", "registered_released"}:
+            with store.transaction() as db:
+                parent_row = store.runtime(db, key)
+                parent_row["admission_control"].update(
+                    {"slot_held": False} if case == "registered_released" else {"state": "paused"})
+                store.set_runtime(db, key, parent_row)
+        if case == "registered_lease":
+            update_receipt(runtime,"text",OWNER,child_id,_claim_id="other",_claim_until=clock.now+90)
+        if case == "registered_new_answer":
+            update_receipt(runtime,"text",OWNER,rid,content="late",status="succeeded",_upstream_terminal=True)
+        if case == "registered_changed_input":
+            update_receipt(runtime,"text",OWNER,child_id,_input_ref=before["_input_ref"])
+        if case == "registered_missing_catalog":
+            monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                                lambda *_: ("catalog_unavailable", None, None))
+        if case == "registered_cold":
+            refreshes = cold_directory()
+        if case in {"registered_pause_race", "registered_answer_race", "registered_concurrent"}:
+            from threading import Barrier
+            barrier = Barrier(2)
+            transaction = text.store.transaction
+            def raced(*args, **kwargs):
+                if case == "registered_pause_race":
+                    with transaction() as db:
+                        parent_row = store.runtime(db, key)
+                        parent_row["admission_control"]["state"] = "paused"
+                        store.set_runtime(db, key, parent_row)
+                elif case == "registered_answer_race":
+                    with transaction() as db:
+                        late = store.read_receipt(db, "text", OWNER, rid)
+                        late.update(content="late", status="succeeded", _upstream_terminal=True)
+                        store.write_receipt(db, "text", OWNER, rid, late)
+                else:
+                    barrier.wait(5)
+                return transaction(*args, **kwargs)
+            with monkeypatch.context() as patch:
+                patch.setattr(text.store, "transaction", raced)
+                if case == "registered_concurrent":
+                    with ThreadPoolExecutor(2) as observers:
+                        results = list(observers.map(lambda _: program.recover_waiting_text(text, key, rules=engine), range(2)))
+                    assert sorted(results) == [False, True]
+                else:
+                    assert not program.recover_waiting_text(text, key, rules=engine)
+                    assert row(runtime,"text",OWNER,child_id)["status"] == "failed" and not sent and not reads
+                    return
+        if case not in {"registered_original","registered_target","registered_concurrent","registered_cold"}:
+            failed = row(runtime,"text",OWNER,child_id)
+            assert not program.recover_waiting_text(text,key,rules=engine)
+            assert row(runtime,"text",OWNER,child_id)==failed and not sent and not reads
+            if case in {"registered_paused","registered_released","registered_foreign_error"}:
+                assert key not in program.waiting_text_keys(store)
+            return
+        if case != "registered_concurrent":
+            assert key in program.waiting_text_keys(store)
+            assert program.recover_waiting_text(text,key,rules=engine)
+        if case == "registered_cold":
+            assert refreshes == [before["model"]]
+        assert not program.recover_waiting_text(text,key,rules=engine)
+        revived = row(runtime,"text",OWNER,child_id)
+        assert revived["status"]=="queued" and not sent and not reads
+        for field in ("request_message_id","_input_ref","_product_work","_text_account_handoff",
+                      "provider_binding_id","provider_account_identity","client_conversation_id"):
+            assert revived[field]==child[field]
+        assert store.load_input(revived["_input_ref"]) == body
+        with store.connect() as db:
+            assert store.runtime(db,program._PROGRAM+key)==after
+            assert store.read_receipt(db,"text",OWNER,rid)==before
+        case="normal"
+    if case in {"catalog_expired","target_catalog_expired"}:
+        claim=pool.claim_next()
+        assert claim and claim.request_id==child_id
+        checks = []
+        def stale(*args):
+            checks.append(args)
+            if len(checks)==1 and case=="target_catalog_expired":
+                return "listed",clock.now,None
+            return "catalog_unavailable",None,None
+        monkeypatch.setattr(model_catalog_service,"inspect_prepared_bound_model",stale)
+        pool.execute(claim)
+        waiting=row(runtime,"text",OWNER,child_id)
+        assert not sent and not reads and checks
+        assert waiting["status"]=="queued" and waiting["_submission_started"] is False
+        assert waiting["error_code"]=="CHAT_SUPERSEDE_READ_UNAVAILABLE"
+        assert waiting["request_message_id"]==child["request_message_id"]
+        monkeypatch.setattr(model_catalog_service,"inspect_prepared_bound_model",lambda *_: ("listed",clock.now,None))
+        clock.now+=text.RECOVERY_BASE_BACKOFF_SECONDS+1
+        case="normal"
     claim=pool.claim_next()
     assert claim and claim.request_id==child_id
     pool.execute(claim)
@@ -6811,7 +7302,7 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
         return
     assert row(runtime,"text",OWNER,rid)==before
     assert len(reads)==(1 if case=="unavailable" else 2), (delivered.get("error_code"),delivered.get("_attempt_reason"))
-    if case not in {"normal", "no_first_line", "http_one", "http_two", "http_three", "http_last_headers_only"}:
+    if case not in {"normal", "no_first_line", "http_one", "http_two", "http_three", "http_last_headers_only", "http_repeat_headers"}:
         assert sent==[]
         return
     assert sent==[child["request_message_id"]]

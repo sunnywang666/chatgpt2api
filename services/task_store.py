@@ -1328,7 +1328,7 @@ class TaskStore:
                 snapshot(name, handle.buffer)
             return packed
 
-    def load_input(self, name, *, read_json=json.load, snapshot=None):
+    def load_input(self, name, *, read_json=json.load, snapshot=None, verified_plan=None):
         packed = self._packed_input(name, read_json, snapshot)
         if isinstance(packed, list) and packed[:1] == ["listing_step"]:
             from services.receipt_inputs import restore_listing_step
@@ -1339,7 +1339,10 @@ class TaskStore:
 
             if len(packed) != 2:
                 raise ValueError("invalid listing step")
-            return restore_listing_step(packed[1], source, _unpack, LISTING_STREAM_LIMIT)
+            # A backup still needs the source's actual file, even if its
+            # pictures have already been verified by the current reader.
+            return restore_listing_step(packed[1], source, _unpack, LISTING_STREAM_LIMIT,
+                                        verified_plan=verified_plan if snapshot is None else None)
         return _unpack_input(packed)
 
     def create_output(self):

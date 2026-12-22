@@ -227,14 +227,18 @@ def listing_image_urls(body):
                     yield part["image_url"]
 
 
-def restore_listing_step(record, read_original, unpack, limit):
+def restore_listing_step(record, read_original, unpack, limit, *, verified_plan=None):
     """Resolve references only at image positions. Never fetch or resubmit a request."""
     import base64
 
     try:
         _listing_check(isinstance(record, list) and len(record) == 6)
         source_kind, name, source_hash, kind, request_hash, packed = record
-        ref, pictures = listing_pictures(read_original(name), source_kind, source_hash)
+        if verified_plan is not None and source_kind == "plan" and name == verified_plan[0]:
+            _listing_check(source_hash == verified_plan[1])
+            ref, pictures = verified_plan[2:]
+        else:
+            ref, pictures = listing_pictures(read_original(name), source_kind, source_hash)
         body = unpack(packed)
         expanded = 0
 
