@@ -3732,6 +3732,20 @@ class PoolAdmission:
                  recovery_last_read_error=None, recovery_phase=None, recovery_requires_new_conversation=False)
         r.pop("_recovery_conversation_scan", None)
 
+    def _unopened_program_reservation(self, db, owner, request_id, r, now):
+        # The earlier POST belongs to the original node. An interrupted
+        # preparer can leave its *new* reservation in unknown until expiry.
+        # original_send_uncertain separately verifies the reservation and all
+        # events after it. Only the current in-slot turn can resume here.
+        from services.listing_program import owns_program_place
+        scan = r.get("_recovery_conversation_scan") or {}
+        return (r.get("error_code") == "CONVERSATION_OUTCOME_UNKNOWN"
+                and r.get("_executing") is True and r.get("_turn_reserved") is False
+                and not r.get("_paused") and not r.get("_recovery_suppressed")
+                and not r.get("_original_result_observation") and isinstance(scan, dict) and not scan.get("matches")
+                and not r.get("recovery_claim_id") and recovery_lease_available(r, now)
+                and owns_program_place(self.store, db, None, "text", owner, request_id, r))
+
     def _recover_claims(self, db, receipts, now):
         from services.text_task_service import TextTaskService
         for kind, owner, request_id, r in receipts:
@@ -3757,7 +3771,9 @@ class PoolAdmission:
                 self.store.write_receipt(db, kind, owner, request_id, r)
                 continue
             unopened = (kind == "text" and r.get("status") == "unknown" and r.get("_claim_id")
-                        and self._unopened_listing(db, r, now) and not original_send_uncertain(kind, r))
+                        and (self._unopened_program_reservation(db, owner, request_id, r, now)
+                             if "_missing_successor_resume" in r else self._unopened_listing(db, r, now))
+                        and not original_send_uncertain(kind, r))
             if kind == "text" and not unopened and TextTaskService._end_execution_wait(r, now):
                 self.store.write_receipt(db, kind, owner, request_id, r)
             if not r.get("_claim_id"):

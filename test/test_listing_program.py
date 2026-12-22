@@ -3330,6 +3330,68 @@ def test_only_proven_message_too_long_can_use_the_existing_screen_batches(runtim
         assert not row(runtime,"text",OWNER,rid).get("_missing_successor_resume")
 
 
+@pytest.mark.parametrize("condition", [
+    "expired", "live", "reading", "paused", "outside", "other_tail", "sent", "moved", "answer", "seen",
+])
+def test_expired_reserved_screen_reuses_the_unsent_turn_only_in_its_own_slot(runtime, condition):
+    from services.request_context import AdmissionLost
+
+    clock, _, store, pool, text, _ = runtime
+    key, rid, original = _screen_rejection(runtime)
+    assert program.recover_waiting_text(text, key)
+    stale = pool.claim_next()
+    assert stale and stale.request_id == rid
+    claimed = stale.receipt()
+    marker = claimed["_missing_successor_resume"]
+    assert marker["prior"] == original and marker["state"] == "reserved"
+    # A preparer may be interrupted after writing the error but before its
+    # finally block has released the expired claim. The old POST is historical.
+    patch = dict(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN", upstream_outcome="unknown",
+                 _claim_until=clock.now - 1, _executing=True, _turn_reserved=False, recovery_next_at=None,
+                 original_failure_phase="runner", original_exception_category="other")
+    if condition == "live":
+        patch["_claim_until"] = clock.now + 90
+    if condition == "reading":
+        patch.update(recovery_claim_id="reading", recovery_lease_until=clock.now + 90)
+    if condition in ("paused", "outside", "other_tail"):
+        with store.transaction() as db:
+            parent = store.runtime(db, key)
+            if condition == "paused":
+                parent["admission_control"]["state"] = "paused"
+            elif condition == "outside":
+                parent["admission_control"]["slot_held"] = False
+            else:
+                parent["members"][-1]["request_id"] = "another-step"
+            store.set_runtime(db, key, parent)
+    if condition == "sent":
+        patch["_execution_timeline"] = [*claimed["_execution_timeline"], dict(stage="send_call_started", at=clock.now)]
+    if condition == "moved":
+        patch["provider_binding_id"] = "different-account"
+    if condition == "answer":
+        patch["content"] = "late answer"
+    if condition == "seen":
+        patch["_original_result_observation"] = {"seen": True}
+    update_receipt(runtime, "text", OWNER, rid, **patch)
+    claim = pool.claim_next()
+    saved = row(runtime, "text", OWNER, rid)
+    assert saved["_missing_successor_resume"] == marker and saved["_input_ref"] == original["_input_ref"]
+    if condition != "expired":
+        assert claim is None and saved["status"] != "queued"
+        return
+    if claim is None:
+        assert saved["status"] == "queued"
+        assert saved["waiting"]["admission_diagnostics"]["account_eligibility"][0]["failed_checks"] == [
+            "catalog_unavailable"]
+        claim = pool.claim_next()
+        saved = row(runtime, "text", OWNER, rid)
+    assert claim and claim.request_id == rid and claim.claim != stale.claim
+    assert saved["_submission_started"] is False and saved["conversation_id"] == original["conversation_id"]
+    assert saved["provider_account_identity"] == original["provider_account_identity"]
+    with pytest.raises(AdmissionLost):
+        stale.before_send()
+    assert pool.claim_next() is None
+
+
 def test_screen_guide_keeps_all_evidence_and_replays_only_its_reserved_layout():
     import json
     from services.listing_screen import distribute, guided, render
@@ -3394,7 +3456,8 @@ def test_screen_wire_must_fit_before_reserving_a_replacement(runtime, monkeypatc
 
 
 
-@pytest.mark.parametrize("late", ["none","initial","before_send","running","changed","offline","lost","old_layout"])
+@pytest.mark.parametrize("late", ["none","initial","before_send","running","changed","offline","lost","old_layout",
+                                  "expired", "expired_before_send"])
 def test_screen_original_and_all_following_rows_keep_their_material(runtime, bound_chat, monkeypatch, late):
     import json
     import services.conversation_binding_service as binding
@@ -3466,6 +3529,44 @@ def test_screen_original_and_all_following_rows_keep_their_material(runtime, bou
     pool.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
     claim = pool.claim_next()
     assert claim.request_id==rid
+    if late in ("expired", "expired_before_send"):
+        from contextlib import contextmanager
+        import sqlite3
+
+        transaction = store.transaction
+        original_update = text._update
+        interrupted = False
+
+        def watch(owner, request_id, **changes):
+            nonlocal interrupted
+            original_update(owner, request_id, **changes)
+            if changes.get("status") == "unknown":
+                interrupted = True
+
+        @contextmanager
+        def fail_cleanup(*args, **kwargs):
+            if interrupted:
+                raise sqlite3.OperationalError("interrupted before sender cleanup")
+            with transaction(*args, **kwargs) as db:
+                yield db
+
+        def interrupted_runner(body, on_cursor):
+            assert body["_rejected_screen_original"]["request_id"] == rid
+            raise RuntimeError("preparation interrupted before POST")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(text, "runner", interrupted_runner)
+            patch.setattr(text, "_update", watch)
+            patch.setattr(store, "transaction", fail_cleanup)
+            with pytest.raises(sqlite3.OperationalError, match="sender cleanup"):
+                pool.execute(claim)
+        pending = row(runtime, "text", OWNER, rid)
+        reserved = pending["_missing_successor_resume"]
+        assert pending["status"] == "unknown" and pending["_executing"] and reserved["state"] == "reserved"
+        runtime[0].now += 60
+        claim = pool.claim_next() or pool.claim_next()
+        assert claim and claim.request_id == rid and claim.receipt()["_missing_successor_resume"] == reserved
+        late = "before_send" if late == "expired_before_send" else "none"
     pool.execute(claim)
     answer=row(runtime,"text",OWNER,rid)
     assert len(sent)==int(late in ("none","lost","old_layout")), (answer.get("error_code"),len(reads),answer["status"])
