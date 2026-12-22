@@ -2406,6 +2406,21 @@ class ConversationBindingService:
             return {**result, "_missing_successor_result_source": "original"}
         return None
 
+    @classmethod
+    def _only_late_clarification(cls, backend, document, prior, users, outgoing):
+        """One fresh document must prove the answer and the absence of all other nodes."""
+        mapping = document.get("mapping") if isinstance(document, dict) else None
+        if not isinstance(mapping, dict) or not mapping:
+            raise ConversationBindingError("clarification unavailable", code="CHAT_SUPERSEDE_READ_UNAVAILABLE")
+        present = [user for user in users if not cls._clarification_user_absent(mapping, user)]
+        if not present:
+            return None
+        if len(present)==1 and cls._clarification_user_absent(mapping, outgoing):
+            result = cls._late_clarification_result(backend, document, {**prior, "request_message_id":present[0]}, outgoing)
+            if result:
+                return result
+        raise ConversationBindingError("clarification branch not settled", code="CHAT_SUPERSEDE_READ_UNAVAILABLE")
+
     @staticmethod
     def _read_text_request_result(
         backend: OpenAIBackendAPI,
@@ -2481,8 +2496,16 @@ class ConversationBindingService:
                     "recovery_reason": TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value,
                 }
             if isinstance(receipt.get("_late_original"), dict):
-                late = ConversationBindingService._late_clarification_result(
-                    backend, document, receipt["_late_original"], request_message_id)
+                original = receipt["_late_original"]
+                if "_missing_successor_resume" in original:
+                    users = (original["request_message_id"], original["_missing_successor_resume"]["request_message_id"])
+                    late = ConversationBindingService._only_late_clarification(
+                        backend, document, original, users, request_message_id)
+                    if late and late[TURN_END_EVIDENCE_FIELD]["request_message_id"] == users[1]:
+                        late["_missing_successor_result_source"] = "previous"
+                else:
+                    late = ConversationBindingService._late_clarification_result(
+                        backend, document, original, request_message_id)
                 if late is not None:
                     return late
         request_message = request_node.get("message") if isinstance(request_node, dict) else None
@@ -3670,15 +3693,15 @@ class ConversationBindingService:
                         raise ConversationBindingError("gallery read unavailable",
                                                        code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from exc
                     if gallery_source.get("_length_transfer"):
+                        from services.listing_program import _clarification_users
                         outgoing = backend.text_request_message_id
-                        mapping = fresh.get("mapping") if isinstance(fresh, dict) else None
-                        if isinstance(mapping, dict) and gallery_source["request_message_id"] in mapping:
-                            context.late_clarification = self._late_clarification_result(
-                                backend, fresh, gallery_source, outgoing)
+                        users = _clarification_users(gallery_source)
+                        result = self._only_late_clarification(backend, fresh, gallery_source, users, outgoing)
+                        if result:
+                            context.late_clarification = result
                             raise ConversationBindingError("clarification found", code="CHAT_SUPERSEDE_ORIGINAL_FOUND")
                         self._check_clarification_tail(fresh, gallery_source, outgoing,
-                            gallery_source["_length_transfer"]["messages"][-2]["content"],
-                            (gallery_source["request_message_id"],))
+                            gallery_source["_length_transfer"]["messages"][-2]["content"], users)
                     elif gallery_source.get("_gallery_continuation"):
                         self._no_final_successor_tail(fresh, gallery_source)
                     else:

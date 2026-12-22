@@ -2133,13 +2133,17 @@ class TextTaskService:
                 try:
                     state = self.store.runtime(db, program._PROGRAM + current["_product_work_key"])
                     parent = self.store.runtime(db, current["_product_work_key"])
-                    source = self._late_413_original_scope({**current, "recovery_reason": original["recovery_reason"]})
+                    source = self._late_413_original_scope(
+                        {**current, "recovery_reason": original["recovery_reason"]},
+                        short_question=bool(missing_attempt and "question" in missing_attempt))
                     record = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
                     body = self.store.load_input(current["_input_ref"])
                     valid = (same and state == late_original_program and parent == late_original_parent
                              and current.get("recovery_reason") in (None, original["recovery_reason"])
                              and not error_code and observed_read_status == "succeeded"
                              and isinstance((recovered or {}).get(TURN_END_EVIDENCE_FIELD), dict)
+                             and recovered[TURN_END_EVIDENCE_FIELD].get("request_message_id")
+                                 in program._clarification_users(original)[:-1]
                              and source is not None and record and record[0] == late_original_hash and
                              self._submission_identity(owner, body) == (request_id, late_original_hash) and
                              program.current_waiting_text(self.store, db, owner, request_id, current) and
@@ -2335,8 +2339,12 @@ class TextTaskService:
                 # submitted successor's historical cursor.
                 changes.pop("request_parent_message_id", None)
                 if not error_code or (recovered or {}).get("status") == "failed":
-                    source = ("original" if late_original_scope is not None else
-                              missing_attempt.get("result_source") if missing_attempt.get("state") == "recovered" else "replacement")
+                    if late_original_scope is not None:
+                        winner = recovered[TURN_END_EVIDENCE_FIELD]["request_message_id"]
+                        source = "original" if winner == current["request_message_id"] else "previous"
+                    else:
+                        source = (missing_attempt.get("result_source")
+                                  if missing_attempt.get("state") == "recovered" else "replacement")
                     changes["_missing_successor_resume"] = {
                         **missing_attempt, "state": "recovered", "recovered_at": now,
                         "result_source": source,
@@ -3241,7 +3249,8 @@ class TextTaskService:
                             ids.append(prior["request_message_id"] if prior else None)
                         peers = [i for i in ids if i != recovery_target.get("request_message_id")]
                         recovery_target = {**recovery_target, "_clarification_peers": peers}
-                    prior_original = (self._late_413_original_scope(previous)
+                    prior_original = (self._late_413_original_scope(
+                                          previous, short_question=bool(marker and "question" in marker))
                                       if listing_check is not None or _explicit_ended_recheck else None)
                     if prior_original:
                         late_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
@@ -3292,12 +3301,19 @@ class TextTaskService:
                     if comparison:
                         target = {**target, "_review_recheck": comparison}
                 recovered = self.recovery_reader(target)
-                is_late_original = recovered.get("_missing_successor_result_source") == "original" if isinstance(recovered, dict) else False
-                late_original_scope = late_read_scope if is_late_original else None
-                if is_late_original and late_original_scope is None:
-                    recovered = None
-                safe_result, error_code, phase, recovery_reason = self._safe_recovery_result(
-                    recovered, late_original_scope[0] if late_original_scope is not None else target)
+                source = recovered.get("_missing_successor_result_source") if isinstance(recovered, dict) else None
+                late_original_scope = late_read_scope if source in ("original", "previous") else None
+                checked_target = target
+                if source in ("original", "previous"):
+                    prior = late_original_scope[0] if late_original_scope is not None else None
+                    if prior and source == "previous":
+                        prior = self._missing_successor_recovery_receipt(prior["_missing_successor_resume"]["prior"])
+                    if prior:
+                        checked_target = prior
+                    else:
+                        recovered = None
+                        late_original_scope = None
+                safe_result, error_code, phase, recovery_reason = self._safe_recovery_result(recovered, checked_target)
                 if stale_copy_scope and (not isinstance(recovered, dict) or any(
                         recovered.get(k) != target.get(k) for k in ("provider_binding_id",
                             "provider_account_identity", "client_conversation_id", "conversation_id"))):
@@ -7681,8 +7697,11 @@ class TextTaskService:
         if ("question" in value) != ("_missing_successor_resume" in value["prior"]) or (
                 "question" in value and (not isinstance(value["question"], str) or not value["question"].strip())):
             return None
-        if value.get("result_source") is not None and value["result_source"] not in {"original", "replacement"}:
-            return None
+        if value.get("result_source") not in (None, "original", "replacement"):
+            if not (value["result_source"] == "previous" and value["state"] == "recovered"
+                    and "question" in value and receipt.get("_listing_program")
+                    and (receipt.get("_product_work") or {}).get("step_ref") == "source-facts:clarify"):
+                return None
         return value
 
     @classmethod
@@ -7698,8 +7717,8 @@ class TextTaskService:
         return float(started) if type(started) in (int, float) and math.isfinite(started) else now
 
     @classmethod
-    def _late_413_original_scope(cls, receipt):
-        """Admit only the original of one failed listing clarification resend."""
+    def _late_413_original_scope(cls, receipt, *, short_question=False):
+        """Verify the preceding refusal. A third POST is only an existing shorter question."""
         marker = cls._missing_successor_attempt(receipt)
         if (not marker or marker["state"] != "submitted" or marker.get("result_source") is not None
                 or "accepted_at" not in marker or not isinstance(receipt.get("_product_work"), dict)):
@@ -7707,7 +7726,10 @@ class TextTaskService:
         prior = marker["prior"]
         timeline = receipt.get("_execution_timeline")
         boundary = {"stage": "missing_successor_resume_reserved", "at": marker["accepted_at"]}
-        if ("_missing_successor_resume" in prior or not cls._stopped_missing_successor(prior)
+        if (("_missing_successor_resume" in prior) != short_question
+                or short_question and (not cls._rejected_question_pair(prior)
+                    or marker["request_message_id"] == prior["_missing_successor_resume"]["request_message_id"])
+                or not cls._stopped_missing_successor(prior)
                 or not cls._workbench_derived_mode_eligible(prior, "413_request_missing", 0)
                 or type(prior.get("recovery_no_result_reads")) is not int
                 or prior["recovery_no_result_reads"] < cls.UNRECOVERABLE_QUALIFIED_READS
@@ -7724,7 +7746,9 @@ class TextTaskService:
                 or receipt.get("_attempt_reason") != "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
                 or receipt.get("original_http_status") != 413
                 or receipt.get("original_failure_phase") != "stream_open"
-                or receipt.get("original_exception_category") != "http"
+                or (receipt.get("original_exception_category") != "http"
+                    and not (short_question and receipt.get("original_exception_category") == "other"
+                             and receipt.get("original_upstream_error") in (None, {})))
                 or receipt.get("original_upstream_request_stage") != "conversation"
                 or receipt.get("_submission_started") is not True or receipt.get("_executing") is not False
                 or receipt.get("_turn_reserved") is not False or receipt.get("_recovery_paused")
@@ -7745,7 +7769,8 @@ class TextTaskService:
             sent = [i for i, x in enumerate(events) if x.get("stage") == "send_call_started"]
             headers = [i for i, x in enumerate(events) if x.get("stage") == "response_headers_received"]
             return len(sent) == len(headers) == 1 and sent[0] < headers[0] and events[headers[0]].get("status_code") == 413
-        if not rejected_once(before) or not rejected_once(after):
+        # The nested pair is checked above against its own complete timeline.
+        if (not short_question and not rejected_once(before)) or not rejected_once(after):
             return None
         for key in ("request_id", "request_message_id", "_input_ref", "_product_work_key", "_listing_program",
                     "_product_work", "provider_account_identity", "provider_binding_id", "client_conversation_id",
@@ -7767,6 +7792,10 @@ class TextTaskService:
     @classmethod
     def _missing_successor_recovery_receipt(cls, receipt, *, saved_result=False):
         marker = cls._missing_successor_attempt(receipt)
+        if saved_result and marker and marker.get("result_source") == "previous":
+            # The middle user node answered after the shorter question had
+            # already been refused. Keep the latter's submitted proof intact.
+            marker = cls._missing_successor_attempt(marker["prior"])
         if not marker or (marker["state"] != "submitted" and not (
                 saved_result and marker["state"] == "recovered" and marker.get("result_source") == "replacement")):
             return None

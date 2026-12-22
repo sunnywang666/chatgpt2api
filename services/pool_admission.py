@@ -3694,8 +3694,19 @@ class PoolAdmission:
         root = r.get("_submission_parent_message_id")
         if expired and not r.get("_listing_program"):
             return False
-        if root and not (expired and root == r.get("request_parent_message_id") == r.get("parent_message_id")):
-            return False
+        if root:
+            if root != r.get("request_parent_message_id") or root != r.get("parent_message_id"):
+                return False
+            if not expired:
+                # The first preparation writes the cursor before the send
+                # guard. There cannot be a loss-of-claim event until a second
+                # claim. Never infer this for an incomplete multi-claim trace.
+                if (len(history) != 2 or not r.get("_listing_program")
+                        or r.get("original_failure_phase") != "stream_open"):
+                    return False
+                parent = self.store.runtime(db, r["_product_work_key"])
+                if len(parent.get("members", ())) < 2 or not product_work.admission_control(parent)["slot_held"]:
+                    return False
         before_stop = r.copy()
         before_stop.pop("upstream_outcome")
         if original_send_uncertain("text", before_stop):

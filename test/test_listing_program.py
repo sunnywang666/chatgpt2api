@@ -5072,6 +5072,53 @@ def test_expired_preparation_with_an_echoed_parent_resumes_only_the_original_unp
     assert program.ready_keys(store) == [original["_product_work_key"]]
 
 
+@pytest.mark.parametrize("change", [None, "off_slot", "parent", "seen", "started", "reading", "legacy"])
+def test_first_preparation_only_recorded_the_saved_parent(runtime, change):
+    from services.request_context import AdmissionLost
+    from services.text_task_service import TextTaskService
+    clock, _, store, pool, _, _ = runtime
+    begin(runtime)
+    first = next_turn(runtime)
+    series_answer(runtime, first)
+    stale = next_turn(runtime)
+    clock.now += max(pool.CLAIM_SECONDS, TextTaskService.UNRECOVERABLE_MIN_AGE_SECONDS) + 1
+    with store.transaction() as db:
+        r = store.read_receipt(db, "text", OWNER, stale.request_id)
+        assert [e["stage"] for e in r["_execution_timeline"]] == ["accepted", "execution_claimed"]
+        assert r["request_parent_message_id"] == first.receipt()["parent_message_id"]
+        r.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN", original_failure_phase="stream_open",
+                 original_exception_category="other", upstream_unfinished=False, recovery_attempt=3,
+                 recovery_no_result_reads=3, recovery_reason="REQUEST_MESSAGE_NOT_FOUND", finished_at=clock.now,
+                 _submission_parent_message_id="other" if change == "parent" else r["request_parent_message_id"])
+        assert TextTaskService._end_execution_wait(r, clock.now) and TextTaskService._end_no_final_recovery(r, clock.now)
+        if change == "off_slot":
+            work = store.runtime(db, r["_product_work_key"])
+            work["admission_control"]["slot_held"] = False
+            store.set_runtime(db, r["_product_work_key"], work)
+        if change == "seen":
+            r["_execution_timeline"].append({"stage": "send_guard_passed", "at": clock.now})
+        if change == "started":
+            r["_submission_started"] = True
+        if change == "reading":
+            r.update(recovery_claim_id="active", recovery_lease_until=clock.now+100)
+        if change == "legacy":
+            r.pop("_listing_program")
+        store.write_receipt(db, "text", OWNER, stale.request_id, r)
+    claim = pool.claim_next() or pool.claim_next()
+    if change:
+        assert not claim and row(runtime, "text", OWNER, stale.request_id) == r
+        return
+    assert claim and claim.request_id == stale.request_id and claim.claim != stale.claim
+    assert not claim.receipt()["_submission_started"] and not pool.claim_next()
+    for field in ("_input_ref", "request_message_id", "conversation_id", "request_parent_message_id",
+                  "provider_account_identity", "provider_binding_id", "_submission_parent_message_id"):
+        assert claim.receipt()[field] == r[field]
+    with pytest.raises(AdmissionLost):
+        stale.before_send()
+    series_answer(runtime, claim)
+    assert program.ready_keys(store) == [r["_product_work_key"]]
+
+
 @pytest.mark.parametrize("phase", ["runner", "stream_open"])
 def test_stopped_preparation_rejoins_same_product_for_its_first_send(runtime, phase):
     from services.request_context import AdmissionLost
@@ -6443,6 +6490,11 @@ def test_twenty_five_saved_rounds_and_one_clarification_recheck_without_submissi
 @pytest.mark.parametrize("case", [
     "normal", "no_first_line", "unavailable", "late", "late_complete", "branch", "changed_answer",
     "not_held", "no_refusal", "departed", "already_saved",
+    "http_one", "http_two", "http_three", "http_late_first", "http_late_second", "http_late_short",
+    "http_early_first", "http_early_second", "http_early_short",
+    "http_read_first", "http_read_second", "http_read_short", "http_read_alias", "http_read_drift",
+    "http_two_answers", "http_dangling", "http_missing_body", "http_explicit_conflict", "http_last_headers_only",
+    "http_duplicate_id", "http_rebound", "http_output", "http_live_read", "http_wrong_header",
 ])
 def test_length_refusal_continues_only_the_unanswered_clarification(runtime, monkeypatch, bound_chat, case):
     """SSE refusal of the one follow-up: 11 historical turns remain evidence, no resend."""
@@ -6514,6 +6566,56 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
     clock.now+=350
     before=row(runtime,"text",OWNER,rid)
     assert before["original_http_status"] is None
+    users = [before["request_message_id"]]
+    if case.startswith("http_"):
+        # Older executors tried the same question twice, then shortened it.
+        # Keep their real reservation shape, including all the nested proofs.
+        headers = [{"stage":"send_call_started","at":stamp},
+                   {"stage":"response_headers_received","status_code":413,"at":stamp}]
+        before.update(original_http_status=413, original_failure_phase="stream_open",
+                      original_exception_category="http", original_upstream_request_stage="conversation",
+                      original_upstream_error={"code":"conversation_too_large","message":program._FULL_CHAT},
+                      original_upstream_error_form="detail", _execution_timeline=timeline[:3]+headers)
+        for number in range(1, {"http_one":1, "http_two":2}.get(case,3)):
+            clock.now += 1
+            if number == 2:
+                before["_listing_original_read"] = {"checks": 2, "at": clock.now-1, "checked_both": True}
+            users.append(str(uuid.uuid4()))
+            marker = dict(version=1, attempt=1, state="submitted", accepted_at=clock.now, submitted_at=clock.now,
+                          request_message_id=users[-1], original_request_message_id=users[0],
+                          submission_parent_message_id=original["parent_message_id"], prior=before)
+            if number==2:
+                marker["question"] = "Return the outstanding judgments for every original SKU."
+            before = {**before, "_missing_successor_resume":marker,
+                      "_execution_timeline":before["_execution_timeline"]+[
+                          {"stage":"missing_successor_resume_reserved","at":clock.now}, *headers]}
+            before.pop("_listing_original_read",None)
+        if case=="http_missing_body":
+            before["_missing_successor_resume"]["prior"]["_missing_successor_resume"]["prior"].pop("original_upstream_error")
+        if case=="http_last_headers_only":
+            before["original_upstream_error"] = {}
+            before["original_exception_category"] = "other"
+        if case=="http_explicit_conflict":
+            before["original_upstream_error"]={"code":"invalid_image"}
+        if case=="http_duplicate_id":
+            before["_missing_successor_resume"]["request_message_id"]=users[1]
+        if case=="http_rebound":
+            before["_missing_successor_resume"]["prior"]["provider_account_identity"]="different"
+        if case=="http_output":
+            before["_execution_timeline"].append({"stage":"first_output","at":clock.now})
+        if case=="http_live_read":
+            before.update(recovery_claim_id="pending",recovery_lease_until=clock.now+1800)
+        if case=="http_wrong_header":
+            before["_execution_timeline"][-1]={"stage":"response_headers_received","status_code":500,"at":clock.now}
+        with store.transaction() as db:
+            store.write_receipt(db,"text",OWNER,rid,before)
+        clock.now += 350
+        if case in {"http_missing_body", "http_explicit_conflict", "http_duplicate_id", "http_rebound",
+                    "http_output", "http_live_read", "http_wrong_header"}:
+            assert not program._length_rejected(before)
+            assert not program.recover_waiting_text(text,key,rules=engine)
+            assert not pool.claim_next()
+            return
     from services.conversation_binding_service import ConversationBindingError, ConversationBindingService
     parent = saved[-1]["parent_message_id"]
     assert parent == original["parent_message_id"]
@@ -6526,6 +6628,46 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
     assert absent.value.recovery_reason == "REQUEST_MESSAGE_NOT_FOUND"
     assert doc["current_node"] == parent and before["request_message_id"] not in doc["mapping"]
     bound = before["provider_account_identity"]
+    if case.startswith("http_read_"):
+        import services.conversation_binding_service as binding
+        from test.test_unknown_turn_recovery import document
+        selected = users[{"http_read_first":0,"http_read_short":2}.get(case,1)]
+        calls = []
+        def lookup(backend, conversation, **kwargs):
+            calls.append(conversation)
+            late = {**document({**before,"request_message_id":selected}), "is_archived":False}
+            late["mapping"][parent] = {**doc["mapping"][parent],"children":[selected]}
+            late["mapping"][selected]["parent"] = parent
+            late["mapping"][late["current_node"]]["message"]["content"]["parts"]=["late decision"]
+            if case=="http_read_alias":
+                late["mapping"]["another"]={"message":{"id":users[0],"author":{"role":"user"}}}
+            if case=="http_read_drift":
+                update_receipt(runtime,"text",OWNER,rid,provider_account_identity="someone-else")
+            return late
+        bound_chat.accounts.get_bound_account_identity.return_value=bound
+        monkeypatch.setattr(binding.OpenAIBackendAPI,"_get_conversation",lookup)
+        text.recovery_reader = ConversationBindingService().read_text_request
+        text.read(OWNER,rid,_scheduled_recovery=True)
+        assert calls==["first-chat"]
+        answer=row(runtime,"text",OWNER,rid)
+        assert not pool.claim_next()
+        if case in {"http_read_alias","http_read_drift"}:
+            assert answer["status"]!="succeeded" and not program.ready_keys(store)
+            return
+        assert answer["status"]=="succeeded" and program.ready_keys(store)==[key]
+        assert answer["_turn_end_evidence"]["request_message_id"]==selected
+        assert answer["_missing_successor_resume"]["prior"]==before["_missing_successor_resume"]["prior"]
+        assert (text._missing_successor_recovery_receipt(answer,saved_result=True) or answer)["request_message_id"]==selected
+        assert answer["conversation_id"] == "first-chat"
+        assert answer["_missing_successor_resume"]["result_source"] == ("original", "previous", "replacement")[users.index(selected)]
+        with store.connect() as db:
+            restored = store.runtime(db,program._PROGRAM+key)
+            assert program._verify_chain(store,db,key,restored)[-1]["request_id"] == rid
+        assert program.advance_one(text, images, key, lambda *_: {"state":"skipped","code":"NO_SUPPLIER_SELECTED"})
+        final = program.certificate(store,OWNER,PRODUCT)
+        assert final["state"] == "skipped" and "replacement_proof" not in final["steps"][-1]
+        assert not pool.claim_next()
+        return
     monkeypatch.setattr(account_service, "admission_accounts", accounts.admission_accounts)
     monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
     monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
@@ -6580,7 +6722,10 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
     assert child["_text_account_handoff"]["mode"] == "unavailable_new_session"
     assert [x["request_id"] for x in child["_text_account_handoff"]["context_refs"]] == ids
     body = store.load_input(child["_input_ref"])
-    assert body["messages"][-1] == store.load_input(before["_input_ref"])["messages"][-1]
+    if len(users)==3:
+        assert body["messages"][-1]["content"] == program._prompt_parts(before["_missing_successor_resume"]["question"],[])
+    else:
+        assert body["messages"][-1] == store.load_input(before["_input_ref"])["messages"][-1]
     assert [m["content"] for m in body["messages"] if m["role"]=="assistant"] == [r["content"] for r in saved]
     assert all(row(runtime,"text",OWNER,i)["status"]=="succeeded" for i in ids)
 
@@ -6601,12 +6746,18 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
         if case=="unavailable":
             raise TimeoutError
         fresh=deepcopy(doc)
-        if len(reads)>1:
-            if case=="late_complete":
-                late = {**document(before), "is_archived":False}
+        if len(reads)>1 or case.startswith("http_early_"):
+            if case=="http_dangling":
+                fresh["mapping"]["other"]={"children":[users[1]]}
+            if case=="late_complete" or case.startswith(("http_late_", "http_early_")) or case=="http_two_answers":
+                selected = users[{"second":1,"short":2}.get(case.split("_")[-1],0)]
+                late = {**document({**before,"request_message_id":selected}), "is_archived":False}
                 late["mapping"][parent] = fresh["mapping"][parent]
-                late["mapping"][parent]["children"] = [before["request_message_id"]]
-                late["mapping"][before["request_message_id"]]["parent"] = parent
+                late["mapping"][parent]["children"] = [selected]
+                late["mapping"][selected]["parent"] = parent
+                if case=="http_two_answers":
+                    late["mapping"][users[1]]={"parent":parent,"message":{"id":users[1]}}
+                    late["mapping"][parent]["children"].append(users[1])
                 late["mapping"][late["current_node"]]["message"]["content"]["parts"] = [answer]
                 return late
             if case=="late":
@@ -6633,13 +6784,18 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
     assert claim and claim.request_id==child_id
     pool.execute(claim)
     delivered=row(runtime,"text",OWNER,child_id)
-    if case == "late_complete":
-        assert not sent and len(reads)==2
+    if case == "late_complete" or case.startswith(("http_late_", "http_early_")):
+        assert not sent and len(reads)==(1 if case.startswith("http_early_") else 2)
         assert delivered["error_code"]=="CHAT_SUPERSEDE_ORIGINAL_FOUND"
         assert delivered["_submission_started"] is False
         original = row(runtime,"text",OWNER,rid)
         assert original["status"]=="succeeded" and original["content"]==answer
         assert original["request_message_id"] == before["request_message_id"]
+        assert original["_turn_end_evidence"]["request_message_id"]==users[{"second":1,"short":2}.get(case.split("_")[-1],0)]
+        if len(users)==3:
+            target = text._missing_successor_recovery_receipt(original, saved_result=True) or original
+            assert target["request_message_id"] == original["_turn_end_evidence"]["request_message_id"]
+            assert original["_missing_successor_resume"]["prior"]==before["_missing_successor_resume"]["prior"]
         assert original["conversation_id"]=="first-chat" and key in program.ready_keys(store)
         with store.connect() as db:
             restored = store.runtime(db,program._PROGRAM+key)
@@ -6655,7 +6811,7 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
         return
     assert row(runtime,"text",OWNER,rid)==before
     assert len(reads)==(1 if case=="unavailable" else 2), (delivered.get("error_code"),delivered.get("_attempt_reason"))
-    if case not in {"normal", "no_first_line"}:
+    if case not in {"normal", "no_first_line", "http_one", "http_two", "http_three", "http_last_headers_only"}:
         assert sent==[]
         return
     assert sent==[child["request_message_id"]]
