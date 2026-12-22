@@ -6761,6 +6761,9 @@ def answered_length_prefixes():
     "http_one", "http_two", "http_three", "http_late_first", "http_late_second", "http_late_short",
     "http_early_first", "http_early_second", "http_early_short",
     "http_read_first", "http_read_second", "http_read_short", "http_read_alias", "http_read_drift",
+    "http_read_runner_first", "http_read_runner_second", "http_read_runner_short",
+    "http_read_runner_alias", "http_read_runner_drift", "http_read_runner_active",
+    "http_read_runner_absent", "http_read_runner_unsent", "http_read_runner_unrelated",
     "http_two_answers", "http_dangling", "http_missing_body", "http_explicit_conflict", "http_last_headers_only",
     "http_repeat_headers", "http_early_headers_first", "http_late_headers_second",
     "http_repeat_no_proof", "http_repeat_wrong_header", "http_repeat_conflict",
@@ -6907,11 +6910,16 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
                 before["original_upstream_error"] = {"code":"invalid_image"}
             if case == "http_repeat_missing_header":
                 before["_execution_timeline"].pop()
-        if case == "http_runner_inherited":
+        if case == "http_runner_inherited" or case.startswith("http_read_runner_"):
             # The last reservation inherited the prior error but the latest
             # send did not receive its own headers.
             before.update(original_failure_phase="runner", original_exception_category="other")
             before["_execution_timeline"].pop()
+            if case == "http_read_runner_unsent":
+                before["_execution_timeline"].pop()
+            if case == "http_read_runner_unrelated":
+                before["_missing_successor_resume"]["prior"]["conversation_id"]="unrelated"
+            assert not program._length_rejected(before)
         if case=="http_explicit_conflict":
             before["original_upstream_error"]={"code":"invalid_image"}
         if case=="http_duplicate_id":
@@ -6949,17 +6957,22 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
     if case.startswith("http_read_"):
         import services.conversation_binding_service as binding
         from test.test_unknown_turn_recovery import document
-        selected = users[{"http_read_first":0,"http_read_short":2}.get(case,1)]
+        selected = users[{"first":0,"short":2}.get(case.split("_")[-1],1)]
         calls = []
         def lookup(backend, conversation, **kwargs):
             calls.append(conversation)
+            if case=="http_read_runner_absent":
+                return deepcopy(doc)
             late = {**document({**before,"request_message_id":selected}), "is_archived":False}
             late["mapping"][parent] = {**doc["mapping"][parent],"children":[selected]}
             late["mapping"][selected]["parent"] = parent
             late["mapping"][late["current_node"]]["message"]["content"]["parts"]=["late decision"]
-            if case=="http_read_alias":
+            if case.endswith("_alias"):
                 late["mapping"]["another"]={"message":{"id":users[0],"author":{"role":"user"}}}
-            if case=="http_read_drift":
+            if case=="http_read_runner_active":
+                late["mapping"][users[2]]={"parent":parent,"message":{"id":users[2],"author":{"role":"user"}}}
+                late["mapping"][parent]["children"].append(users[2])
+            if case.endswith("_drift"):
                 update_receipt(runtime,"text",OWNER,rid,provider_account_identity="someone-else")
             return late
         bound_chat.accounts.get_bound_account_identity.return_value=bound
@@ -6969,8 +6982,12 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
         assert calls==["first-chat"]
         answer=row(runtime,"text",OWNER,rid)
         assert not pool.claim_next()
-        if case in {"http_read_alias","http_read_drift"}:
+        if case.endswith(("_alias","_drift","_active","_absent","_unsent","_unrelated")):
             assert answer["status"]!="succeeded" and not program.ready_keys(store)
+            if case.startswith("http_read_runner_"):
+                assert not program._length_rejected(answer)
+                assert not program.recover_waiting_text(text,key,rules=engine)
+                assert not pool.claim_next()
             return
         assert answer["status"]=="succeeded" and program.ready_keys(store)==[key]
         assert answer["_turn_end_evidence"]["request_message_id"]==selected
