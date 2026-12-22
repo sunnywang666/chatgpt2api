@@ -1899,6 +1899,10 @@ class OpenAIBackendAPI:
                 exc.reference_upload_stage = stage
                 exc.reference_upload_http_status = (http_status if type(http_status) is int
                                                     and 100 <= http_status <= 599 else None)
+                if http_status in (429, 503) and getattr(exc, "retry_after", None) is None:
+                    delay = retry_after_seconds(str((getattr(response, "headers", {}) or {}).get("Retry-After") or ""))
+                    if math.isfinite(delay) and delay > 0:
+                        exc.retry_after = math.ceil(delay)
             except Exception:
                 pass
             raise
