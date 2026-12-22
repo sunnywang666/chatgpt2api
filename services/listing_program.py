@@ -766,9 +766,9 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
         # Retained inputs are signed templates. Reconstruct what the chat
         # actually saw only after the original template and answer both match.
         if index == 0 and listing_screen.used(row):
-            screen = descriptor["prompt"]
+            screen = (descriptor["prompt"], listing_screen.guided(row))
         if screen and index < len(state["procurement_turns"]):
-            message, = listing_screen.project([message], screen, index, len(state["procurement_turns"]))
+            message, = listing_screen.project([message], screen[0], index, len(state["procurement_turns"]), guide=screen[1])
         messages.extend([message, {"role":"assistant", "content":row["content"]}])
         refs.append({"request_id":row["request_id"], "input_hash":digest[0],
                      "result_sha256":hashlib.sha256(row["content"].encode()).hexdigest()})
@@ -1673,7 +1673,7 @@ def _rejected_screen(text, key, state, old):
     try:
         # Check the actual wire size, including the batch's attachment labels,
         # before consuming the one replacement of the original request.
-        listing_screen.project(messages, step["prompt"], 0, count)
+        listing_screen.project(messages, step["prompt"], 0, count, guide=True)
     except (ValueError, KeyError, TypeError):
         return False
     identity = text._submission_identity(owner, body)
@@ -1684,7 +1684,7 @@ def _rejected_screen(text, key, state, old):
                 or not current_waiting_text(store, db, owner, rid, old)
                 or not owns_program_place(store, db, None, "text", owner, rid, old)):
             return False
-        text._reserve_missing_message(db, owner, rid, old)
+        text._reserve_missing_message(db, owner, rid, old, guided_screen=True)
     return True
 
 

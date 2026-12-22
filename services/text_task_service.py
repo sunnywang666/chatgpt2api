@@ -7915,7 +7915,7 @@ class TextTaskService:
         self.admission.wake()
         return self._public(updated)
 
-    def _reserve_missing_message(self, db, owner, request_id, receipt):
+    def _reserve_missing_message(self, db, owner, request_id, receipt, *, guided_screen=False):
         """Keep the frozen request and its previous evidence under the same ID."""
         now = self._now()
         parent = receipt.get("_submission_parent_message_id") or receipt.get("parent_message_id")
@@ -7938,6 +7938,8 @@ class TextTaskService:
                    "recovery_last_read_error": None,
                    "recovery_requires_new_conversation": False,
                    "_missing_successor_resume": marker}
+        if guided_screen:
+            updated["_listing_screen_layout"] = 2
         updated["_execution_timeline"] = [*(receipt.get("_execution_timeline") or []),
                                             {"stage": "missing_successor_resume_reserved", "at": now}][-EXECUTION_TIMELINE_LIMIT:]
         self.store.write_receipt(db, "text", owner, request_id, updated)
@@ -8163,7 +8165,8 @@ class TextTaskService:
                     raise ConversationBindingError("screen input changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
                 body = {**body, **{k: old[k] for k in (
                     "provider_binding_id", "provider_account_identity", "conversation_id")},
-                    "messages": listing_screen.project(body["messages"], step["prompt"], 0, len(state["procurement_turns"])),
+                    "messages": listing_screen.project(body["messages"], step["prompt"], 0, len(state["procurement_turns"]),
+                                                       guide=listing_screen.guided(receipt)),
                     "_rejected_screen_original": old}
             elif (receipt.get("_listing_program") and receipt.get("_product_work_key")
                   and (receipt.get("_product_work") or {}).get("step_ref", "").startswith("direct-listing.procurement.source-facts:")):
