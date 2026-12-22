@@ -3072,6 +3072,175 @@ def _rejected_judgment(runtime):
     return key, rid, row(runtime, "text", OWNER, rid)
 
 
+def _twice_rejected_clarification(runtime):
+    key, rid, original = _rejected_judgment(runtime)
+    clock, _, _, pool, text, _ = runtime
+    for entry in original["_execution_timeline"]:
+        if entry["stage"] == "response_headers_received":
+            entry["status_code"] = 413
+    update_receipt(runtime, "text", OWNER, rid, _execution_timeline=original["_execution_timeline"])
+    assert program.recover_waiting_text(text, key)
+    claim = pool.claim_next()
+    assert claim.request_id == rid
+    claim.before_send()
+    sent = row(runtime, "text", OWNER, rid)
+    failed = {k: original.get(k) for k in (
+        "status", "error_code", "upstream_outcome", "_submission_started", "_executing",
+        "_turn_reserved", "_claim_id", "_claim_until", "_attempt_reason", "recovery_reason",
+        "recovery_no_result_reads", "recovery_next_at", "original_failure_phase",
+        "original_exception_category", "original_upstream_request_stage", "original_http_status",
+    )}
+    update_receipt(runtime, "text", OWNER, rid, **failed, _attempt_finished_at=clock.now,
+                   _execution_timeline=sent["_execution_timeline"] + [
+                       {"stage": "send_call_started", "at": clock.now},
+                       {"stage": "response_headers_received", "status_code": 413, "at": clock.now},
+                       {"stage": "task_finished", "at": clock.now},
+                   ])
+    clock.now += 400
+    return key, rid, original, sent["_missing_successor_resume"]
+
+
+@pytest.mark.parametrize("case", [
+    "late_original", "both_missing", "second_present", "sibling", "alias", "two_answers",
+    "incomplete", "archived", "paused_before", "paused_after", "rebound", "hash_changed",
+    "program_changed", "not_413", "prior_output", "parent_changed", "wrong_request",
+    "second_dangling", "alias_first", "final_child", "other_conversation", "wrong_time",
+    "header_changed", "no_original", "other_branch", "parent_alias", "original_incomplete",
+    "empty_forward", "wrong_forward", "sibling_forward", "orphan_replacement",
+])
+def test_rejected_clarification_reads_both_ids_in_one_document(runtime, bound_chat, monkeypatch, case):
+    import services.conversation_binding_service as binding
+    from test.test_unknown_turn_recovery import document
+    _, accounts, store, pool, text, _ = runtime
+    key, rid, original, marker = _twice_rejected_clarification(runtime)
+    first, second = original["request_message_id"], marker["request_message_id"]
+    parent = original["parent_message_id"]
+    selected = second if case == "second_present" else first
+    doc = document({**original, "request_message_id": selected})
+    doc["is_archived"] = case == "archived"
+    mapping = doc["mapping"]
+    mapping[selected]["parent"] = parent
+    mapping[parent] = {"children": [selected]}
+    answer = mapping[doc["current_node"]]
+    answer["message"]["content"]["parts"] = ["answer from " + selected]
+    if case == "both_missing":
+        doc.update(current_node=parent, mapping={parent: {"children": []}})
+    if case == "sibling":
+        mapping["sibling"] = {"parent": parent}
+    if case == "alias":
+        mapping["other"] = {"message": {"id": second, "author": {"role": "user"}}}
+    if case == "second_dangling":
+        mapping["other"] = {"children": [second]}
+    if case == "empty_forward":
+        mapping[first]["children"] = []
+    if case == "wrong_forward":
+        mapping[first]["children"] = ["other"]
+    if case == "sibling_forward":
+        mapping["other"] = {"children": [doc["current_node"]]}
+    if case == "orphan_replacement":
+        mapping["other"] = {"parent": second}
+    if case == "alias_first":
+        mapping["other"] = {"message": {"id": first}}
+    if case == "parent_alias":
+        mapping["other"] = {"message": {"id": parent}}
+    if case == "final_child":
+        mapping["another"] = {"parent": doc["current_node"]}
+    if case == "other_branch":
+        doc["current_node"] = parent
+    if case == "other_conversation":
+        doc["conversation_id"] = "different"
+    if case == "wrong_time":
+        update_receipt(runtime, "text", OWNER, rid, _missing_successor_resume={
+            k: v for k, v in marker.items() if k != "accepted_at"})
+    if case == "header_changed":
+        timeline = deepcopy(row(runtime, "text", OWNER, rid)["_execution_timeline"])
+        timeline[-2]["status_code"] = 422
+        update_receipt(runtime, "text", OWNER, rid, _execution_timeline=timeline)
+    if case == "no_original":
+        del mapping[first]
+    if case == "original_incomplete":
+        mapping[first]["message"]["status"] = "in_progress"
+    if case == "two_answers":
+        mapping["another"] = deepcopy(answer)
+        mapping["another"]["message"]["id"] = "another"
+    if case == "incomplete":
+        answer["message"]["status"] = "in_progress"
+    if case == "paused_before":
+        update_receipt(runtime, "text", OWNER, rid, _recovery_paused=True)
+    if case == "not_413":
+        update_receipt(runtime, "text", OWNER, rid, original_http_status=422)
+    if case == "prior_output":
+        update_receipt(runtime, "text", OWNER, rid, result_file_ids=["saved"])
+    if case in ("parent_changed", "wrong_request"):
+        field = "submission_parent_message_id" if case == "parent_changed" else "original_request_message_id"
+        update_receipt(runtime, "text", OWNER, rid, _missing_successor_resume={**marker, field: "conflict"})
+    before = row(runtime, "text", OWNER, rid)
+    def quota():
+        return [(a["provider_account_identity"], a["quota"], a["limits_progress"]) for a in accounts.list_accounts()]
+    before_quota = deepcopy(quota())
+    calls = []
+
+    def read(backend, chat, **kwargs):
+        assert chat == original["conversation_id"]
+        calls.append(chat)
+        if case == "paused_after":
+            update_receipt(runtime, "text", OWNER, rid, _recovery_paused=True)
+        if case == "rebound":
+            update_receipt(runtime, "text", OWNER, rid, provider_account_identity="changed")
+        if case == "hash_changed":
+            with store.transaction() as db:
+                db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?", ("f" * 64, OWNER, rid))
+        if case == "program_changed":
+            with store.transaction() as db:
+                state = store.runtime(db, program._PROGRAM + key)
+                state["fairness"]["subject_id"] = "other"
+                store.set_runtime(db, program._PROGRAM + key, state)
+        return deepcopy(doc)
+
+    bound_chat.accounts.get_bound_account_identity.return_value = original["provider_account_identity"]
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", read)
+    text.recovery_reader = binding.ConversationBindingService().read_text_request
+    text.read(OWNER, rid, _scheduled_recovery=True)
+    saved = row(runtime, "text", OWNER, rid)
+    assert len(calls) == (0 if case in ("paused_before", "wrong_request") else 1)
+    assert "_late_original" not in saved and "_missing_successor_result_source" not in saved
+    assert quota() == before_quota and not pool.claim_next()
+    if case in ("late_original", "second_present"):
+        assert saved["status"] == "succeeded" and saved["content"] == "answer from " + selected
+        assert saved["_missing_successor_resume"]["result_source"] == (
+            "replacement" if case == "second_present" else "original")
+        assert saved["_missing_successor_resume"]["prior"] == marker["prior"]
+        assert saved["_missing_successor_resume"]["request_message_id"] == second
+        for field in ("request_message_id", "request_parent_message_id", "_input_ref",
+                      "conversation_id", "client_conversation_id", "provider_account_identity", "provider_binding_id"):
+            assert saved.get(field) == before.get(field)
+        assert text.read(OWNER, rid)["status"] == "succeeded" and len(calls) == 1
+        assert program.ready_keys(store) == [key]
+        from services.listing_sequence import listing_text_ended
+        assert listing_text_ended(saved)
+
+        def advance(action, body):
+            assert action == "next"
+            assert [r["stepId"] for r in body["receipts"]] == [
+                "source-facts-batch:1", "source-facts", "source-facts:clarify"]
+            assert body["receipts"][-1]["result"] == "answer from " + selected
+            return {"state": "next", "step": {"stage": "gallery", "stepId": "gallery",
+                                               "images": [MEDIA], "prompt": "View the original."}}
+
+        assert program.advance_one(text, runtime[5], key, advance)
+        next_claim = pool.claim_next()
+        assert next_claim and next_claim.request_id not in (ORIGINAL, PRIOR, rid)
+        gallery = row(runtime, "text", OWNER, next_claim.request_id)
+        assert gallery["conversation_id"] == original["conversation_id"]
+        assert gallery["parent_message_id"] == doc["current_node"]
+        assert len(calls) == 1
+    else:
+        assert saved["status"] != "succeeded" and not program.ready_keys(store)
+        assert saved["_missing_successor_resume"]["state"] == "submitted"
+        if case in ("hash_changed", "paused_after", "program_changed", "rebound"):
+            assert not (saved.get("_listing_original_read") or {}).get("pending")
+
+
 def test_only_the_rejected_clarification_can_resume_once(runtime):
     _, _, store, pool, text, _ = runtime
     one_slot(runtime)

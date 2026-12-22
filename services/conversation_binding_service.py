@@ -2354,6 +2354,59 @@ class ConversationBindingService:
                     backend.close()
 
     @staticmethod
+    def _late_clarification_result(backend, document, prior, replacement_id):
+        """Use the same conversation response only when the replacement is absent."""
+        mapping = document["mapping"]
+        first = prior["request_message_id"]
+        anchor = prior.get("_submission_parent_message_id") or prior.get("parent_message_id")
+        end = document.get("current_node")
+        if (document.get("is_archived") is not False or document.get("conversation_id") != prior["conversation_id"]
+                or not isinstance(end, str) or not end or end in (anchor, first, replacement_id)
+                or not isinstance(mapping.get(anchor), dict) or not isinstance(mapping.get(first), dict)
+                or not isinstance(mapping.get(end), dict) or replacement_id in mapping
+                or not _unique_review_ids(mapping, first, replacement_id)
+                or not _unique_review_ids(mapping, anchor, end)
+                or "_late_original" in prior):
+            return None
+        # Infer a single path from the current answer to the user node.
+        # Some responses omit children. If present they must agree in both
+        # directions, including any intermediate reasoning/tool nodes.
+        path = {end: []}
+        child = end
+        while child != first:
+            parent = mapping[child].get("parent")
+            if (not isinstance(parent, str) or parent in path or parent == anchor
+                    or not isinstance(mapping.get(parent), dict)):
+                return None
+            path[parent] = [child]
+            child = parent
+        path[anchor] = [first]
+        for key, node in mapping.items():
+            if not isinstance(node, dict):
+                return None
+            parent = node.get("parent")
+            children = node.get("children", path.get(key, []))
+            if (parent is not None and not isinstance(parent, str) or not isinstance(children, list)
+                    or replacement_id == parent or replacement_id in children
+                    or parent in path and path[parent] != [key]
+                    or key in path and children != path[key]
+                    or any(not isinstance(c, str) or c in path and c != anchor
+                           and mapping[c].get("parent") != key for c in children)):
+                return None
+        original_message = mapping[first].get("message")
+        if (mapping[first].get("parent") != anchor or not isinstance(original_message, dict)
+                or original_message.get("status") not in (None, "finished_successfully")):
+            return None
+        try:
+            result = ConversationBindingService._read_text_request_result(backend, prior, document=document)
+        except ConversationBindingError:
+            return None
+        if (result.get("status") == "succeeded" and result.get("parent_message_id") == end
+                and isinstance(result.get(TURN_END_EVIDENCE_FIELD), dict)):
+            return {**result, "_missing_successor_result_source": "original"}
+        return None
+
+    @staticmethod
     def _read_text_request_result(
         backend: OpenAIBackendAPI,
         receipt: dict[str, Any],
@@ -2422,6 +2475,11 @@ class ConversationBindingService:
                     "status": "running",
                     "recovery_reason": TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value,
                 }
+            if isinstance(receipt.get("_late_original"), dict):
+                late = ConversationBindingService._late_clarification_result(
+                    backend, document, receipt["_late_original"], request_message_id)
+                if late is not None:
+                    return late
         request_message = request_node.get("message") if isinstance(request_node, dict) else None
         request_author = request_message.get("author") if isinstance(request_message, dict) else None
         request_role = request_author.get("role") if isinstance(request_author, dict) else None
