@@ -182,6 +182,61 @@ def test_program_resumes_failed_reference_upload_on_same_unsent_image_and_comple
     assert pool.claim_next() is None
 
 
+def test_program_reference_upload_rate_limit_survives_both_real_failure_writes_and_send(runtime, monkeypatch):
+    from services import image_task_service
+    from services.generation_completion import GenerationCompletionService
+    from services.protocol.conversation import ImageGenerationError
+    from services.request_context import current_request
+    from services.work_lifecycle import WorkLifecycleService
+
+    clock, _, _, pool, text, images = runtime
+    monkeypatch.setattr(image_task_service.time, "time", clock)
+    begin(runtime)
+    for _ in range(5):
+        series_answer(runtime, next_turn(runtime))
+    claim = next_turn(runtime)
+    rid = claim.request_id
+    service = GenerationCompletionService(text, images, WorkLifecycleService(text, images, clock=clock), clock=clock)
+    pool.register("image", lambda ctx, body: images._run_task(
+        ctx.owner + ":" + ctx.request_id, body["mode"], body["payload"], body["identity"], "gpt-image-2"))
+    ids = []
+
+    def upload(payload):
+        ids.append(payload["progress_callback"].request_message_id)
+        payload["progress_callback"]("uploading")
+        if len(ids) < 3:
+            error = ImageGenerationError("limited", code="IMAGE_GENERATION_NOT_SUBMITTED",
+                                         upstream_submitted=False, status_code=429)
+            error.retry_after = 120
+            error.reference_upload_stage = "file_create"
+            error.reference_upload_http_status = 429
+            raise error
+        current_request.get().before_send_with_marker()
+        return {"data": [{"b64_json": base64.b64encode(IMAGE).decode()}],
+                "_provider_binding_id": payload["provider_binding_id"],
+                "_provider_account_identity": payload["provider_account_identity"],
+                "_conversation_id": payload["conversation_id"], "_parent_message_id": "saved-image-reply"}
+
+    images.generation_handler = images.edit_handler = upload
+    for _ in range(2):
+        pool.execute(claim)
+        error = row(runtime, "image", OWNER, rid)
+        assert error["status"] == "error" and error["upstream_outcome"] == "not_submitted"
+        assert error["recovery_retry_after_seconds"] == 120
+        service.process_one()
+        clock.now += 119
+        service.process_one()
+        assert pool.claim_next() is None
+        clock.now += 1
+        service.process_one()
+        claim = pool.claim_next()
+        assert claim and claim.kind == "image" and claim.request_id == rid
+    pool.execute(claim)
+    saved = row(runtime, "image", OWNER, rid)
+    assert saved["status"] == "success" and len(ids) == 3 and len(set(ids)) == 1
+    assert sum(e.get("stage") == "send_call_started" for e in saved["_execution_timeline"]) == 1
+
+
 def test_program_upload_preserves_retry_after_and_ignores_old_failure_after_restart(runtime):
     clock = runtime[0]
     completion, rid, stamp = _interrupted_program_upload(runtime)

@@ -2124,7 +2124,10 @@ class ImageTaskService:
                                   else {
                                       "recovery_error_code": "",
                                       "recovery_phase": "",
-                                      "recovery_retry_after_seconds": None,
+                                      "recovery_retry_after_seconds": (
+                                          retry_after if retryable_not_submitted and current.get("_listing_program")
+                                          and failure_phase == "upload_image_reference" else None
+                                      ),
                                   }
                               ),
                               **(

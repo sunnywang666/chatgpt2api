@@ -1580,8 +1580,15 @@ class GenerationCompletionService:
                     boot=self.text.boot if kind == "text" else root.get("boot"))
         if kind == "image":
             root.update(active_attempt_started_at=None, active_attempt_deadline_at=None)
+            failure = root.get("last_recovery_failure") or {}
+            if (root.get("_listing_program") and isinstance(failure, dict)
+                    and failure.get("phase") == "upload_image_reference"):
+                stamp = scheduling_time(failure.get("at"))
+                delay = scheduling_time(root.get("recovery_retry_after_seconds"))
+                if stamp is not None and delay is not None:
+                    root["_ready_at"] = max(now, stamp + delay)
         if state is not None:
-            state.update(state="checking_original", same_request_retry=True, next_at=now)
+            state.update(state="checking_original", same_request_retry=True, next_at=root["_ready_at"])
             state.pop("reason", None)
 
     def _load_verified_input(self, db, kind, owner, request_id, receipt):
@@ -2044,7 +2051,7 @@ class GenerationCompletionService:
                 or row.get("_retired_image_handoff") or row.get("_retired_image_reservation")
                 or row.get("_upstream_call_count") or row.get("_upstream_terminal")
                 or not isinstance(failure, dict) or failure.get("phase") != "upload_image_reference"
-                or failure.get("status_code") != 502
+                or failure.get("status_code") not in (408, 429, 500, 502, 503, 504)
                 or failure.get("reference_upload_http_status") not in (None, 408, 429, 500, 502, 503, 504)):
             return False
         stamp = scheduling_time(failure.get("at"))

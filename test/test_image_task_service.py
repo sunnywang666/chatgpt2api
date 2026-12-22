@@ -122,6 +122,21 @@ class ReferenceUploadDiagnosticsTests(unittest.TestCase):
                 self.assertNotIn("reference_upload_http_status", public)
                 self.assertNotIn("secret", str(public))
 
+    def test_reference_upload_keeps_date_retry_after_when_no_numeric_delay_was_parsed(self):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+
+        backend, _ = self.backend("")
+        failed = self.Response(429)
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        failed.headers["Retry-After"] = format_datetime(now + timedelta(minutes=3), usegmt=True)
+        backend.session.post = mock.Mock(return_value=failed)
+        with mock.patch("services.account_request_pacing.datetime") as dt, self.assertRaises(Exception) as caught:
+            dt.now.return_value = now
+            backend._upload_image("synthetic")
+        self.assertEqual(caught.exception.reference_upload_http_status, 429)
+        self.assertEqual(caught.exception.retry_after, 180)
+
     def test_success_preserves_request_order_and_public_whitelist(self):
         backend, calls = self.backend("")
         self.assertEqual(backend._upload_image("synthetic")["file_id"], "secret-id")
