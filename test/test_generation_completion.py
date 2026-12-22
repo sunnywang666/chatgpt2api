@@ -2022,7 +2022,8 @@ def setup_prior_image_chain(runtime):
 
 
 @pytest.mark.parametrize('change', [
-    'none', 'review_unknown', 'review_of_other_image', 'wrong_review_step', 'prior_result_missing',
+    'none', 'two_reviews', 'earlier_review_mismatch', 'review_unknown', 'review_of_other_image',
+    'wrong_review_step', 'prior_result_missing',
     'prior_image_active', 'prior_number_gap', 'different_edit', 'edit_sent', 'edit_live', 'changed_account', 'paused',
 ])
 def test_legacy_image_ordinals_continue_across_a_saved_review(runtime, change):
@@ -2059,6 +2060,19 @@ def test_legacy_image_ordinals_continue_across_a_saved_review(runtime, change):
             *(dict(kind='image', owner='admin', request_id=i['id'], step_ref=i['_product_work']['step_ref'])
               for i in edits)]
         parent.pop('active_session', None)
+        if change in ('two_reviews', 'earlier_review_mismatch'):
+            first.update(status='success', upstream_outcome='generated', _sequence=10,
+                         _submission_started=True, upstream_submission_started=True, error_code=None,
+                         parent_message_id='first-result', data=['first'], result_file_ids=['first-file'])
+            early = copy.deepcopy(review)
+            early.update(request_id='review-one', _sequence=11, parent_message_id='first-decision',
+                         request_parent_message_id='first-result', _submission_parent_message_id='first-result')
+            if change == 'earlier_review_mismatch':
+                early['request_parent_message_id'] = 'another-image'
+            step = 'direct-listing.content.main-image-review:review-one'
+            early['_product_work']['step_ref'] = step
+            parent['members'].insert(1, dict(kind='text', owner='admin', request_id='review-one', step_ref=step))
+            db.execute('INSERT INTO requests VALUES(?,?,?,?)', ('admin', 'review-one', 'synthetic', json.dumps(early)))
         if change == 'review_unknown':
             review['status'] = 'unknown'
         elif change == 'review_of_other_image':
@@ -2088,7 +2102,7 @@ def test_legacy_image_ordinals_continue_across_a_saved_review(runtime, change):
     service.process_one()
     result = held_image_receipt(runtime, 'image', 'admin', fourth)
     assert [held_image_receipt(runtime, 'image', 'admin', image_id) for image_id in (base, second, third)] == old
-    if change != 'none':
+    if change not in ('none', 'two_reviews'):
         assert result == current
         return
     assert result['status'] == 'queued' and result['_completion']['same_request_retry'] is True

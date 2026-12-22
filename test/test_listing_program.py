@@ -3333,6 +3333,7 @@ def test_only_proven_message_too_long_can_use_the_existing_screen_batches(runtim
 @pytest.mark.parametrize("condition", [
     "expired", "live", "reading", "paused", "outside", "other_tail", "sent", "moved", "answer", "seen",
     "stopped", "stopped_sent", "stopped_other", "stopped_paused", "stopped_outside", "stopped_reader",
+    "legacy_reader", "stopped_legacy_reader",
 ])
 def test_expired_reserved_screen_reuses_the_unsent_turn_only_in_its_own_slot(runtime, condition):
     from services.request_context import AdmissionLost
@@ -3366,6 +3367,8 @@ def test_expired_reserved_screen_reuses_the_unsent_turn_only_in_its_own_slot(run
         patch["_claim_until"] = clock.now + 90
     if condition == "reading":
         patch.update(recovery_claim_id="reading", recovery_lease_until=clock.now + 90)
+    if condition in ("legacy_reader", "stopped_legacy_reader"):
+        patch.update(_recovery_claim_id="reading", _recovery_claim_until=clock.now + 90)
     if condition in ("paused", "outside", "other_tail", "stopped_paused", "stopped_outside"):
         with store.transaction() as db:
             parent = store.runtime(db, key)

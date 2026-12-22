@@ -3755,6 +3755,7 @@ class PoolAdmission:
                 and not r.get("_paused") and not r.get("_recovery_suppressed")
                 and not r.get("_original_result_observation") and isinstance(scan, dict) and not scan.get("matches")
                 and not r.get("recovery_claim_id") and recovery_lease_available(r, now)
+                and not r.get("_recovery_claim_id") and not r.get("_recovery_claim_until")
                 and owns_program_place(self.store, db, None, "text", owner, request_id, r))
 
     def _recover_claims(self, db, receipts, now):
