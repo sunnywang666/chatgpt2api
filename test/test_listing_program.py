@@ -6789,6 +6789,78 @@ def answered_length_prefixes():
         database.close()
 
 
+@pytest.mark.parametrize("change", [
+    "same", "owner", "request", "input", "account", "binding", "client", "message",
+    "credential", "changed_url", "changed_name", "already_sent", "other_worker", "restart", "upload_error",
+    "second_interruption",
+])
+def test_confirmed_uploads_only_follow_one_unsent_request(runtime, change):
+    from services import listing_uploads
+    from services.pool_admission import ExecutionContext
+
+    clock, _, _, pool, *_ = runtime
+    url = PLAN["media"][0]["data"]
+    original = {"_source": "internal:listing", "provider_account_identity": "account",
+                "_length_transfer": {"messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": url}}]}]}}
+    fields = dict(account="account", binding="binding", client="client", message="message",
+                  access_token="fixture-login")
+    uploads = []
+
+    def send(data, name):
+        uploads.append(name)
+        if change == "upload_error" and len(uploads) == 1:
+            raise TimeoutError()
+        return dict(file_id="file-" + str(len(uploads)), file_name=name, mime_type="image/png",
+                    width=1, height=1, file_size=len(IMAGE), ignored="temporary-upload-url")
+
+    def new_claim(which, *, other=False):
+        context = ExecutionContext(pool, "text", "other" if other and change == "owner" else OWNER,
+                                   "different" if other and change == "request" else ORIGINAL,
+                                   which, claimed_at=clock.now)
+        context._prepared_input_identity = ("another" if other and change == "input" else SHA, "source")
+        return context
+
+    first = new_claim("first")
+    prepare = listing_uploads.prepare(first, original, **fields)
+    if change == "upload_error":
+        with pytest.raises(TimeoutError):
+            prepare(send, url, "first.png")
+    else:
+        assert prepare(send, url, "first.png")["file_id"] == "file-1"
+    if change == "already_sent":
+        first._send_committed = True
+    listing_uploads.keep_unsent(first)
+    snapshot = repr(pool._listing_uploads)
+    assert all(value not in snapshot for value in (url, "fixture-login", "temporary-upload-url"))
+    if change in {"already_sent", "upload_error"}:
+        assert not pool._listing_uploads
+    if change == "restart":
+        from test.test_pool_admission import build
+
+        pool.stop()
+        assert not pool._listing_uploads
+        _, _, pool = build(runtime[2].path.parent, clock)
+        assert not pool._listing_uploads
+    if change == "other_worker":
+        # Two claims may not both consume the same saved prefix.
+        seen = listing_uploads.prepare(new_claim("second"), original, **fields)
+        assert seen(send, url, "first.png")["file_id"] == "file-1"
+    if change == "second_interruption":
+        interrupted = new_claim("interrupted")
+        assert listing_uploads.prepare(interrupted, original, **fields)
+        listing_uploads.keep_unsent(interrupted)
+    if change in fields:
+        fields[change] = "different"
+    elif change == "credential":
+        fields["access_token"] = "another-login"
+    original["provider_account_identity"] = fields["account"]
+    again = listing_uploads.prepare(new_claim("next", other=True), original, **fields)
+    fresh = again(send, url + "changed" if change == "changed_url" else url,
+                  "other.png" if change == "changed_name" else "first.png")
+    assert fresh["file_id"] == ("file-1" if change in {"same", "second_interruption"} else "file-2")
+
+
 def _race_handoff_read_with_claim(monkeypatch, runtime, run):
     """Hold the account through a concurrent SQLite COMMIT, as in claim_next."""
     from concurrent.futures import ThreadPoolExecutor
@@ -6849,6 +6921,7 @@ def _race_handoff_read_with_claim(monkeypatch, runtime, run):
     "catalog_expired", "target_catalog_expired", "length_cold", "registered_cold",
     "registered_pause_race", "registered_answer_race", "registered_concurrent",
     "registered_lock_order", "execution_lock_order",
+    "upload_resume", "upload_expired", "upload_paused", "upload_late",
     "shared_turns", "shared_mixed", "shared_wrong_digest", "shared_other_file", "shared_changed_request",
     "adopted_order", "read_once", "archive_read_once", "archive_input_changed", "archive_binding_changed",
     "registered_expired", "registered_expired_local", "registered_expired_live",
@@ -7224,6 +7297,9 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
     from test.test_unknown_turn_recovery import document
     bound_chat.accounts.get_bound_account_identity.return_value = bound
     sent, reads = [], []
+    interrupted = case.startswith("upload_")
+    uploads = []
+    attempt = []
     answer = "已补充判断"
     def get(backend, conversation, **kwargs):
         if conversation == "second-chat":
@@ -7260,9 +7336,32 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
     def events(backend, **kwargs):
         assert not kwargs.get("conversation_id") and kwargs.get("parent_message_id") != parent
         assert kwargs["messages"] == body["messages"]
+        if interrupted:
+            from services.openai_backend_api import OpenAIBackendAPI
+            from services.protocol.conversation import normalize_messages
+
+            attempt.append(backend.text_request_message_id)
+
+            def upload(data, name):
+                if len(attempt) == 1 and len(uploads) == 3:
+                    ctx = current_request.get()
+                    ctx._renewal_ended.set()
+                    clock.now += pool.CLAIM_SECONDS + 1
+                    ctx.check_preparation_owner()
+                    pytest.fail("the expired claim must stop before the next upload")
+                uploads.append(name)
+                return dict(file_id="file-" + str(len(uploads)), file_name=name,
+                            width=1, height=1, file_size=len(IMAGE), mime_type="image/png")
+
+            backend.access_token = "fixture-token"
+            backend._upload_image = upload
+            wire = OpenAIBackendAPI._api_messages_to_conversation_messages(backend, normalize_messages(kwargs["messages"]))
+            order = [ref["id"] for message in wire for ref in message.get("metadata", {}).get("attachments", [])]
+            start = 4 if case == "upload_expired" else 1
+            assert order == ["file-" + str(i) for i in range(start, start + 16)]
         backend.text_pre_send_check(None)
         current_request.get().before_send()
-        assert len(reads)==2
+        assert len(reads)==(3 if interrupted else 2)
         sent.append(backend.text_request_message_id)
         backend.text_cursor_callback({"request_parent_message_id":"parent","_submission_parent_message_id":"parent"})
         yield {"type":"conversation.delta","conversation_id":"second-chat","delta":answer}
@@ -7431,12 +7530,41 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
         case="normal"
     claim=pool.claim_next()
     assert claim and claim.request_id==child_id
+    if interrupted:
+        pool.execute(claim)
+        failed = row(runtime,"text",OWNER,child_id)
+        assert failed["status"] == "queued" and failed["_submission_started"] is False
+        assert not sent and len(uploads) == 3 and len(reads) == 1
+        assert "file-1" not in json.dumps(failed) and len(pool._listing_uploads) == 1
+        clock.now += 1
+        if case == "upload_paused":
+            with store.transaction() as db:
+                parent_row = store.runtime(db, key)
+                parent_row["admission_control"]["state"] = "paused"
+                store.set_runtime(db, key, parent_row)
+            assert not pool.claim_next() and not sent
+            pool.stop()
+            assert not pool._listing_uploads
+            return
+        if case == "upload_expired":
+            name, = pool._listing_uploads
+            _, scope, refs = pool._listing_uploads[name]
+            pool._listing_uploads[name] = (0, scope, refs)
+        if case == "upload_late":
+            case = "late_complete"
+        claim = pool.claim_next()
+        assert claim and claim.request_id == child_id
     if case == "execution_lock_order":
         _race_handoff_read_with_claim(monkeypatch, runtime, lambda: pool.execute(claim))
         case = "normal"
     else:
         pool.execute(claim)
     delivered=row(runtime,"text",OWNER,child_id)
+    if interrupted:
+        assert len(uploads) == {"upload_resume": 16, "upload_expired": 19, "late_complete": 3}[case]
+        if case != "late_complete":
+            assert attempt == [child["request_message_id"]] * 2 and not pool._listing_uploads
+            case = "normal"
     if case == "late_complete" or case.startswith(("http_late_", "http_early_")):
         assert not sent and len(reads)==(1 if case.startswith("http_early_") else 2)
         assert delivered["error_code"]=="CHAT_SUPERSEDE_ORIGINAL_FOUND"
@@ -7463,7 +7591,7 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
         assert closed["archive"]["pending"] == 1
         return
     assert row(runtime,"text",OWNER,rid)==before
-    assert len(reads)==(1 if case=="unavailable" else 2), (delivered.get("error_code"),delivered.get("_attempt_reason"))
+    assert len(reads)==(3 if interrupted else 1 if case=="unavailable" else 2), (delivered.get("error_code"),delivered.get("_attempt_reason"))
     if case not in {"normal", "no_first_line", "http_one", "http_two", "http_three", "http_last_headers_only",
                     "http_repeat_headers", "read_once", "archive_read_once", "archive_input_changed", "archive_binding_changed"}:
         assert sent==[]

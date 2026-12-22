@@ -3874,6 +3874,11 @@ class ConversationBindingService:
                     check_advanced_session()
                 elif gallery_source:
                     check_gallery_source(initial=True)
+                    if gallery_source.get("_length_transfer"):
+                        from services.listing_uploads import prepare
+                        backend.listing_upload = prepare(context, gallery_source, account_identity, binding_id,
+                                                         client_conversation_id, backend.text_request_message_id,
+                                                         access_token)
                 # All bound text consumers can resume an archived Chat. The
                 # public-session flag describes a client protocol, not whether
                 # the original upstream conversation needs restoring.
