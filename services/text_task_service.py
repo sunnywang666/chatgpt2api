@@ -482,9 +482,9 @@ class TextTaskService:
         Earlier writers could durably save a recovered answer while retaining
         the original turn reservation but without retaining its terminal
         branch proof.  Content/status are not enough to repair that residue;
-        an ordinary read may only reopen the existing original-result reader
-        when no sender is live, or when an expired sender is durably bound to
-        a saved exact final that still needs one fresh recheck.
+        an ordinary read may only proceed when no sender is live, or when
+        an expired sender is durably bound to a saved exact final. A listing
+        program can use that final locally if the full branch still verifies.
         """
         finite = lambda value: type(value) in (int, float) and math.isfinite(value)
         claim_id, claim_until = receipt.get("_claim_id"), receipt.get("_claim_until")
@@ -525,9 +525,8 @@ class TextTaskService:
         executing = receipt.get("_executing")
         if executing is True:
             # A sender which died after the recovery reader saved its exact
-            # final never ran its finally block. Do not treat that saved proof
-            # as a terminal snapshot: make one new exact read take the next
-            # transition after fencing the expired sender.
+            # final never ran its finally block. Check the original sender
+            # and its lease before retiring it or reading the result again.
             marker = receipt.get("_recovered_final_sender")
             evidence = receipt.get(TURN_END_EVIDENCE_FIELD)
             if (not finite(now) or not isinstance(claim_id, str) or not claim_id
@@ -595,6 +594,27 @@ class TextTaskService:
                 and isinstance(receipt.get("_claim_id"), str) and receipt["_claim_id"]
                 and type(until) in (int, float) and math.isfinite(until)):
             receipt["_claim_until"] = 0
+
+    @classmethod
+    def _retire_expired_saved_listing_final(cls, receipt, now):
+        # The exact original GET already committed a terminal branch and bound
+        # it to this sender. Fence the expired sender in the existing writer;
+        # do not issue another remote read merely to consume that same proof.
+        if (receipt.get("_source") != "internal:listing" or not receipt.get("_listing_program")
+                or receipt.get("_executing") is not True or "_upstream_terminal" in receipt
+                or not cls._completed_reserved_original_recheck(receipt, now)):
+            return False
+        from services.listing_sequence import listing_text_ended
+        # Require the original reader's branch proof, including its exact
+        # request, terminal message and observation time. Never synthesize
+        # a fresh observation here.
+        probe = {**receipt, "_executing": False, "_turn_reserved": False,
+                 "_claim_id": None, "_claim_until": None}
+        if not listing_text_ended(probe):
+            return False
+        receipt.update(_executing=False, _claim_id=None, _claim_until=None)
+        cls._release_verified_original_turn(receipt)
+        return True
 
     @classmethod
     def retire_recovered_final_after_sender_exit(cls, receipt, claim):
@@ -2020,7 +2040,7 @@ class TextTaskService:
         self, owner, request_id, claim_id, recovered=None, error_code=None,
         phase=None, recovery_reason=None, retry_after_seconds=None, *, count_unrecoverable=False,
         read_error=None, original_result_get_attempted=False, original_result_get_waited=False,
-        observed_read_status=None, stale_copy_scope=None,
+        observed_read_status=None, stale_copy_scope=None, late_original_scope=None, checked_both=False,
     ):
         now = self._now()
         with self.store.transaction() as db:
@@ -2100,6 +2120,53 @@ class TextTaskService:
                 return self._public(current)
             if current.get("recovery_claim_id") != claim_id:
                 return self._public(current)
+            if late_original_scope is not None:
+                from services import listing_program as program
+                from services.work_lifecycle import WorkLifecycleError
+                original, late_original_hash, late_original_program, late_original_parent = late_original_scope
+                fields = ("request_id", "request_message_id", "_input_ref", "_product_work_key", "_listing_program",
+                          "_product_work", "provider_account_identity", "provider_binding_id", "client_conversation_id",
+                          "conversation_id", "parent_message_id", "request_parent_message_id", "_submission_parent_message_id", "_missing_successor_resume",
+                          "original_http_status", "original_failure_phase", "original_exception_category",
+                          "original_upstream_request_stage", "_execution_timeline", "_recovery_control_version")
+                same = all(current.get(k) == original.get(k) for k in fields)
+                try:
+                    state = self.store.runtime(db, program._PROGRAM + current["_product_work_key"])
+                    parent = self.store.runtime(db, current["_product_work_key"])
+                    source = self._late_413_original_scope({**current, "recovery_reason": original["recovery_reason"]})
+                    record = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, request_id)).fetchone()
+                    body = self.store.load_input(current["_input_ref"])
+                    valid = (same and state == late_original_program and parent == late_original_parent
+                             and current.get("recovery_reason") in (None, original["recovery_reason"])
+                             and not error_code and observed_read_status == "succeeded"
+                             and isinstance((recovered or {}).get(TURN_END_EVIDENCE_FIELD), dict)
+                             and source is not None and record and record[0] == late_original_hash and
+                             self._submission_identity(owner, body) == (request_id, late_original_hash) and
+                             program.current_waiting_text(self.store, db, owner, request_id, current) and
+                             state and state["turns"][-1]["step"] == "source-facts:clarify")
+                    if valid:
+                        tail = state["turns"][-1]
+                        step = self.store.load_input(tail["descriptor"])
+                        valid = (program._digest(step) == tail["descriptor_digest"]
+                                 and step.get("stage") == "diagnose" and step.get("stepId") == "source-facts:clarify"
+                                 and step.get("images") == [] and body.get("messages") == [
+                                     {"role": "user", "content": program._prompt_parts(step["prompt"], [])}]
+                                 and body.get("product_work") == current.get("_product_work")
+                                 and all(body.get(k) == current.get(k) for k in (*program._CURSOR, "client_conversation_id")))
+                    if valid:
+                        program._verify_chain(self.store, db, current["_product_work_key"],
+                                              {**state, "turns": state["turns"][:-1]})
+                except (KeyError, ValueError, TypeError, OSError, WorkLifecycleError):
+                    valid = False
+                if not valid:
+                    lookup = current.get("_listing_original_read") or {}
+                    if lookup.get("claim_id") == claim_id and lookup.get("pending") is True:
+                        lookup.pop("pending")
+                    if current.get("recovery_reason") is None and current.get("_attempt_reason") == original["_attempt_reason"]:
+                        current["recovery_reason"] = original["recovery_reason"]
+                    current.update(recovery_claim_id=None, recovery_claimed_at=None, recovery_lease_until=None)
+                    self.store.update_text_result(db, owner, request_id, current)
+                    return self._public(current)
             # Keep the exact outcome of this completed read separate from the
             # durable recovery reason below. A prior verified incomplete
             # observation is intentionally retained through later transport
@@ -2268,8 +2335,8 @@ class TextTaskService:
                 # submitted successor's historical cursor.
                 changes.pop("request_parent_message_id", None)
                 if not error_code or (recovered or {}).get("status") == "failed":
-                    source = (missing_attempt.get("result_source")
-                              if missing_attempt.get("state") == "recovered" else "replacement")
+                    source = ("original" if late_original_scope is not None else
+                              missing_attempt.get("result_source") if missing_attempt.get("state") == "recovered" else "replacement")
                     changes["_missing_successor_resume"] = {
                         **missing_attempt, "state": "recovered", "recovered_at": now,
                         "result_source": source,
@@ -2319,6 +2386,11 @@ class TextTaskService:
             updated = {**current, **changes, "recovery_claim_id": None,
                        "recovery_claimed_at": None, "recovery_lease_until": None,
                        "updated_at": now}
+            # Failing to fetch the document does not refute the previously
+            # observed absence. Keep the failure and its own retry deadline.
+            if (checked_both and error_code and completed_read_reason is None
+                    and current.get("recovery_reason") == TextRecoveryReason.REQUEST_MESSAGE_NOT_FOUND.value):
+                updated["recovery_reason"] = current["recovery_reason"]
             if (current.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
                     and (successor_evidence is not None
                          or (recovered or {}).get("_upstream_terminal") is True
@@ -2330,6 +2402,14 @@ class TextTaskService:
                 # the stop, including their ordinary retry-after evidence.
                 updated.pop("_attempt_finished_at", None)
                 updated.pop("_attempt_reason", None)
+            incomplete_original = (observed and original_result_get_attempted is True
+                                   and completed_read_reason == TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value
+                                   and observed_read_status == "running")
+            resume_live_original = (
+                incomplete_original and current.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"
+                and any(node["status"] in {"in_progress", "running", "pending", "queued"}
+                        and node["end_turn"] is False for node in observation["nodes"])
+            )
             if (current.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"
                     and error_code == "UPSTREAM_OUTCOME_UNKNOWN"
                     and original_result_get_attempted is True
@@ -2455,19 +2535,41 @@ class TextTaskService:
             self._end_execution_wait(updated, now, observed=observed)
             self._end_no_final_recovery(updated, now)
             self._end_stalled_incomplete_recovery(updated, now)
-            if (error_code and updated.get("_attempt_reason") in self._BOUNDED_RECOVERY_STOPS.values()
-                    and recovery_reason in self._BOUNDED_RECOVERY_STOPS
-                    and (updated.get("_attempt_reason") != "ORIGINAL_RESULT_INCOMPLETE" or observed)):
-                updated["recovery_next_at"] = None
             dependent = current.get("_dependent_original_read")
             dependent_read = isinstance(dependent, dict) and dependent.get("claim_id") == claim_id
             lookup = current.get("_listing_original_read")
             program_read = isinstance(lookup, dict) and lookup.get("claim_id") == claim_id
-            if program_read and updated.get("upstream_outcome") == "unknown":
-                # Preserve a longer Retry-After, but do not re-open foreground
-                # execution or revert to the ordinary continuous scan.
-                updated.update(_attempt_finished_at=current["_attempt_finished_at"],
-                               _attempt_reason=current["_attempt_reason"])
+            if (error_code and updated.get("_attempt_reason") in self._BOUNDED_RECOVERY_STOPS.values()
+                    and recovery_reason in self._BOUNDED_RECOVERY_STOPS
+                    and not (program_read and lookup.get("pending") is True)
+                    and (updated.get("_attempt_reason") != "ORIGINAL_RESULT_INCOMPLETE" or observed)):
+                updated["recovery_next_at"] = None
+            if program_read:
+                # Charge only a completed, identity-bound observation. Local
+                # failures retain the original interval and normal retry delay.
+                valid_observation = (
+                    original_result_get_attempted is True
+                    and ((not error_code and observed_read_status in {"succeeded", "failed"})
+                         or error_code == "UPSTREAM_OUTCOME_UNKNOWN"
+                         and completed_read_reason == TextRecoveryReason.REQUEST_RESULT_NOT_FOUND.value
+                         and observed_read_status == "unknown"
+                         and isinstance(recovered, dict)
+                         and recovered.get("conversation_id") == current.get("conversation_id")
+                         or incomplete_original)
+                    or error_code == "CONVERSATION_BINDING_MISMATCH"
+                    and completed_read_reason == TextRecoveryReason.REQUEST_MESSAGE_NOT_FOUND.value
+                    and read_failure is None
+                )
+                updated["_listing_original_read"] = {
+                    "checks": lookup["checks"] + int(bool(valid_observation)),
+                    "at": now if valid_observation else lookup["at"], "claim_id": claim_id,
+                }
+                if lookup.get("checked_both") is True or (checked_both and valid_observation):
+                    updated["_listing_original_read"]["checked_both"] = True
+                if updated.get("upstream_outcome") == "unknown" and not resume_live_original:
+                    # Preserve the stopped turn, but keep its retry-after.
+                    updated.update(_attempt_finished_at=current["_attempt_finished_at"],
+                                   _attempt_reason=current["_attempt_reason"])
             if dependent_read and updated.get("upstream_outcome") == "unknown":
                 # This one dependent-triggered GET must not restart the old
                 # automatic read loop even if it observed a running branch.
@@ -2949,6 +3051,7 @@ class TextTaskService:
         from services.pool_admission import unknown_text_result
         recovery_claim = None
         recovery_target = None
+        late_read_scope = None
         stale_copy_scope = None
         now = self._now()
         # Queued originals and saved answers that need no maintenance can be
@@ -3010,6 +3113,9 @@ class TextTaskService:
                 if self._retire_completed_recovery_claim(previous, now):
                     self.store.update_text_result(db, owner, request_id, previous, expected=row[0])
                     row = (json.dumps(previous),)
+                if self._retire_expired_saved_listing_final(previous, now):
+                    self.store.update_text_result(db, owner, request_id, previous, expected=row[0])
+                    return self._public(previous)
                 if previous.get("_recovery_suppressed") is True:
                     # An explicit operator stop preserves the original
                     # receipt and makes reads observational until the marker is
@@ -3065,7 +3171,12 @@ class TextTaskService:
                 ended_recheck = completion_recheck or no_final_recheck or listing_check is not None
                 if _explicit_ended_recheck and self._stale_copy_cursor(previous):
                     stale_copy_scope = self._stale_copy_scope(db, owner, request_id, previous)
+                # A damaged resend marker cannot establish which user node to
+                # read. Do not silently fall back to treating it as a first send.
+                broken_resend = (listing_check is not None and previous.get("_missing_successor_resume") is not None
+                                 and self._missing_successor_attempt(previous) is None)
                 if (previous.get("_recovery_suppressed") is not True
+                        and not broken_resend
                         and previous.get("_recovery_paused") is not True
                         and (not previous.get("_attempt_finished_at") or ended_recheck
                              or compatibility_final_recheck)
@@ -3096,10 +3207,19 @@ class TextTaskService:
                         "updated_at": now,
                     }
                     if listing_check:
-                        # Count only a paced, claimed lookup, in its existing transaction.
+                        prior = previous.get("_listing_original_read") or {}
+                        prior_at = prior.get("at", previous["_attempt_finished_at"])
+                        # The former format charged a live claim before GET.
+                        # Its last completed timestamp is unavailable.
+                        if (prior.get("pending") is not True and prior.get("claim_id")
+                                and prior.get("claim_id") == previous.get("recovery_claim_id")):
+                            prior_at = previous["_attempt_finished_at"]
                         recovery_claim[1]["_listing_original_read"] = {
-                            "checks": listing_check[0], "at": now, "claim_id": claim_id,
+                            "checks": listing_check[0] - 1, "at": prior_at,
+                            "claim_id": claim_id, "pending": True,
                         }
+                        if prior.get("checked_both") is True:
+                            recovery_claim[1]["_listing_original_read"]["checked_both"] = True
                     if _dependent_waiting_id is not None:
                         recovery_claim[1]["_dependent_original_read"] = {
                             "waiting_request_id": _dependent_waiting_id,
@@ -3107,8 +3227,26 @@ class TextTaskService:
                             "attempt_reason": previous["_attempt_reason"],
                             "claim_id": claim_id,
                         }
-                    self.store.update_text_result(db, owner, request_id, recovery_claim[1])
                     recovery_target = self._missing_successor_recovery_receipt(recovery_claim[1]) or recovery_claim[1]
+                    prior_original = (self._late_413_original_scope(previous)
+                                      if listing_check is not None or _explicit_ended_recheck else None)
+                    if prior_original:
+                        late_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                               (owner, request_id)).fetchone()
+                        from services import listing_program as program
+                        late_key = previous.get("_product_work_key")
+                        late_state = self.store.runtime(db, program._PROGRAM + late_key) if late_key else None
+                        late_parent = self.store.runtime(db, late_key) if late_key else None
+                        if late_hash and late_state and late_parent and program.current_waiting_text(
+                                self.store, db, owner, request_id, previous):
+                            late_read_scope = (previous, late_hash[0], late_state, late_parent)
+                            # Retain the proven lookup scope across a process
+                            # exit between acquiring this lease and reading.
+                            recovery_claim[1]["recovery_reason"] = previous["recovery_reason"]
+                            # Ephemeral only. The successful replacement still
+                            # wins; the same GET may also prove a late original.
+                            recovery_target = {**recovery_target, "_late_original": prior_original}
+                    self.store.update_text_result(db, owner, request_id, recovery_claim[1])
         if not row:
             return {"request_id": request_id, "status": "not_found"}
         if recovery_claim:
@@ -3141,7 +3279,12 @@ class TextTaskService:
                     if comparison:
                         target = {**target, "_review_recheck": comparison}
                 recovered = self.recovery_reader(target)
-                safe_result, error_code, phase, recovery_reason = self._safe_recovery_result(recovered, target)
+                is_late_original = recovered.get("_missing_successor_result_source") == "original" if isinstance(recovered, dict) else False
+                late_original_scope = late_read_scope if is_late_original else None
+                if is_late_original and late_original_scope is None:
+                    recovered = None
+                safe_result, error_code, phase, recovery_reason = self._safe_recovery_result(
+                    recovered, late_original_scope[0] if late_original_scope is not None else target)
                 if stale_copy_scope and (not isinstance(recovered, dict) or any(
                         recovered.get(k) != target.get(k) for k in ("provider_binding_id",
                             "provider_account_identity", "client_conversation_id", "conversation_id"))):
@@ -3161,7 +3304,8 @@ class TextTaskService:
                     owner, request_id, recovery_claim[0], safe_result, error_code, phase,
                     recovery_reason, count_unrecoverable=allow_unrecoverable_retry,
                     original_result_get_attempted=True,
-                    observed_read_status=recovered.get("status"), stale_copy_scope=stale_copy_scope,
+                    observed_read_status=recovered.get("status") if isinstance(recovered, dict) else None, stale_copy_scope=stale_copy_scope,
+                    late_original_scope=late_original_scope, checked_both=late_read_scope is not None,
                 )
             except ConversationBindingError as exc:
                 recovery_scan = self._safe_recovery_scan(getattr(exc, "recovery_scan", None))
@@ -3175,6 +3319,7 @@ class TextTaskService:
                     owner, request_id, recovery_claim[0],
                     recovery_evidence or None,
                     error_code=recovery_error_code,
+                    checked_both=late_read_scope is not None,
                     phase=(safe_recovery_read_error(getattr(exc, "recovery_read_error", None)) or {}).get("phase"),
                     read_error=getattr(exc, "recovery_read_error", None),
                     recovery_reason=self._safe_recovery_reason(getattr(exc, "recovery_reason", "")),
@@ -3195,6 +3340,7 @@ class TextTaskService:
                     owner, request_id, recovery_claim[0],
                     error_code=recovery_error_code,
                     phase=recovery_error["phase"], read_error=recovery_error,
+                    checked_both=late_read_scope is not None,
                     retry_after_seconds=retry_after_seconds,
                     recovery_reason=None, count_unrecoverable=allow_unrecoverable_retry,
                     original_result_get_attempted=(
@@ -7531,14 +7677,70 @@ class TextTaskService:
         return float(started) if type(started) in (int, float) and math.isfinite(started) else now
 
     @classmethod
+    def _late_413_original_scope(cls, receipt):
+        """Admit only the original of one failed listing clarification resend."""
+        marker = cls._missing_successor_attempt(receipt)
+        if (not marker or marker["state"] != "submitted" or marker.get("result_source") is not None
+                or "accepted_at" not in marker or not isinstance(receipt.get("_product_work"), dict)):
+            return None
+        prior = marker["prior"]
+        timeline = receipt.get("_execution_timeline")
+        boundary = {"stage": "missing_successor_resume_reserved", "at": marker["accepted_at"]}
+        if (not cls._stopped_missing_successor(prior)
+                or not cls._workbench_derived_mode_eligible(prior, "413_request_missing", 0)
+                or type(prior.get("recovery_no_result_reads")) is not int
+                or prior["recovery_no_result_reads"] < cls.UNRECOVERABLE_QUALIFIED_READS
+                or marker["submission_parent_message_id"] != (prior.get("_submission_parent_message_id") or prior.get("parent_message_id"))
+                or any(marker.get(k) not in (None, marker["submission_parent_message_id"]) for k in
+                       ("request_parent_message_id", "attempt_submission_parent_message_id"))
+                or receipt.get("_source") != "internal:listing"
+                or not receipt.get("_listing_program")
+                or (receipt.get("_product_work") or {}).get("step_ref") != "source-facts:clarify"
+                or receipt.get("status") != "failed" or receipt.get("error_code") != "RESULT_UNRECOVERABLE"
+                # A running current node suppresses branch selection for that
+                # document only. On the next read, check both IDs afresh.
+                or receipt.get("recovery_reason") not in ("REQUEST_MESSAGE_NOT_FOUND", "REQUEST_RESULT_INCOMPLETE")
+                or receipt.get("_attempt_reason") != "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
+                or receipt.get("original_http_status") != 413
+                or receipt.get("original_failure_phase") != "stream_open"
+                or receipt.get("original_exception_category") != "http"
+                or receipt.get("original_upstream_request_stage") != "conversation"
+                or receipt.get("_submission_started") is not True or receipt.get("_executing") is not False
+                or receipt.get("_turn_reserved") is not False or receipt.get("_recovery_paused")
+                or receipt.get("_recovery_suppressed") or receipt.get("_send_hold")
+                or any(receipt.get(k) for k in ("content", "result", "data", "upstream_unfinished", "_upstream_terminal",
+                    "_claim_id", "_recovery_claim_id", "_work_key", "_completion", "_completion_of", "_supersedes_request_id",
+                    "_text_account_handoff", "_archived_account_exit", "manual_result", "result_file_ids", "result_sediment_ids"))
+                or not isinstance(timeline, list) or timeline.count(boundary) != 1):
+            return None
+        index = timeline.index(boundary)
+        prior_timeline = prior.get("_execution_timeline")
+        if not isinstance(prior_timeline, list) or timeline[:index] != (prior_timeline + [boundary])[-(index + 1):-1]:
+            return None
+        before, after = timeline[:index], timeline[index + 1:]
+        def rejected_once(events):
+            if any(not isinstance(x, dict) or x.get("stage") in ("first_output", "artifact_saved") for x in events):
+                return False
+            sent = [i for i, x in enumerate(events) if x.get("stage") == "send_call_started"]
+            headers = [i for i, x in enumerate(events) if x.get("stage") == "response_headers_received"]
+            return len(sent) == len(headers) == 1 and sent[0] < headers[0] and events[headers[0]].get("status_code") == 413
+        if not rejected_once(before) or not rejected_once(after):
+            return None
+        for key in ("request_id", "request_message_id", "_input_ref", "_product_work_key", "_listing_program",
+                    "_product_work", "provider_account_identity", "provider_binding_id", "client_conversation_id",
+                    "conversation_id", "parent_message_id", "_submission_parent_message_id"):
+            if receipt.get(key) != prior.get(key):
+                return None
+        return prior
+
+    @classmethod
     def _missing_successor_recovery_receipt(cls, receipt, *, saved_result=False):
         marker = cls._missing_successor_attempt(receipt)
         if not marker or (marker["state"] != "submitted" and not (
                 saved_result and marker["state"] == "recovered" and marker.get("result_source") == "replacement")):
             return None
-        # The exact new user node is the only acceptable post-send recovery
-        # target.  Keep the original receipt unchanged so its old node remains
-        # auditable and a late old-node answer is still checked at send time.
+        # First look for the replacement. Its own cursor is distinct from
+        # that of the original even when both used the same parent.
         return {
             **receipt,
             "request_message_id": marker["request_message_id"],
@@ -7606,10 +7808,12 @@ class TextTaskService:
     @classmethod
     def _unsent_missing_successor(cls, receipt):
         """A previously authorized private message is distinct from its stopped predecessor."""
+        from services.listing_screen import rejected
         marker = cls._missing_successor_attempt(receipt)
         if (not marker or marker["state"] != "reserved" or receipt.get("_submission_started") is not False
                 or any(key in marker for key in ("submitted_at", "recovered_at", "result_source"))
-                or not marker.get("accepted_at") or not cls._stopped_missing_successor(marker["prior"])):
+                or not marker.get("accepted_at") or not (cls._stopped_missing_successor(marker["prior"])
+                    or rejected(marker["prior"], marker["accepted_at"]))):
             return False
         prior = marker["prior"]
         if ("_missing_successor_resume" in prior or marker["submission_parent_message_id"] != (
@@ -7835,6 +8039,8 @@ class TextTaskService:
         return self._public(updated)
 
     def _run(self, owner, request_id, body):
+        if "_rejected_screen_original" in body:
+            body = {k: v for k, v in body.items() if k != "_rejected_screen_original"}
         # A model-rejection recovery keeps the rejected predecessor's frozen
         # root in its durable receipt, even though this one upstream attempt
         # is sent from that predecessor's verified no-final tail.
@@ -7874,8 +8080,28 @@ class TextTaskService:
                         "_missing_successor_original_receipt": missing_attempt["prior"],
                         "_missing_successor_attempt_message_id": missing_attempt["request_message_id"]}
         saved_conversation = receipt.get("conversation_id")
+        first_progress = True
         def progress(cursor):
-            nonlocal saved_conversation
+            nonlocal saved_conversation, first_progress
+            initial = first_progress
+            first_progress = False
+            # A bound continuation echoes the exact identity and parent we
+            # already read from this claim before opening the conversation.
+            # The actual send still uses the ordinary durable claim fence.
+            bound_fields = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
+                            "conversation_id", "parent_message_id")
+            context = current_request.get()
+            if (initial and claim and not missing_attempt and not preserve_submission_parent
+                    and receipt.get("_source") == "internal:listing" and receipt.get("_listing_program")
+                    and receipt.get("_advanced_session") is None
+                    and not any(receipt.get(k) for k in ("_supersedes_request_id",
+                        "_supersedes_no_final", "_supersedes_incomplete", "_public_session_ref"))
+                    and context is not None and (context.kind, context.owner, context.request_id, context.claim)
+                    == ("text", owner, request_id, claim)
+                    and isinstance(cursor, dict) and set(cursor) == set(bound_fields)
+                    and all(isinstance(receipt.get(k), str) and receipt[k]
+                            and cursor[k] == receipt[k] for k in bound_fields)):
+                return
             # The first stream event echoes the existing chat id on every
             # continuation. Do not wait for a writer to store it again.
             if (claim and not missing_attempt and receipt.get("_listing_program")
@@ -7903,11 +8129,46 @@ class TextTaskService:
                 cursor = {k: v for k, v in cursor.items() if k != "_submission_parent_message_id"}
             self._update(owner, request_id, **cursor)
             if "conversation_id" in cursor:
+                # A new chat has no server ID at claim time. After saving the
+                # stream's first ID, its sender can finish the same exact read
+                # as later turns. The clock still checks the live claim and slot.
+                if (not saved_conversation and claim and receipt.get("_listing_program")
+                        and receipt.get("_source") == "internal:listing"
+                        and isinstance(cursor["conversation_id"], str) and cursor["conversation_id"].strip()
+                        and receipt.get("_account_resource") and context is not None
+                        and (context.kind, context.owner, context.request_id, context.claim)
+                        == ("text", owner, request_id, claim) and context._send_committed
+                        and context.held_listing_conversation is None):
+                    context.held_listing_conversation = (receipt["_account_resource"][:12], cursor["conversation_id"])
                 saved_conversation = cursor["conversation_id"]
         if body.get("_forward"):
             from services.durable_forward import run
             return run(self, owner, request_id, body)
         try:
+            if (missing_attempt and not receipt.get("_supersedes_request_id")
+                    and missing_attempt["prior"].get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"):
+                from services import listing_screen
+                from services.listing_program import _PROGRAM, _digest, current_waiting_text
+                old = missing_attempt["prior"]
+                with self._db() as db:
+                    db.execute("BEGIN")
+                    state = self.store.runtime(db, _PROGRAM + receipt["_product_work_key"])
+                    if (not listing_screen.rejected(old, self._now())
+                            or not current_waiting_text(self.store, db, owner, request_id, receipt)
+                            or len(state["turns"]) != 1):
+                        raise ConversationBindingError("original screen changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                turn = state["turns"][0]
+                step = self.store.load_input(turn["descriptor"])
+                if _digest(step) != turn["descriptor_digest"]:
+                    raise ConversationBindingError("screen input changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                body = {**body, **{k: old[k] for k in (
+                    "provider_binding_id", "provider_account_identity", "conversation_id")},
+                    "messages": listing_screen.project(body["messages"], step["prompt"], 0, len(state["procurement_turns"])),
+                    "_rejected_screen_original": old}
+            elif (receipt.get("_listing_program") and receipt.get("_product_work_key")
+                  and (receipt.get("_product_work") or {}).get("step_ref", "").startswith("direct-listing.procurement.source-facts:")):
+                from services.listing_screen import continuation
+                body = continuation(self.store, owner, receipt, body)
             if "_gallery_recognition" in receipt:
                 from services.product_work import gallery_recognition_chain
                 with self._db() as db:

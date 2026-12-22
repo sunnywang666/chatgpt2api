@@ -1829,62 +1829,79 @@ class OpenAIBackendAPI:
 
     def _upload_image(self, image: str, file_name: str = "image.png") -> Dict[str, Any]:
         """上传一张 base64 图片，返回底层文件元数据。"""
-        data = self._decode_image_base64(image)
-        if (
-                image
-                and len(image) < 512
-                and not image.startswith("data:")
-                and "\n" not in image
-                and "\r" not in image
-        ):
-            candidate_path = Path(os.path.expanduser(image))
-            if candidate_path.exists() and candidate_path.is_file():
-                file_name = candidate_path.name
-        image = Image.open(BytesIO(data))
-        width, height = image.size
-        mime_type = Image.MIME.get(image.format, "image/png")
-        path = "/backend-api/files"
-        response = self.session.post(
-            self.base_url + path,
-            headers=self._headers(path, {"Content-Type": "application/json", "Accept": "application/json"}),
-            json={"file_name": file_name, "file_size": len(data), "use_case": "multimodal", "width": width,
-                  "height": height},
-            **self._image_request_options(60),
-        )
-        ensure_ok(response, path)
-        upload_meta = response.json()
-        response = self.session.put(
-            upload_meta["upload_url"],
-            headers={
-                "Content-Type": mime_type,
-                "x-ms-blob-type": "BlockBlob",
-                "x-ms-version": "2020-04-08",
-                "Origin": self.base_url,
-                "Referer": self.base_url + "/",
-                "User-Agent": self.user_agent,
-                "Accept": "application/json, text/plain, */*",
-                "Accept-Language": "en-US,en;q=0.8",
-            },
-            data=data,
-            **self._image_request_options(120),
-        )
-        ensure_ok(response, "image_upload")
-        path = f"/backend-api/files/{upload_meta['file_id']}/uploaded"
-        response = self.session.post(
-            self.base_url + path,
-            headers=self._headers(path, {"Content-Type": "application/json", "Accept": "application/json"}),
-            data="{}",
-            **self._image_request_options(60),
-        )
-        ensure_ok(response, path)
-        return {
-            "file_id": upload_meta["file_id"],
-            "file_name": file_name,
-            "file_size": len(data),
-            "mime_type": mime_type,
-            "width": width,
-            "height": height,
-        }
+        stage, http_status = "preflight", None
+        try:
+            data = self._decode_image_base64(image)
+            if (
+                    image
+                    and len(image) < 512
+                    and not image.startswith("data:")
+                    and "\n" not in image
+                    and "\r" not in image
+            ):
+                candidate_path = Path(os.path.expanduser(image))
+                if candidate_path.exists() and candidate_path.is_file():
+                    file_name = candidate_path.name
+            image = Image.open(BytesIO(data))
+            width, height = image.size
+            mime_type = Image.MIME.get(image.format, "image/png")
+            stage, http_status = "file_create", None
+            path = "/backend-api/files"
+            response = self.session.post(
+                self.base_url + path,
+                headers=self._headers(path, {"Content-Type": "application/json", "Accept": "application/json"}),
+                json={"file_name": file_name, "file_size": len(data), "use_case": "multimodal", "width": width,
+                      "height": height},
+                **self._image_request_options(60),
+            )
+            http_status = getattr(response, "status_code", None)
+            ensure_ok(response, path)
+            upload_meta = response.json()
+            stage, http_status = "object_upload", None
+            response = self.session.put(
+                upload_meta["upload_url"],
+                headers={
+                    "Content-Type": mime_type,
+                    "x-ms-blob-type": "BlockBlob",
+                    "x-ms-version": "2020-04-08",
+                    "Origin": self.base_url,
+                    "Referer": self.base_url + "/",
+                    "User-Agent": self.user_agent,
+                    "Accept": "application/json, text/plain, */*",
+                    "Accept-Language": "en-US,en;q=0.8",
+                },
+                data=data,
+                **self._image_request_options(120),
+            )
+            http_status = getattr(response, "status_code", None)
+            ensure_ok(response, "image_upload")
+            stage, http_status = "upload_confirm", None
+            path = f"/backend-api/files/{upload_meta['file_id']}/uploaded"
+            response = self.session.post(
+                self.base_url + path,
+                headers=self._headers(path, {"Content-Type": "application/json", "Accept": "application/json"}),
+                data="{}",
+                **self._image_request_options(60),
+            )
+            http_status = getattr(response, "status_code", None)
+            ensure_ok(response, path)
+            return {
+                "file_id": upload_meta["file_id"],
+                "file_name": file_name,
+                "file_size": len(data),
+                "mime_type": mime_type,
+                "width": width,
+                "height": height,
+            }
+        except Exception as exc:
+            # Only fixed diagnostic values; retain the original exception and behavior.
+            try:
+                exc.reference_upload_stage = stage
+                exc.reference_upload_http_status = (http_status if type(http_status) is int
+                                                    and 100 <= http_status <= 599 else None)
+            except Exception:
+                pass
+            raise
 
     def _start_image_generation(self, prompt: str, requirements: ChatRequirements, conduit_token: str, model: str,
                                 references: Optional[list[Dict[str, Any]]] = None,

@@ -15,6 +15,7 @@ current_archive_read_owner = ContextVar("provider_archive_read_owner", default=N
 current_archive_observation = ContextVar("provider_archive_observation", default=None)
 current_archive_step = ContextVar("provider_archive_step", default=None)
 current_original_read_owner = ContextVar("provider_original_read_owner", default=None)
+current_sender_exact_read = ContextVar("provider_sender_exact_read", default=None)
 _FAIR_SOURCE = re.compile(r"^(?:user|company):[0-9a-f]{64}$")
 
 # Archiving a conversation needs a fresh precheck and, after a mutation, a

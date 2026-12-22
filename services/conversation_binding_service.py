@@ -22,7 +22,7 @@ from services.protocol.conversation import conversation_events, sanitize_output_
 from services.request_context import (ARCHIVE_OPERATION_BUDGET_SECONDS, bounded_lock,
                                       manual_conversation_read_budget, operation_budget,
                                       operation_effective_deadline, current_operation_deadline,
-                                      current_request)
+                                      current_request, current_sender_exact_read)
 from services.receipt_inputs import TERMINAL_EMPTY_REASON, TURN_END_EVIDENCE_FIELD
 from services.task_store import sqlite_diagnostics
 from utils.helper import UpstreamHTTPError
@@ -2354,6 +2354,59 @@ class ConversationBindingService:
                     backend.close()
 
     @staticmethod
+    def _late_clarification_result(backend, document, prior, replacement_id):
+        """Use the same conversation response only when the replacement is absent."""
+        mapping = document["mapping"]
+        first = prior["request_message_id"]
+        anchor = prior.get("_submission_parent_message_id") or prior.get("parent_message_id")
+        end = document.get("current_node")
+        if (document.get("is_archived") is not False or document.get("conversation_id") != prior["conversation_id"]
+                or not isinstance(end, str) or not end or end in (anchor, first, replacement_id)
+                or not isinstance(mapping.get(anchor), dict) or not isinstance(mapping.get(first), dict)
+                or not isinstance(mapping.get(end), dict) or replacement_id in mapping
+                or not _unique_review_ids(mapping, first, replacement_id)
+                or not _unique_review_ids(mapping, anchor, end)
+                or "_late_original" in prior):
+            return None
+        # Infer a single path from the current answer to the user node.
+        # Some responses omit children. If present they must agree in both
+        # directions, including any intermediate reasoning/tool nodes.
+        path = {end: []}
+        child = end
+        while child != first:
+            parent = mapping[child].get("parent")
+            if (not isinstance(parent, str) or parent in path or parent == anchor
+                    or not isinstance(mapping.get(parent), dict)):
+                return None
+            path[parent] = [child]
+            child = parent
+        path[anchor] = [first]
+        for key, node in mapping.items():
+            if not isinstance(node, dict):
+                return None
+            parent = node.get("parent")
+            children = node.get("children", path.get(key, []))
+            if (parent is not None and not isinstance(parent, str) or not isinstance(children, list)
+                    or replacement_id == parent or replacement_id in children
+                    or parent in path and path[parent] != [key]
+                    or key in path and children != path[key]
+                    or any(not isinstance(c, str) or c in path and c != anchor
+                           and mapping[c].get("parent") != key for c in children)):
+                return None
+        original_message = mapping[first].get("message")
+        if (mapping[first].get("parent") != anchor or not isinstance(original_message, dict)
+                or original_message.get("status") not in (None, "finished_successfully")):
+            return None
+        try:
+            result = ConversationBindingService._read_text_request_result(backend, prior, document=document)
+        except ConversationBindingError:
+            return None
+        if (result.get("status") == "succeeded" and result.get("parent_message_id") == end
+                and isinstance(result.get(TURN_END_EVIDENCE_FIELD), dict)):
+            return {**result, "_missing_successor_result_source": "original"}
+        return None
+
+    @staticmethod
     def _read_text_request_result(
         backend: OpenAIBackendAPI,
         receipt: dict[str, Any],
@@ -2422,6 +2475,11 @@ class ConversationBindingService:
                     "status": "running",
                     "recovery_reason": TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value,
                 }
+            if isinstance(receipt.get("_late_original"), dict):
+                late = ConversationBindingService._late_clarification_result(
+                    backend, document, receipt["_late_original"], request_message_id)
+                if late is not None:
+                    return late
         request_message = request_node.get("message") if isinstance(request_node, dict) else None
         request_author = request_message.get("author") if isinstance(request_message, dict) else None
         request_role = request_author.get("role") if isinstance(request_author, dict) else None
@@ -3504,6 +3562,8 @@ class ConversationBindingService:
                     or advanced_original or body.get("product_work") is not None):
                 backend.text_cursor_callback = on_cursor
             missing_no_final_context = None
+            rejected_context = None
+            verified_original = None
             native_no_final_prefix_context = None
             missing_node_context = None
             incomplete_context = None
@@ -3555,13 +3615,26 @@ class ConversationBindingService:
                 backend.text_pre_send_check = check_gallery
             elif body.get("_supersedes_request_message_id"):
                 def check_original(send):
-                    nonlocal missing_node_context
+                    nonlocal missing_node_context, verified_original
                     try:
                         fresh = backend._get_conversation(conversation_id, _send=send)
                     except Exception as exc:
                         raise ConversationBindingError("original conversation read is temporarily unavailable",
                                                        code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from exc
-                    if body.get("_missing_node_retry_root_request_message_id"):
+                    if rejected_context:
+                        self._check_missing_successor_replacement_absent(fresh, backend.text_request_message_id)
+                        original = body["_missing_successor_original_receipt"]
+                        result = self._read_text_request_result(backend, original, document=fresh)
+                        if (result.get("status") == "succeeded"
+                                or result.get("recovery_reason") == TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value):
+                            # Stop before POST. Keep the exact completed answer from
+                            # this read, or follow the original if it is still running.
+                            if result.get("status") == "succeeded":
+                                verified_original = result
+                            raise ConversationBindingError("original screen answered", code="CHAT_SUPERSEDE_ORIGINAL_FOUND")
+                        if self._no_final_successor_tail(fresh, original) != rejected_context:
+                            raise ConversationBindingError("rejected screen changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                    elif body.get("_missing_node_retry_root_request_message_id"):
                         fresh_context = self._check_missing_node_model_retry(
                             fresh, conversation_id, parent_message_id,
                             body["_missing_node_retry_root_request_message_id"],
@@ -3718,7 +3791,20 @@ class ConversationBindingService:
                                 if prior_result.get("status") == "succeeded":
                                     return {**prior_result, "_missing_successor_result_source": "original"}
                                 mapping = document.get("mapping") if isinstance(document, dict) else None
-                                if not self._missing_successor_node_absent(
+                                if body.get("_rejected_screen_original"):
+                                    if prior_result.get("recovery_reason") == TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value:
+                                        raise ConversationBindingError("original screen still running",
+                                                                       code="CHAT_SUPERSEDE_ORIGINAL_FOUND")
+                                    # Editing the oversized message branches from its original parent.
+                                    # The rejected user node must still be the only current leaf.
+                                    rejected_context = self._no_final_successor_tail(document, prior)
+                                    if (rejected_context[0] != prior["request_message_id"]
+                                            or body["_rejected_screen_original"] != prior
+                                            or body["_supersedes_request_message_id"] != prior["request_message_id"]
+                                            or parent_message_id != prior["request_parent_message_id"]):
+                                        raise ConversationBindingError("original screen changed",
+                                                                       code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                                elif not self._missing_successor_node_absent(
                                         mapping, prior.get("request_message_id")):
                                     # The original user node is now visible,
                                     # but has not reached a verified text
@@ -3729,11 +3815,16 @@ class ConversationBindingService:
                                         "original successor appeared before resend",
                                         code="CHAT_SUPERSEDE_ORIGINAL_FOUND",
                                     )
-                                raise ConversationBindingError(
-                                    "original successor appeared before resend",
-                                    code="CHAT_SUPERSEDE_CURSOR_CHANGED",
-                                )
-                        if body.get("_missing_node_retry_root_request_message_id"):
+                                else:
+                                    raise ConversationBindingError(
+                                        "original successor appeared before resend",
+                                        code="CHAT_SUPERSEDE_CURSOR_CHANGED",
+                                    )
+                        if body.get("_rejected_screen_original"):
+                            if not prior or not rejected_context:
+                                raise ConversationBindingError("rejected screen is absent", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
+                            self._check_missing_successor_replacement_absent(document, backend.text_request_message_id)
+                        elif body.get("_missing_node_retry_root_request_message_id"):
                             missing_node_context = self._check_missing_node_model_retry(
                                 document, conversation_id, parent_message_id,
                                 body["_missing_node_retry_root_request_message_id"],
@@ -3788,7 +3879,8 @@ class ConversationBindingService:
                     if str(document.get("conversation_id") or conversation_id) != conversation_id:
                         raise ConversationBindingError("original conversation identity changed",
                                                        code="CONVERSATION_BINDING_MISMATCH")
-                    if document.get("current_node") != parent_message_id:
+                    current = rejected_context[0] if rejected_context else parent_message_id
+                    if document.get("current_node") != current:
                         raise ConversationBindingError("original product conversation changed", code="CONVERSATION_BINDING_MISMATCH")
                     if document.get("is_archived") is True:
                         try:
@@ -3898,12 +3990,20 @@ class ConversationBindingService:
                                    and exact_request_message_id and not body.get("_public_session_ref"))
                         with (manual_conversation_read_budget(seconds, 120.0) if product else nullcontext()):
                             deadline = operation_effective_deadline() if product else time.monotonic() + seconds
-                            recovered = self._read_text_request_result(backend, {
-                                "provider_binding_id": binding_id, "provider_account_identity": account_identity,
-                                "client_conversation_id": client_conversation_id, "conversation_id": exact_conversation_id,
-                                "request_message_id": exact_request_message_id,
-                                "request_parent_message_id": getattr(backend, "text_request_parent_message_id", ""),
-                            }, deadline_monotonic=deadline)
+                            sender = current_request.get()
+                            token = current_sender_exact_read.set(
+                                (sender, account_identity, exact_conversation_id, exact_request_message_id)
+                                if product else None
+                            )
+                            try:
+                                recovered = self._read_text_request_result(backend, {
+                                    "provider_binding_id": binding_id, "provider_account_identity": account_identity,
+                                    "client_conversation_id": client_conversation_id, "conversation_id": exact_conversation_id,
+                                    "request_message_id": exact_request_message_id,
+                                    "request_parent_message_id": getattr(backend, "text_request_parent_message_id", ""),
+                                }, deadline_monotonic=deadline)
+                            finally:
+                                current_sender_exact_read.reset(token)
                     except Exception as exc:
                         # The model turn was sent. An unproven GET result must
                         # retain occupancy and original-request recovery, even
@@ -3984,6 +4084,8 @@ class ConversationBindingService:
                     "binding_status": "bound",
                 }
             except ConversationBindingError as exc:
+                if exc.code == "CHAT_SUPERSEDE_ORIGINAL_FOUND" and verified_original is not None:
+                    return {**verified_original, "_missing_successor_result_source": "original"}
                 if exc.code == "CONVERSATION_OUTCOME_UNKNOWN" and not exc.original_failure_phase:
                     exc.original_failure_phase = failure_phase
                     exc.original_exception_category = "provider_error"

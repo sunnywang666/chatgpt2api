@@ -16,12 +16,14 @@ import http.client
 import os
 import socket
 import json
+import math
 import re
 import secrets
 import sqlite3
 import time
 import uuid
 
+from services import listing_screen
 from services.product_work import (
     _key, _saved_current_image_result, _saved_current_session_result,
     admission_control, locking_product_conversations, normalize_product_work,
@@ -74,6 +76,8 @@ def _turn_ids(entry):
 
 
 _MISSING_DECISION = "DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID"
+_INCOMPLETE_CONTENT = "POOL_CONTENT_INCOMPLETE"
+_GALLERY_SKIP = {"state": "skipped", "code": "DIRECT_LISTING_GALLERY_RETRY_EXHAUSTED"}
 _CLARIFY = "source-facts:clarify"
 
 
@@ -92,18 +96,64 @@ def _original_block(state):
             and len(state["turns"]) == len(state["procurement_turns"]) and _all_original_batches(state))
 
 
+def _blocked_clarification(state):
+    """A saved, unique clarification can only be reconsidered for a final skip."""
+    if not isinstance(state, dict) or state.get("status") != "blocked" or state.get("code") != _MISSING_DECISION:
+        return False
+    previous, turns, reserved = state.get("previous_procurement"), state.get("turns"), state.get("procurement_turns")
+    if ("market" in state or "previous_clarification" in state
+            or ("previous_procurement" in state and
+                (not isinstance(previous, dict) or previous.get("code") != _MISSING_DECISION))
+            or not isinstance(turns, list) or not isinstance(reserved, list) or not reserved
+            or len(turns) != len(reserved) + 1 or not _all_original_batches(state)):
+        return False
+    tail = turns[-1]
+    return (isinstance(tail, dict) and tail.get("kind") == "text" and tail.get("stage") == "diagnose"
+            and tail.get("step") == _CLARIFY and not tail.get("quota_ids"))
+
+
+def _clarification_block_inputs(store, state):
+    previous = state.get("previous_procurement")
+    if previous is not None:
+        _require(set(previous) == {"code", "evaluated_at", "output", "output_digest"})
+    for item in (state, previous) if previous is not None else (state,):
+        result = store.load_input(item["output"])
+        _require(result == {"state": "blocked", "code": _MISSING_DECISION}
+                 and _digest(result) == item["output_digest"])
+
+
+def _blocked_gallery(state):
+    # Discovery only. The same rules that produced each descriptor must
+    # independently prove exhaustion from the original answers.
+    turns = state and state.get("turns")
+    return bool(turns and state.get("status") == "blocked" and state.get("code") == _INCOMPLETE_CONTENT
+                and state.get("adopted_first") is True and "market" not in state and "previous_content" not in state
+                and all(t["kind"] == "text" for t in turns)
+                and [t["stage"] for t in turns[-4:]] == ["diagnose", "gallery", "diagnose", "gallery"])
+
+
 def incomplete_procurement_keys(store):
-    # Once per rules process, revisit earlier unanswered decisions. The
-    # calculator rereads the original before any new text can be registered.
+    # Once per rules process, also revisit adopted gallery decisions. A
+    # gallery probe may only certify a skip, never register another turn.
     with store.connect() as db:
         return [name[len(_PROGRAM):] for name, in db.execute(
             "SELECT t.name FROM task_runtime t JOIN task_runtime p ON p.name=substr(t.name,?) "
             "WHERE t.name GLOB 'listing_program:*' AND json_extract(t.value,'$.status')='blocked' "
-            "AND json_extract(t.value,'$.code')=? "
-            "AND json_array_length(t.value,'$.turns')=json_array_length(t.value,'$.procurement_turns') "
+            "AND ((json_extract(t.value,'$.code')=? "
+            "AND (json_array_length(t.value,'$.turns')=json_array_length(t.value,'$.procurement_turns') "
+            "OR (json_array_length(t.value,'$.turns')=json_array_length(t.value,'$.procurement_turns')+1 "
+            "AND json_extract(t.value,'$.turns[#-1].kind')='text' "
+            "AND json_extract(t.value,'$.turns[#-1].stage')='diagnose' "
+            "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify' "
+            "AND (json_type(t.value,'$.previous_procurement') IS NULL "
+            "OR json_extract(t.value,'$.previous_procurement.code')=?) "
+            "AND json_type(t.value,'$.market') IS NULL))) "
+            "OR (json_extract(t.value,'$.code')=? AND json_extract(t.value,'$.adopted_first')=1 "
+            "AND json_extract(t.value,'$.turns[#-1].stage')='gallery' "
+            "AND json_extract(t.value,'$.turns[#-2].stage')='diagnose')) "
             "AND json_extract(p.value,'$.state')='active' "
             "AND coalesce(json_extract(p.value,'$.admission_control.state'),'active')='active' "
-            "ORDER BY t.rowid DESC", (len(_PROGRAM) + 1, _MISSING_DECISION))]
+            "ORDER BY t.rowid DESC", (len(_PROGRAM) + 1, _MISSING_DECISION, _MISSING_DECISION, _INCOMPLETE_CONTENT))]
 
 
 def _current(store, db, key, state, *, reservation_account=None):
@@ -245,30 +295,81 @@ _ORIGINAL_CHECK_MINUTES = (5, 30, 120, 480)
 def due_program_original(store, db, owner, rid, row, now):
     """Return the next exact original lookup, never a generation or a new session."""
     from services.pool_admission import unknown_text_result
+    from services.task_store import incomplete_recovery_stopped
     from services.text_task_service import TextTaskService
 
     ended = row.get("_attempt_finished_at")
+    # The original reader can stop a submitted, incomplete legacy stream
+    # without synthesizing upstream_outcome. Its exact read must remain due.
+    legacy_incomplete = ("upstream_outcome" not in row
+                         and row.get("recovery_reason") == "REQUEST_RESULT_INCOMPLETE"
+                         and incomplete_recovery_stopped(row))
     if (not row.get("_listing_program") or row.get("request_id") != rid
             or row.get("_attempt_reason") not in TextTaskService._BOUNDED_RECOVERY_STOPS.values()
-            or row.get("upstream_outcome") != "unknown" or not unknown_text_result(row)
+            or (row.get("upstream_outcome") != "unknown" and not legacy_incomplete)
+            or not unknown_text_result(row)
             or row.get("_submission_started") is not True or row.get("_route", "chat") != "chat"
             or any(row.get(k) for k in ("_upstream_terminal", "_completion", "_completion_of",
                     "_dependent_original_read", "_work_key", "_forward_protocol", "_executing",
-                    "_claim_id", "_recovery_paused", "_send_hold", "_archived_account_exit"))
+                    "_recovery_paused", "_send_hold", "_archived_account_exit"))
             or not all(isinstance(row.get(k), str) and row[k].strip() for k in (
                 "client_conversation_id", "provider_account_identity", "provider_binding_id",
                 "conversation_id", "request_message_id", "_product_work_key"))
             or type(ended) not in (int, float) or not 0 < ended <= now
             or not TextTaskService._recovery_due(row, now)):
         return None
+    claim = row.get("_claim_id")
+    if claim:
+        # A stopped incomplete observation can retain its expired sender
+        # attribution. This grants only the existing read of that same turn;
+        # never clear the claim or re-admit the original for sending.
+        until = row.get("_claim_until")
+        if (row.get("_attempt_reason") != "ORIGINAL_RESULT_INCOMPLETE"
+                or row.get("recovery_reason") != "REQUEST_RESULT_INCOMPLETE"
+                or type(claim) is not str or not claim.strip()
+                or type(until) not in (int, float) or not math.isfinite(until)
+                or not 0 < until <= ended <= now or row.get("_executing") is not False
+                or any(row.get(k) for k in ("_recovery_suppressed", "_recovery_claim_id", "_recovery_claim_until",
+                                             "_missing_successor_resume", "_superseded_by_request_id", "manual_result"))):
+            return None
     prior = row.get("_listing_original_read", {"checks": 0, "at": ended})
     if not isinstance(prior, dict):
         return None
     count, at = prior.get("checks"), prior.get("at")
-    if (type(count) is not int or not 0 <= count < len(_ORIGINAL_CHECK_MINUTES)
+    if (type(count) is not int or not 0 <= count <= len(_ORIGINAL_CHECK_MINUTES)
             or type(at) not in (int, float) or not 0 < at <= now):
         return None
-    due = max(ended, at) + _ORIGINAL_CHECK_MINUTES[count] * 60
+    # A reader that died after saving its lease never committed an outcome.
+    # The old format incremented before reading; the pending format stores
+    # the number of completed observations instead.
+    if "pending" in prior and prior["pending"] is not True:
+        return None
+    pending = prior.get("pending") is True
+    reader = row.get("recovery_claim_id")
+    started, expires = row.get("recovery_claimed_at"), row.get("recovery_lease_until")
+    interrupted = (isinstance(reader, str) and bool(reader.strip())
+                   and prior.get("claim_id") == reader
+                   and type(started) in (int, float) and type(expires) in (int, float)
+                   and 0 < at <= started <= expires <= now)
+    if pending:
+        if not interrupted:
+            return None
+    elif interrupted and started == at:
+        if count == 0:
+            return None
+        count -= 1
+    else:
+        interrupted = False
+    if count >= len(_ORIGINAL_CHECK_MINUTES):
+        return None
+    due = max(ended, at) if interrupted else max(ended, at) + _ORIGINAL_CHECK_MINUTES[count] * 60
+    # Older reads of a twice-rejected clarification only looked for the
+    # replacement. Use one remaining read to check both IDs, without waiting
+    # hours for a branch that was never examined. Retry-After still wins above.
+    if (due > now and count and "checked_both" not in prior
+            and max(ended, at) + _ORIGINAL_CHECK_MINUTES[0] * 60 <= now
+            and row.get("original_http_status") == 413 and TextTaskService._late_413_original_scope(row)):
+        due = max(ended, at) + _ORIGINAL_CHECK_MINUTES[0] * 60
     if due > now:
         return None
     return (count + 1, due) if current_waiting_text(store, db, owner, rid, row) else None
@@ -342,7 +443,7 @@ def on_saved(db, kind, owner, rid, row, store=None):
     from services.task_store import TaskStore
     key = row["_product_work_key"]
     state = TaskStore.runtime(db, _PROGRAM + key)
-    if _original_block(state) and state["owner"] == owner and rid in _turn_ids(state["turns"][-1]):
+    if (_original_block(state) or _blocked_clarification(state) or _blocked_gallery(state)) and state["owner"] == owner and rid in _turn_ids(state["turns"][-1]):
         # The normal admission resume notifies this exact committed tail.
         # Keep the old outcome in place until the follow-up actually registers.
         if db.listing_probe_keys is None:
@@ -610,7 +711,8 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
     _require(_digest(envelope) == state["digest"])
     sources = _sources(envelope["media"])
     messages, refs, images = [], [], []
-    for entry, row in zip(prior["turns"], rows, strict=True):
+    screen = None
+    for index, (entry, row) in enumerate(zip(prior["turns"], rows, strict=True)):
         descriptor = store.load_input(entry["descriptor"])
         _require(_digest(descriptor) == entry["descriptor_digest"])
         if "prepared_input_hash" in entry:
@@ -661,6 +763,12 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
         if "prepared_input_hash" not in entry and retained["messages"][-1] != message:
             _format_chat_parts(parts, descriptor)
         _require(retained["messages"][-1] == message)
+        # Retained inputs are signed templates. Reconstruct what the chat
+        # actually saw only after the original template and answer both match.
+        if index == 0 and listing_screen.used(row):
+            screen = descriptor["prompt"]
+        if screen and index < len(state["procurement_turns"]):
+            message, = listing_screen.project([message], screen, index, len(state["procurement_turns"]))
         messages.extend([message, {"role":"assistant", "content":row["content"]}])
         refs.append({"request_id":row["request_id"], "input_hash":digest[0],
                      "result_sha256":hashlib.sha256(row["content"].encode()).hexdigest()})
@@ -908,7 +1016,9 @@ def _clean(store, name, record, field):
     # Never remove a retained original when a commit acknowledgement was lost.
     with store.connect() as db:
         saved = store.runtime(db, record) or {}
-    if saved.get(field) != name and saved.get("previous_procurement", {}).get(field) != name and not any(
+    if all(record.get(field) != name for record in
+           (saved, saved.get("previous_procurement", {}), saved.get("previous_clarification", {}),
+            saved.get("previous_content", {}))) and not any(
             name in (turn.get("descriptor"), turn.get("rendered")) for turn in saved.get("turns", [])):
         (store.input_dir / name).unlink(missing_ok=True)
 
@@ -1278,27 +1388,39 @@ def advance_one(text, images, key, rules):
         state = store.runtime(db, _PROGRAM + key)
         finish_only = state and state["status"] in ("completed", "skipped")
         review = _original_block(state)
+        clarified = _blocked_clarification(state)
+        gallery = _blocked_gallery(state)
         if finish_only:
             if not store.runtime(db, _READY + key):
                 return False
-        elif _current(store, db, key, {**state, "status": "ready"} if review else state):
+        elif _current(store, db, key, {**state, "status": "ready"} if review or clarified or gallery else state):
             rows = _verify_chain(store, db, key, state)
         else:
             return False
     if finish_only:
         return _archive_saved(text, images, state)
-    if review:
+    if clarified:
+        _clarification_block_inputs(store, state)
+    if review or gallery:
         prior = store.load_input(state["output"])
-        _require(prior == {"state": "blocked", "code": _MISSING_DECISION} and _digest(prior) == state["output_digest"])
+        _require(prior == {"state": "blocked", "code": state["code"]} and _digest(prior) == state["output_digest"])
     envelope = store.load_input(state["input"])
     _require(_digest(envelope) == state["digest"] and envelope["product_ref"] == state["ref"]
              and envelope["program_id"] == state["id"])
+    if gallery:
+        adopted = envelope["input"].get("procurement", {}).get("preparedContent", {}).get("steps")
+        if not adopted or adopted[-1].get("stage") != "gallery":
+            return False
     sources = _sources(envelope["media"])
     receipts = _history(store, key, state, rows, sources, rules)
     now = _now()
     body = _evidence(store, state, envelope, receipts, now)
     result = rules("next", body)
     _require(type(result) is dict)
+    if clarified and result != {"state": "skipped", "code": "NO_SUPPLIER_SELECTED"}:
+        return False
+    if gallery and result != _GALLERY_SKIP:
+        return False
     if review:
         step = result.get("step")
         if (result.get("state") != "next" or type(step) is not dict or step.get("stage") != "diagnose"
@@ -1321,8 +1443,15 @@ def advance_one(text, images, key, rules):
     try:
         with store.transaction() as db:
             live = store.runtime(db, _PROGRAM + key)
-            _require(live == state and _current(store, db, key, live))
+            _require(live == state and _current(store, db, key, {**live, "status": "ready"} if clarified or gallery else live))
             _verify_chain(store, db, key, live)
+            if clarified:
+                _clarification_block_inputs(store, live)
+                # Preserve this distinct blocked decision without replacing an
+                # earlier blocked procurement decision, if one exists.
+                state["previous_clarification"] = {k: state[k] for k in ("code", "evaluated_at", "output", "output_digest")}
+            if gallery:
+                state["previous_content"] = {k: state.pop(k) for k in ("code", "evaluated_at", "output", "output_digest")}
             state.update(status=status, output=name, output_digest=_digest(result), evaluated_at=now)
             if "code" in result:
                 state["code"] = result["code"]
@@ -1449,16 +1578,21 @@ def waiting_text_keys(store):
             "AND nullif(json_extract(r.receipt,'$.provider_account_identity'),'') IS NOT NULL "
             "AND nullif(json_extract(r.receipt,'$.provider_binding_id'),'') IS NOT NULL "
             "OR (json_extract(r.receipt,'$.status')='failed' "
-            "AND json_extract(r.receipt,'$.original_http_status')=413 "
+            "AND json_type(r.receipt,'$._missing_successor_resume') IS NULL AND ("
+            "json_extract(r.receipt,'$.original_http_status')=413 "
             "AND json_extract(r.receipt,'$.recovery_reason')='REQUEST_MESSAGE_NOT_FOUND' "
             "AND json_extract(r.receipt,'$._attempt_reason')='ORIGINAL_REQUEST_MESSAGE_NOT_FOUND' "
-            "AND json_type(r.receipt,'$._missing_successor_resume') IS NULL "
-            "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify') "
+            "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify' "
+            "OR json_extract(t.value,'$.turns[#-1].step')='source-facts-batch:1' "
+            "AND json_extract(r.receipt,'$._attempt_reason')='ORIGINAL_RESULT_NO_FINAL' "
+            "AND EXISTS (SELECT 1 FROM json_each(r.receipt,'$._execution_timeline') stream "
+            "WHERE json_extract(stream.value,'$.stage')='stream_finished' "
+            "AND json_extract(stream.value,'$.upstream_error.message')=?))) "
             "OR json_extract(r.receipt,'$.status')='succeeded' "
             "AND (json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))>1 "
             "OR (json_type(r.receipt,'$._turn_end_evidence')='object' "
             "AND json_type(r.receipt,'$._upstream_terminal') IS NULL)))",
-            (len(_PROGRAM) + 1,))]
+            (len(_PROGRAM) + 1, listing_screen.MESSAGE_TOO_LONG))]
 
 
 def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
@@ -1508,6 +1642,50 @@ def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
                 continue
             due = stamp.timestamp() + RECHECK_SECONDS
             checks[offer.account] = min(checks.get(offer.account, due), due)
+
+
+def _rejected_screen(text, key, state, old):
+    """Use the existing one-time physical replacement on the same original step."""
+    from services.account_exit import _key as archive_key
+    from services.listing_sequence import _object
+
+    turn, owner = state["turns"][0], state["owner"]
+    rid = turn["rid"]
+    if (len(state["turns"]) != 1 or turn.get("quota_ids") or turn.get("stage") != "procurement"
+            or turn["step"] != "source-facts-batch:1" or rid != old.get("request_id")
+            or not listing_screen.rejected(old, text._now()) or not text._recovery_due(old, text._now())):
+        return False
+    store = text.store
+    step = store.load_input(turn["descriptor"])
+    body = store.load_input(old["_input_ref"])
+    messages = body.get("messages")
+    if (not isinstance(messages, list) or len(messages) != 1 or messages[0].get("role") != "user"
+            or not isinstance(messages[0].get("content"), list) or not messages[0]["content"]
+            or messages[0]["content"][0].get("type") != "text" or _digest(step) != turn["descriptor_digest"]
+            or step["stepId"] != turn["step"] or body.get("product_work") != old.get("_product_work")
+            or body.get("client_conversation_id") != old.get("client_conversation_id")
+            or any(body.get(k) for k in ("supersedes_request_id", "conversation_id", "parent_message_id"))):
+        return False
+    prompt = messages[0]["content"][0]["text"]
+    count = len(state["procurement_turns"])
+    if _digest(_object(prompt)) != _digest(_object(step["prompt"])):
+        return False
+    try:
+        # Check the actual wire size, including the batch's attachment labels,
+        # before consuming the one replacement of the original request.
+        listing_screen.project(messages, step["prompt"], 0, count)
+    except (ValueError, KeyError, TypeError):
+        return False
+    identity = text._submission_identity(owner, body)
+    with store.transaction() as db:
+        row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?", (owner, rid)).fetchone()
+        if (not row or identity != (rid, row[0]) or json.loads(row[1]) != old or text.admission._stop.is_set()
+                or store.runtime(db, _PROGRAM + key) != state or store.runtime(db, archive_key(old))
+                or not current_waiting_text(store, db, owner, rid, old)
+                or not owns_program_place(store, db, None, "text", owner, rid, old)):
+            return False
+        text._reserve_missing_message(db, owner, rid, old)
+    return True
 
 
 def _rejected_clarification(text, key, state, old):
@@ -1587,6 +1765,8 @@ def recover_waiting_text(text, key):
             from services.account_exit import _key as archive_key
             archived = old and store.runtime(db, archive_key(old))
     if state and len(ids) == 1 and old and old.get("status") == "failed" and not archived:
+        if tail["step"] == "source-facts-batch:1":
+            return _rejected_screen(text, key, state, old)
         return _rejected_clarification(text, key, state, old)
     if state and len(ids) == 1 and old and old.get("status") == "succeeded":
         # A final may be saved after the startup pass or while the original

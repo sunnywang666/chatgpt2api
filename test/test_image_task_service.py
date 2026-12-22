@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import io
 import tempfile
 import time
 import threading
@@ -9,8 +10,10 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
+from PIL import Image
+
 from services.account_request_pacing import AccountRequestClock, AccountRequestDeadlineExceeded, pace_account_session
-from services.image_task_service import ImageTaskService, _authoritative_image_failure, _failure_details, _public_task
+from services.image_task_service import ImageTaskService, _authoritative_image_failure, _failure_details, _public_task, _public_failure_details
 from services.image_thread import ImageThreadError
 from services.openai_backend_api import (
     ChatRequirements,
@@ -55,6 +58,113 @@ def image_quota_failure_document(recap=True):
         mapping[mid] = {"parent": parent, "message": message}
         parent = mid
     return {"current_node": "terminal-1", "mapping": mapping}
+
+
+class ReferenceUploadDiagnosticsTests(unittest.TestCase):
+    class Response:
+        def __init__(self, status=200):
+            self.status_code, self.headers, self.text = status, {}, ""
+
+        def json(self):
+            return {"upload_url": "secret-url", "file_id": "secret-id"}
+
+    def backend(self, failure):
+        data = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(data, format="PNG")
+        backend = object.__new__(OpenAIBackendAPI)
+        backend.base_url, backend.user_agent = "https://secret", "secret"
+        backend._headers = mock.Mock(return_value={})
+        backend._image_request_options = mock.Mock(return_value={})
+        backend._decode_image_base64 = mock.Mock(
+            side_effect=ValueError("secret") if failure == "decode" else None,
+            return_value=data.getvalue())
+        calls = []
+        def post(url, **_kwargs):
+            name = "confirm" if url.endswith("/uploaded") else "create"
+            calls.append(name)
+            if failure == name + "_timeout":
+                raise TimeoutError("secret")
+            status = (429 if failure == "create_429" and name == "create" else
+                      403 if failure == "confirm_403" and name == "confirm" else 200)
+            return self.Response(status)
+        def put(_url, **_kwargs):
+            calls.append("put")
+            if failure == "put_timeout":
+                raise TimeoutError("secret")
+            return self.Response(503 if failure == "put_503" else 200)
+        backend.session = mock.Mock(post=post, put=put)
+        return backend, calls
+
+    def test_original_upload_failure_stage_and_real_status_remain_private(self):
+        cases = (
+            ("decode", "preflight", None, []),
+            ("create_timeout", "file_create", None, ["create"]),
+            ("create_429", "file_create", 429, ["create"]),
+            ("put_timeout", "object_upload", None, ["create", "put"]),
+            ("put_503", "object_upload", 503, ["create", "put"]),
+            ("confirm_403", "upload_confirm", 403, ["create", "put", "confirm"]),
+            ("confirm_timeout", "upload_confirm", None, ["create", "put", "confirm"]),
+        )
+        for failure, stage, status, expected in cases:
+            with self.subTest(failure=failure):
+                backend, calls = self.backend(failure)
+                with self.assertRaises(Exception) as caught:
+                    backend._upload_image("synthetic")
+                self.assertEqual(calls, expected)
+                wrapped = ImageGenerationError("secret", upstream_submitted=False)
+                wrapped.__cause__ = caught.exception
+                details = _failure_details(wrapped, "upload_image_reference")
+                self.assertEqual(details["reference_upload_stage"], stage)
+                self.assertEqual(details["reference_upload_http_status"], status)
+                self.assertEqual(details["status_code"], 502)
+                public = _public_failure_details(details)
+                self.assertNotIn("reference_upload_stage", public)
+                self.assertNotIn("reference_upload_http_status", public)
+                self.assertNotIn("secret", str(public))
+
+    def test_success_preserves_request_order_and_public_whitelist(self):
+        backend, calls = self.backend("")
+        self.assertEqual(backend._upload_image("synthetic")["file_id"], "secret-id")
+        self.assertEqual(calls, ["create", "put", "confirm"])
+        public = _public_failure_details({"phase": "upload_image_reference",
+                  "reference_upload_stage": [], "reference_upload_http_status": "secret"})
+        self.assertNotIn("reference_upload_stage", public)
+        self.assertNotIn("secret", str(public))
+
+    def test_real_bound_wrapper_keeps_original_cause(self):
+        backend, calls = self.backend("put_timeout")
+        backend.image_submission_started = False
+        backend.close = mock.Mock()
+        def stream(actual, _request, *_args):
+            actual._upload_image("synthetic")
+            yield
+        request = ConversationRequest(model="gpt-image-2", prompt="synthetic",
+            provider_binding_id="binding", provider_account_identity="identity",
+            client_conversation_id="client", retain_conversation=True)
+        with (mock.patch("services.protocol.conversation.account_service") as accounts,
+              mock.patch("services.protocol.conversation.OpenAIBackendAPI", return_value=backend),
+              mock.patch("services.protocol.conversation.stream_image_outputs", side_effect=stream)):
+            accounts.get_bound_account_identity.return_value = "identity"
+            accounts.acquire_bound_image_access_token.return_value = "synthetic"
+            accounts.get_account.return_value = {}
+            accounts.conversation_binding_lock.return_value = nullcontext()
+            with self.assertRaises(ImageGenerationError) as caught:
+                _generate_bound_single_image(request, 1, 1)
+        self.assertFalse(caught.exception.upstream_submitted)
+        self.assertEqual(caught.exception.code, "IMAGE_GENERATION_NOT_SUBMITTED")
+        details = _failure_details(caught.exception, "upload_image_reference")
+        self.assertEqual(details["reference_upload_stage"], "object_upload")
+        self.assertIsNone(details["reference_upload_http_status"])
+        self.assertEqual(calls, ["create", "put"])
+
+    def test_direct_image_error_with_cause_keeps_upload_stage(self):
+        error = ImageGenerationError("secret")
+        error.reference_upload_stage = "object_upload"
+        error.reference_upload_http_status = None
+        error.__cause__ = TimeoutError("secret")
+        details = _failure_details(error, "upload_image_reference")
+        self.assertEqual(details["reference_upload_stage"], "object_upload")
+        self.assertIsNone(details["reference_upload_http_status"])
 
 
 class ImageQuotaReceiptTests(unittest.TestCase):
@@ -271,6 +381,28 @@ def wait_for_task(service: ImageTaskService, identity: dict[str, object], task_i
 
 
 class ImageTaskServiceTests(unittest.TestCase):
+    def test_reference_upload_diagnostic_is_persisted_but_not_public(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            def handler(payload):
+                payload["progress_callback"]("uploading")
+                original = TimeoutError("secret")
+                original.reference_upload_stage = "object_upload"
+                original.reference_upload_http_status = None
+                raise ImageGenerationError("secret", code="IMAGE_GENERATION_NOT_SUBMITTED",
+                                           upstream_submitted=False) from original
+            service = self.make_service(Path(tmp_dir) / "image_tasks.json", handler)
+            service.submit_generation(OWNER, client_task_id="private-diagnostic", prompt="fixture",
+                                      model="gpt-image-2", size=None)
+            public = wait_for_task(service, OWNER, "private-diagnostic", "error")
+            with service.store.connect() as db:
+                receipt = service.store.read_receipt(db, "image", OWNER["id"], "private-diagnostic")
+            details = receipt["last_recovery_failure"]
+            self.assertEqual(details["reference_upload_stage"], "object_upload")
+            self.assertIsNone(details["reference_upload_http_status"])
+            self.assertNotIn("reference_upload_stage", public["last_recovery_failure"])
+            self.assertNotIn("reference_upload_http_status", public["last_recovery_failure"])
+            self.assertNotIn("secret", json.dumps(details))
+
     def test_failure_continuation_returns_only_fresh_exact_terminal_cursor_without_mutating_receipt(self):
         cases = (
             (None, {}, True),

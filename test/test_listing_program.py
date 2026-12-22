@@ -1449,6 +1449,63 @@ def test_continuing_reply_does_not_write_its_existing_conversation_again(runtime
     assert receipt["conversation_id"] == cursor["conversation_id"]
 
 
+@pytest.mark.parametrize("case", ["unchanged", "replaced_claim", "second", "provider_binding_id",
+                                  "provider_account_identity", "client_conversation_id",
+                                  "conversation_id", "parent_message_id", "extra", "missing"])
+def test_held_turn_only_skips_the_exact_first_cursor_echo(runtime, monkeypatch, case):
+    from services.request_context import AdmissionLost, current_request
+
+    pool = one_slot(runtime)
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    claim = next_turn(runtime)
+    assert claim.request_id == PRIOR
+    text = runtime[4]
+    seen = []
+    writes = []
+
+    def runner(_body, on_cursor):
+        saved = row(runtime, "text", OWNER, PRIOR)
+        keys = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
+                "conversation_id", "parent_message_id")
+        cursor = {key: saved[key] for key in keys}
+        if case in cursor:
+            cursor[case] = "changed"
+        elif case == "extra":
+            cursor["request_parent_message_id"] = "changed"
+        elif case == "missing":
+            del cursor["parent_message_id"]
+        elif case == "replaced_claim":
+            with text.store.transaction() as db:
+                newer = text.store.read_receipt(db, "text", OWNER, PRIOR)
+                newer["_claim_id"] = "other-claim"
+                text.store.write_receipt(db, "text", OWNER, PRIOR, newer)
+        with monkeypatch.context() as scoped:
+            if case == "unchanged":
+                scoped.setattr(text.store, "transaction", lambda **kw: pytest.fail("duplicate cursor write"))
+            else:
+                scoped.setattr(text, "_update", lambda *args, **kw: writes.append(kw))
+            on_cursor(cursor)
+            if case == "second":
+                assert not writes
+                on_cursor(cursor)
+        if case == "replaced_claim":
+            with pytest.raises(AdmissionLost):
+                current_request.get().before_send_with_marker()
+        elif case == "unchanged":
+            current_request.get().before_send_with_marker()
+        seen.append(True)
+        raise TimeoutError("simulated interruption")
+
+    text.runner = runner
+    pool.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    pool.execute(claim)
+    assert seen == [True]
+    assert len(writes) == (0 if case in ("unchanged", "replaced_claim") else 1)
+    if case == "unchanged":
+        assert row(runtime, "text", OWNER, PRIOR)["_submission_started"] is True
+
+
 def test_held_turn_continues_on_its_own_conversation_without_global_allocation(runtime, monkeypatch):
     pool = one_slot(runtime)
     begin(runtime)
@@ -2993,6 +3050,225 @@ def _ask_missing_evidence(action, body):
                                       "images": [], "prompt": "Return the missing judgments only."}}
 
 
+
+def _legacy_screen_step(name, body):
+    import json
+    result = rules(name, body)
+    i = len(body["receipts"])
+    if i < 2:
+        spec = lambda j: {"skuId": str(j), "specId": str(j), "specification": ('花"蓝' * 320),
+                          "imageRefs": [{"fieldRef":"picture","image":0}]}
+        if not i:
+            instruction = {"task": "direct_listing_procurement_fine_screen",
+                           "rules": ["Use each piece of evidence", "Images arrive in imageBatchCount numbered batches of this same product and conversation. Only batch 1 carries these instructions; each later batch lists its images with link and label. Produce the single final result only after the last batch."],
+                           "source": {"source":"abc"}, "links": [{"offerId":"a","images":[{"attachmentRef":"wb-1"}],
+                           "quoteDefaults":{"currency":"CNY"}, "specs":[spec(j) for j in range(47)]}],
+                           "imageBatchCount":2}
+            q = dict(task="direct_listing_procurement_fine_screen_batch", batch=1, batchCount=2,
+                     instructions=instruction, batchImageRefs=["wb-1"],
+                     responseRule='Do not decide yet. Reply exactly with {"received":true} and wait for the remaining images.')
+        else:
+            q = dict(task="direct_listing_procurement_fine_screen_more_images", batch=2, batchCount=2,
+                     images=[{"attachmentRef":"wb-1","label":"blue"}],
+                     responseRule="This is the last batch. Return the complete combined result described in the batch 1 instructions.")
+        result["step"]["prompt"] = json.dumps(q, ensure_ascii=False, separators=(",",":"))
+    return result
+
+
+def _screen_rejection(runtime, error="你提交的消息过长，请编辑后重新发送。"):
+    clock, _, store, pool, text, _ = runtime
+    begin(runtime)
+    claim = next_turn(runtime, _legacy_screen_step)
+    claim.before_send()
+    rid = claim.request_id
+    first = row(runtime, "text", OWNER, rid)
+    user = first["request_message_id"]
+    stamp = clock.now
+    timeline = [dict(stage=s, at=stamp) for s in ("execution_claimed", "send_call_started",
+                    "response_headers_received", "first_output", "stream_finished", "task_finished")]
+    timeline[2]["status_code"] = 200
+    timeline[4].update(stream_end="done", sse_error_event=True, sse_parse_errors=0,
+                       sse_terminal_assistant_events=0, upstream_error={"message":error})
+    clock.now += 400
+    update_receipt(runtime, "text", OWNER, rid, status="failed",error_code="RESULT_UNRECOVERABLE",
+                   upstream_outcome="unknown", _submission_started=True, _execution_wait_ended_at=stamp,
+                   _attempt_finished_at=stamp, _attempt_reason="ORIGINAL_RESULT_NO_FINAL",
+                   recovery_reason="REQUEST_RESULT_NOT_FOUND", recovery_no_result_reads=4,
+                   _turn_reserved=False, _executing=False, _claim_id=None, _claim_until=None,
+                   _submission_parent_message_id="parent", request_parent_message_id="parent",
+                   conversation_id="thread", parent_message_id=None, _execution_timeline=timeline,
+                   _retry_cursor=dict(conversation_id="thread",request_message_id=user,
+                                      retry_parent_message_id=user,observed_at=clock.now-5))
+    return first["_product_work_key"],rid,row(runtime,"text",OWNER,rid)
+
+
+@pytest.mark.parametrize("conflict", ["none","text","different","late","tool","paused","empty","reader","not_done"])
+def test_only_proven_message_too_long_can_use_the_existing_screen_batches(runtime, conflict):
+    _, _, store, pool, text, _ = runtime
+    key, rid, before = _screen_rejection(runtime, "请重试" if conflict=="different" else "你提交的消息过长，请编辑后重新发送。")
+    if conflict == "text":
+        update_receipt(runtime,"text",OWNER,rid,content=before["_execution_timeline"][-2]["upstream_error"]["message"])
+    if conflict == "late":
+        update_receipt(runtime,"text",OWNER,rid,content='{"received":true}')
+    if conflict == "tool":
+        update_receipt(runtime,"text",OWNER,rid,_retry_cursor={**before["_retry_cursor"],"retry_parent_message_id":"tool"})
+    if conflict == "paused":
+        update_receipt(runtime,"text",OWNER,rid,_recovery_paused=True)
+    if conflict == "empty":
+        update_receipt(runtime,"text",OWNER,rid,_execution_timeline=[])
+    if conflict == "reader":
+        update_receipt(runtime,"text",OWNER,rid,recovery_claim_id="busy")
+    if conflict == "not_done":
+        tl=before["_execution_timeline"]
+        tl[-2]["stream_end"]="eof"
+        update_receipt(runtime,"text",OWNER,rid,_execution_timeline=tl)
+    assert program.recover_waiting_text(text, key) is (conflict == "none")
+    if conflict=="none":
+        saved=row(runtime,"text",OWNER,rid)
+        assert saved["_input_ref"]==before["_input_ref"] and saved["_missing_successor_resume"]["prior"]==before
+        assert not program.recover_waiting_text(text,key)
+        assert pool.claim_next().request_id==rid
+    else:
+        assert not row(runtime,"text",OWNER,rid).get("_missing_successor_resume")
+
+
+def test_screen_wire_must_fit_before_reserving_a_replacement(runtime, monkeypatch):
+    import json
+
+    def oversized_labels(name, body):
+        result = legacy(name, body)
+        raw = json.loads(result["step"]["prompt"])
+        raw["batchImageRefs"] = ["x" * (96 * 1024)]
+        result["step"]["prompt"] = json.dumps(raw, ensure_ascii=False)
+        return result
+
+    legacy = _legacy_screen_step
+    monkeypatch.setitem(globals(), "_legacy_screen_step", oversized_labels)
+    key, rid, before = _screen_rejection(runtime)
+    assert not program.recover_waiting_text(runtime[4], key)
+    assert row(runtime, "text", OWNER, rid) == before
+
+
+
+@pytest.mark.parametrize("late", ["none","initial","before_send","running","changed","offline","lost"])
+def test_screen_original_and_all_following_rows_keep_their_material(runtime, bound_chat, monkeypatch, late):
+    import json
+    import services.conversation_binding_service as binding
+    from services.request_context import current_request
+    from test.test_unknown_turn_recovery import document
+    from services.listing_screen import distribute, render
+    _, _, store, pool, text, images = runtime
+    key, rid, original = _screen_rejection(runtime)
+    first = store.load_input(original["_input_ref"])
+    first_prompt = first["messages"][0]["content"][0]["text"]
+    assert len(first_prompt.encode()) > 96*1024
+    assert key in program.waiting_text_keys(store)
+    assert program.recover_waiting_text(text, key)
+    assert not program.recover_waiting_text(text, key)
+    assert row(runtime, "text", OWNER, rid)["status"] == "queued"
+    request = original["request_message_id"]
+    sent, reads = [], []
+    bound_chat.accounts.get_bound_account_identity.return_value = original["provider_account_identity"]
+    initial = {"conversation_id":"thread", "is_archived":False, "current_node":request,
+               "mapping":{"parent":{"message":None},request:{"parent":"parent","message":{
+                   "id":request,"author":{"role":"user"},"status":"finished_successfully"}}}}
+    initial["mapping"].pop("parent")
+    bound_chat.document = deepcopy(initial)
+
+    def get(backend, conversation, **kwargs):
+        assert conversation == "thread"
+        reads.append(1)
+        if late == "offline":
+            raise TimeoutError
+        if late == "initial" or late in ("before_send", "running") and len(reads) > 1:
+            answer = document(original)
+            answer["mapping"][answer["current_node"]]["message"]["content"]["parts"]=['{"received":true}']
+            if late == "running" and len(reads) == 2:
+                answer["mapping"][answer["current_node"]]["message"].update(status="in_progress", end_turn=False)
+            return {**answer, "is_archived":False}
+        if late=="changed":
+            return {**initial, "current_node":"another"}
+        return deepcopy(bound_chat.document)
+
+    def events(backend, **kwargs):
+        assert (kwargs["conversation_id"],kwargs["parent_message_id"])==("thread","parent")
+        content = kwargs["messages"][0]["content"]
+        assert content[1:]==first["messages"][0]["content"][1:]
+        assert content[0]["text"]==render(distribute(first_prompt,2),first_prompt,0,2)
+        assert len(content[0]["text"].encode()) <= 96*1024
+        backend.text_pre_send_check(None)
+        current_request.get().before_send()
+        user=backend.text_request_message_id
+        assert user != request
+        sent.append(json.loads(content[0]["text"]))
+        backend.text_cursor_callback({"request_parent_message_id":"parent","_submission_parent_message_id":"parent"})
+        completed=document({**original,"request_message_id":user})
+        completed["mapping"][request]=deepcopy(initial["mapping"][request])
+        completed["mapping"][completed["current_node"]]["message"]["content"]["parts"]=['{"received":true}']
+        bound_chat.document={**completed,"is_archived":False}
+        if late=="lost":
+            raise TimeoutError
+        yield {"type":"conversation.delta","conversation_id":"thread","delta":'{"received":true}'}
+
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", get)
+    monkeypatch.setattr(binding, "conversation_events", events)
+    text.runner = bound_chat.service.complete_text
+    pool.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    claim = pool.claim_next()
+    assert claim.request_id==rid
+    pool.execute(claim)
+    answer=row(runtime,"text",OWNER,rid)
+    assert len(sent)==int(late in ("none","lost")), (answer.get("error_code"),len(reads),answer["status"])
+    assert answer["_missing_successor_resume"]["prior"]==original
+    assert store.load_input(answer["_input_ref"])==first
+    if late in ("lost", "running"):
+        if late == "running":
+            assert answer["status"] == "unknown" and not sent
+            assert answer["_missing_successor_resume"]["result_source"] == "original"
+        def recover(receipt):
+            return binding.ConversationBindingService._read_text_request_result(None,receipt,document=get(None, "thread"))
+        text.recovery_reader=recover
+        assert text.read(OWNER,rid)["status"]=="succeeded"
+        answer=row(runtime,"text",OWNER,rid)
+    if late in ("initial","before_send","running","none","lost"):
+        assert answer["status"]=="succeeded", (answer.get("error_code"),len(reads))
+        if late in ("initial", "before_send"):
+            assert answer["_missing_successor_resume"]["result_source"] == "original"
+            assert len(reads) == (1 if late == "initial" else 2)
+        assert program.advance_one(text, images, key, _legacy_screen_step)
+        follow=pool.claim_next()
+        assert follow.request_id==PRIOR
+        later=row(runtime,"text",OWNER,PRIOR)
+        assert later["provider_account_identity"]==original["provider_account_identity"]
+        assert later["conversation_id"]=="thread" and later["parent_message_id"]==answer["parent_message_id"]
+        second=store.load_input(later["_input_ref"])
+        assert json.loads(second["messages"][0]["content"][0]["text"])["task"].endswith("more_images")
+        observed=[]
+        def last_turn(body, on_cursor):
+            assert body["messages"][-1]["content"][1:]==second["messages"][-1]["content"][1:]
+            assert body["parent_message_id"]==answer["parent_message_id"]
+            current_request.get().before_send()
+            observed.append(json.loads(body["messages"][-1]["content"][0]["text"]))
+            return dict(status="succeeded",content='{"done":true}',conversation_id="thread",
+                        parent_message_id="final-reply",provider_account_identity=later["provider_account_identity"],
+                        provider_binding_id=later["provider_binding_id"])
+        text.runner=last_turn
+        pool.execute(follow)
+        final=row(runtime,"text",OWNER,PRIOR)
+        assert final["status"]=="succeeded", (final.get("error_code"),len(observed))
+        assert store.load_input(final["_input_ref"])==second
+        q,=observed
+        if late in ("initial", "before_send", "running"):
+            assert q["task"].endswith("more_images") and not sent
+        else:
+            assert q["batch"]==2 and q["batchCount"]==2
+            rows=[s for piece in [*sent,q] for link in piece["links"] for s in link["specs"]]
+            assert rows==json.loads(first_prompt)["instructions"]["links"][0]["specs"]
+            assert q["batchImageRefs"]==["wb-1"]
+    assert not program.recover_waiting_text(text,key)
+
+
+
 def _rejected_judgment(runtime):
     clock, _, store, pool, text, images = runtime
     key = _unfinished_judgment(runtime)
@@ -3013,6 +3289,292 @@ def _rejected_judgment(runtime):
                        "response_headers_received","task_finished")])
     clock.now += 350
     return key, rid, row(runtime, "text", OWNER, rid)
+
+
+def _twice_rejected_clarification(runtime):
+    key, rid, original = _rejected_judgment(runtime)
+    clock, _, _, pool, text, _ = runtime
+    for entry in original["_execution_timeline"]:
+        if entry["stage"] == "response_headers_received":
+            entry["status_code"] = 413
+    update_receipt(runtime, "text", OWNER, rid, _execution_timeline=original["_execution_timeline"])
+    assert program.recover_waiting_text(text, key)
+    claim = pool.claim_next()
+    assert claim.request_id == rid
+    claim.before_send()
+    sent = row(runtime, "text", OWNER, rid)
+    failed = {k: original.get(k) for k in (
+        "status", "error_code", "upstream_outcome", "_submission_started", "_executing",
+        "_turn_reserved", "_claim_id", "_claim_until", "_attempt_reason", "recovery_reason",
+        "recovery_no_result_reads", "recovery_next_at", "original_failure_phase",
+        "original_exception_category", "original_upstream_request_stage", "original_http_status",
+    )}
+    update_receipt(runtime, "text", OWNER, rid, **failed, _attempt_finished_at=clock.now,
+                   _execution_timeline=sent["_execution_timeline"] + [
+                       {"stage": "send_call_started", "at": clock.now},
+                       {"stage": "response_headers_received", "status_code": 413, "at": clock.now},
+                       {"stage": "task_finished", "at": clock.now},
+                   ])
+    clock.now += 400
+    return key, rid, original, sent["_missing_successor_resume"]
+
+
+@pytest.mark.parametrize("case", [
+    "late_original", "both_missing", "second_present", "sibling", "alias", "two_answers",
+    "incomplete", "archived", "paused_before", "paused_after", "rebound", "hash_changed",
+    "program_changed", "not_413", "prior_output", "parent_changed", "wrong_request",
+    "second_dangling", "alias_first", "final_child", "other_conversation", "wrong_time",
+    "header_changed", "no_original", "other_branch", "parent_alias", "original_incomplete",
+    "empty_forward", "wrong_forward", "sibling_forward", "orphan_replacement",
+])
+def test_rejected_clarification_reads_both_ids_in_one_document(runtime, bound_chat, monkeypatch, case):
+    import services.conversation_binding_service as binding
+    from test.test_unknown_turn_recovery import document
+    _, accounts, store, pool, text, _ = runtime
+    key, rid, original, marker = _twice_rejected_clarification(runtime)
+    first, second = original["request_message_id"], marker["request_message_id"]
+    parent = original["parent_message_id"]
+    selected = second if case == "second_present" else first
+    doc = document({**original, "request_message_id": selected})
+    doc["is_archived"] = case == "archived"
+    mapping = doc["mapping"]
+    mapping[selected]["parent"] = parent
+    mapping[parent] = {"children": [selected]}
+    answer = mapping[doc["current_node"]]
+    answer["message"]["content"]["parts"] = ["answer from " + selected]
+    if case == "both_missing":
+        doc.update(current_node=parent, mapping={parent: {"children": []}})
+    if case == "sibling":
+        mapping["sibling"] = {"parent": parent}
+    if case == "alias":
+        mapping["other"] = {"message": {"id": second, "author": {"role": "user"}}}
+    if case == "second_dangling":
+        mapping["other"] = {"children": [second]}
+    if case == "empty_forward":
+        mapping[first]["children"] = []
+    if case == "wrong_forward":
+        mapping[first]["children"] = ["other"]
+    if case == "sibling_forward":
+        mapping["other"] = {"children": [doc["current_node"]]}
+    if case == "orphan_replacement":
+        mapping["other"] = {"parent": second}
+    if case == "alias_first":
+        mapping["other"] = {"message": {"id": first}}
+    if case == "parent_alias":
+        mapping["other"] = {"message": {"id": parent}}
+    if case == "final_child":
+        mapping["another"] = {"parent": doc["current_node"]}
+    if case == "other_branch":
+        doc["current_node"] = parent
+    if case == "other_conversation":
+        doc["conversation_id"] = "different"
+    if case == "wrong_time":
+        update_receipt(runtime, "text", OWNER, rid, _missing_successor_resume={
+            k: v for k, v in marker.items() if k != "accepted_at"})
+    if case == "header_changed":
+        timeline = deepcopy(row(runtime, "text", OWNER, rid)["_execution_timeline"])
+        timeline[-2]["status_code"] = 422
+        update_receipt(runtime, "text", OWNER, rid, _execution_timeline=timeline)
+    if case == "no_original":
+        del mapping[first]
+    if case == "original_incomplete":
+        mapping[first]["message"]["status"] = "in_progress"
+    if case == "two_answers":
+        mapping["another"] = deepcopy(answer)
+        mapping["another"]["message"]["id"] = "another"
+    if case == "incomplete":
+        answer["message"]["status"] = "in_progress"
+    if case == "paused_before":
+        update_receipt(runtime, "text", OWNER, rid, _recovery_paused=True)
+    if case == "not_413":
+        update_receipt(runtime, "text", OWNER, rid, original_http_status=422)
+    if case == "prior_output":
+        update_receipt(runtime, "text", OWNER, rid, result_file_ids=["saved"])
+    if case in ("parent_changed", "wrong_request"):
+        field = "submission_parent_message_id" if case == "parent_changed" else "original_request_message_id"
+        update_receipt(runtime, "text", OWNER, rid, _missing_successor_resume={**marker, field: "conflict"})
+    before = row(runtime, "text", OWNER, rid)
+    def quota():
+        return [(a["provider_account_identity"], a["quota"], a["limits_progress"]) for a in accounts.list_accounts()]
+    before_quota = deepcopy(quota())
+    calls = []
+
+    def read(backend, chat, **kwargs):
+        assert chat == original["conversation_id"]
+        calls.append(chat)
+        if case == "paused_after":
+            update_receipt(runtime, "text", OWNER, rid, _recovery_paused=True)
+        if case == "rebound":
+            update_receipt(runtime, "text", OWNER, rid, provider_account_identity="changed")
+        if case == "hash_changed":
+            with store.transaction() as db:
+                db.execute("UPDATE requests SET request_hash=? WHERE owner=? AND id=?", ("f" * 64, OWNER, rid))
+        if case == "program_changed":
+            with store.transaction() as db:
+                state = store.runtime(db, program._PROGRAM + key)
+                state["fairness"]["subject_id"] = "other"
+                store.set_runtime(db, program._PROGRAM + key, state)
+        return deepcopy(doc)
+
+    bound_chat.accounts.get_bound_account_identity.return_value = original["provider_account_identity"]
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", read)
+    text.recovery_reader = binding.ConversationBindingService().read_text_request
+    text.read(OWNER, rid, _scheduled_recovery=True)
+    saved = row(runtime, "text", OWNER, rid)
+    assert len(calls) == (0 if case in ("paused_before", "wrong_request") else 1)
+    assert "_late_original" not in saved and "_missing_successor_result_source" not in saved
+    assert quota() == before_quota and not pool.claim_next()
+    if case in ("late_original", "second_present"):
+        assert saved["status"] == "succeeded" and saved["content"] == "answer from " + selected
+        assert saved["_missing_successor_resume"]["result_source"] == (
+            "replacement" if case == "second_present" else "original")
+        assert saved["_missing_successor_resume"]["prior"] == marker["prior"]
+        assert saved["_missing_successor_resume"]["request_message_id"] == second
+        for field in ("request_message_id", "request_parent_message_id", "_input_ref",
+                      "conversation_id", "client_conversation_id", "provider_account_identity", "provider_binding_id"):
+            assert saved.get(field) == before.get(field)
+        assert text.read(OWNER, rid)["status"] == "succeeded" and len(calls) == 1
+        assert program.ready_keys(store) == [key]
+        from services.listing_sequence import listing_text_ended
+        assert listing_text_ended(saved)
+
+        def advance(action, body):
+            assert action == "next"
+            assert [r["stepId"] for r in body["receipts"]] == [
+                "source-facts-batch:1", "source-facts", "source-facts:clarify"]
+            assert body["receipts"][-1]["result"] == "answer from " + selected
+            return {"state": "next", "step": {"stage": "gallery", "stepId": "gallery",
+                                               "images": [MEDIA], "prompt": "View the original."}}
+
+        assert program.advance_one(text, runtime[5], key, advance)
+        next_claim = pool.claim_next()
+        assert next_claim and next_claim.request_id not in (ORIGINAL, PRIOR, rid)
+        gallery = row(runtime, "text", OWNER, next_claim.request_id)
+        assert gallery["conversation_id"] == original["conversation_id"]
+        assert gallery["parent_message_id"] == doc["current_node"]
+        assert len(calls) == 1
+    else:
+        assert saved["status"] != "succeeded" and not program.ready_keys(store)
+        assert saved["_missing_successor_resume"]["state"] == "submitted"
+        if case in ("hash_changed", "paused_after", "program_changed", "rebound"):
+            assert not (saved.get("_listing_original_read") or {}).get("pending")
+
+
+@pytest.mark.parametrize("case", ["late", "still_missing", "exhausted", "retry_after", "wrong_header",
+                                  "interrupted", "connection", "limited", "active_node"])
+def test_original_of_a_rejected_clarification_is_checked_on_the_same_remaining_read(
+        runtime, bound_chat, monkeypatch, case):
+    import services.conversation_binding_service as binding
+    from test.test_unknown_turn_recovery import document
+    key, rid, original, marker = _twice_rejected_clarification(runtime)
+    clock, _, store, pool, text, _ = runtime
+    last = clock.now
+    count = 4 if case == "exhausted" else 2 if case == "still_missing" else 3
+    update_receipt(runtime, "text", OWNER, rid, _listing_original_read={"checks": count, "at": last},
+                   recovery_next_at=last + 900 if case == "retry_after" else None)
+    if case == "wrong_header":
+        timeline = deepcopy(row(runtime, "text", OWNER, rid)["_execution_timeline"])
+        timeline[-2]["status_code"] = 400
+        update_receipt(runtime, "text", OWNER, rid, _execution_timeline=timeline)
+    first, parent = original["request_message_id"], original["parent_message_id"]
+    doc = document(original)
+    doc["is_archived"] = False
+    doc["mapping"][parent] = {"children": [first]}
+    doc["mapping"][first].update(parent=parent, children=[doc["current_node"]])
+    doc["mapping"][doc["current_node"]]["children"] = []
+    doc["mapping"][doc["current_node"]]["message"]["content"]["parts"] = ["late answer"]
+    calls = []
+
+    def read(backend, chat, **kwargs):
+        assert chat == original["conversation_id"]
+        calls.append(chat)
+        if case == "still_missing":
+            return {"conversation_id": chat, "is_archived": False, "current_node": parent,
+                    "mapping": {parent: {"children": []}}}
+        if case == "active_node" and len(calls) == 1:
+            in_progress = deepcopy(doc)
+            current = in_progress["mapping"][in_progress["current_node"]]["message"]
+            current.update(status="in_progress", end_turn=False)
+            return in_progress
+        return deepcopy(doc)
+
+    bound_chat.accounts.get_bound_account_identity.return_value = original["provider_account_identity"]
+    monkeypatch.setattr(binding.OpenAIBackendAPI, "_get_conversation", read)
+    text.recovery_reader = binding.ConversationBindingService().read_text_request
+    pool.pacing = None  # The synchronous test scheduler uses its native read reservation.
+    pool.recoveries["text"] = lambda owner, request: text.read(owner, request, _scheduled_recovery=True)
+    clock.now = last + 299
+    pool.recover_one()
+    assert not calls
+    clock.now += 1
+    if case in ("interrupted", "connection", "limited"):
+        class RateLimited(Exception):
+            status_code = 429
+            retry_after = 120
+
+        def fail_before_document(target):
+            assert target["_late_original"]["request_message_id"] == first
+            if case == "interrupted":
+                raise SystemExit()
+            raise RateLimited() if case == "limited" else ConnectionError()
+
+        text.recovery_reader = fail_before_document
+        if case == "interrupted":
+            with pytest.raises(SystemExit):
+                text.read(OWNER, rid, _scheduled_recovery=True)
+        else:
+            text.read(OWNER, rid, _scheduled_recovery=True)
+        prior = row(runtime, "text", OWNER, rid)
+        assert prior["_listing_original_read"]["checks"] == 3
+        assert "checked_both" not in prior["_listing_original_read"]
+        assert prior["recovery_reason"] == "REQUEST_MESSAGE_NOT_FOUND"
+        retry = prior["recovery_lease_until"] if case == "interrupted" else prior["recovery_next_at"]
+        assert retry > clock.now
+        if case == "limited":
+            assert retry == clock.now + 120
+        text.recovery_reader = binding.ConversationBindingService().read_text_request
+        clock.now = retry - 1
+        pool.recover_one()
+        assert not calls
+        clock.now = retry
+    pool.recover_one()
+    if case in ("exhausted", "wrong_header", "retry_after"):
+        assert not calls
+        if case == "wrong_header":
+            return
+        if case == "exhausted":
+            # No more scheduled reads. An independently requested recheck
+            # must consider the original in the very same document too.
+            text.read(OWNER, rid, _explicit_ended_recheck=True)
+        else:
+            clock.now = last + 900
+            pool.recover_one()
+    assert calls == [original["conversation_id"]]
+    saved = row(runtime, "text", OWNER, rid)
+    if case == "active_node":
+        assert saved["status"] == "failed" and not saved.get("content") and not program.ready_keys(store)
+        assert saved["recovery_reason"] == "REQUEST_RESULT_INCOMPLETE"
+        assert saved["_listing_original_read"]["checks"] == 3
+        assert "checked_both" not in saved["_listing_original_read"]
+        clock.now = saved["recovery_next_at"]
+        pool.recover_one()
+        assert len(calls) == 2
+        saved = row(runtime, "text", OWNER, rid)
+    assert saved["_missing_successor_resume"]["request_message_id"] == marker["request_message_id"]
+    assert not pool.claim_next()
+    if case == "still_missing":
+        assert saved["status"] == "failed" and not program.ready_keys(store)
+        assert saved["_listing_original_read"]["checks"] == 3
+        clock.now += 480 * 60 - 1
+        pool.recover_one()
+        assert len(calls) == 1
+        clock.now += 1
+        pool.recover_one()
+        assert len(calls) == 2 and row(runtime, "text", OWNER, rid)["_listing_original_read"]["checks"] == 4
+    else:
+        assert saved["status"] == "succeeded" and saved["content"] == "late answer"
+        assert saved["_missing_successor_resume"]["result_source"] == "original"
+        assert program.ready_keys(store) == [key]
 
 
 def test_only_the_rejected_clarification_can_resume_once(runtime):
@@ -3055,6 +3617,17 @@ def test_rejected_clarification_checks_the_bound_chat_before_any_send(runtime, b
     from services.request_context import current_request
     from test.test_unknown_turn_recovery import document
     _, _, store, pool, text, _ = runtime
+    from services.request_context import current_request, current_sender_exact_read
+    original_reader=binding.ConversationBindingService._read_text_request_result
+    scoped=[]
+    def observed_reader(backend, receipt, **kwargs):
+        marker=current_sender_exact_read.get()
+        if marker is not None:
+            assert marker[0] is current_request.get()
+            assert marker[1:] == (receipt['provider_account_identity'],receipt['conversation_id'],receipt['request_message_id'])
+            scoped.append(True)
+        return original_reader(backend,receipt,**kwargs)
+    monkeypatch.setattr(binding.ConversationBindingService,'_read_text_request_result',staticmethod(observed_reader))
     key, rid, before = _rejected_judgment(runtime)
     assert program.recover_waiting_text(text, key)
     parent = before["parent_message_id"]
@@ -3102,6 +3675,8 @@ def test_rejected_clarification_checks_the_bound_chat_before_any_send(runtime, b
     pool.execute(pool.claim_next())
     found = row(runtime, "text", OWNER, rid)
     marker = found["_missing_successor_resume"]
+    assert current_sender_exact_read.get() is None
+    if late == "none": assert scoped == [True]
     assert found["request_message_id"] == before["request_message_id"]
     assert found["provider_account_identity"] == before["provider_account_identity"]
     assert marker["prior"] == before and not program.recover_waiting_text(text, key)
@@ -3277,9 +3852,11 @@ def test_only_one_missing_judgment_is_sent_after_restart_even_if_answer_still_in
         pool.stop(timeout=5)
     assert saved == [state["turns"][-1]["rid"]]
     assert saved[0] not in (ORIGINAL, PRIOR)
-    assert not program.incomplete_procurement_keys(store)
+    assert program.incomplete_procurement_keys(store) == [key]
     assert not program.ready_keys(store)
-    assert not program.advance_one(runtime[4], runtime[5], key, _ask_missing_evidence)
+    # A recheck after calculator replacement cannot register a second question.
+    assert not program.advance_one(runtime[4], runtime[5], key,
+        lambda *_: {"state":"next", "step":{"stage":"diagnose", "stepId":"source-facts:clarify", "images":[]}})
 
 
 @pytest.mark.parametrize("prior", ["paused", "timeout", "busy"])
@@ -4007,8 +4584,15 @@ def test_program_late_original_checks_are_finite_and_survive_restart(runtime):
     clock, _, store, _, _, _ = runtime
     reads = []
     def read(receipt):
+        from services.conversation_binding_service import ConversationBindingService
         reads.append((receipt["request_id"], clock.now))
-        return {"status": "unknown"}
+        user = receipt["request_message_id"]
+        document = {"conversation_id": receipt["conversation_id"], "current_node": user, "is_archived": False,
+                    "mapping": {user: {"parent": receipt.get("request_parent_message_id") or receipt.get("parent_message_id"),
+                        "message": {"id": user, "author": {"role": "user"}}}}}
+        result = ConversationBindingService._read_text_request_result(None, receipt, document=document)
+        assert result["recovery_reason"] == "REQUEST_RESULT_NOT_FOUND"
+        return result
 
     for i, minutes in enumerate([5, 30, 120, 480]):
         _, _, pool = build(store.path.parent, clock)
@@ -4547,3 +5131,615 @@ def _program_snapshot(store, *args):
     with store.connect() as db:
         db.execute("BEGIN")
         return _program_notices(store, db, *args)
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.usefixtures("program_clocks")
+def test_saved_final_retires_expired_sender_without_second_get(runtime, monkeypatch, background):
+    import threading
+    from types import SimpleNamespace
+    from services.request_context import current_request
+    from services.pool_admission import AdmissionLost
+
+    begin(runtime)
+    claim = next_turn(runtime)
+    sent, backend, _ = interrupted_program_answer(runtime, claim)
+    clock, _, store, pool, text, _ = runtime
+    rid = claim.request_id
+    update_receipt(runtime, "text", OWNER, rid, _executing=True, _turn_reserved=True,
+                   _claim_id="original-sender", _claim_until=clock.now + 10,
+                   _attempt_finished_at=None, _attempt_reason=None, recovery_next_at=None)
+    reads, reader = [], text.recovery_reader
+    text.recovery_reader = lambda r: reads.append(r["request_id"]) or reader(r)
+    assert text.read(OWNER, rid)["status"] == "succeeded"
+    saved = row(runtime, "text", OWNER, rid)
+    assert saved["_recovered_final_sender"]["claim_id"] == "original-sender" and saved["_turn_reserved"] is True
+    assert not program.ready_keys(store)
+    clock.now += 11
+    pool.recoveries["text"] = lambda owner, request_id: text.read(owner, request_id, _scheduled_recovery=True)
+    done, run = threading.Event(), pool._run_original_read
+
+    def marked(*args):
+        try:
+            return run(*args)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(pool, "_run_original_read", marked)
+    pool.pacing = lambda _, now: {"next_at": now}
+    pool.recover_one(background=background)
+    if background:
+        assert done.wait(5)
+    recovered = row(runtime, "text", OWNER, rid)
+    assert recovered["_executing"] is False and recovered["_turn_reserved"] is False and recovered["_claim_id"] is None
+    assert "_recovered_final_sender" not in recovered and recovered["content"] == saved["content"]
+    assert reads == [rid] and sent == [rid] and not backend.session.post.called
+    token = current_request.set(SimpleNamespace(kind="text", owner=OWNER, request_id=rid, claim="original-sender"))
+    try:
+        with pytest.raises(AdmissionLost):
+            text._update(OWNER, rid, content="late overwrite")
+    finally:
+        current_request.reset(token)
+    assert row(runtime, "text", OWNER, rid)["content"] == saved["content"]
+    assert program.ready_keys(store) == [saved["_product_work_key"]]
+    clock.now += 5
+    assert next_turn(runtime).request_id == PRIOR
+
+
+def test_first_program_reply_keeps_its_slot_after_the_stream_assigns_the_chat(runtime, tmp_path):
+    import time
+    from services.account_request_pacing import AccountRequestClock
+    from services.request_context import current_request, current_sender_exact_read
+    from test.test_account_request_pacing import Response
+
+    pool = one_slot(runtime)
+    begin(runtime)
+    claim = next_turn(runtime)
+    text = runtime[4]
+    assert claim.held_listing_conversation is None
+    seen = []
+    reads = []
+
+    def runner(_body, on_cursor):
+        sender = current_request.get()
+        sender.before_send_with_marker()
+        saved = row(runtime, "text", OWNER, claim.request_id)
+        account, message = saved["provider_account_identity"], saved["request_message_id"]
+        assert not saved.get("conversation_id")
+        assert not sender.owns_sender_exact_read(account, "new-chat", message)
+        on_cursor({"conversation_id": "new-chat"})
+        seen.append((sender.held_listing_conversation,
+                     sender.owns_sender_exact_read(account, "new-chat", message),
+                     sender.owns_sender_exact_read(account, "another-chat", message),
+                     sender.owns_sender_exact_read(account, "new-chat", "another-message")))
+        clock = AccountRequestClock(saved["_account_resource"][:12], tmp_path / "clock.json")
+        with clock.lock:
+            assert clock._ordinary_read_turn("background", time.monotonic(), 0)
+            clock._save()
+        marker = current_sender_exact_read.set((sender, account, "new-chat", message))
+        try:
+            clock.request(lambda method, url, **kw: reads.append(method) or Response(),
+                          "GET", "https://provider/backend-api/conversation/new-chat",
+                          _account_request_deadline_monotonic=time.monotonic() + 2)
+            reads.extend(item["owner"] for item in clock.ordinary_read_queue)
+        finally:
+            current_sender_exact_read.reset(marker)
+        raise TimeoutError("final read interrupted")
+
+    text.runner = runner
+    pool.register("text", lambda ctx, body: text._run(ctx.owner, ctx.request_id, body))
+    pool.execute(claim)
+    result = row(runtime, "text", OWNER, claim.request_id)
+    assert seen == [((result["_account_resource"][:12], "new-chat"), True, False, False)]
+    assert reads == ["GET", "background"]
+    assert result["status"] == "unknown" and result["conversation_id"] == "new-chat"
+    assert not pool.claim_next()
+
+
+def test_sent_program_priority_checks_durable_original_and_slot(runtime):
+    clock, _, store, pool, _, _ = runtime
+    one_slot(runtime)
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    claim = next_turn(runtime)
+    claim.before_send()
+    receipt = row(runtime, 'text', OWNER, claim.request_id)
+    assert claim.held_listing_conversation
+    account, conversation, message = (receipt['provider_account_identity'], receipt['conversation_id'],
+                                      receipt['request_message_id'])
+    assert claim.owns_sender_exact_read(account,conversation,message)
+    assert not claim.owns_sender_exact_read('other',conversation,message)
+    assert not claim.owns_sender_exact_read(account,'other',message)
+    assert not claim.owns_sender_exact_read(account,conversation,'other')
+    claim._renewal_ended.set()
+    assert not claim.owns_sender_exact_read(account,conversation,message)
+    claim._renewal_ended.clear()
+    for key,value in [('_claim_id','another'),('_claim_until',clock.now-1),('_executing',False),
+                      ('conversation_id','other'),('request_message_id','other')]:
+        before = row(runtime,'text',OWNER,claim.request_id)
+        update_receipt(runtime,'text',OWNER,claim.request_id,**{key:value})
+        assert not claim.owns_sender_exact_read(account,conversation,message), key
+        update_receipt(runtime,'text',OWNER,claim.request_id,**{key:before.get(key)})
+    with store.transaction() as db:
+        parent=store.runtime(db,receipt['_product_work_key'])
+        parent['admission_control']['slot_held']=False
+        store.set_runtime(db,receipt['_product_work_key'],parent)
+    assert not claim.owns_sender_exact_read(account,conversation,message)
+
+
+def test_stopped_incomplete_with_expired_original_claim_reads_same_turn_and_reuses_final(runtime):
+    original,sent,backend=stopped_program_turn(runtime,reason="ORIGINAL_RESULT_INCOMPLETE",status="unknown")
+    clock,_,store,pool,text,_=runtime
+    rid=original["request_id"]
+    ended=row(runtime,"text",OWNER,rid)["_attempt_finished_at"]
+    update_receipt(runtime,"text",OWNER,rid,_executing=False,_claim_id="old-expired",_claim_until=ended-1,
+                   recovery_reason="REQUEST_RESULT_INCOMPLETE")
+    clock.now+=300
+    assert not program.ready_keys(store)
+    pool.recover_one()
+    final=row(runtime,"text",OWNER,rid)
+    assert final["status"]=="succeeded" and final["content"]=="{\"received\":true}"
+    assert final["_listing_original_read"]["checks"]==1
+    for field in ("request_id","request_message_id","provider_account_identity","provider_binding_id",
+                  "conversation_id","client_conversation_id","_product_work","_listing_program"):
+        assert final[field]==original[field]
+    assert program.ready_keys(store)==[original["_product_work_key"]]
+    assert sent==[rid] and not backend.session.post.called
+
+
+@pytest.mark.usefixtures("program_clocks")
+@pytest.mark.parametrize("expired", [False, True])
+def test_program_incomplete_without_legacy_outcome_reads_only_the_original(runtime, expired):
+    original, sent, backend = stopped_program_turn(
+        runtime, reason="ORIGINAL_RESULT_INCOMPLETE", status="unknown")
+    clock, _, store, pool, text, _ = runtime
+    rid = original["request_id"]
+    with store.transaction() as db:
+        saved = store.read_receipt(db, "text", OWNER, rid)
+        saved.pop("upstream_outcome")
+        saved["recovery_reason"] = "REQUEST_RESULT_INCOMPLETE"
+        if expired:
+            saved.update(_claim_id="stale-original", _claim_until=saved["_attempt_finished_at"] - 1)
+        store.write_receipt(db, "text", OWNER, rid, saved)
+    clock.now += 301
+    with store.connect() as db:
+        for changes in (
+                {"upstream_outcome": None}, {"upstream_outcome": "not_sent"},
+                {"upstream_outcome": "completed"}, {"upstream_outcome": "failed"},
+                {"error_code": "RESULT_UNRECOVERABLE"}, {"error_code": None},
+                {"status": "failed"}, {"_attempt_reason": "ORIGINAL_RESULT_NO_FINAL"},
+                {"_submission_started": False}, {"_recovery_paused": True},
+                {"recovery_reason": "REQUEST_RESULT_NOT_FOUND"}, {"_executing": True}):
+            assert program.due_program_original(store, db, OWNER, rid, {**saved, **changes}, clock.now) is None
+        assert program.due_program_original(store, db, OWNER, rid, saved, clock.now)
+    pool.recover_one()
+    final = row(runtime, "text", OWNER, rid)
+    assert final["status"] == "succeeded" and final["content"] == '{"received":true}'
+    assert final["_listing_original_read"]["checks"] == 1
+    assert program.ready_keys(store) == [original["_product_work_key"]]
+    for field in ("request_id", "request_message_id", "provider_account_identity", "provider_binding_id",
+                  "conversation_id", "client_conversation_id", "_product_work", "_listing_program"):
+        assert final[field] == original[field]
+    assert sent == [rid] and not backend.session.post.called
+
+
+@pytest.mark.usefixtures("program_clocks")
+def test_stopped_incomplete_expired_claim_never_bypasses_other_boundaries(runtime):
+    original,sent,backend=stopped_program_turn(runtime,reason="ORIGINAL_RESULT_INCOMPLETE",status="unknown")
+    clock,_,store,_,_,_=runtime;rid=original["request_id"]
+    ended=row(runtime,"text",OWNER,rid)["_attempt_finished_at"]
+    update_receipt(runtime,"text",OWNER,rid,_executing=False,_claim_id="old-expired",_claim_until=ended-1,
+                   recovery_reason="REQUEST_RESULT_INCOMPLETE")
+    clock.now+=301
+    with store.connect() as db:
+        saved=store.read_receipt(db,"text",OWNER,rid)
+        assert program.due_program_original(store,db,OWNER,rid,saved,clock.now)[0]==1
+        for changes in ({"_claim_until":clock.now+1},{"_claim_until":None},{"_claim_until":True},
+                        {"_claim_until":float("nan")},{"_claim_until":ended+1},
+                        {"_executing":True},{"_executing":None},{"_recovery_paused":True},
+                        {"_recovery_suppressed":True},{"_recovery_claim_id":"reader"},
+                        {"recovery_claim_id":"reader","recovery_lease_until":clock.now+1},
+                        {"_missing_successor_resume":{"state":"submitted"}},
+                        {"_superseded_by_request_id":"other"},{"manual_result":True},
+                        {"_attempt_reason":"ORIGINAL_RESULT_NO_FINAL"},{"recovery_reason":"REQUEST_RESULT_NOT_FOUND"},
+                        {"_listing_original_read":{"checks":4,"at":ended}}):
+            assert not program.due_program_original(store,db,OWNER,rid,{**saved,**changes},clock.now),changes
+    assert row(runtime,"text",OWNER,rid)==saved
+    assert sent==[rid] and not backend.session.post.called
+
+
+@pytest.mark.usefixtures("program_clocks")
+def test_stopped_incomplete_expired_claim_is_rechecked_after_reader_gate(runtime,monkeypatch):
+    original,sent,backend=stopped_program_turn(runtime,reason="ORIGINAL_RESULT_INCOMPLETE",status="unknown")
+    clock,_,store,pool,text,_=runtime;rid=original["request_id"]
+    ended=row(runtime,"text",OWNER,rid)["_attempt_finished_at"]
+    update_receipt(runtime,"text",OWNER,rid,_executing=False,_claim_id="old-expired",_claim_until=ended-1,
+                   recovery_reason="REQUEST_RESULT_INCOMPLETE")
+    clock.now+=301;reads=[]
+    text.recovery_reader=lambda receipt: reads.append(receipt["request_id"])
+    def acquire(*args,**kwargs):
+        update_receipt(runtime,"text",OWNER,rid,_claim_id="active-new",_claim_until=clock.now+60,_executing=True)
+        return None,lambda:None
+    monkeypatch.setattr(pool,"_acquire_original_read",acquire)
+    pool.recover_one()
+    assert not reads and not program.ready_keys(store) and sent==[rid] and not backend.session.post.called
+
+
+@pytest.mark.usefixtures("program_clocks")
+def test_stopped_incomplete_expired_claim_unknown_keeps_original_and_sparse_budget(runtime):
+    original,sent,backend=stopped_program_turn(runtime,reason="ORIGINAL_RESULT_INCOMPLETE",status="unknown")
+    clock,_,store,pool,text,_=runtime;rid=original["request_id"]
+    ended=row(runtime,"text",OWNER,rid)["_attempt_finished_at"]
+    update_receipt(runtime,"text",OWNER,rid,_executing=False,_claim_id="old-expired",_claim_until=ended-1,
+                   recovery_reason="REQUEST_RESULT_INCOMPLETE")
+    reads=[]
+    def read(value):
+        from services.conversation_binding_service import ConversationBindingService
+        reads.append(value["request_id"])
+        from test.test_unknown_turn_recovery import document
+        doc=document(value)
+        doc["mapping"][value["request_message_id"]]["parent"]=value.get("request_parent_message_id") or value.get("parent_message_id")
+        msg=doc["mapping"][doc["current_node"]]["message"]
+        msg.update(status="in_progress",end_turn=False,channel="analysis",content={"content_type":"text","parts":["thinking"]})
+        result=ConversationBindingService._read_text_request_result(None,value,document=doc)
+        assert result["recovery_reason"] == "REQUEST_RESULT_INCOMPLETE"
+        return result
+    text.recovery_reader=read
+    clock.now+=300;pool.recover_one()
+    saved=row(runtime,"text",OWNER,rid)
+    assert reads==[rid] and saved["_listing_original_read"]["checks"]==1
+    assert saved["_claim_id"]=="old-expired" and saved["_claim_until"]==ended-1
+    assert saved["_attempt_reason"]=="ORIGINAL_RESULT_INCOMPLETE" and saved["upstream_outcome"]=="unknown"
+    pool.recover_one();assert reads==[rid]
+    assert not program.ready_keys(store) and sent==[rid] and not backend.session.post.called
+
+
+@pytest.mark.usefixtures('program_clocks')
+def test_failed_original_reads_preserve_bounded_program_read_budget_across_restart(runtime):
+    from services.text_task_service import TextTaskService
+    from test.test_pool_admission import build
+    original,sent,backend=stopped_program_turn(runtime)
+    clock,_,store,_,_,_=runtime
+    calls=[]
+    def unavailable(receipt):
+        calls.append(receipt['request_id'])
+        # Local transport fails before any upstream GET in this synthetic fixture.
+        raise TimeoutError('synthetic pre-GET timeout')
+    for count,seconds in enumerate((300,30,60,120),1):
+        _,_,pool=build(store.path.parent,clock)
+        text=TextTaskService(store.path,admission=pool,clock=clock,recovery_reader=unavailable)
+        pool.pacing=None
+        pool.recoveries['text']=lambda owner,rid:text.read(owner,rid,_scheduled_recovery=True)
+        clock.now+=seconds
+        pool.recover_one()
+        saved=row(runtime,'text',OWNER,ORIGINAL)
+        assert saved['_listing_original_read']['checks']==0
+        assert len(calls)==count and saved['upstream_outcome']=='unknown'
+    clock.now+=7*86400
+    pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert len(calls)==5 and saved['_listing_original_read']['checks']==0
+    assert not program.ready_keys(store) and not backend.session.post.called
+    assert sent==[ORIGINAL] and row(runtime,'text',OWNER,PRIOR) is None
+
+@pytest.mark.usefixtures('program_clocks')
+def test_restart_after_reader_claim_before_get_reuses_last_read(runtime):
+    from services.text_task_service import TextTaskService
+    from test.test_pool_admission import build
+    from test.test_product_work_admission import update_receipt
+    original,sent,backend=stopped_program_turn(runtime)
+    clock,_,store,pool,text,_=runtime
+    ended=clock.now
+    update_receipt(runtime,'text',OWNER,ORIGINAL,_listing_original_read={'checks':3,'at':ended})
+    clock.now+=480*60
+    calls=[]
+    def crash(_):
+        calls.append('before-GET')
+        raise KeyboardInterrupt()
+    text.recovery_reader=crash
+    pool.pacing=None
+    with pytest.raises(KeyboardInterrupt):pool.recover_one()
+    interrupted=row(runtime,'text',OWNER,ORIGINAL)
+    assert interrupted['_listing_original_read']['checks']==3 and interrupted['_listing_original_read']['pending'] is True and interrupted.get('recovery_claim_id')
+    clock.now+=TextTaskService.RECOVERY_LEASE_SECONDS+1
+    _,_,restarted=build(store.path.parent,clock)
+    reads=[]
+    restarted_text=TextTaskService(store.path,admission=restarted,clock=clock,recovery_reader=lambda r:reads.append(r['request_id']))
+    restarted.pacing=None
+    restarted.recoveries['text']=lambda owner,rid:restarted_text.read(owner,rid,_scheduled_recovery=True)
+    restarted.recover_one()
+    assert reads==[ORIGINAL] and calls==['before-GET']
+    assert row(runtime,'text',OWNER,ORIGINAL)['_listing_original_read']['checks']==3
+    assert not program.ready_keys(store) and sent==[ORIGINAL] and not backend.session.post.called
+
+@pytest.mark.parametrize('status',['unknown','failed'])
+@pytest.mark.usefixtures('program_clocks')
+def test_running_original_recheck_revokes_old_no_final_on_program_lane(runtime,status):
+    from services.conversation_binding_service import ConversationBindingService
+    from test.test_unknown_turn_recovery import document
+    original,sent,backend=stopped_program_turn(runtime,reason='ORIGINAL_RESULT_NO_FINAL',status=status)
+    clock,_,store,pool,text,_=runtime
+    final_reader=text.recovery_reader
+    def running(receipt):
+        doc=document(receipt)
+        user=doc['mapping'][receipt['request_message_id']]
+        user['parent']=receipt.get('request_parent_message_id') or receipt['parent_message_id']
+        msg=doc['mapping'][doc['current_node']]['message']
+        msg.update(status='in_progress',end_turn=False,channel='analysis',content={'content_type':'text','parts':['thinking']})
+        result=ConversationBindingService._read_text_request_result(backend,receipt,document=doc)
+        assert result['status']=='running' and result['recovery_reason']=='REQUEST_RESULT_INCOMPLETE'
+        return result
+    text.recovery_reader=running
+    clock.now+=300
+    pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert saved.get('_attempt_reason') is None, {k:saved.get(k) for k in ('_attempt_reason','_attempt_finished_at','recovery_reason','_listing_original_read')}
+    assert saved.get('_attempt_finished_at') is None
+    assert not program.ready_keys(store) and sent==[ORIGINAL] and not backend.session.post.called
+    clock.now=max(clock.now+1,saved['recovery_next_at'])
+    text.recovery_reader=final_reader
+    pool.recover_one()
+    final=row(runtime,'text',OWNER,ORIGINAL)
+    assert final['status']=='succeeded' and final['content']=='{\"received\":true}'
+    assert program.ready_keys(store)==[original['_product_work_key']] and sent==[ORIGINAL]
+
+@pytest.mark.usefixtures('program_clocks')
+def test_foreign_active_current_node_does_not_reopen_or_spend_observation(runtime):
+    from services.conversation_binding_service import ConversationBindingService
+    original,sent,backend=stopped_program_turn(runtime,reason='ORIGINAL_RESULT_NO_FINAL',status='unknown')
+    clock,_,store,pool,text,_=runtime
+    def unrelated(receipt):
+        doc={'conversation_id':receipt['conversation_id'],'current_node':'unrelated',
+             'mapping':{'unrelated':{'parent':None,'message':{'id':'unrelated','author':{'role':'assistant'},
+                'status':'in_progress','end_turn':False,'content':{'content_type':'text','parts':['thinking']}}}}}
+        result=ConversationBindingService._read_text_request_result(backend,receipt,document=doc)
+        assert result['recovery_reason']=='REQUEST_RESULT_INCOMPLETE'
+        assert '_original_result_observation' not in result
+        return result
+    text.recovery_reader=unrelated
+    clock.now+=300;pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert saved['_attempt_reason']=='ORIGINAL_RESULT_NO_FINAL'
+    assert saved['_listing_original_read']['checks']==0
+    assert not program.ready_keys(store) and sent==[ORIGINAL] and not backend.session.post.called
+
+@pytest.mark.usefixtures('program_clocks')
+@pytest.mark.parametrize('stale_incomplete',[False,True])
+def test_rate_limit_preserves_budget_and_exact_retry_after(runtime,stale_incomplete):
+    from test.test_product_work_admission import update_receipt
+    original,sent,backend=stopped_program_turn(runtime,reason='ORIGINAL_RESULT_NO_FINAL' if stale_incomplete else None) if stale_incomplete else stopped_program_turn(runtime)
+    if stale_incomplete:
+        update_receipt(runtime,'text',OWNER,ORIGINAL,recovery_reason='REQUEST_RESULT_INCOMPLETE')
+    clock,_,store,pool,text,_=runtime;calls=[]
+    class RateLimit(Exception):
+        status_code=429
+        retry_after=180
+    def rate(receipt):calls.append(receipt['request_id']);raise RateLimit()
+    text.recovery_reader=rate
+    clock.now+=300;pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert saved['_listing_original_read']['checks']==0 and saved['recovery_next_at']==clock.now+180
+    clock.now+=179;pool.recover_one();assert calls==[ORIGINAL]
+    clock.now+=1;pool.recover_one();assert calls==[ORIGINAL,ORIGINAL]
+    assert not program.ready_keys(store) and sent==[ORIGINAL] and not backend.session.post.called
+
+@pytest.mark.usefixtures('program_clocks')
+def test_old_fourth_inflight_budget_is_recovered_after_upgrade(runtime):
+    from test.test_product_work_admission import update_receipt
+    original,sent,backend=stopped_program_turn(runtime)
+    clock,_,store,pool,text,_=runtime
+    started=clock.now
+    update_receipt(runtime,'text',OWNER,ORIGINAL,_listing_original_read={'checks':4,'at':started,'claim_id':'old-reader'},
+                   recovery_claim_id='old-reader',recovery_claimed_at=started,recovery_lease_until=started+60,
+                   recovery_next_at=started+60)
+    reader=text.recovery_reader;calls=[]
+    text.recovery_reader=lambda r:calls.append(r['request_id']) or reader(r)
+    clock.now+=61;pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert calls==[ORIGINAL] and saved['status']=='succeeded'
+    assert saved['_listing_original_read']['checks']==4
+    assert program.ready_keys(store)==[original['_product_work_key']]
+    assert sent==[ORIGINAL] and not backend.session.post.called
+
+@pytest.mark.usefixtures('program_clocks')
+def test_interrupted_between_valid_reads_keeps_completed_count_and_schedule(runtime):
+    from services.conversation_binding_service import ConversationBindingService
+    original,sent,backend=stopped_program_turn(runtime)
+    clock,_,store,pool,text,_=runtime
+    calls=[]
+    def no_final(receipt):
+        calls.append('observed');user=receipt['request_message_id']
+        doc={'conversation_id':receipt['conversation_id'],'current_node':user,'is_archived':False,
+             'mapping':{user:{'parent':receipt.get('request_parent_message_id') or receipt.get('parent_message_id'),
+                 'message':{'id':user,'author':{'role':'user'}}}}}
+        return ConversationBindingService._read_text_request_result(backend,receipt,document=doc)
+    text.recovery_reader=no_final;clock.now+=300;pool.recover_one()
+    first=row(runtime,'text',OWNER,ORIGINAL);assert first['_listing_original_read']['checks']==1
+    first_at=first['_listing_original_read']['at']
+    def offline(_):calls.append('offline');raise TimeoutError('local timeout')
+    text.recovery_reader=offline;clock.now+=30*60;pool.recover_one()
+    failed=row(runtime,'text',OWNER,ORIGINAL)
+    assert failed['_listing_original_read']['checks']==1 and failed['_listing_original_read']['at']==first_at
+    retry=failed['recovery_next_at'];assert retry>clock.now
+    clock.now=retry-1;pool.recover_one();assert calls==['observed','offline']
+    clock.now=retry;text.recovery_reader=no_final;pool.recover_one()
+    second=row(runtime,'text',OWNER,ORIGINAL)
+    assert second['_listing_original_read']['checks']==2 and second['_listing_original_read']['at']==clock.now
+    clock.now+=120*60-1;pool.recover_one();assert calls==['observed','offline','observed']
+    assert sent==[ORIGINAL] and not backend.session.post.called and not program.ready_keys(store)
+
+@pytest.mark.usefixtures('program_clocks')
+def test_reopened_running_without_progress_obeys_backoff_and_does_not_resend(runtime):
+    from services.conversation_binding_service import ConversationBindingService
+    from test.test_unknown_turn_recovery import document
+    original,sent,backend=stopped_program_turn(runtime,reason='ORIGINAL_RESULT_NO_FINAL',status='unknown')
+    clock,_,store,pool,text,_=runtime
+    calls=[]
+    def running(receipt):
+        calls.append(clock.now)
+        doc=document(receipt)
+        doc['mapping'][receipt['request_message_id']]['parent']=receipt.get('request_parent_message_id') or receipt['parent_message_id']
+        doc['mapping'][doc['current_node']]['message'].update(status='in_progress',end_turn=False,channel='analysis',content={'content_type':'text','parts':['thinking']})
+        return ConversationBindingService._read_text_request_result(backend,receipt,document=doc)
+    text.recovery_reader=running
+    clock.now+=300;pool.recover_one()
+    for _ in range(8):
+        saved=row(runtime,'text',OWNER,ORIGINAL)
+        due=saved.get('recovery_next_at')
+        if due is None:
+            assert saved.get('_attempt_reason')=='ORIGINAL_RESULT_INCOMPLETE'
+            break
+        assert due>clock.now
+        before=len(calls);clock.now=due-1;pool.recover_one();assert len(calls)==before
+        clock.now=due;pool.recover_one()
+    assert all(b>a for a,b in zip(calls,calls[1:]))
+    assert sent==[ORIGINAL] and not backend.session.post.called and not program.ready_keys(store)
+
+@pytest.mark.usefixtures('program_clocks')
+def test_invalid_partial_observation_does_not_reopen_old_no_final(runtime):
+    from services.conversation_binding_service import ConversationBindingService
+    from test.test_unknown_turn_recovery import document
+    original,sent,backend=stopped_program_turn(runtime,reason='ORIGINAL_RESULT_NO_FINAL',status='unknown')
+    clock,_,store,pool,text,_=runtime
+    def invalid_partial(receipt):
+        doc=document(receipt)
+        doc['mapping'][receipt['request_message_id']]['parent']=receipt.get('request_parent_message_id') or receipt['parent_message_id']
+        doc['mapping'][doc['current_node']]['message'].update(status='finished_partial_completion',end_turn=False,channel='analysis',content={'content_type':'text','parts':['thinking']})
+        return ConversationBindingService._read_text_request_result(backend,receipt,document=doc)
+    text.recovery_reader=invalid_partial;clock.now+=300;pool.recover_one()
+    saved=row(runtime,'text',OWNER,ORIGINAL)
+    assert saved['_attempt_reason']=='ORIGINAL_RESULT_NO_FINAL'
+    assert saved['recovery_next_at'] is None or saved['recovery_next_at'] > clock.now
+    assert not program.ready_keys(store) and sent==[ORIGINAL] and not backend.session.post.called
+
+
+def _saved_blocked_clarification(runtime, prior_block):
+    store, pool, text, images = runtime[2:]
+    if prior_block:
+        key = _unfinished_judgment(runtime)
+    else:
+        begin(runtime)
+        series_answer(runtime, next_turn(runtime))
+        series_answer(runtime, next_turn(runtime), 'I received the last batch.')
+        key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, _ask_missing_evidence)
+    claim = pool.claim_next()
+    assert claim
+    rid = claim.request_id
+    series_answer(runtime, claim, '{"reviews":[{"status":"unknown"}]}')
+    assert program.advance_one(text, images, key,
+        lambda *_: {"state":"blocked", "code":"DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID"})
+    return key, rid
+
+
+@pytest.mark.parametrize('prior_block', [False, True])
+def test_blocked_saved_clarification_rechecks_exact_final_skip_without_new_send(runtime, prior_block):
+    key, rid = _saved_blocked_clarification(runtime, prior_block)
+    _, _, store, pool, text, images = runtime
+    with store.connect() as db:
+        before = store.runtime(db, program._PROGRAM + key)
+        parent_before = store.runtime(db, key)
+    old = {field: before[field] for field in ('code', 'evaluated_at', 'output', 'output_digest')}
+    previous = deepcopy(before.get('previous_procurement'))
+    assert program.incomplete_procurement_keys(store) == [key]
+    calls=[]
+    def engine(action, body):
+        calls.append(action)
+        assert [x['stepId'] for x in body['receipts']] == ['source-facts-batch:1','source-facts','source-facts:clarify']
+        return {'state':'skipped','code':'NO_SUPPLIER_SELECTED'}
+    assert program.advance_one(text, images, key, engine)
+    assert calls == ['next']
+    with store.connect() as db:
+        after = store.runtime(db, program._PROGRAM + key)
+        parent_after = store.runtime(db, key)
+    assert after['status'] == 'skipped' and after['code'] == 'NO_SUPPLIER_SELECTED'
+    assert after['previous_clarification'] == old
+    assert after.get('previous_procurement') == previous
+    assert store.load_input(old['output']) == {'state':'blocked','code':'DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID'}
+    assert [item['request_id'] for item in parent_after['members']] == [item['request_id'] for item in parent_before['members']]
+    assert parent_after['members'][-1]['request_id'] == rid
+    assert pool.claim_next() is None
+    assert program.certificate(store,OWNER,PRODUCT)['state'] == 'skipped'
+
+
+@pytest.mark.parametrize('result', [
+    {'state':'next','step':{'stepId':'source-facts:clarify','stage':'diagnose','images':[]}},
+    {'state':'market_required'}, {'state':'completed','material':{}},
+    {'state':'blocked','code':'DIRECT_LISTING_PROCUREMENT_SELECTION_PENDING'},
+    {'state':'skipped','code':'PROFIT_BELOW_THRESHOLD'},
+    {'state':'skipped','code':'NO_SUPPLIER_SELECTED','extra':True},
+])
+def test_blocked_saved_clarification_never_accepts_other_rule_results(runtime,result):
+    key, _ = _saved_blocked_clarification(runtime, True)
+    store, pool, text, images = runtime[2:]
+    with store.connect() as db: before = store.runtime(db, program._PROGRAM + key)
+    assert not program.advance_one(text, images, key, lambda *_: result)
+    with store.connect() as db: assert store.runtime(db, program._PROGRAM + key) == before
+    assert pool.claim_next() is None
+
+
+@pytest.mark.parametrize('case', ['pause','pause_after','old_digest','previous_digest','changed_answer','wrong_owner','has_market','wrong_tail','no_terminal'])
+def test_blocked_saved_clarification_preserves_original_evidence_and_control(runtime,case):
+    from test.test_original_procurement_intake import _series_controls
+    key, rid = _saved_blocked_clarification(runtime, True)
+    store, pool, text, images = runtime[2:]
+    control, identity = _series_controls(runtime)
+    if case == 'pause': control.admission_control(identity, PRODUCT, True, 0)
+    if case in ('old_digest','previous_digest','has_market','wrong_tail'):
+        with store.transaction() as db:
+            state=store.runtime(db,program._PROGRAM+key)
+            if case == 'old_digest': state['output_digest']='e'*64
+            if case == 'previous_digest': state['previous_procurement']['output_digest']='f'*64
+            if case == 'has_market': state['market']='unexpected'
+            if case == 'wrong_tail': state['turns'][-1]['step']='other'
+            store.set_runtime(db,program._PROGRAM+key,state)
+    if case == 'changed_answer': update_receipt(runtime,'text',OWNER,rid,content='changed')
+    if case == 'wrong_owner': update_receipt(runtime,'text',OWNER,rid,_source='wrong')
+    if case == 'no_terminal': update_receipt(runtime,'text',OWNER,rid,_upstream_terminal=False)
+    def engine(*_):
+        if case == 'pause_after': control.admission_control(identity, PRODUCT, True, 0)
+        return {'state':'skipped','code':'NO_SUPPLIER_SELECTED'}
+    try:
+        assert not program.advance_one(text, images, key, engine)
+    except (WorkLifecycleError, ValueError, KeyError):
+        pass
+    with store.connect() as db: after=store.runtime(db,program._PROGRAM+key)
+    assert after['status']=='blocked'
+    assert pool.claim_next() is None
+
+
+def test_twenty_five_saved_rounds_and_one_clarification_recheck_without_submission(runtime, monkeypatch):
+    from uuid import uuid4
+    plan=deepcopy(PLAN)
+    plan['procurement_turns']=procurement_turns(JOB,[str(uuid4()) for _ in range(25)])
+    plan['program_id']=plan['procurement_turns'][0]['request_id']
+    monkeypatch.setitem(globals(),'PLAN',plan)
+    prepared=program.prepare(runtime[2],OWNER,plan)
+    program.activate(runtime[2],OWNER,PRODUCT,plan['program_id'],prepared['activation_id'])
+    def procurement(action,body):
+        assert action=='next'
+        slot=plan['procurement_turns'][len(body['receipts'])]
+        return {'state':'next','step':{'stepId':slot['step_id'],'stage':'procurement','images':[MEDIA],'prompt':'Synthetic batch'}}
+    for _ in range(25):
+        claim=next_turn(runtime,procurement)
+        assert claim
+        series_answer(runtime,claim)
+    store,pool,text,images=runtime[2:]
+    key,=program.ready_keys(store)
+    def clarify(action,body):
+        assert action=='next' and len(body['receipts'])==25
+        return {'state':'next','step':{'stepId':'source-facts:clarify','stage':'diagnose','images':[],'prompt':'Synthetic clarification'}}
+    assert program.advance_one(text,images,key,clarify)
+    claim=pool.claim_next()
+    assert claim
+    series_answer(runtime,claim,'{"reviews":[{"status":"unknown"}]}')
+    assert program.advance_one(text,images,key,lambda *_:{'state':'blocked','code':'DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID'})
+    assert program.incomplete_procurement_keys(store)==[key]
+    calls=[]
+    def skip(action,body):
+        calls.append(action)
+        assert len(body['receipts'])==26 and body['receipts'][-1]['stepId']=='source-facts:clarify'
+        return {'state':'skipped','code':'NO_SUPPLIER_SELECTED'}
+    assert program.advance_one(text,images,key,skip)
+    assert calls==['next'] and pool.claim_next() is None
+    assert program.certificate(store,OWNER,PRODUCT)['state']=='skipped'
