@@ -4701,3 +4701,83 @@ def test_sent_program_priority_checks_durable_original_and_slot(runtime):
         parent['admission_control']['slot_held']=False
         store.set_runtime(db,receipt['_product_work_key'],parent)
     assert not claim.owns_sender_exact_read(account,conversation,message)
+
+
+def test_stopped_incomplete_with_expired_original_claim_reads_same_turn_and_reuses_final(runtime):
+    original,sent,backend=stopped_program_turn(runtime,reason="ORIGINAL_RESULT_INCOMPLETE",status="unknown")
+    clock,_,store,pool,text,_=runtime
+    rid=original["request_id"]
+    ended=row(runtime,"text",OWNER,rid)["_attempt_finished_at"]
+    update_receipt(runtime,"text",OWNER,rid,_executing=False,_claim_id="old-expired",_claim_until=ended-1,
+                   recovery_reason="REQUEST_RESULT_INCOMPLETE")
+    clock.now+=300
+    assert not program.ready_keys(store)
+    pool.recover_one()
+    final=row(runtime,"text",OWNER,rid)
+    assert final["status"]=="succeeded" and final["content"]=="{\"received\":true}"
+    assert final["_listing_original_read"]["checks"]==1
+    for field in ("request_id","request_message_id","provider_account_identity","provider_binding_id",
+                  "conversation_id","client_conversation_id","_product_work","_listing_program"):
+        assert final[field]==original[field]
+    assert program.ready_keys(store)==[original["_product_work_key"]]
+    assert sent==[rid] and not backend.session.post.called
+
+
+@pytest.mark.usefixtures("program_clocks")
+def test_stopped_incomplete_expired_claim_never_bypasses_other_boundaries(runtime):
+    original,sent,backend=stopped_program_turn(runtime,reason="ORIGINAL_RESULT_INCOMPLETE",status="unknown")
+    clock,_,store,_,_,_=runtime;rid=original["request_id"]
+    ended=row(runtime,"text",OWNER,rid)["_attempt_finished_at"]
+    update_receipt(runtime,"text",OWNER,rid,_executing=False,_claim_id="old-expired",_claim_until=ended-1,
+                   recovery_reason="REQUEST_RESULT_INCOMPLETE")
+    clock.now+=301
+    with store.connect() as db:
+        saved=store.read_receipt(db,"text",OWNER,rid)
+        assert program.due_program_original(store,db,OWNER,rid,saved,clock.now)[0]==1
+        for changes in ({"_claim_until":clock.now+1},{"_claim_until":None},{"_claim_until":True},
+                        {"_claim_until":float("nan")},{"_claim_until":ended+1},
+                        {"_executing":True},{"_executing":None},{"_recovery_paused":True},
+                        {"_recovery_suppressed":True},{"_recovery_claim_id":"reader"},
+                        {"recovery_claim_id":"reader","recovery_lease_until":clock.now+1},
+                        {"_missing_successor_resume":{"state":"submitted"}},
+                        {"_superseded_by_request_id":"other"},{"manual_result":True},
+                        {"_attempt_reason":"ORIGINAL_RESULT_NO_FINAL"},{"recovery_reason":"REQUEST_RESULT_NOT_FOUND"},
+                        {"_listing_original_read":{"checks":4,"at":ended}}):
+            assert not program.due_program_original(store,db,OWNER,rid,{**saved,**changes},clock.now),changes
+    assert row(runtime,"text",OWNER,rid)==saved
+    assert sent==[rid] and not backend.session.post.called
+
+
+@pytest.mark.usefixtures("program_clocks")
+def test_stopped_incomplete_expired_claim_is_rechecked_after_reader_gate(runtime,monkeypatch):
+    original,sent,backend=stopped_program_turn(runtime,reason="ORIGINAL_RESULT_INCOMPLETE",status="unknown")
+    clock,_,store,pool,text,_=runtime;rid=original["request_id"]
+    ended=row(runtime,"text",OWNER,rid)["_attempt_finished_at"]
+    update_receipt(runtime,"text",OWNER,rid,_executing=False,_claim_id="old-expired",_claim_until=ended-1,
+                   recovery_reason="REQUEST_RESULT_INCOMPLETE")
+    clock.now+=301;reads=[]
+    text.recovery_reader=lambda receipt: reads.append(receipt["request_id"])
+    def acquire(*args,**kwargs):
+        update_receipt(runtime,"text",OWNER,rid,_claim_id="active-new",_claim_until=clock.now+60,_executing=True)
+        return None,lambda:None
+    monkeypatch.setattr(pool,"_acquire_original_read",acquire)
+    pool.recover_one()
+    assert not reads and not program.ready_keys(store) and sent==[rid] and not backend.session.post.called
+
+
+@pytest.mark.usefixtures("program_clocks")
+def test_stopped_incomplete_expired_claim_unknown_keeps_original_and_sparse_budget(runtime):
+    original,sent,backend=stopped_program_turn(runtime,reason="ORIGINAL_RESULT_INCOMPLETE",status="unknown")
+    clock,_,store,pool,text,_=runtime;rid=original["request_id"]
+    ended=row(runtime,"text",OWNER,rid)["_attempt_finished_at"]
+    update_receipt(runtime,"text",OWNER,rid,_executing=False,_claim_id="old-expired",_claim_until=ended-1,
+                   recovery_reason="REQUEST_RESULT_INCOMPLETE")
+    reads=[]
+    text.recovery_reader=lambda value: reads.append(value["request_id"]) or {"status":"unknown"}
+    clock.now+=300;pool.recover_one()
+    saved=row(runtime,"text",OWNER,rid)
+    assert reads==[rid] and saved["_listing_original_read"]["checks"]==1
+    assert saved["_claim_id"]=="old-expired" and saved["_claim_until"]==ended-1
+    assert saved["_attempt_reason"]=="ORIGINAL_RESULT_INCOMPLETE" and saved["upstream_outcome"]=="unknown"
+    pool.recover_one();assert reads==[rid]
+    assert not program.ready_keys(store) and sent==[rid] and not backend.session.post.called

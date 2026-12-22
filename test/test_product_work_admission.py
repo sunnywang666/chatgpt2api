@@ -1956,6 +1956,9 @@ def test_dependent_poll_and_scheduler_reuse_single_text_scan(runtime, monkeypatc
     seed_dependent_turn(runtime)
     update_receipt(runtime, 'text', 'owner-a', 'later', waiting={'reasons':['resource_full']})
     _, _, store, admission, text, _ = runtime
+    # The fake account must not inherit another test's persisted pacing clock.
+    monkeypatch.setattr('services.account_request_pacing.DATA_DIR', store.path.parent)
+    monkeypatch.setattr('services.account_request_pacing._clocks', {})
     scans=[]; original=store.claim_receipts
     def counted(*args, **kwargs):
         scans.append(1)

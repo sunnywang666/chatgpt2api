@@ -16,6 +16,7 @@ import http.client
 import os
 import socket
 import json
+import math
 import re
 import secrets
 import sqlite3
@@ -269,13 +270,27 @@ def due_program_original(store, db, owner, rid, row, now):
             or row.get("_submission_started") is not True or row.get("_route", "chat") != "chat"
             or any(row.get(k) for k in ("_upstream_terminal", "_completion", "_completion_of",
                     "_dependent_original_read", "_work_key", "_forward_protocol", "_executing",
-                    "_claim_id", "_recovery_paused", "_send_hold", "_archived_account_exit"))
+                    "_recovery_paused", "_send_hold", "_archived_account_exit"))
             or not all(isinstance(row.get(k), str) and row[k].strip() for k in (
                 "client_conversation_id", "provider_account_identity", "provider_binding_id",
                 "conversation_id", "request_message_id", "_product_work_key"))
             or type(ended) not in (int, float) or not 0 < ended <= now
             or not TextTaskService._recovery_due(row, now)):
         return None
+    claim = row.get("_claim_id")
+    if claim:
+        # A stopped incomplete observation can retain its expired sender
+        # attribution. This grants only the existing read of that same turn;
+        # never clear the claim or re-admit the original for sending.
+        until = row.get("_claim_until")
+        if (row.get("_attempt_reason") != "ORIGINAL_RESULT_INCOMPLETE"
+                or row.get("recovery_reason") != "REQUEST_RESULT_INCOMPLETE"
+                or type(claim) is not str or not claim.strip()
+                or type(until) not in (int, float) or not math.isfinite(until)
+                or not 0 < until <= ended <= now or row.get("_executing") is not False
+                or any(row.get(k) for k in ("_recovery_suppressed", "_recovery_claim_id", "_recovery_claim_until",
+                                             "_missing_successor_resume", "_superseded_by_request_id", "manual_result"))):
+            return None
     prior = row.get("_listing_original_read", {"checks": 0, "at": ended})
     if not isinstance(prior, dict):
         return None
