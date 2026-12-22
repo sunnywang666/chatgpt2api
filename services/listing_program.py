@@ -2220,13 +2220,13 @@ def _restore_length_child(text, key, state, child):
     """A catalog check or local preparation interrupted a registered first send."""
     from services.account_exit import _key as archive_key
     from services.conversation_binding_service import ConversationBindingError
-    from services.text_account_handoff import _idle_failed_handoff, expired_unopened_handoff, validate
+    from services import text_account_handoff as handoff
 
     store, owner, tail = text.store, state["owner"], state["turns"][-1]
     rid = tail["rid"]
     if (tail["step"] != _CLARIFY or tail["stage"] != "diagnose" or text.admission._stop.is_set()
-            or not (_idle_failed_handoff(child, text._now(), errors=_LENGTH_ACCOUNT_FAILURES)
-                    or expired_unopened_handoff(owner, child, text._now()))
+            or not (handoff._idle_failed_handoff(child, text._now(), errors=_LENGTH_ACCOUNT_FAILURES)
+                    or handoff.expired_unopened_handoff(owner, child, text._now()))
             or child.get("conversation_id") or child.get("parent_message_id")
             or child.get("result_file_ids") or child.get("result_sediment_ids")
             or child.get("request_id") != _text_handoff_id(state, rid)
@@ -2234,22 +2234,20 @@ def _restore_length_child(text, key, state, child):
             or not _length_model_ready(text, child)):
         return False
     cid = child["request_id"]
-    with store.connect() as db:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("BEGIN")
-        original = store.read_receipt(db, "text", owner, rid)
-        parent = store.runtime(db, key)
-        if (not original or not _length_rejected(original)
-                or not current_waiting_text(store, db, owner, cid, child)
-                or not owns_program_place(store, db, None, "text", owner, cid, child)
-                or not text._recovery_due(original, text._now())):
-            return False
-        try:
-            checked = validate(store, db, owner, child, text._now())
-        except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
-            return False
-        if not checked.get("_length_transfer"):
-            return False
+    try:
+        with handoff.handoff_read(store) as (db, check):
+            original = store.read_receipt(db, "text", owner, rid)
+            parent = store.runtime(db, key)
+            if (not original or not _length_rejected(original)
+                    or not current_waiting_text(store, db, owner, cid, child)
+                    or not owns_program_place(store, db, None, "text", owner, cid, child)
+                    or not text._recovery_due(original, text._now())):
+                return False
+            checked = check(handoff, owner, child, text._now())
+            if not checked.get("_length_transfer"):
+                return False
+    except (ConversationBindingError, OSError, ValueError, TypeError, KeyError):
+        return False
     # Only the registered child can change here. Its claim and send paths repeat
     # the full conversation proof, including the late-answer read.
     with store.transaction() as db:

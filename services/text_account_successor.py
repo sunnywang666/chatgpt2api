@@ -116,11 +116,26 @@ def order_link(previous, successor):
     )
 
 
+def check_current_accounts(old, successor):
+    from services.account_service import account_service
+    from services.model_service import model_catalog_service
+
+    marker = successor[FIELD]
+    try:
+        identity = account_service.resolve_public_chat_account(marker["target_account_ref"])
+        account_reason = account_service.inspect_bound_text_model_account(
+            successor["provider_binding_id"], identity, old["model"])
+        model_reason, _observed_at, _route = model_catalog_service.inspect_prepared_bound_model(identity, old["model"])
+    except (RuntimeError, ValueError, KeyError):
+        reject("CHAT_ACCOUNT_SUCCESSOR_TARGET_UNAVAILABLE")
+    if (identity != marker["target_account_identity"] or account_reason != "ready"
+            or model_reason != "listed"):
+        reject("CHAT_ACCOUNT_SUCCESSOR_TARGET_UNAVAILABLE")
+
+
 def validate(store, db, owner, successor, now, *, body=None, registering=False,
              require_target_current=True):
     from services.text_task_service import TextTaskService
-    from services.account_service import account_service
-    from services.model_service import model_catalog_service
     from services.product_work import admission_control
     marker = successor.get(FIELD)
     if not isinstance(marker, dict):
@@ -155,16 +170,7 @@ def validate(store, db, owner, successor, now, *, body=None, registering=False,
     if saved and TextTaskService._submission_identity(owner, body) != (child_id, saved[0]):
         reject()
     if require_target_current:
-        try:
-            identity = account_service.resolve_public_chat_account(marker["target_account_ref"])
-            account_reason = account_service.inspect_bound_text_model_account(
-                successor["provider_binding_id"], identity, old["model"])
-            model_reason, _observed_at, _route = model_catalog_service.inspect_prepared_bound_model(identity, old["model"])
-        except (RuntimeError, ValueError, KeyError):
-            reject("CHAT_ACCOUNT_SUCCESSOR_TARGET_UNAVAILABLE")
-        if (identity != marker["target_account_identity"] or account_reason != "ready"
-                or model_reason != "listed"):
-            reject("CHAT_ACCOUNT_SUCCESSOR_TARGET_UNAVAILABLE")
+        check_current_accounts(old, successor)
     if not registering and (successor.get("_product_work_key") != old["_product_work_key"]
                             or type(successor.get("_sequence")) is not int
                             or successor["_sequence"] <= old.get("_sequence", 0)):

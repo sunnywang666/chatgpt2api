@@ -5617,21 +5617,23 @@ class TextTaskService:
                         previous.get("_submission_parent_message_id") or previous.get("parent_message_id")))
 
     @staticmethod
-    def _validate_supersede(store, db, owner, successor, now):
+    def _validate_supersede(store, db, owner, successor, now, *, read_handoff=None):
         """Recheck the immutable original and live claims in the existing transaction."""
         if successor.get("_confirmed_terminal_successor") is not None:
             from services.confirmed_terminal_attempt import validate_text_receipt
             return validate_text_receipt(store, db, owner, successor, now)
         if successor.get("_text_account_successor") is not None:
-            from services.text_account_successor import validate
-            return validate(store, db, owner, successor, now,
-                            body=successor.get("_text_account_successor_body"),
-                            registering="_text_account_successor_body" in successor)
-        if successor.get("_text_account_handoff") is not None:
-            from services.text_account_handoff import validate
-            return validate(store, db, owner, successor, now,
-                            body=successor.get("_text_account_handoff_body"),
-                            registering="_text_account_handoff_body" in successor)
+            from services import text_account_successor as account_change
+        elif successor.get("_text_account_handoff") is not None:
+            from services import text_account_handoff as account_change
+        else:
+            account_change = None
+        if account_change is not None:
+            body_key = account_change.FIELD + "_body"
+            if read_handoff is not None and body_key not in successor:
+                return read_handoff(account_change, owner, successor, now)
+            return account_change.validate(store, db, owner, successor, now,
+                                           body=successor.get(body_key), registering=body_key in successor)
         if successor.get("_advanced_session") is not None:
             from services.advanced_session_successor import validate_successor
             return validate_successor(store, db, owner, successor, now)
@@ -8332,10 +8334,10 @@ class TextTaskService:
             if receipt.get("_supersedes_request_id"):
                 # The send transaction repeats the proof. Keep just a read
                 # snapshot while checking the retained inputs here.
-                with self.store.connect() as db:
-                    db.execute("PRAGMA query_only=ON")
-                    db.execute("BEGIN DEFERRED")
-                    previous = self._validate_supersede(self.store, db, owner, receipt, self._now())
+                from services.text_account_handoff import handoff_read
+                with handoff_read(self.store) as (db, check):
+                    previous = self._validate_supersede(self.store, db, owner, receipt, self._now(),
+                                                        read_handoff=check)
                     no_final_original = None
                     missing_node_original = None
                     native_no_final_chain = self._native_no_final_successor_source(

@@ -109,13 +109,30 @@ def test_unknown_or_wrong_owner_never_allocates(h):
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
 
 
-def test_registered_child_is_claimed_and_passes_original_send_guard(h):
+@pytest.mark.parametrize("concurrent_claim", [False, True])
+def test_registered_child_is_claimed_and_passes_original_send_guard(h, monkeypatch, concurrent_claim):
     service, store, target, digest = h
     service.submit_account_successor("owner", "old", {"client_request_id": "child",
         "original_input_hash": digest, "target_account_ref": target}, source="internal:listing")
     context = service.admission.claim_next()
     assert context is not None and context.request_id == "child"
+    if concurrent_claim:
+        resolve = account_service.resolve_public_chat_account
+        attempted = []
+        def observing_account(ref):
+            if not attempted:
+                attempted.append(ref)
+                # A different writer must be able to finish before the reader
+                # waits for the live account. The final send has its own guard.
+                with store.transaction(busy_timeout_secs=0.5) as db:
+                    store.set_runtime(db, "other-claim", {"ok": True})
+            return resolve(ref)
+        monkeypatch.setattr(account_service, "resolve_public_chat_account", observing_account)
     service.admission.execute(context)
+    if concurrent_claim:
+        assert attempted == [target]
+        with store.connect() as db:
+            assert store.runtime(db, "other-claim") == {"ok": True}
     with store.connect() as db:
         old = store.read_receipt(db, "text", "owner", "old")
         child = store.read_receipt(db, "text", "owner", "child")
