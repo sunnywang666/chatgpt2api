@@ -3419,15 +3419,18 @@ class ConversationBindingService:
         checked_both records a lookup, not its result. Check the document
         again at POST, including unlinked references to either old user ID.
         """
-        old = prior["_missing_successor_resume"]
+        users = (prior["request_message_id"], prior["_missing_successor_resume"]["request_message_id"])
+        ConversationBindingService._check_clarification_tail(document, prior, outgoing_id, previous_text, users)
+
+    @staticmethod
+    def _check_clarification_tail(document, prior, outgoing_id, previous_text, users):
         parent = prior.get("_submission_parent_message_id") or prior["parent_message_id"]
-        first, second = prior["request_message_id"], old["request_message_id"]
         def refuse():
             raise ConversationBindingError("clarification branch changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
         if (not isinstance(document, dict) or document.get("is_archived") is not False
-                or len({first, second, parent, outgoing_id}) != 4):
+                or not outgoing_id or not users or len({*users, parent, outgoing_id}) != len(users) + 2):
             refuse()
-        for user in (first, second):
+        for user in users:
             ConversationBindingService._check_superseded_original(document, prior["conversation_id"], parent, user)
         mapping = document["mapping"]
         message = mapping[parent]["message"]
@@ -3443,7 +3446,7 @@ class ConversationBindingService:
                 or not _unique_review_ids(mapping, parent, outgoing_id)
                 or outgoing_id in mapping):
             refuse()
-        ids = (first, second, outgoing_id)
+        ids = (*users, outgoing_id)
         for node in mapping.values():
             children = node.get("children", [])
             if (not isinstance(children, list) or node.get("parent") in ids
@@ -3666,7 +3669,17 @@ class ConversationBindingService:
                     except (RuntimeError, OSError, ValueError, RequestException, UpstreamHTTPError) as exc:
                         raise ConversationBindingError("gallery read unavailable",
                                                        code="CHAT_SUPERSEDE_READ_UNAVAILABLE") from exc
-                    if gallery_source.get("_gallery_continuation"):
+                    if gallery_source.get("_length_transfer"):
+                        outgoing = backend.text_request_message_id
+                        mapping = fresh.get("mapping") if isinstance(fresh, dict) else None
+                        if isinstance(mapping, dict) and gallery_source["request_message_id"] in mapping:
+                            context.late_clarification = self._late_clarification_result(
+                                backend, fresh, gallery_source, outgoing)
+                            raise ConversationBindingError("clarification found", code="CHAT_SUPERSEDE_ORIGINAL_FOUND")
+                        self._check_clarification_tail(fresh, gallery_source, outgoing,
+                            gallery_source["_length_transfer"]["messages"][-2]["content"],
+                            (gallery_source["request_message_id"],))
+                    elif gallery_source.get("_gallery_continuation"):
                         self._no_final_successor_tail(fresh, gallery_source)
                     else:
                         self._gallery_source_state(fresh, gallery_source)

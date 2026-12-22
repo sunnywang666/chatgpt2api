@@ -3743,6 +3743,11 @@ class TextTaskService:
                     and isinstance(receipt.get("content"), str) and receipt["content"].strip()):
                 remember(context, original, receipt, row[1])
             self.store.update_text_result(db, owner, request_id, receipt)
+            if (changes.get("error_code") == "CHAT_SUPERSEDE_ORIGINAL_FOUND"
+                    and getattr(context, "late_clarification", None)):
+                from services.listing_program import use_late_clarification
+                use_late_clarification(self.store, db, owner, receipt, context.gallery_handoff_original,
+                                       context.late_clarification, self._now())
         if flushed:
             context._stream_events.clear()
 
@@ -6954,7 +6959,7 @@ class TextTaskService:
             if (unavailable or queued) and parent.get("version", 1) != payload["expected_product_work_version"]:
                 raise ConversationBindingError("product version changed",
                     code="CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
-            if not queued:
+            if not queued and not old.get("_length_transfer"):
                 if payload["context_refs"] or not (_non_text_recognition(old) or unavailable):
                     _context(self.store, db, owner, parent, payload["context_refs"],
                              allow_codex_fallback=unavailable)
@@ -8318,7 +8323,8 @@ class TextTaskService:
                     if self._missing_node_model_rejection_retry(self.store, db, owner, receipt, self._now()):
                         missing_node_original = self.store.read_receipt(
                             db, "text", owner, previous.get("_supersedes_request_id"))
-                if previous.get("_verified_gallery") or previous.get("_gallery_continuation"):
+                if (previous.get("_verified_gallery") or previous.get("_gallery_continuation")
+                        or previous.get("_length_transfer")):
                     context = current_request.get()
                     if not context:
                         raise ConversationBindingError("gallery admission missing", code="CHAT_ACCOUNT_HANDOFF_INVALID")

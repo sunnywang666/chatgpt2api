@@ -79,6 +79,7 @@ _MISSING_DECISION = "DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID"
 _INCOMPLETE_CONTENT = "POOL_CONTENT_INCOMPLETE"
 _GALLERY_SKIP = {"state": "skipped", "code": "DIRECT_LISTING_GALLERY_RETRY_EXHAUSTED"}
 _CLARIFY = "source-facts:clarify"
+_FULL_CHAT = "你已达到此对话的长度上限，你可以开始新聊天以继续对话。"
 
 
 def _all_original_batches(state):
@@ -397,13 +398,14 @@ def current_waiting_text(store, db, owner, rid, row):
         return None
     client = tail.get("client", state.get("client"))
     if len(ids) > 1:
-        # Read only the physical request sent after the handoff. The original
-        # cancelled requests have no answer. The full chain is checked by
-        # _turn_result before the next step, as on a normal successful send.
-        from services.text_account_handoff import FIELD, QUEUED_MODE, client_conversation_id
+        # Read the active request. Before moving to the next step, _turn_result
+        # verifies the full chain including any refused clarification.
+        from services.text_account_handoff import FIELD, QUEUED_MODE, UNAVAILABLE_SESSION_MODE, client_conversation_id
         marker = row.get(FIELD) or {}
         client = client_conversation_id(ids[-2], rid)
-        if (marker.get("mode") != QUEUED_MODE or marker.get("original_request_id") != ids[-2]
+        length = (len(ids) == 2 and tail["step"] == _CLARIFY and marker.get("mode") == UNAVAILABLE_SESSION_MODE
+                  and rid == _text_handoff_id(state, ids[0]))
+        if (not length and marker.get("mode") != QUEUED_MODE or marker.get("original_request_id") != ids[-2]
                 or marker.get("child_request_id") != rid or marker.get("child_client_conversation_id") != client
                 or marker.get("target_account_identity") != row["provider_account_identity"]):
             return None
@@ -494,12 +496,13 @@ def register_member(store, db, key, parent, member, row):
         store.set_runtime(db, _PROGRAM + key, state)
         return
     if token and token.get("handoff") and member.get("kind") == "text":
-        from services.text_account_handoff import FIELD, QUEUED_MODE
+        from services.text_account_handoff import FIELD, QUEUED_MODE, UNAVAILABLE_SESSION_MODE
         tail = state["turns"][-1] if state.get("turns") else None
         marker = row.get(FIELD) or {}
+        mode = UNAVAILABLE_SESSION_MODE if token.get("length") else QUEUED_MODE
         _require(token.get("key") == key and state == token.get("state") and tail
                  and state.get("status") == "waiting" and tail["kind"] == "text"
-                 and (tail.get("quota_ids") or [tail["rid"]])[-1] == marker.get("original_request_id") and marker.get("mode") == QUEUED_MODE
+                 and (tail.get("quota_ids") or [tail["rid"]])[-1] == marker.get("original_request_id") and marker.get("mode") == mode
                  and token.get("child") == member["request_id"] and tail["step_ref"] == member["step_ref"]
                  and parent.get("_listing_program") == state["id"] and parent.get("state") == "active"
                  and admission_control(parent)["state"] == "active"
@@ -595,6 +598,11 @@ def _turn_result(store, db, key, state, entry):
         child = store.read_receipt(db, "text", state["owner"], ids[-1])
         if not child:
             return None
+        if (root and root.get("status") == "succeeded" and entry["step"] == _CLARIFY
+                and ids == [entry["rid"], _text_handoff_id(state, entry["rid"])]
+                and _unsent_length_child(child, root)):
+            entry["winner_id"] = ids[0]
+            return root
         try:
             validate(store, db, state["owner"], child, time.time(), require_target_current=False, completed_read=True)
         except (ConversationBindingError, ValueError, OSError, KeyError, TypeError):
@@ -666,7 +674,149 @@ def retired_image_review_origin(store, db, parent, old, now):
         return False
 
 
-def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, departed=False):
+def _length_rejected(old):
+    """Only a provider refusal on the single unanswered clarification permits a fresh chat."""
+    from services.text_task_service import TextTaskService
+    reads = old.get("recovery_no_result_reads")
+    events = old.get("_execution_timeline")
+    if (not old.get("_listing_program") or not TextTaskService._stopped_missing_successor(old)
+            or type(reads) is not int or reads < TextTaskService.UNRECOVERABLE_QUALIFIED_READS
+            or not all(isinstance(e, dict) for e in events)
+            or any(old.get(k) for k in ("_claim_id", "recovery_claim_id", "_recovery_claim_id",
+                    "_missing_successor_resume", "_text_account_handoff", "_supersedes_request_id",
+                    "_archived_account_exit", "_send_hold", "_upstream_terminal", "_turn_end_evidence",
+                    "content", "result", "data", "result_file_ids", "result_sediment_ids",
+                    "_retry_cursor", "upstream_unfinished"))):
+        return False
+    sent = [e for e in events if e.get("stage") in ("send_call_started", "response_headers_received",
+                                                   "first_output", "artifact_saved", "stream_finished")]
+    if [e["stage"] for e in sent] != ["send_call_started", "response_headers_received", "stream_finished"]:
+        return False
+    stream = sent[-1]
+    return (sent[1].get("status_code") == 200 and stream.get("sse_error_event") is True
+            and stream.get("sse_parse_errors") == 0 and stream.get("stream_end") == "consumer_closed"
+            and isinstance(stream.get("upstream_error"), dict)
+            and stream["upstream_error"].get("message") == _FULL_CHAT)
+
+
+def _unsent_length_child(child, original):
+    marker = child.get("_text_account_handoff") or {}
+    return (marker.get("mode") == "unavailable_new_session"
+            and marker.get("original_request_id") == original["request_id"]
+            and marker.get("child_request_id") == child["request_id"]
+            and child.get("_listing_program") == original.get("_listing_program")
+            and child.get("_product_work_key") == original.get("_product_work_key")
+            and child.get("_product_work") == original.get("_product_work")
+            and child.get("provider_account_identity") == original["provider_account_identity"]
+            and child.get("status") == "failed" and child.get("upstream_outcome") == "not_sent"
+            and child.get("error_code") == "CHAT_SUPERSEDE_ORIGINAL_FOUND"
+            and child.get("_submission_started") is False
+            and not any(child.get(k) for k in ("conversation_id", "content", "_executing", "_turn_reserved")))
+
+
+def use_late_clarification(store, db, owner, child, previous, result, now):
+    """The last pre-send read found the original terminal answer. Keep both
+    request records, but continue in the only chat that actually exists."""
+    from services.product_work import _save, current_product_session
+    from services.text_task_service import TextTaskService
+    key = child["_product_work_key"]
+    parent = _active_parent(store, db, None, key, child["_listing_program"])
+    state = store.runtime(db, _PROGRAM + key)
+    rid = previous["request_id"]
+    original = store.read_receipt(db, "text", owner, rid)
+    if (not parent or not state or state.get("status") != "waiting" or state.get("owner") != owner
+            or not state.get("turns") or state["turns"][-1]["step"] != _CLARIFY
+            or _turn_ids(state["turns"][-1]) != [rid, child["request_id"]]
+            or child["request_id"] != _text_handoff_id(state, rid)
+            or parent.get("members") != _program_members(state)
+            or not original or {**original, "_length_transfer":previous.get("_length_transfer")} != previous
+            or not _length_rejected(original) or not _unsent_length_child(child, original)
+            or not current_product_session(parent, child)
+            or (parent.get("active_session") or {}).get("request_id") != child["request_id"]):
+        return
+    retired = parent.get("retired_sessions") or []
+    if (len(retired) != 1 or retired[0].get("request_id") != rid
+            or retired[0].get("archive_status") != "pending"):
+        return
+    recovered, error, *_ = TextTaskService._safe_recovery_result(result, original)
+    if error or not recovered or not recovered.get("_turn_end_evidence"):
+        return
+    restored = {**original, **recovered, "status":"succeeded", "upstream_outcome":"completed",
+                "error_code":None, "waiting":None, "recovery_next_at":None, "recovery_reason":None,
+                "upstream_unfinished":False, "_upstream_terminal":True, "updated_at":now, "finished_at":now}
+    if not _finished(restored, "text", key, state, state["turns"][-1]):
+        return
+    active = parent["active_session"]
+    active.update(request_id=rid, session_epoch=active["session_epoch"] + 1,
+                  client_conversation_id=original["client_conversation_id"],
+                  provider_binding_id=original["provider_binding_id"])
+    parent.pop("retired_sessions")
+    _save(store, db, parent)
+    store.update_text_result(db, owner, rid, restored)
+    on_saved(db, "text", owner, rid, restored, store)
+
+
+def unused_clarification(store, db, parent, members):
+    """Exclude only the never-sent chat whose exact original produced the saved answer."""
+    if (not parent.get("_listing_program") or not any(
+            row.get("error_code") == "CHAT_SUPERSEDE_ORIGINAL_FOUND" for _, row in members)):
+        return set()
+    key = parent["key"]
+    state = store.runtime(db, _PROGRAM + key)
+    if (not state or state.get("id") != parent["_listing_program"]
+            or state.get("status") not in {"completed", "skipped"} or parent["members"] != _program_members(state)):
+        return set()
+    i = len(state["procurement_turns"])
+    if len(state["turns"]) <= i:
+        return set()
+    turn = state["turns"][i]
+    if (turn["step"] != _CLARIFY or len(_turn_ids(turn)) != 2 or turn.get("winner_id") != turn["rid"]):
+        return set()
+    original = _turn_result(store, db, key, state, turn)
+    if (_finished(original, "text", key, state, turn) and original["request_id"] == turn["rid"]
+            and turn.get("proof") == _proof(original, "text")):
+        return {_turn_ids(turn)[1]}
+    return set()
+
+
+def archived_chat_source(store, db, parent):
+    """A saved answer in the new chat settles only its rejected question.
+
+    Both chats still require their own ordinary archive acknowledgements.
+    """
+    if (not parent.get("_listing_program") or parent.get("outcome") != "completed"
+            or parent.get("results_saved") is not True or not parent.get("retired_sessions")):
+        return None
+    key = parent["key"]
+    state = store.runtime(db, _PROGRAM + key)
+    if (not state or state.get("id") != parent["_listing_program"]
+            or state.get("status") not in {"completed","skipped"}):
+        return None
+    i = len(state["procurement_turns"])
+    if len(state["turns"]) <= i:
+        return None
+    turn = state["turns"][i]
+    ids = _turn_ids(turn)
+    if (turn["step"] != _CLARIFY or len(ids) != 2
+            or not any(item["request_id"] == ids[0] and item.get("archive_status") in {"pending","confirmed"}
+                       for item in parent["retired_sessions"])):
+        return None
+    original = store.read_receipt(db, "text", parent["owner"], ids[0])
+    if not original or not _length_rejected(original):
+        return None
+    child = _turn_result(store, db, key, state, turn)
+    if (_finished(child, "text", key, state, turn) and turn.get("proof") == _proof(child, "text")
+            and child["provider_account_identity"] == original["provider_account_identity"]
+            and child["conversation_id"] != original["conversation_id"]):
+        return ids[0]
+    return None
+
+
+def _text_handoff_id(state, rid):
+    return str(uuid.uuid5(uuid.UUID(state["id"]), "text-handoff/" + rid))
+
+
+def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, departed=False, length=False):
     """Rebuild only this program's proved, completed steps as passive context."""
     from services.product_work import _cancel_unsent_eligible, _cancelled_unsent_step
     from services.task_store import _send_hold_eligible
@@ -690,7 +840,14 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
     _require(old.get("_product_work", {}).get("step_ref") == turn["step_ref"]
              and all(isinstance(old.get(k), str) and old[k] for k in
                      ("provider_binding_id", "provider_account_identity", "client_conversation_id", "model")))
-    if child_id:
+    if length:
+        _require(_length_rejected(old) and turn["stage"] == "diagnose" and turn["step"] == _CLARIFY
+                 and old["request_id"] == turn["rid"] and indices[0] == len(state["procurement_turns"])
+                 and _all_original_batches(state)
+                 and not any(t.get("quota_ids") for t in state["turns"][:indices[0]])
+                 and (turn.get("quota_ids") == [turn["rid"], child_id] and child_id == _text_handoff_id(state, turn["rid"])
+                      if child_id else not turn.get("quota_ids") and admission_control(parent)["slot_held"]))
+    elif child_id:
         member = dict(kind="text", owner=owner, request_id=old["request_id"], step_ref=turn["step_ref"])
         ids = turn.get("quota_ids") or []
         _require(old["request_id"] in ids and ids.index(old["request_id"]) + 1 < len(ids)
@@ -776,6 +933,16 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
     from services.text_task_service import TextTaskService
     digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, old["request_id"])).fetchone()
     _require(digest and TextTaskService._submission_identity(owner, body) == (old["request_id"], digest[0]))
+    if length:
+        step = store.load_input(turn["descriptor"])
+        _require(_digest(step) == turn["descriptor_digest"] and step["stepId"] == _CLARIFY and not step.get("images")
+                 and body["messages"] == [{"role":"user", "content":_prompt_parts(step["prompt"], [])}]
+                 and body.get("product_work") == old["_product_work"] and not body.get("supersedes_request_id")
+                 and old.get("_submission_parent_message_id") == rows[-1]["parent_message_id"]
+                 and all(body.get(k) and body[k] == old.get(k) == rows[-1][k]
+                         for k in (*_CURSOR, "client_conversation_id"))
+                 and all(all(r.get(k) == old.get(k) for k in ("conversation_id", "provider_account_identity",
+                             "provider_binding_id", "client_conversation_id")) for r in rows))
     if old["request_id"] != turn["rid"]:
         from services.text_account_handoff import validate
         validate(store, db, owner, old, time.time(), require_target_current=False, completed_read=True)
@@ -1091,6 +1258,9 @@ def certificate(store, owner, ref):
                 _require(actual == entry["quota_ids"][-1]
                          and row.get("_text_account_handoff", {}).get("original_request_id") == previous)
                 proof["previous_request_id"] = previous
+                if row["_text_account_handoff"].get("mode") == "unavailable_new_session":
+                    _require(entry["step"] == _CLARIFY and len(entry["quota_ids"]) == 2)
+                    proof.update(kind="conversation_length_rejected", original_unsent=False)
             step.update(resolved_request_id=actual, client_conversation_id=row["client_conversation_id"],
                         replacement_proof=proof)
     # Caller replays the rule evidence separately. Keep the transport's
@@ -1583,7 +1753,10 @@ def waiting_text_keys(store):
             "AND json_type(r.receipt,'$._missing_successor_resume.prior._missing_successor_resume') IS NULL "
             "AND json_type(r.receipt,'$._listing_original_read.checked_both')='true' "
             "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify')) AND ("
-            "json_extract(r.receipt,'$.original_http_status')=413 "
+            "(json_extract(r.receipt,'$.original_http_status')=413 "
+            "OR EXISTS (SELECT 1 FROM json_each(r.receipt,'$._execution_timeline') stream "
+            "WHERE json_extract(stream.value,'$.stage')='stream_finished' "
+            "AND json_extract(stream.value,'$.upstream_error.message')=?)) "
             "AND json_extract(r.receipt,'$.recovery_reason')='REQUEST_MESSAGE_NOT_FOUND' "
             "AND json_extract(r.receipt,'$._attempt_reason')='ORIGINAL_REQUEST_MESSAGE_NOT_FOUND' "
             "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify' "
@@ -1596,7 +1769,7 @@ def waiting_text_keys(store):
             "AND (json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))>1 "
             "OR (json_type(r.receipt,'$._turn_end_evidence')='object' "
             "AND json_type(r.receipt,'$._upstream_terminal') IS NULL)))",
-            (len(_PROGRAM) + 1, listing_screen.MESSAGE_TOO_LONG))]
+            (len(_PROGRAM) + 1, _FULL_CHAT, listing_screen.MESSAGE_TOO_LONG))]
 
 
 def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
@@ -1822,8 +1995,38 @@ def _rejected_clarification(text, key, state, old, rules=None):
     return True
 
 
+def _continue_full_chat(text, key, state, old):
+    from services.content_filter import check_request, request_text
+    from services.text_account_handoff import source, original_account_target, UNAVAILABLE_SESSION_MODE
+    owner, rid = state["owner"], old["request_id"]
+    target = original_account_target(old)
+    if not target or not text._recovery_due(old, text._now()):
+        return False
+    child = _text_handoff_id(state, rid)
+    token = _registering.set({"handoff":True, "length":True, "key":key, "state":state, "child":child})
+    try:
+        with text.store.connect() as db:
+            db.execute("BEGIN")
+            if (text.store.runtime(db, _PROGRAM + key) != state
+                    or not current_waiting_text(text.store, db, owner, rid, old)
+                    or not owns_program_place(text.store, db, None, "text", owner, rid, old)):
+                return False
+            digest, checked, parent = source(text.store, db, owner, rid, text._now(),
+                mode=UNAVAILABLE_SESSION_MODE, gallery_child_id=child)
+        transfer = checked["_length_transfer"]
+        payload = {**transfer, "client_request_id":child, "original_input_hash":digest,
+                   "target_account_ref":target, "product_work":old["_product_work"],
+                   "mode":UNAVAILABLE_SESSION_MODE, "expected_product_work_version":parent.get("version", 1)}
+        check_request(request_text(transfer["messages"]))
+        _require(not text.admission._stop.is_set())
+        text.submit_account_handoff(owner, rid, payload, source=_SOURCE, filtered_messages=transfer["messages"])
+        return True
+    finally:
+        _registering.reset(token)
+
+
 def recover_waiting_text(text, key, *, rules=None):
-    """Move an unsent turn inside the pool. The caller never chooses an account."""
+    """Resume a held program using its recorded turn and account evidence."""
     store = text.store
     if text.admission._stop.is_set():
         return False
@@ -1850,6 +2053,8 @@ def recover_waiting_text(text, key, *, rules=None):
     if state and len(ids) == 1 and old and old.get("status") == "failed" and not archived:
         if tail["step"] == "source-facts-batch:1":
             return _rejected_screen(text, key, state, old)
+        if tail["step"] == _CLARIFY and _length_rejected(old):
+            return _continue_full_chat(text, key, state, old)
         return _rejected_clarification(text, key, state, old, rules)
     if state and len(ids) == 1 and old and old.get("status") == "succeeded":
         # A final may be saved after the startup pass or while the original
@@ -1896,7 +2101,7 @@ def recover_waiting_text(text, key, *, rules=None):
             or not state and eligibility.get("reason") != ("model_quota_exhausted" if review else "account_retired")
             or not offer.get("targets")):
         return False
-    child = (str(uuid.uuid5(uuid.UUID(state["id"]), "text-handoff/" + old["request_id"])) if state
+    child = (_text_handoff_id(state, old["request_id"]) if state
              else retired_turn_id(old["request_id"]))
     payload = {"client_request_id":child, "original_input_hash":offer["original_input_hash"],
                "target_account_ref":offer["targets"][0]["target_account_ref"], "messages":[], "context_refs":refs,

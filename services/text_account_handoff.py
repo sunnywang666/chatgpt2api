@@ -1111,6 +1111,7 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
     original.pop("_verified_gallery", None)
     original.pop("_gallery_continuation", None)
     original.pop("_queued_transfer", None)
+    original.pop("_length_transfer", None)
     original.pop("_legacy_retired_review", None)
     original.pop("_archived_account_exit", None)
     if allow_queued and original.get("status") in {"queued", "cancelled"}:
@@ -1131,6 +1132,25 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
     # original proof for this exact child at registration and at every guard.
     gallery = (mode == UNAVAILABLE_SESSION_MODE and "_gallery_recognition" in original
                and (gallery_preview is not None or gallery_child_id is not None))
+    if mode == UNAVAILABLE_SESSION_MODE and original.get("_listing_program") and gallery_child_id:
+        from services import listing_program
+        if listing_program._length_rejected(original):
+            from services.account_exit import _key as archive_key
+            # Only the program that owns the held step can register a new chat.
+            # Rebuild it from the ordered original receipts on every later read.
+            token = listing_program._registering.get() or {}
+            if (registered_child != gallery_child_id and
+                    (registered_child or not token.get("length") or token.get("child") != gallery_child_id
+                     or token.get("key") != original.get("_product_work_key"))):
+                reject()
+            parent = store.runtime(db, original["_product_work_key"])
+            if (not parent or not _idle(original, now)
+                    or not registered_child and store.runtime(db, archive_key(original))
+                    or not completed_read and admission_control(parent)["state"] != "active"):
+                reject()
+            original["_length_transfer"] = listing_program.queued_handoff_context(
+                store, db, owner, original, parent, registered_child, length=True)
+            return row[0], original, parent
     unavailable = mode == UNAVAILABLE_SESSION_MODE and (
         gallery or _unavailable_session(original, now) or allow_late_original or correction is not None)
     if (mode == UNAVAILABLE_SESSION_MODE and not unavailable
@@ -1398,10 +1418,14 @@ def body_from_source(original_id, digest, original, parent, payload,
                     {"role": "user", "content": "Continue this product's current gallery review in this new session using the source material above."}]):
             reject()
     queued = original.get("_queued_transfer")
-    if queued:
-        if (metadata != original["_product_work"] or payload.get("mode") != QUEUED_MODE
+    transfer = queued or original.get("_length_transfer")
+    if transfer:
+        if (metadata != original["_product_work"]
+                or payload.get("mode") != (QUEUED_MODE if queued else UNAVAILABLE_SESSION_MODE)
+                or not queued and (target_identity != original["provider_account_identity"]
+                                   or binding_id == original["provider_binding_id"])
                 or payload.get("expected_product_work_version") != parent.get("version", 1)
-                or any(payload.get(k) != v for k, v in queued.items())):
+                or any(payload.get(k) != v for k, v in transfer.items())):
             reject()
     correction = original.get("_missing_copy_result")
     if (correction != payload.get("failed_copy_result") or correction and (
@@ -1426,7 +1450,7 @@ def body_from_source(original_id, digest, original, parent, payload,
             or original["status"] == "succeeded" and not unavailable and original_id not in {
                 ref.get("request_id") for ref in payload.get("context_refs", []) if isinstance(ref, dict)}
             or not isinstance(payload.get("messages"), list) or not payload["messages"]
-            or not isinstance(refs, list) or (len(refs) > 8 and not (queued and original.get("_listing_program")))
+            or not isinstance(refs, list) or (len(refs) > 8 and not (transfer and original.get("_listing_program")))
             or not (non_text or unavailable) and not refs
             or not TextTaskService._json_exportable(payload["messages"])):
         reject()
@@ -1575,7 +1599,7 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     queued = marker.get("mode") == QUEUED_MODE
     digest, old, parent = source(store, db, owner, original_id, now,
         input_hash=marker.get("original_input_hash"), mode=None if queued else marker.get("mode"),
-        allow_queued=queued, registered_child=child["request_id"] if queued and not registering else None,
+        allow_queued=queued, registered_child=child["request_id"] if (queued or unavailable) and not registering else None,
         completed_read=completed_read and not registering and not require_target_current,
         gallery_child_id=child.get("request_id"), failed_copy_result=marker.get("failed_copy_result"),
         allow_late_original=unavailable and not registering and (
@@ -1669,7 +1693,7 @@ def _validate_handoff_input(store, db, owner, old, digest, parent, child, body, 
                **({"mode": marker["mode"],
                    "expected_product_work_version": marker["expected_product_work_version"]}
                   if unavailable or queued else {})}
-    if not queued:
+    if not queued and not old.get("_length_transfer"):
         if payload["context_refs"] or not (non_text or unavailable):
             _context(store, db, owner, parent, payload["context_refs"], allow_codex_fallback=unavailable)
         _image_context(store, db, owner, parent, payload["image_task_ids"])

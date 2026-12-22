@@ -5275,9 +5275,10 @@ class PoolAdmission:
                 from services.text_task_service import TextTaskService
                 previous = TextTaskService._validate_supersede(self.store, db, context.owner, r, now)
                 gallery = getattr(context, "gallery_handoff_original", None)
-                if (gallery or (previous or {}).get("_verified_gallery") or (previous or {}).get("_gallery_continuation")) and (
+                if (gallery or (previous or {}).get("_verified_gallery") or (previous or {}).get("_gallery_continuation")
+                        or (previous or {}).get("_length_transfer")) and (
                         not getattr(context, "gallery_handoff_checked", False) or previous != gallery):
-                    raise AdmissionLost("gallery handoff changed before send")
+                    raise AdmissionLost("source conversation changed before send")
                 if r.get(TextTaskService.MISSING_NODE_RETRY_FIELD):
                     if not TextTaskService._missing_node_model_rejection_retry(
                             self.store, db, context.owner, r, now):
