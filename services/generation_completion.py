@@ -1029,6 +1029,59 @@ class GenerationCompletionService:
         # investigation; the admin-bound retry command deliberately may not.
         return not_sent
 
+    def _reviewed_image_prefix(self, db, parent, owner, review_index, prior, ids, now):
+        """The image ordinal spans reviews. Only continue an existing edit
+        after the saved review of the preceding image on this same chat."""
+        from services.product_work import _saved_current_image_result, _saved_current_session_result
+        from services.task_store import proven_unsent_image_failure
+
+        members = parent['members']
+        position, next_sequence = review_index, None
+        for image_id in reversed(ids):
+            if position < 0 or not isinstance(members[position], dict):
+                return False
+            # The workbench numbers images globally. A saved review advances
+            # the cursor but does not restart the image sequence.
+            member = members[position]
+            review = None
+            if member.get('kind') == 'text':
+                rid = member.get('request_id')
+                if (not isinstance(rid, str) or member.get('owner') != owner
+                        or member.get('step_ref') != 'direct-listing.content.main-image-review:' + rid):
+                    return False
+                review = prior if position == review_index else self.store.read_receipt(db, 'text', owner, rid)
+                if (not _saved_current_session_result(review) or review.get('request_id') != rid
+                        or review.get('_product_work_key') != parent['key']
+                        or (review.get('_product_work') or {}).get('step_ref') != member['step_ref']
+                        or type(review.get('_sequence')) is not int
+                        or next_sequence is not None and review['_sequence'] >= next_sequence
+                        or position == 0):
+                    return False
+                position -= 1
+                member = members[position]
+            if (not isinstance(member, dict) or member.get('kind') != 'image'
+                    or member.get('owner') != owner or member.get('request_id') != image_id):
+                return False
+            image = self.store.read_receipt(db, 'image', owner, image_id)
+            if (not image or image.get('id') != image_id or image.get('_product_work_key') != parent['key']
+                    or (image.get('_product_work') or {}).get('step_ref') != member.get('step_ref')
+                    or type(image.get('_sequence')) is not int
+                    or next_sequence is not None and image['_sequence'] >= next_sequence
+                    or any(not image.get(k) or image[k] != prior.get(k) or review and image[k] != review.get(k)
+                           for k in ('provider_binding_id','provider_account_identity','client_conversation_id','conversation_id'))):
+                return False
+            if review is None:
+                if not proven_unsent_image_failure(image, now):
+                    return False
+            elif (not _saved_current_image_result(image) or image['_sequence'] >= review['_sequence']
+                  or not image.get('parent_message_id') or image['parent_message_id'] == review.get('parent_message_id')
+                  or review.get('request_parent_message_id') != image['parent_message_id']
+                  or review.get('_submission_parent_message_id') != image['parent_message_id']):
+                return False
+            position -= 1
+            next_sequence = image['_sequence']
+        return True
+
     def _legacy_held_image_retry(self, db, owner, rid, row, now):
         """One same-ID attempt for a proved old admin listing image only.
 
@@ -1123,10 +1176,13 @@ class GenerationCompletionService:
             return False
         if earlier:
             match = re.fullmatch(r'(direct-listing:[a-f0-9-]{36}:[0-9]{1,32}:[a-f0-9]{32}):retry:([1-9][0-9]*)', rid)
-            if (not match or int(match.group(2)) != len(earlier) + 1 or len(earlier) > 63
-                    or [m['request_id'] for m, _ in earlier] !=
-                       [match.group(1) if i == 1 else match.group(1) + ':retry:' + str(i)
-                        for i in range(1, len(earlier) + 1)]):
+            if not match or len(match.group(2)) > 2 or not len(earlier) < int(match.group(2)) <= 64:
+                return False
+            base, ordinal = match.group(1), int(match.group(2))
+            ids = [base] + [base + ':retry:' + str(i) for i in range(2, ordinal)]
+            prefix = ids[:-len(earlier)]
+            if ([m['request_id'] for m, _ in earlier] != ids[-len(earlier):]
+                    or prefix and not self._reviewed_image_prefix(db, parent, owner, cursor, prior, prefix, now)):
                 return False
             try:
                 from services.listing_program_adoption import _check_edits

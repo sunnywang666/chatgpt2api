@@ -8517,7 +8517,11 @@ class TextTaskService:
                         {**inner, "state": "recovered", "recovered_at": self._now(), "result_source": "original"}
                         if exc.code == "CHAT_SUPERSEDE_ORIGINAL_FOUND" else inner)
                 else:
-                    self._mark_missing_successor_recovered(owner, request_id, "original")
+                    # Commit the marker and cursor in the same claim-checked
+                    # update. A late preparer cannot consume a reissued claim.
+                    cursor["_missing_successor_resume"] = {
+                        **missing_attempt, "state": "recovered", "recovered_at": self._now(),
+                        "result_source": "original"}
                 if receipt.get("_listing_program"):
                     cursor["_submission_started"] = missing_attempt["prior"]["_submission_started"]
                 self._update(owner, request_id, status="unknown",

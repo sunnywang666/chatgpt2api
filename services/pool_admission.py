@@ -3651,6 +3651,17 @@ class PoolAdmission:
         # _end_execution_wait wrote "unknown" when lookup ended, even if the
         # worker only claimed the turn. Check the durable pre-send record,
         # including every claim, before reusing that exact input.
+        if "_missing_successor_resume" in r:
+            # The read limit closed the old node, not the one-use reservation
+            # for the unsent, shorter message. Keep the same private ID.
+            return (r.get("error_code") == "RESULT_UNRECOVERABLE" and r.get("upstream_outcome") == "unknown"
+                    and r.get("_attempt_reason") == "ORIGINAL_RESULT_NO_FINAL"
+                    and r.get("recovery_reason") == "REQUEST_RESULT_NOT_FOUND"
+                    and r.get("_execution_wait_ended_at") and r.get("_attempt_finished_at")
+                    and not r.get("_claim_id") and not r.get("_claim_until") and r.get("_executing") is False
+                    and self._unopened_program_reservation(db, owner, request_id, r, now)
+                    and not original_send_uncertain("text", r)
+                    and self._current_unopened_turn(db, owner, request_id, r))
         if (r.get("upstream_outcome") != "unknown"
                 or r.get("_attempt_reason") != "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
                 or r.get("recovery_reason") != "REQUEST_MESSAGE_NOT_FOUND"
@@ -3660,7 +3671,7 @@ class PoolAdmission:
                 or r.get("request_id") != request_id or not all(r.get(field) for field in (
                     "_input_ref", "request_message_id", "provider_binding_id", "provider_account_identity",
                     "conversation_id", "client_conversation_id"))
-                or "_missing_successor_resume" in r or not self._unopened_listing(db, r, now, stopped=True)):
+                or not self._unopened_listing(db, r, now, stopped=True)):
             return False
         history = r.get("_execution_timeline")
         if (not isinstance(history, list) or len(history) < 2 or not all(isinstance(e, dict) for e in history)
@@ -3732,6 +3743,21 @@ class PoolAdmission:
                  recovery_last_read_error=None, recovery_phase=None, recovery_requires_new_conversation=False)
         r.pop("_recovery_conversation_scan", None)
 
+    def _unopened_program_reservation(self, db, owner, request_id, r, now):
+        # The earlier POST belongs to the original node. An interrupted
+        # preparer can leave its *new* reservation in unknown until expiry.
+        # original_send_uncertain separately verifies the reservation and all
+        # events after it. Only the current in-slot turn can resume here.
+        from services.listing_program import owns_program_place
+        scan = r.get("_recovery_conversation_scan") or {}
+        return (r.get("_turn_reserved") is False and r.get("request_id") == request_id
+                and not r.get("_completion") and not r.get("_completion_of") and not r.get("_superseded_by_request_id")
+                and not r.get("_paused") and not r.get("_recovery_suppressed")
+                and not r.get("_original_result_observation") and isinstance(scan, dict) and not scan.get("matches")
+                and not r.get("recovery_claim_id") and recovery_lease_available(r, now)
+                and not r.get("_recovery_claim_id") and not r.get("_recovery_claim_until")
+                and owns_program_place(self.store, db, None, "text", owner, request_id, r))
+
     def _recover_claims(self, db, receipts, now):
         from services.text_task_service import TextTaskService
         for kind, owner, request_id, r in receipts:
@@ -3757,7 +3783,10 @@ class PoolAdmission:
                 self.store.write_receipt(db, kind, owner, request_id, r)
                 continue
             unopened = (kind == "text" and r.get("status") == "unknown" and r.get("_claim_id")
-                        and self._unopened_listing(db, r, now) and not original_send_uncertain(kind, r))
+                        and (r.get("error_code") == "CONVERSATION_OUTCOME_UNKNOWN" and r.get("_executing") is True
+                             and self._unopened_program_reservation(db, owner, request_id, r, now)
+                             if "_missing_successor_resume" in r else self._unopened_listing(db, r, now))
+                        and not original_send_uncertain(kind, r))
             if kind == "text" and not unopened and TextTaskService._end_execution_wait(r, now):
                 self.store.write_receipt(db, kind, owner, request_id, r)
             if not r.get("_claim_id"):
