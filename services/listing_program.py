@@ -674,8 +674,57 @@ def retired_image_review_origin(store, db, parent, old, now):
         return False
 
 
+def _clarification_users(old):
+    """The original, its historical resend and the optional shorter question, in order."""
+    ids = [old["request_message_id"]]
+    marker = old.get("_missing_successor_resume")
+    if marker:
+        if "question" in marker:
+            ids.append(marker["prior"]["_missing_successor_resume"]["request_message_id"])
+        ids.append(marker["request_message_id"])
+    return tuple(ids)
+
+
+def _full_chat_http(old):
+    """An ordinary HTTP 413 says nothing about the length of the conversation.
+
+    The first receipt must itself prove a full chat. Later reservations can
+    inherit its diagnostics, so check each actual POST against its own headers.
+    """
+    from services.text_task_service import TextTaskService
+    row = old
+    for _ in range(3):
+        detail = row.get("original_upstream_error")
+        events = row.get("_execution_timeline")
+        if not isinstance(events, list) or any(not isinstance(e, dict) or e.get("stage") in (
+                "first_output", "stream_finished", "artifact_saved") for e in events):
+            return False
+        # Only the final, already shortened POST can have lost its body.
+        # Its 413 headers and the two exact earlier refusals still have to
+        # belong to this question on this chat and parent.
+        marker = TextTaskService._missing_successor_attempt(row)
+        header_only = (marker and "question" in marker and detail in (None, {})
+                       and row.get("original_exception_category") == "other")
+        exact = (isinstance(detail, dict) and detail.get("code") == "conversation_too_large"
+                 and detail.get("message") == _FULL_CHAT
+                 and TextTaskService._workbench_derived_mode_eligible(row, "413_request_missing", 0))
+        if not (exact or header_only):
+            return False
+        if "_missing_successor_resume" not in row:
+            sent = [e for e in row["_execution_timeline"] if e.get("stage") in (
+                "send_call_started", "response_headers_received")]
+            return (len(sent) == 2 and sent[0]["stage"] == "send_call_started"
+                    and sent[1]["stage"] == "response_headers_received" and sent[1].get("status_code") == 413)
+        if not marker or not marker.get("submitted_at"):
+            return False
+        row = TextTaskService._late_413_original_scope(row, short_question="question" in marker)
+        if not row:
+            return False
+    return False
+
+
 def _length_rejected(old):
-    """Only a provider refusal on the single unanswered clarification permits a fresh chat."""
+    """Only a provider refusal of this unanswered clarification permits a fresh chat."""
     from services.text_task_service import TextTaskService
     reads = old.get("recovery_no_result_reads")
     events = old.get("_execution_timeline")
@@ -683,10 +732,14 @@ def _length_rejected(old):
             or type(reads) is not int or reads < TextTaskService.UNRECOVERABLE_QUALIFIED_READS
             or not all(isinstance(e, dict) for e in events)
             or any(old.get(k) for k in ("_claim_id", "recovery_claim_id", "_recovery_claim_id",
-                    "_missing_successor_resume", "_text_account_handoff", "_supersedes_request_id",
+                    "_text_account_handoff", "_supersedes_request_id", "manual_result",
                     "_archived_account_exit", "_send_hold", "_upstream_terminal", "_turn_end_evidence",
                     "content", "result", "data", "result_file_ids", "result_sediment_ids",
                     "_retry_cursor", "upstream_unfinished"))):
+        return False
+    if old.get("original_http_status") == 413:
+        return _full_chat_http(old)
+    if "_missing_successor_resume" in old:
         return False
     sent = [e for e in events if e.get("stage") in ("send_call_started", "response_headers_received",
                                                    "first_output", "artifact_saved", "stream_finished")]
@@ -742,12 +795,20 @@ def use_late_clarification(store, db, owner, child, previous, result, now):
     if (len(retired) != 1 or retired[0].get("request_id") != rid
             or retired[0].get("archive_status") != "pending"):
         return
-    recovered, error, *_ = TextTaskService._safe_recovery_result(result, original)
+    users = _clarification_users(original)
+    winner = (result.get("_turn_end_evidence") or {}).get("request_message_id")
+    if winner not in users:
+        return
+    recovered, error, *_ = TextTaskService._safe_recovery_result(result, {**original, "request_message_id":winner})
     if error or not recovered or not recovered.get("_turn_end_evidence"):
         return
     restored = {**original, **recovered, "status":"succeeded", "upstream_outcome":"completed",
                 "error_code":None, "waiting":None, "recovery_next_at":None, "recovery_reason":None,
                 "upstream_unfinished":False, "_upstream_terminal":True, "updated_at":now, "finished_at":now}
+    if len(users)>1:
+        source = "original" if winner == users[0] else "replacement" if winner == users[-1] else "previous"
+        restored["_missing_successor_resume"] = {**original["_missing_successor_resume"],
+            "state":"recovered", "result_source":source, "recovered_at":now}
     if not _finished(restored, "text", key, state, state["turns"][-1]):
         return
     active = parent["active_session"]
@@ -947,6 +1008,11 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
                          for k in (*_CURSOR, "client_conversation_id"))
                  and all(all(r.get(k) == old.get(k) for k in ("conversation_id", "provider_account_identity",
                              "provider_binding_id", "client_conversation_id")) for r in rows))
+        # The signed input remains the historical template. Use the actual
+        # last, shortened question alongside the verified original evidence.
+        short = (old.get("_missing_successor_resume") or {}).get("question")
+        if short:
+            body = {**body, "messages":[{"role":"user","content":_prompt_parts(short, [])}]}
     if old["request_id"] != turn["rid"]:
         from services.text_account_handoff import validate
         validate(store, db, owner, old, time.time(), require_target_current=False, completed_read=True)
@@ -1754,8 +1820,9 @@ def waiting_text_keys(store):
             "OR (json_extract(r.receipt,'$.status')='failed' "
             "AND (json_type(r.receipt,'$._missing_successor_resume') IS NULL OR ("
             "json_extract(r.receipt,'$._missing_successor_resume.state')='submitted' "
-            "AND json_type(r.receipt,'$._missing_successor_resume.prior._missing_successor_resume') IS NULL "
-            "AND json_type(r.receipt,'$._listing_original_read.checked_both')='true' "
+            "AND ((json_type(r.receipt,'$._missing_successor_resume.prior._missing_successor_resume') IS NULL "
+            "AND json_type(r.receipt,'$._listing_original_read.checked_both')='true') "
+            "OR json_extract(r.receipt,'$._missing_successor_resume.prior.original_upstream_error.code')='conversation_too_large') "
             "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify')) AND ("
             "(json_extract(r.receipt,'$.original_http_status')=413 "
             "OR EXISTS (SELECT 1 FROM json_each(r.receipt,'$._execution_timeline') stream "
