@@ -3347,9 +3347,11 @@ def test_only_one_missing_judgment_is_sent_after_restart_even_if_answer_still_in
         pool.stop(timeout=5)
     assert saved == [state["turns"][-1]["rid"]]
     assert saved[0] not in (ORIGINAL, PRIOR)
-    assert not program.incomplete_procurement_keys(store)
+    assert program.incomplete_procurement_keys(store) == [key]
     assert not program.ready_keys(store)
-    assert not program.advance_one(runtime[4], runtime[5], key, _ask_missing_evidence)
+    # A recheck after calculator replacement cannot register a second question.
+    assert not program.advance_one(runtime[4], runtime[5], key,
+        lambda *_: {"state":"next", "step":{"stage":"diagnose", "stepId":"source-facts:clarify", "images":[]}})
 
 
 @pytest.mark.parametrize("prior", ["paused", "timeout", "busy"])
@@ -5018,3 +5020,135 @@ def test_invalid_partial_observation_does_not_reopen_old_no_final(runtime):
     assert saved['_attempt_reason']=='ORIGINAL_RESULT_NO_FINAL'
     assert saved['recovery_next_at'] is None or saved['recovery_next_at'] > clock.now
     assert not program.ready_keys(store) and sent==[ORIGINAL] and not backend.session.post.called
+
+
+def _saved_blocked_clarification(runtime, prior_block):
+    store, pool, text, images = runtime[2:]
+    if prior_block:
+        key = _unfinished_judgment(runtime)
+    else:
+        begin(runtime)
+        series_answer(runtime, next_turn(runtime))
+        series_answer(runtime, next_turn(runtime), 'I received the last batch.')
+        key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, _ask_missing_evidence)
+    claim = pool.claim_next()
+    assert claim
+    rid = claim.request_id
+    series_answer(runtime, claim, '{"reviews":[{"status":"unknown"}]}')
+    assert program.advance_one(text, images, key,
+        lambda *_: {"state":"blocked", "code":"DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID"})
+    return key, rid
+
+
+@pytest.mark.parametrize('prior_block', [False, True])
+def test_blocked_saved_clarification_rechecks_exact_final_skip_without_new_send(runtime, prior_block):
+    key, rid = _saved_blocked_clarification(runtime, prior_block)
+    _, _, store, pool, text, images = runtime
+    with store.connect() as db:
+        before = store.runtime(db, program._PROGRAM + key)
+        parent_before = store.runtime(db, key)
+    old = {field: before[field] for field in ('code', 'evaluated_at', 'output', 'output_digest')}
+    previous = deepcopy(before.get('previous_procurement'))
+    assert program.incomplete_procurement_keys(store) == [key]
+    calls=[]
+    def engine(action, body):
+        calls.append(action)
+        assert [x['stepId'] for x in body['receipts']] == ['source-facts-batch:1','source-facts','source-facts:clarify']
+        return {'state':'skipped','code':'NO_SUPPLIER_SELECTED'}
+    assert program.advance_one(text, images, key, engine)
+    assert calls == ['next']
+    with store.connect() as db:
+        after = store.runtime(db, program._PROGRAM + key)
+        parent_after = store.runtime(db, key)
+    assert after['status'] == 'skipped' and after['code'] == 'NO_SUPPLIER_SELECTED'
+    assert after['previous_clarification'] == old
+    assert after.get('previous_procurement') == previous
+    assert store.load_input(old['output']) == {'state':'blocked','code':'DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID'}
+    assert [item['request_id'] for item in parent_after['members']] == [item['request_id'] for item in parent_before['members']]
+    assert parent_after['members'][-1]['request_id'] == rid
+    assert pool.claim_next() is None
+    assert program.certificate(store,OWNER,PRODUCT)['state'] == 'skipped'
+
+
+@pytest.mark.parametrize('result', [
+    {'state':'next','step':{'stepId':'source-facts:clarify','stage':'diagnose','images':[]}},
+    {'state':'market_required'}, {'state':'completed','material':{}},
+    {'state':'blocked','code':'DIRECT_LISTING_PROCUREMENT_SELECTION_PENDING'},
+    {'state':'skipped','code':'PROFIT_BELOW_THRESHOLD'},
+    {'state':'skipped','code':'NO_SUPPLIER_SELECTED','extra':True},
+])
+def test_blocked_saved_clarification_never_accepts_other_rule_results(runtime,result):
+    key, _ = _saved_blocked_clarification(runtime, True)
+    store, pool, text, images = runtime[2:]
+    with store.connect() as db: before = store.runtime(db, program._PROGRAM + key)
+    assert not program.advance_one(text, images, key, lambda *_: result)
+    with store.connect() as db: assert store.runtime(db, program._PROGRAM + key) == before
+    assert pool.claim_next() is None
+
+
+@pytest.mark.parametrize('case', ['pause','pause_after','old_digest','previous_digest','changed_answer','wrong_owner','has_market','wrong_tail','no_terminal'])
+def test_blocked_saved_clarification_preserves_original_evidence_and_control(runtime,case):
+    from test.test_original_procurement_intake import _series_controls
+    key, rid = _saved_blocked_clarification(runtime, True)
+    store, pool, text, images = runtime[2:]
+    control, identity = _series_controls(runtime)
+    if case == 'pause': control.admission_control(identity, PRODUCT, True, 0)
+    if case in ('old_digest','previous_digest','has_market','wrong_tail'):
+        with store.transaction() as db:
+            state=store.runtime(db,program._PROGRAM+key)
+            if case == 'old_digest': state['output_digest']='e'*64
+            if case == 'previous_digest': state['previous_procurement']['output_digest']='f'*64
+            if case == 'has_market': state['market']='unexpected'
+            if case == 'wrong_tail': state['turns'][-1]['step']='other'
+            store.set_runtime(db,program._PROGRAM+key,state)
+    if case == 'changed_answer': update_receipt(runtime,'text',OWNER,rid,content='changed')
+    if case == 'wrong_owner': update_receipt(runtime,'text',OWNER,rid,_source='wrong')
+    if case == 'no_terminal': update_receipt(runtime,'text',OWNER,rid,_upstream_terminal=False)
+    def engine(*_):
+        if case == 'pause_after': control.admission_control(identity, PRODUCT, True, 0)
+        return {'state':'skipped','code':'NO_SUPPLIER_SELECTED'}
+    try:
+        assert not program.advance_one(text, images, key, engine)
+    except (WorkLifecycleError, ValueError, KeyError):
+        pass
+    with store.connect() as db: after=store.runtime(db,program._PROGRAM+key)
+    assert after['status']=='blocked'
+    assert pool.claim_next() is None
+
+
+def test_twenty_five_saved_rounds_and_one_clarification_recheck_without_submission(runtime, monkeypatch):
+    from uuid import uuid4
+    plan=deepcopy(PLAN)
+    plan['procurement_turns']=procurement_turns(JOB,[str(uuid4()) for _ in range(25)])
+    plan['program_id']=plan['procurement_turns'][0]['request_id']
+    monkeypatch.setitem(globals(),'PLAN',plan)
+    prepared=program.prepare(runtime[2],OWNER,plan)
+    program.activate(runtime[2],OWNER,PRODUCT,plan['program_id'],prepared['activation_id'])
+    def procurement(action,body):
+        assert action=='next'
+        slot=plan['procurement_turns'][len(body['receipts'])]
+        return {'state':'next','step':{'stepId':slot['step_id'],'stage':'procurement','images':[MEDIA],'prompt':'Synthetic batch'}}
+    for _ in range(25):
+        claim=next_turn(runtime,procurement)
+        assert claim
+        series_answer(runtime,claim)
+    store,pool,text,images=runtime[2:]
+    key,=program.ready_keys(store)
+    def clarify(action,body):
+        assert action=='next' and len(body['receipts'])==25
+        return {'state':'next','step':{'stepId':'source-facts:clarify','stage':'diagnose','images':[],'prompt':'Synthetic clarification'}}
+    assert program.advance_one(text,images,key,clarify)
+    claim=pool.claim_next()
+    assert claim
+    series_answer(runtime,claim,'{"reviews":[{"status":"unknown"}]}')
+    assert program.advance_one(text,images,key,lambda *_:{'state':'blocked','code':'DIRECT_LISTING_PROCUREMENT_EVIDENCE_INVALID'})
+    assert program.incomplete_procurement_keys(store)==[key]
+    calls=[]
+    def skip(action,body):
+        calls.append(action)
+        assert len(body['receipts'])==26 and body['receipts'][-1]['stepId']=='source-facts:clarify'
+        return {'state':'skipped','code':'NO_SUPPLIER_SELECTED'}
+    assert program.advance_one(text,images,key,skip)
+    assert calls==['next'] and pool.claim_next() is None
+    assert program.certificate(store,OWNER,PRODUCT)['state']=='skipped'
