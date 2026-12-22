@@ -2265,7 +2265,7 @@ class GenerationCompletionService:
         # policy. Upgrading never silently replays historical UNKNOWN receipts.
         with self.store.transaction() as db:
             for kind, owner, rid, row in self.store.claim_receipts(
-                    db, statuses=("unknown", "failed", "error"), include_pending_completion=True):
+                    db, statuses=("unknown", "failed", "error"), include_pending_completion=True, dashboard=True):
                 if (kind == "image" and row.get("_listing_program") and row.get("status") == "error"
                         and not image_wake and stop is not None and not stop.is_set()
                         and self._resume_program_upload(db, owner, rid, row, float(self.clock()))):
@@ -2359,7 +2359,7 @@ class GenerationCompletionService:
             self._resume_quota_image(owner, rid, expected)
         with self.store.connect() as db:
             candidates = [(kind, owner, rid, row) for kind, owner, rid, row in self.store.claim_receipts(
-                              db, statuses=(), include_pending_completion=True)
+                              db, statuses=(), include_pending_completion=True, dashboard=True)
                           if isinstance(row.get("_completion"), dict)
                           and row["_completion"].get("state") not in (None, "completed", "result_ready")
                           and "quota_history" not in row["_completion"]

@@ -1560,6 +1560,65 @@ class TaskStore:
             receipt = json.loads(raw)
             yield "image", receipt["owner_id"], receipt["id"], receipt
 
+    @classmethod
+    def admission_products(cls, db):
+        """Retain controls and every open parent, even with no runnable member."""
+        # A formerly completed parent can still own a place or have a pending
+        # pause. Neither condition can be inferred from the queue alone.
+        sql = ("SELECT rowid,name,value FROM task_runtime WHERE name GLOB 'product_work:*' "
+               "AND (json_extract(value,'$.state') IS NOT 'completed' "
+               "OR json_extract(value,'$.slot_held') IS 1 OR json_extract(value,'$.admission_control.slot_held') IS 1 "
+               "OR json_extract(value,'$.admission_control.state')='pausing')")
+        return {key: json.loads(value) for _, key, value in
+                cls._dashboard_rows(db, sql, (), "rid,name,value")}
+
+    def admission_receipts(self, db, parents, *, sessions=()):
+        """Current work and its evidence, in the same writer and row order as claim_receipts.
+
+        Only completed, independent answers can be left behind. A saved answer
+        may still be the cursor for a queued request, own a turn, contradict a
+        successor or be a sibling of an active product. Keep those relationships
+        across owners and both kinds. Never use this view for customer history.
+        """
+        values = []
+        meta = _CLAIM_METADATA
+        # These expressions already have covering indexes. Do not read the
+        # original input or image to test a status, parent or handoff.
+        common = (f"{_UNFINISHED}=1 OR {_PENDING_COMPLETION}=1 OR {_TURN_EVIDENCE}=1 "
+                  f"OR {_CAPACITY_TRANSFER}=1 OR json_extract({meta},'$.upstream_outcome')='unknown' "
+                  f"OR json_type({meta},'$._scheduling')='object' "
+                  f"OR json_type({meta},'$._turn_reserved') NOT IN ('false','null') "
+                  f"OR json_type({meta},'$._executing') NOT IN ('false','null') "
+                  f"OR json_type({meta},'$._work_key')='text' "
+                  f"OR json_extract({meta},'$.recovery_claim_id') IS NOT NULL "
+                  f"OR json_extract({meta},'$._recovery_claim_id') IS NOT NULL "
+                  f"OR (json_extract({meta},'$._claim_id') IS NOT NULL AND ("
+                  f"json_type({meta},'$._executing') IS NOT 'false' OR "
+                  f"json_type({meta},'$._turn_reserved') IS NOT 'false')) ")
+        # A verified unsent preparation may be reassigned only if no other
+        # work, including another owner's saved answer, uses its client session.
+        for field, selected in (("_product_work_key", parents), ("client_conversation_id", sessions)):
+            if selected:
+                common += f"OR json_extract({meta},'$.{field}') IN (SELECT value FROM json_each(?)) "
+                values.append(json.dumps(list(selected)))
+        # Original public and completion references are exact owner/id pairs.
+        # Include predecessors even when they finished after the discovery read.
+        text = (f" WHERE {_RECOVERY_TEXT}=1 OR {common}"
+                f"OR json_type({meta},'$.continue_before_queued_image_id')='text' "
+                f"OR (owner,id) IN (SELECT owner,{_SUCCESSOR_PARENT} FROM requests "
+                f"INDEXED BY requests_claim_receipt_projection WHERE {_SUCCESSOR_PARENT} IS NOT NULL) ")
+        for field in ("_previous_request_id", "_completion_of"):
+            text += (f"OR (owner,id) IN (SELECT owner,json_extract({meta},'$.{field}') FROM requests "
+                     f"INDEXED BY requests_claim_receipt_projection WHERE {_CLAIM_STATUS}='queued') ")
+        image = (f" WHERE {_CLAIM_STATUS} IS NOT 'success' OR {common}"
+                 f"OR json_type({meta},'$._image_thread')='object' "
+                 f"OR json_type({meta},'$._completion')='object' ")
+        for field in ("_completion_of", "_image_thread.previous_task_id", "_image_thread.edit_source_task_id"):
+            image += (f"OR task_key IN (SELECT json_extract({meta},'$.owner_id')||':'||"
+                      f"json_extract({meta},'$.{field}') FROM image_requests "
+                      f"INDEXED BY image_requests_claim_receipt_projection WHERE {_CLAIM_STATUS}='queued') ")
+        return self._projected_receipts(db, image, values, dashboard=True, text_where=text)
+
     def recovery_text_snapshot(self, db):
         """Keep every possible lineage conflict, without scanning saved answers.
 
