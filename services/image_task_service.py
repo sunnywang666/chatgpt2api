@@ -167,6 +167,18 @@ def _failure_details(exc: BaseException, phase: str) -> dict[str, Any]:
         "status_code": _upstream_status_code(exc),
         "at": time.time(),
     }
+    # Upload errors may be wrapped as ImageGenerationError; inspect only the
+    # immediate original cause and accept fixed stage / numeric status values.
+    if phase == "upload_image_reference":
+        original = exc
+        if getattr(original, "reference_upload_stage", None) is None:
+            original = exc.__cause__ or exc
+        stage = getattr(original, "reference_upload_stage", None)
+        status = getattr(original, "reference_upload_http_status", None)
+        if isinstance(stage, str) and stage in {"preflight", "file_create", "object_upload", "upload_confirm"}:
+            details["reference_upload_stage"] = stage
+            details["reference_upload_http_status"] = (
+                status if type(status) is int and 100 <= status <= 599 else None)
     if isinstance(exc, ImageThreadError) and isinstance(exc.code, str) and exc.code in _IMAGE_THREAD_FAILURE_CODES:
         details["code"] = exc.code
     reason = getattr(exc, "binding_reason", None)
