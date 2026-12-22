@@ -947,6 +947,25 @@ def _text_handoff_id(state, rid):
     return str(uuid.uuid5(uuid.UUID(state["id"]), "text-handoff/" + rid))
 
 
+def _retained_message(state, entry, descriptor, parts, retained):
+    """Recheck the signed turn under the same rules as adoption, then use its exact message."""
+    from services.listing_program_adoption import same_original_message
+    original = retained["messages"][-1]
+    expected = {"role": "user", "content": parts}
+    adopted = (state.get("adopted_first") is True and entry["stage"] == "procurement"
+               and "prepared_input_hash" not in entry and len(retained["messages"]) == 1)
+
+    def matches():
+        return original == expected or adopted and same_original_message(original, expected)
+
+    # Earlier requests used bare image labels. A later turn can use numbered labels.
+    if not matches():
+        _require("prepared_input_hash" not in entry)
+        _format_chat_parts(parts, descriptor)
+        _require(matches())
+    return original
+
+
 def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, departed=False, length=False):
     """Rebuild only this program's proved, completed steps as passive context."""
     from services.product_work import _cancel_unsent_eligible, _cancelled_unsent_step
@@ -1050,12 +1069,7 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
         digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, row["request_id"])).fetchone()
         retained = store.load_input(row["_input_ref"], verified_plan=verified_plan)
         _require(digest and TextTaskService._submission_identity(owner, retained) == (row["request_id"], digest[0]))
-        # Keep the exact sent message. Older turns used bare image labels
-        # and adopted turns already carry their original body.
-        message = {"role": "user", "content": parts}
-        if "prepared_input_hash" not in entry and retained["messages"][-1] != message:
-            _format_chat_parts(parts, descriptor)
-        _require(retained["messages"][-1] == message)
+        message = _retained_message(state, entry, descriptor, parts, retained)
         # Retained inputs are signed templates. Reconstruct what the chat
         # actually saw only after the original template and answer both match.
         if index == 0 and listing_screen.used(row):
@@ -1891,13 +1905,16 @@ def waiting_text_keys(store):
             "AND json_extract(r.receipt,'$._submission_started')=0 "
             "AND nullif(json_extract(r.receipt,'$.provider_account_identity'),'') IS NOT NULL "
             "AND nullif(json_extract(r.receipt,'$.provider_binding_id'),'') IS NOT NULL "
-            "OR (json_extract(r.receipt,'$.status')='failed' "
+            "OR (json_type(r.receipt,'$._submission_started')='false' "
             "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify' "
             "AND json_array_length(json_extract(t.value,'$.turns[#-1].quota_ids'))=2 "
             "AND json_extract(p.value,'$.admission_control.slot_held')=1 "
+            "AND (json_extract(r.receipt,'$.status')='failed' "
             "AND json_extract(r.receipt,'$.error_code') IN (?,?) "
             "AND json_extract(r.receipt,'$.upstream_outcome')='not_sent' "
-            "AND json_type(r.receipt,'$._submission_started')='false') "
+            "OR json_extract(r.receipt,'$.status')='unknown' "
+            "AND json_extract(r.receipt,'$.error_code')='CONVERSATION_OUTCOME_UNKNOWN' "
+            "AND json_type(r.receipt,'$._claim_id')='text')) "
             "OR (json_extract(r.receipt,'$.status')='failed' "
             "AND (json_type(r.receipt,'$._missing_successor_resume') IS NULL OR ("
             "json_extract(r.receipt,'$._missing_successor_resume.state')='submitted' "
@@ -2190,15 +2207,16 @@ def _continue_full_chat(text, key, state, old):
 
 
 def _restore_length_child(text, key, state, child):
-    """A catalog check stopped an already registered question before its first send."""
+    """A catalog check or local preparation interrupted a registered first send."""
     from services.account_exit import _key as archive_key
     from services.conversation_binding_service import ConversationBindingError
-    from services.text_account_handoff import _idle_failed_handoff, validate
+    from services.text_account_handoff import _idle_failed_handoff, expired_unopened_handoff, validate
 
     store, owner, tail = text.store, state["owner"], state["turns"][-1]
     rid = tail["rid"]
     if (tail["step"] != _CLARIFY or tail["stage"] != "diagnose" or text.admission._stop.is_set()
-            or not _idle_failed_handoff(child, text._now(), errors=_LENGTH_ACCOUNT_FAILURES)
+            or not (_idle_failed_handoff(child, text._now(), errors=_LENGTH_ACCOUNT_FAILURES)
+                    or expired_unopened_handoff(owner, child, text._now()))
             or child.get("conversation_id") or child.get("parent_message_id")
             or child.get("result_file_ids") or child.get("result_sediment_ids")
             or child.get("request_id") != _text_handoff_id(state, rid)
@@ -2222,7 +2240,7 @@ def _restore_length_child(text, key, state, child):
             return False
         if not checked.get("_length_transfer"):
             return False
-    # Only the failed child can change here. Its claim and send paths repeat
+    # Only the registered child can change here. Its claim and send paths repeat
     # the full conversation proof, including the late-answer read.
     with store.transaction() as db:
         current = store.read_receipt(db, "text", owner, cid)
@@ -2231,6 +2249,9 @@ def _restore_length_child(text, key, state, child):
                 or store.runtime(db, archive_key(original))
                 or text.admission._stop.is_set()):
             return False
+        if current["status"] == "unknown":
+            text.admission._resume_unopened_listing(current)
+            current["_executing"] = False
         text._requeue_verified_handoff(db, owner, current)
     return True
 
@@ -2260,7 +2281,7 @@ def recover_waiting_text(text, key, *, rules=None):
             old = store.read_receipt(db, "text", owner, ids[-1])
             from services.account_exit import _key as archive_key
             archived = old and store.runtime(db, archive_key(old))
-    if state and len(ids) == 2 and old and old.get("status") == "failed" and not archived:
+    if state and len(ids) == 2 and old and old.get("status") in ("failed", "unknown") and not archived:
         return _restore_length_child(text, key, state, old)
     if state and len(ids) == 1 and old and old.get("status") == "failed" and not archived:
         if tail["step"] == "source-facts-batch:1":

@@ -271,18 +271,13 @@ def _unavailable_step(original_id, old_step, child_id, next_step, *, bound_copy_
         or bound_copy_proven and next_step == "direct-listing.content.copy:" + child_id)
 
 
-def _idle_failed_handoff(child, now, *, errors=("CHAT_ACCOUNT_HANDOFF_INVALID",)):
-    """The same saved child may resume only after a proved pre-send rejection."""
-    from services.advanced_session_successor import _idle
+def _handoff_before_send(child):
     from services.task_store import _SEND_EVIDENCE_STAGES
 
     timeline = child.get("_execution_timeline") if isinstance(child, dict) else None
     return bool(isinstance(child, dict)
         and isinstance(child.get(FIELD), dict)
         and child[FIELD].get("mode") == UNAVAILABLE_SESSION_MODE
-        and child.get("status") == "failed"
-        and child.get("error_code") in errors
-        and child.get("upstream_outcome") == "not_sent"
         and child.get("_submission_started") is False
         and child.get("upstream_submission_started") in (None, False)
         and child.get("_last_sent_sequence") is None
@@ -292,8 +287,78 @@ def _idle_failed_handoff(child, now, *, errors=("CHAT_ACCOUNT_HANDOFF_INVALID",)
         and not any(key in child for key in ("content", "result", "data"))
         and isinstance(timeline, list) and timeline
         and all(isinstance(item, dict) and item.get("stage") not in
-                _SEND_EVIDENCE_STAGES - {"task_finished"} for item in timeline)
-        and _idle(child, now))
+                _SEND_EVIDENCE_STAGES - {"task_finished"} for item in timeline))
+
+
+def _idle_failed_handoff(child, now, *, errors=("CHAT_ACCOUNT_HANDOFF_INVALID",)):
+    """The same saved child may resume only after a proved pre-send rejection."""
+    from services.advanced_session_successor import _idle
+    return bool(_handoff_before_send(child) and child.get("status") == "failed"
+                and child.get("error_code") in errors and child.get("upstream_outcome") == "not_sent"
+                and _idle(child, now))
+
+
+def expired_unopened_handoff(owner, child, now):
+    """Prove a local preparation ended before the registered chat's first POST.
+
+    An empty conversation search or an expired claim alone proves nothing. The
+    durable send guard, the physical binding and the whole retained event window
+    must agree. The caller also verifies the original refusal and exact child.
+    """
+    from services.advanced_session_successor import has_independent_hold
+    from services.task_store import scheduling_time
+    if (not _handoff_before_send(child) or not child.get("_listing_program")
+            or not child.get("_input_ref") or not child.get("request_message_id")
+            or not isinstance(child.get("request_id"), str) or not child["request_id"]
+            or not isinstance(child.get("_claim_id"), str) or not child["_claim_id"]
+            or child.get("status") != "unknown" or child.get("upstream_outcome") != "unknown"
+            or child.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
+            or child.get("_source") != "internal:listing" or child.get("_operation") != "text"
+            or child.get("_route") != "chat" or child.get("_turn_reserved") is not False
+            or type(child.get("_executing")) is not bool or has_independent_hold(child)
+            or child.get("_completed_slot") is not None or child.get("_send_sequence") is not None
+            or child.get("original_failure_phase") not in (None, "runner", "stream_open")
+            or child.get("original_exception_category") not in (None, "other")
+            or any(child.get(k) for k in ("_paused", "_superseded_by_request_id", "_upstream_call_count",
+                "original_http_status", "original_upstream_response_ids", "original_upstream_request_stage",
+                "original_upstream_error", "_original_result_observation", "_submission_parent_message_id",
+                "request_parent_message_id", "conversation_id", "parent_message_id", "_missing_successor_resume",
+                "_upstream_terminal", "manual_result", "_attempt_finished_at", "_execution_wait_ended_at"))):
+        return False
+    until = scheduling_time(child.get("_claim_until"))
+    scan = child.get("_recovery_conversation_scan", {})
+    if not until or until > now or not isinstance(scan, dict) or scan.get("matches"):
+        return False
+    history = child["_execution_timeline"]
+    ref = hashlib.sha256((owner + ":" + child["request_id"]).encode()).hexdigest()[:24]
+    if history[0].get("stage") not in ("accepted", "known_unsent_successor_resumed", "task_finished"):
+        return False
+    claimed = False
+    for i, event in enumerate(history):
+        stage = event.get("stage")
+        if scheduling_time(event.get("at")) is None:
+            return False
+        if stage == "execution_claimed":
+            claimed = True
+        elif stage == "pre_submit_failure":
+            if (not claimed or event.get("phase") != "before_submit" or event.get("request_ref") != ref
+                    or event.get("reason") not in (None, "claim_expired", "provider_stopping")):
+                return False
+        elif stage == "known_unsent_successor_resumed" or (not i and stage == "accepted"):
+            claimed = False
+        elif stage == "task_finished":
+            # An old failed catalog check can precede a validated resumption.
+            if (event.get("task_status") == "failed" and event.get("image_count") not in (None, 0)):
+                return False
+            if event.get("task_status") == "failed" and i + 1 < len(history) and (
+                    history[i + 1].get("stage") == "known_unsent_successor_resumed"):
+                continue
+            if (not claimed or i + 1 != len(history) or event.get("task_status") != "unknown"
+                    or event.get("image_count") not in (None, 0)):
+                return False
+        else:
+            return False
+    return claimed
 
 
 def review_handoff(child):
