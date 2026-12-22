@@ -3332,6 +3332,7 @@ def test_only_proven_message_too_long_can_use_the_existing_screen_batches(runtim
 
 @pytest.mark.parametrize("condition", [
     "expired", "live", "reading", "paused", "outside", "other_tail", "sent", "moved", "answer", "seen",
+    "stopped", "stopped_sent", "stopped_other", "stopped_paused", "stopped_outside", "stopped_reader",
 ])
 def test_expired_reserved_screen_reuses_the_unsent_turn_only_in_its_own_slot(runtime, condition):
     from services.request_context import AdmissionLost
@@ -3349,21 +3350,33 @@ def test_expired_reserved_screen_reuses_the_unsent_turn_only_in_its_own_slot(run
     patch = dict(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN", upstream_outcome="unknown",
                  _claim_until=clock.now - 1, _executing=True, _turn_reserved=False, recovery_next_at=None,
                  original_failure_phase="runner", original_exception_category="other")
+    if condition.startswith("stopped"):
+        # Earlier releases may already have closed the read window for the
+        # historic node after the current preparation was interrupted.
+        patch.update(status="failed", error_code="RESULT_UNRECOVERABLE", _claim_id=None,
+                     _claim_until=None, _executing=False, _execution_wait_ended_at=clock.now,
+                     _attempt_finished_at=clock.now, _attempt_reason="ORIGINAL_RESULT_NO_FINAL",
+                     recovery_reason="REQUEST_RESULT_NOT_FOUND", recovery_no_result_reads=3,
+                     recovery_attempt=5, recovery_retryable=True)
+        if condition == "stopped_other":
+            patch["recovery_reason"] = "REQUEST_RESULT_INCOMPLETE"
+        if condition == "stopped_reader":
+            patch["recovery_lease_until"] = clock.now + 30
     if condition == "live":
         patch["_claim_until"] = clock.now + 90
     if condition == "reading":
         patch.update(recovery_claim_id="reading", recovery_lease_until=clock.now + 90)
-    if condition in ("paused", "outside", "other_tail"):
+    if condition in ("paused", "outside", "other_tail", "stopped_paused", "stopped_outside"):
         with store.transaction() as db:
             parent = store.runtime(db, key)
-            if condition == "paused":
+            if condition in ("paused", "stopped_paused"):
                 parent["admission_control"]["state"] = "paused"
-            elif condition == "outside":
+            elif condition in ("outside", "stopped_outside"):
                 parent["admission_control"]["slot_held"] = False
             else:
                 parent["members"][-1]["request_id"] = "another-step"
             store.set_runtime(db, key, parent)
-    if condition == "sent":
+    if condition in ("sent", "stopped_sent"):
         patch["_execution_timeline"] = [*claimed["_execution_timeline"], dict(stage="send_call_started", at=clock.now)]
     if condition == "moved":
         patch["provider_binding_id"] = "different-account"
@@ -3375,7 +3388,7 @@ def test_expired_reserved_screen_reuses_the_unsent_turn_only_in_its_own_slot(run
     claim = pool.claim_next()
     saved = row(runtime, "text", OWNER, rid)
     assert saved["_missing_successor_resume"] == marker and saved["_input_ref"] == original["_input_ref"]
-    if condition != "expired":
+    if condition not in ("expired", "stopped"):
         assert claim is None and saved["status"] != "queued"
         return
     if claim is None:

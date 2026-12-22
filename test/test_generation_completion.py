@@ -2021,6 +2021,87 @@ def setup_prior_image_chain(runtime):
     return service,base,rid
 
 
+@pytest.mark.parametrize('change', [
+    'none', 'review_unknown', 'review_of_other_image', 'wrong_review_step', 'prior_result_missing',
+    'prior_image_active', 'prior_number_gap', 'different_edit', 'edit_sent', 'edit_live', 'changed_account', 'paused',
+])
+def test_legacy_image_ordinals_continue_across_a_saved_review(runtime, change):
+    service, base, second = setup_prior_image_chain(runtime)
+    clock, _, store, admission, _, _ = runtime
+    third, fourth = base + ':retry:3', base + ':retry:4'
+    with store.transaction() as db:
+        first = store.read_receipt(db, 'image', 'admin', base)
+        generated = store.read_receipt(db, 'image', 'admin', second)
+        parent = store.runtime(db, first['_product_work_key'])
+        review = store.read_receipt(db, 'text', 'admin', 'previous')
+        review_step = 'direct-listing.content.main-image-review:previous'
+        review['_product_work']['step_ref'] = review_step
+        review.update(_sequence=13, request_parent_message_id='generated', _submission_parent_message_id='generated')
+        first.update(parent_message_id='before-image')
+        generated.update(status='success', upstream_outcome='generated', _submission_started=True,
+                         upstream_submission_started=True, error_code=None, parent_message_id='generated',
+                         data=['saved'], result_file_ids=['file'], _claim_until=clock.now-1)
+        first['last_recovery_failure'] = dict(type='ImageGenerationError', phase='prepare_conversation', status_code=502)
+        edits = []
+        for index, image_id in enumerate((third, fourth), 3):
+            item = copy.deepcopy(first)
+            body = store.load_input(item['_input_ref'])
+            step = 'direct-listing.content.image:00000000-0000-4000-8000-00000000001' + str(index)
+            body['payload']['_product_work']['step_ref'] = step
+            if change == 'different_edit' and index == 3:
+                body['payload']['prompt'] = 'unrelated input'
+            item.update(id=image_id, _sequence=11+index, parent_message_id=review['parent_message_id'],
+                        request_message_id='edit-'+str(index), _product_work=body['payload']['_product_work'],
+                        _input_ref=store.save_input(body), request_hash=held_image_hash(body['mode'], body['payload']))
+            edits.append(item)
+        parent['members'] = parent['members'][1:] + [
+            dict(kind='text', owner='admin', request_id='previous', step_ref=review_step),
+            *(dict(kind='image', owner='admin', request_id=i['id'], step_ref=i['_product_work']['step_ref'])
+              for i in edits)]
+        parent.pop('active_session', None)
+        if change == 'review_unknown':
+            review['status'] = 'unknown'
+        elif change == 'review_of_other_image':
+            review['_submission_parent_message_id'] = 'unrelated'
+        elif change == 'wrong_review_step':
+            parent['members'][2]['step_ref'] = review['_product_work']['step_ref'] = 'copy'
+        elif change == 'prior_result_missing':
+            generated.pop('data')
+        elif change == 'prior_image_active':
+            generated['_executing'] = True
+        elif change == 'prior_number_gap':
+            parent['members'].pop(0)
+        elif change == 'edit_sent':
+            edits[0]['_submission_started'] = True
+        elif change == 'edit_live':
+            edits[0]['_claim_until'] = clock.now + 60
+        elif change == 'changed_account':
+            generated['provider_account_identity'] = 'other'
+        elif change == 'paused':
+            parent['admission_control']['state'] = 'paused'
+        store.set_runtime(db, parent['key'], parent)
+        store.write_receipt(db, 'text', 'admin', 'previous', review)
+        for item in (first, generated, *edits):
+            store.write_receipt(db, 'image', 'admin', item['id'], item)
+    old = [held_image_receipt(runtime, 'image', 'admin', image_id) for image_id in (base, second, third)]
+    current = held_image_receipt(runtime, 'image', 'admin', fourth)
+    service.process_one()
+    result = held_image_receipt(runtime, 'image', 'admin', fourth)
+    assert [held_image_receipt(runtime, 'image', 'admin', image_id) for image_id in (base, second, third)] == old
+    if change != 'none':
+        assert result == current
+        return
+    assert result['status'] == 'queued' and result['_completion']['same_request_retry'] is True
+    assert result['_input_ref'] == current['_input_ref'] and result['request_hash'] == current['request_hash']
+    claim = admission.claim_next()
+    assert claim and claim.request_id == fourth
+    claim.before_send_with_marker()
+    after = held_image_receipt(runtime, 'image', 'admin', fourth)
+    assert sum(e['stage'] == 'send_call_started' for e in after['_execution_timeline']) == 1
+    with store.connect() as db:
+        assert not store.read_receipt(db, 'image', 'admin', base+':retry:5')
+
+
 def test_prior_unsent_image_exact_frozen_chain_retries_original_id(runtime):
     svc,base,rid=setup_prior_image_chain(runtime)
     old=held_image_receipt(runtime,'image','admin',base)
