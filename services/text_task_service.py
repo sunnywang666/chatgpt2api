@@ -6885,12 +6885,25 @@ class TextTaskService:
                 reject()
             return old["model"], old["_queued_transfer"]["messages"]
 
+    def _requeue_verified_handoff(self, db, owner, current):
+        """Retain the same verified, never-sent request and its original binding."""
+        from services.text_account_handoff import review_handoff
+        now = self._now()
+        current.update(status="queued", error_code=None, upstream_outcome="not_sent",
+                       waiting=None, _ready_at=now, _claim_id=None, _claim_until=None)
+        if review_handoff(current):
+            current["_bound_successor_resume_count"] = 1
+        current.pop("finished_at", None)
+        current["_execution_timeline"] = [*current["_execution_timeline"],
+            {"stage": "known_unsent_successor_resumed", "at": now}][-EXECUTION_TIMELINE_LIMIT:]
+        self.store.write_receipt(db, "text", owner, current["request_id"], current)
+
     def submit_account_handoff(self, owner, original_id, payload, *, source, filtered_messages=None):
         """Register one new physical session for the next workbench message."""
         from services.text_account_handoff import (source as handoff_source, _context, _image_context,
             body_from_source, FIELD, validate, _non_text_recognition, original_bound_model_eligibility,
             original_account_target, migration_allowed, UNAVAILABLE_SESSION_MODE, QUEUED_MODE,
-            exhausted_prior_child, registered_new_session, resumable_failed_handoff, review_handoff)
+            exhausted_prior_child, registered_new_session, resumable_failed_handoff)
         from services.account_service import account_service
         from services.product_work import locking_product_conversations
         required = {"client_request_id", "original_input_hash", "target_account_ref",
@@ -6968,15 +6981,7 @@ class TextTaskService:
                                                                code="CHAT_ACCOUNT_HANDOFF_CONFLICT")
                             if resumable_failed_handoff(current, self._now()):
                                 validate(self.store, writer, owner, current, self._now())
-                                current.update(status="queued", error_code=None, upstream_outcome="not_sent",
-                                               waiting=None, _ready_at=self._now(),
-                                               _claim_id=None, _claim_until=None)
-                                if review_handoff(current):
-                                    current["_bound_successor_resume_count"] = 1
-                                current.pop("finished_at", None)
-                                current["_execution_timeline"] = [*current["_execution_timeline"],
-                                    {"stage": "known_unsent_successor_resumed", "at": self._now()}][-EXECUTION_TIMELINE_LIMIT:]
-                                self.store.write_receipt(writer, "text", owner, child["request_id"], current)
+                                self._requeue_verified_handoff(writer, owner, current)
                         self.admission.wake()
                         child = current
                     return {"protocol": "text-account-handoff-v1", "existing": True,

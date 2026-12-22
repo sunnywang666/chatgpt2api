@@ -271,7 +271,7 @@ def _unavailable_step(original_id, old_step, child_id, next_step, *, bound_copy_
         or bound_copy_proven and next_step == "direct-listing.content.copy:" + child_id)
 
 
-def _idle_failed_handoff(child, now):
+def _idle_failed_handoff(child, now, *, errors=("CHAT_ACCOUNT_HANDOFF_INVALID",)):
     """The same saved child may resume only after a proved pre-send rejection."""
     from services.advanced_session_successor import _idle
     from services.task_store import _SEND_EVIDENCE_STAGES
@@ -281,7 +281,7 @@ def _idle_failed_handoff(child, now):
         and isinstance(child.get(FIELD), dict)
         and child[FIELD].get("mode") == UNAVAILABLE_SESSION_MODE
         and child.get("status") == "failed"
-        and child.get("error_code") == "CHAT_ACCOUNT_HANDOFF_INVALID"
+        and child.get("error_code") in errors
         and child.get("upstream_outcome") == "not_sent"
         and child.get("_submission_started") is False
         and child.get("upstream_submission_started") in (None, False)
@@ -1625,6 +1625,9 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
     elif (non_text or unavailable) and require_target_current and child.get("_submission_started") is not True:
         eligibility = original_bound_model_eligibility(old)
         same_account = child.get("provider_account_identity") == old["provider_account_identity"]
+        if (same_account and old.get("_length_transfer") and eligibility["state"] == "unknown"
+                and eligibility["reason"] == "catalog_unavailable"):
+            reject("CHAT_SUPERSEDE_READ_UNAVAILABLE")
         if (unavailable and (not same_account or eligibility["state"] != "eligible")
                 or not unavailable and (same_account and eligibility["state"] != "eligible"
                     or not same_account and not migration_allowed(eligibility, non_text=non_text))):
@@ -1652,6 +1655,10 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
                 identity, old["model"])
         except (RuntimeError, ValueError, KeyError):
             reject("CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")
+        if (not registering and child.get("_submission_started") is False and old.get("_length_transfer")
+                and identity == marker["target_account_identity"] and account_reason == "ready"
+                and model_reason == "catalog_unavailable"):
+            reject("CHAT_SUPERSEDE_READ_UNAVAILABLE")
         if (identity != marker["target_account_identity"] or account_reason != "ready"
                 or model_reason != "listed"):
             reject("CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE")

@@ -6495,6 +6495,12 @@ def test_twenty_five_saved_rounds_and_one_clarification_recheck_without_submissi
     "http_read_first", "http_read_second", "http_read_short", "http_read_alias", "http_read_drift",
     "http_two_answers", "http_dangling", "http_missing_body", "http_explicit_conflict", "http_last_headers_only",
     "http_duplicate_id", "http_rebound", "http_output", "http_live_read", "http_wrong_header",
+    "registered_original", "registered_target", "registered_missing_catalog",
+    "registered_sent", "registered_paused", "registered_released", "registered_lease",
+    "registered_new_answer", "registered_changed_input", "registered_foreign_error",
+    "catalog_expired", "target_catalog_expired", "length_cold", "registered_cold",
+    "registered_pause_race", "registered_answer_race", "registered_concurrent",
+    "shared_turns", "shared_mixed", "shared_wrong_digest", "shared_other_file", "shared_changed_request",
 ])
 def test_length_refusal_continues_only_the_unanswered_clarification(runtime, monkeypatch, bound_chat, case):
     """SSE refusal of the one follow-up: 11 historical turns remain evidence, no resend."""
@@ -6508,7 +6514,10 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
     ids = [ORIGINAL] + [str(uuid.uuid5(uuid.UUID(ORIGINAL), f"length-prior-{i}")) for i in range(1, 11)]
     plan["procurement_turns"] = procurement_turns(JOB, ids)
     media = [{**MEDIA, "sourceImageRef":f"wb-{j}", "url":f"https://example.invalid/{j}"} for j in range(16)]
-    plan["media"] = [{**item, "data":"data:image/png;base64," + base64.b64encode(IMAGE).decode()} for item in media]
+    sample = IMAGE * 80 if case.startswith("shared_") else IMAGE
+    for item in media:
+        item["sha256"] = hashlib.sha256(sample).hexdigest()
+    plan["media"] = [{**item, "data":"data:image/png;base64," + base64.b64encode(sample).decode()} for item in media]
     groups = [media[n*2:n*2+2] if n<5 else [media[n+5]] for n in range(11)]
     assert [x["sourceImageRef"] for group in groups for x in group] == [x["sourceImageRef"] for x in media]
     monkeypatch.setitem(globals(), "PLAN", plan)
@@ -6708,7 +6717,61 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
             assert store.runtime(db, program._PROGRAM + key) == waiting
         assert pool.claim_next() is None
         return
+    if case.startswith("shared_"):
+        from services.listing_media import share_saved
+        with store.connect() as db:
+            current = store.runtime(db, program._PROGRAM + key)
+            parent = store.runtime(db, key)
+            expected = program.queued_handoff_context(store, db, OWNER, before, parent, length=True)
+        for turn_id in ids[::2] if case == "shared_mixed" else ids:
+            assert share_saved(store, ("text", OWNER, turn_id))[0] == "shared"
+        load = store._packed_input
+        opened = []
+        def count_input(name, *args):
+            value = load(name, *args)
+            opened.append(name)
+            if name == saved[2]["_input_ref"]:
+                assert value[0] == "listing_step"
+                if case == "shared_wrong_digest":
+                    value[1][2] = "0" * 64
+                elif case == "shared_other_file":
+                    value[1][1] = current["turns"][0]["descriptor"]
+                elif case == "shared_changed_request":
+                    value[1][4] = "1" * 64
+            return value
+        with monkeypatch.context() as patch, store.connect() as db:
+            patch.setattr(store, "_packed_input", count_input)
+            if case in {"shared_wrong_digest", "shared_other_file", "shared_changed_request"}:
+                with pytest.raises(ValueError, match="invalid listing picture reference"):
+                    program.queued_handoff_context(store, db, OWNER, before, parent, length=True)
+                return
+            assert program.queued_handoff_context(store, db, OWNER, before, parent, length=True) == expected
+            assert opened.count(current["input"]) == 1
+            snap = {}
+            store.load_input(saved[2]["_input_ref"], snapshot=lambda name, stream: snap.setdefault(name, stream.read()),
+                             verified_plan=(current["input"], current["digest"], PRODUCT, ()))
+            assert set(snap) == {current["input"], saved[2]["_input_ref"]}
+            assert all(data == (store.input_dir / name).read_bytes() for name, data in snap.items())
+            assert program.queued_handoff_context(store, db, OWNER, before, parent, length=True) == expected
+            assert opened.count(current["input"]) == 3
+        case = "normal"
+    def cold_directory():
+        calls = []
+        get_types = pool._types
+        def inspect(*_):
+            return ("listed", clock.now, None) if calls else ("catalog_unavailable", None, None)
+        def renew(model):
+            calls.append(model)
+            return get_types(model)
+        monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", inspect)
+        monkeypatch.setattr(pool, "_types", renew)
+        return calls
+    if case == "length_cold":
+        refreshes = cold_directory()
     assert program.recover_waiting_text(text, key, rules=engine)
+    if case == "length_cold":
+        assert refreshes == [before["model"]]
+        case = "normal"
     assert not program.recover_waiting_text(text, key, rules=engine)
     with store.connect() as db:
         after = store.runtime(db, program._PROGRAM + key)
@@ -6780,6 +6843,108 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
     monkeypatch.setattr(binding,"conversation_events",events)
     text.runner=bound_chat.service.complete_text
     pool.register("text", lambda ctx, raw:text._run(ctx.owner,ctx.request_id,raw))
+    if case.startswith("registered_"):
+        # A previous process registered the correct new chat but could not
+        # verify the account at execution time. Nothing reached the wire.
+        why = ("CHAT_ACCOUNT_HANDOFF_TARGET_UNAVAILABLE" if case == "registered_target"
+               else "CHAT_ACCOUNT_HANDOFF_ORIGINAL_CHANGED")
+        history = [{"stage": part, "at": clock.now}
+                   for part in ("accepted", "execution_claimed", "pre_submit_failure", "task_finished")]
+        if case == "registered_sent":
+            history.insert(-1, {"stage": "send_call_started", "at": clock.now})
+        if case == "registered_foreign_error":
+            why = "CHAT_ACCOUNT_HANDOFF_CONFLICT"
+        update_receipt(runtime, "text", OWNER, child_id, status="failed", error_code=why,
+                       upstream_outcome="not_sent", _submission_started=False, _claim_id=None,
+                       _claim_until=0, _executing=False, _turn_reserved=False, finished_at=clock.now,
+                       _execution_timeline=history)
+        if case in {"registered_paused", "registered_released"}:
+            with store.transaction() as db:
+                parent_row = store.runtime(db, key)
+                parent_row["admission_control"].update(
+                    {"slot_held": False} if case == "registered_released" else {"state": "paused"})
+                store.set_runtime(db, key, parent_row)
+        if case == "registered_lease":
+            update_receipt(runtime,"text",OWNER,child_id,_claim_id="other",_claim_until=clock.now+90)
+        if case == "registered_new_answer":
+            update_receipt(runtime,"text",OWNER,rid,content="late",status="succeeded",_upstream_terminal=True)
+        if case == "registered_changed_input":
+            update_receipt(runtime,"text",OWNER,child_id,_input_ref=before["_input_ref"])
+        if case == "registered_missing_catalog":
+            monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model",
+                                lambda *_: ("catalog_unavailable", None, None))
+        if case == "registered_cold":
+            refreshes = cold_directory()
+        if case in {"registered_pause_race", "registered_answer_race", "registered_concurrent"}:
+            from threading import Barrier
+            barrier = Barrier(2)
+            transaction = text.store.transaction
+            def raced(*args, **kwargs):
+                if case == "registered_pause_race":
+                    with transaction() as db:
+                        parent_row = store.runtime(db, key)
+                        parent_row["admission_control"]["state"] = "paused"
+                        store.set_runtime(db, key, parent_row)
+                elif case == "registered_answer_race":
+                    with transaction() as db:
+                        late = store.read_receipt(db, "text", OWNER, rid)
+                        late.update(content="late", status="succeeded", _upstream_terminal=True)
+                        store.write_receipt(db, "text", OWNER, rid, late)
+                else:
+                    barrier.wait(5)
+                return transaction(*args, **kwargs)
+            with monkeypatch.context() as patch:
+                patch.setattr(text.store, "transaction", raced)
+                if case == "registered_concurrent":
+                    with ThreadPoolExecutor(2) as observers:
+                        results = list(observers.map(lambda _: program.recover_waiting_text(text, key, rules=engine), range(2)))
+                    assert sorted(results) == [False, True]
+                else:
+                    assert not program.recover_waiting_text(text, key, rules=engine)
+                    assert row(runtime,"text",OWNER,child_id)["status"] == "failed" and not sent and not reads
+                    return
+        if case not in {"registered_original","registered_target","registered_concurrent","registered_cold"}:
+            failed = row(runtime,"text",OWNER,child_id)
+            assert not program.recover_waiting_text(text,key,rules=engine)
+            assert row(runtime,"text",OWNER,child_id)==failed and not sent and not reads
+            if case in {"registered_paused","registered_released","registered_foreign_error"}:
+                assert key not in program.waiting_text_keys(store)
+            return
+        if case != "registered_concurrent":
+            assert key in program.waiting_text_keys(store)
+            assert program.recover_waiting_text(text,key,rules=engine)
+        if case == "registered_cold":
+            assert refreshes == [before["model"]]
+        assert not program.recover_waiting_text(text,key,rules=engine)
+        revived = row(runtime,"text",OWNER,child_id)
+        assert revived["status"]=="queued" and not sent and not reads
+        for field in ("request_message_id","_input_ref","_product_work","_text_account_handoff",
+                      "provider_binding_id","provider_account_identity","client_conversation_id"):
+            assert revived[field]==child[field]
+        assert store.load_input(revived["_input_ref"]) == body
+        with store.connect() as db:
+            assert store.runtime(db,program._PROGRAM+key)==after
+            assert store.read_receipt(db,"text",OWNER,rid)==before
+        case="normal"
+    if case in {"catalog_expired","target_catalog_expired"}:
+        claim=pool.claim_next()
+        assert claim and claim.request_id==child_id
+        checks = []
+        def stale(*args):
+            checks.append(args)
+            if len(checks)==1 and case=="target_catalog_expired":
+                return "listed",clock.now,None
+            return "catalog_unavailable",None,None
+        monkeypatch.setattr(model_catalog_service,"inspect_prepared_bound_model",stale)
+        pool.execute(claim)
+        waiting=row(runtime,"text",OWNER,child_id)
+        assert not sent and not reads and checks
+        assert waiting["status"]=="queued" and waiting["_submission_started"] is False
+        assert waiting["error_code"]=="CHAT_SUPERSEDE_READ_UNAVAILABLE"
+        assert waiting["request_message_id"]==child["request_message_id"]
+        monkeypatch.setattr(model_catalog_service,"inspect_prepared_bound_model",lambda *_: ("listed",clock.now,None))
+        clock.now+=text.RECOVERY_BASE_BACKOFF_SECONDS+1
+        case="normal"
     claim=pool.claim_next()
     assert claim and claim.request_id==child_id
     pool.execute(claim)
