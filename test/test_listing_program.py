@@ -4952,6 +4952,42 @@ def test_stopped_incomplete_with_expired_original_claim_reads_same_turn_and_reus
 
 
 @pytest.mark.usefixtures("program_clocks")
+@pytest.mark.parametrize("expired", [False, True])
+def test_program_incomplete_without_legacy_outcome_reads_only_the_original(runtime, expired):
+    original, sent, backend = stopped_program_turn(
+        runtime, reason="ORIGINAL_RESULT_INCOMPLETE", status="unknown")
+    clock, _, store, pool, text, _ = runtime
+    rid = original["request_id"]
+    with store.transaction() as db:
+        saved = store.read_receipt(db, "text", OWNER, rid)
+        saved.pop("upstream_outcome")
+        saved["recovery_reason"] = "REQUEST_RESULT_INCOMPLETE"
+        if expired:
+            saved.update(_claim_id="stale-original", _claim_until=saved["_attempt_finished_at"] - 1)
+        store.write_receipt(db, "text", OWNER, rid, saved)
+    clock.now += 301
+    with store.connect() as db:
+        for changes in (
+                {"upstream_outcome": None}, {"upstream_outcome": "not_sent"},
+                {"upstream_outcome": "completed"}, {"upstream_outcome": "failed"},
+                {"error_code": "RESULT_UNRECOVERABLE"}, {"error_code": None},
+                {"status": "failed"}, {"_attempt_reason": "ORIGINAL_RESULT_NO_FINAL"},
+                {"_submission_started": False}, {"_recovery_paused": True},
+                {"recovery_reason": "REQUEST_RESULT_NOT_FOUND"}, {"_executing": True}):
+            assert program.due_program_original(store, db, OWNER, rid, {**saved, **changes}, clock.now) is None
+        assert program.due_program_original(store, db, OWNER, rid, saved, clock.now)
+    pool.recover_one()
+    final = row(runtime, "text", OWNER, rid)
+    assert final["status"] == "succeeded" and final["content"] == '{"received":true}'
+    assert final["_listing_original_read"]["checks"] == 1
+    assert program.ready_keys(store) == [original["_product_work_key"]]
+    for field in ("request_id", "request_message_id", "provider_account_identity", "provider_binding_id",
+                  "conversation_id", "client_conversation_id", "_product_work", "_listing_program"):
+        assert final[field] == original[field]
+    assert sent == [rid] and not backend.session.post.called
+
+
+@pytest.mark.usefixtures("program_clocks")
 def test_stopped_incomplete_expired_claim_never_bypasses_other_boundaries(runtime):
     original,sent,backend=stopped_program_turn(runtime,reason="ORIGINAL_RESULT_INCOMPLETE",status="unknown")
     clock,_,store,_,_,_=runtime;rid=original["request_id"]

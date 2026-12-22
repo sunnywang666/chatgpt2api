@@ -294,12 +294,19 @@ _ORIGINAL_CHECK_MINUTES = (5, 30, 120, 480)
 def due_program_original(store, db, owner, rid, row, now):
     """Return the next exact original lookup, never a generation or a new session."""
     from services.pool_admission import unknown_text_result
+    from services.task_store import incomplete_recovery_stopped
     from services.text_task_service import TextTaskService
 
     ended = row.get("_attempt_finished_at")
+    # The original reader can stop a submitted, incomplete legacy stream
+    # without synthesizing upstream_outcome. Its exact read must remain due.
+    legacy_incomplete = ("upstream_outcome" not in row
+                         and row.get("recovery_reason") == "REQUEST_RESULT_INCOMPLETE"
+                         and incomplete_recovery_stopped(row))
     if (not row.get("_listing_program") or row.get("request_id") != rid
             or row.get("_attempt_reason") not in TextTaskService._BOUNDED_RECOVERY_STOPS.values()
-            or row.get("upstream_outcome") != "unknown" or not unknown_text_result(row)
+            or (row.get("upstream_outcome") != "unknown" and not legacy_incomplete)
+            or not unknown_text_result(row)
             or row.get("_submission_started") is not True or row.get("_route", "chat") != "chat"
             or any(row.get(k) for k in ("_upstream_terminal", "_completion", "_completion_of",
                     "_dependent_original_read", "_work_key", "_forward_protocol", "_executing",
