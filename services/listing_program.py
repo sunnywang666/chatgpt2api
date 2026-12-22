@@ -764,11 +764,11 @@ def _full_chat_http(old):
         if not isinstance(events, list) or any(not isinstance(e, dict) or e.get("stage") in (
                 "first_output", "stream_finished", "artifact_saved") for e in events):
             return False
-        # Only the final, already shortened POST can have lost its body.
-        # Its 413 headers and the two exact earlier refusals still have to
-        # belong to this question on this chat and parent.
+        # A replay of the identical question can lose its response body,
+        # just like a shortened one. Only the last POST can use its own
+        # headers alone. Every earlier refusal must prove a full chat.
         marker = TextTaskService._missing_successor_attempt(row)
-        header_only = (marker and "question" in marker and detail in (None, {})
+        header_only = (row is old and marker is not None and detail in (None, {})
                        and row.get("original_exception_category") == "other")
         exact = (isinstance(detail, dict) and detail.get("code") == "conversation_too_large"
                  and detail.get("message") == _FULL_CHAT
@@ -782,7 +782,8 @@ def _full_chat_http(old):
                     and sent[1]["stage"] == "response_headers_received" and sent[1].get("status_code") == 413)
         if not marker or not marker.get("submitted_at"):
             return False
-        row = TextTaskService._late_413_original_scope(row, short_question="question" in marker)
+        row = TextTaskService._late_413_original_scope(
+            row, short_question="question" in marker, full_chat_replay=header_only)
         if not row:
             return False
     return False

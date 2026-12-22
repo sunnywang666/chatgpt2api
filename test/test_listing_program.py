@@ -6762,6 +6762,9 @@ def answered_length_prefixes():
     "http_early_first", "http_early_second", "http_early_short",
     "http_read_first", "http_read_second", "http_read_short", "http_read_alias", "http_read_drift",
     "http_two_answers", "http_dangling", "http_missing_body", "http_explicit_conflict", "http_last_headers_only",
+    "http_repeat_headers", "http_early_headers_first", "http_late_headers_second",
+    "http_repeat_no_proof", "http_repeat_wrong_header", "http_repeat_conflict",
+    "http_repeat_missing_header", "http_runner_inherited",
     "http_duplicate_id", "http_rebound", "http_output", "http_live_read", "http_wrong_header",
     "registered_original", "registered_target", "registered_missing_catalog",
     "registered_sent", "registered_paused", "registered_released", "registered_lease",
@@ -6871,7 +6874,8 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
                       original_exception_category="http", original_upstream_request_stage="conversation",
                       original_upstream_error={"code":"conversation_too_large","message":program._FULL_CHAT},
                       original_upstream_error_form="detail", _execution_timeline=timeline[:3]+headers)
-        for number in range(1, {"http_one":1, "http_two":2}.get(case,3)):
+        repeat = case.startswith("http_repeat_") or case in {"http_early_headers_first", "http_late_headers_second"}
+        for number in range(1, 2 if repeat else {"http_one":1, "http_two":2}.get(case,3)):
             clock.now += 1
             if number == 2:
                 before["_listing_original_read"] = {"checks": 2, "at": clock.now-1, "checked_both": True}
@@ -6887,9 +6891,27 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
             before.pop("_listing_original_read",None)
         if case=="http_missing_body":
             before["_missing_successor_resume"]["prior"]["_missing_successor_resume"]["prior"].pop("original_upstream_error")
-        if case=="http_last_headers_only":
+        if case=="http_last_headers_only" or repeat:
             before["original_upstream_error"] = {}
             before["original_exception_category"] = "other"
+        if repeat:
+            before["recovery_no_result_reads"] = 3
+            # A replay with no body never proves a second invitation to
+            # shorten the question. Only the original full-chat refusal does.
+            assert not text._late_413_original_scope(before)
+            if case == "http_repeat_no_proof":
+                before["_missing_successor_resume"]["prior"].pop("original_upstream_error")
+            if case == "http_repeat_wrong_header":
+                before["_execution_timeline"][-1] = {**headers[-1], "status_code":429}
+            if case == "http_repeat_conflict":
+                before["original_upstream_error"] = {"code":"invalid_image"}
+            if case == "http_repeat_missing_header":
+                before["_execution_timeline"].pop()
+        if case == "http_runner_inherited":
+            # The last reservation inherited the prior error but the latest
+            # send did not receive its own headers.
+            before.update(original_failure_phase="runner", original_exception_category="other")
+            before["_execution_timeline"].pop()
         if case=="http_explicit_conflict":
             before["original_upstream_error"]={"code":"invalid_image"}
         if case=="http_duplicate_id":
@@ -6906,7 +6928,8 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
             store.write_receipt(db,"text",OWNER,rid,before)
         clock.now += 350
         if case in {"http_missing_body", "http_explicit_conflict", "http_duplicate_id", "http_rebound",
-                    "http_output", "http_live_read", "http_wrong_header"}:
+                    "http_output", "http_live_read", "http_wrong_header", "http_repeat_no_proof",
+                    "http_repeat_wrong_header", "http_repeat_conflict", "http_repeat_missing_header", "http_runner_inherited"}:
             assert not program._length_rejected(before)
             assert not program.recover_waiting_text(text,key,rules=engine)
             assert not pool.claim_next()
@@ -7262,7 +7285,7 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
         return
     assert row(runtime,"text",OWNER,rid)==before
     assert len(reads)==(1 if case=="unavailable" else 2), (delivered.get("error_code"),delivered.get("_attempt_reason"))
-    if case not in {"normal", "no_first_line", "http_one", "http_two", "http_three", "http_last_headers_only"}:
+    if case not in {"normal", "no_first_line", "http_one", "http_two", "http_three", "http_last_headers_only", "http_repeat_headers"}:
         assert sent==[]
         return
     assert sent==[child["request_message_id"]]

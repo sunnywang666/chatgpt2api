@@ -7695,7 +7695,7 @@ class TextTaskService:
         return float(started) if type(started) in (int, float) and math.isfinite(started) else now
 
     @classmethod
-    def _late_413_original_scope(cls, receipt, *, short_question=False):
+    def _late_413_original_scope(cls, receipt, *, short_question=False, full_chat_replay=False):
         """Verify the preceding refusal. A third POST is only an existing shorter question."""
         marker = cls._missing_successor_attempt(receipt)
         if (not marker or marker["state"] != "submitted" or marker.get("result_source") is not None
@@ -7725,7 +7725,7 @@ class TextTaskService:
                 or receipt.get("original_http_status") != 413
                 or receipt.get("original_failure_phase") != "stream_open"
                 or (receipt.get("original_exception_category") != "http"
-                    and not (short_question and receipt.get("original_exception_category") == "other"
+                    and not ((short_question or full_chat_replay) and receipt.get("original_exception_category") == "other"
                              and receipt.get("original_upstream_error") in (None, {})))
                 or receipt.get("original_upstream_request_stage") != "conversation"
                 or receipt.get("_submission_started") is not True or receipt.get("_executing") is not False
