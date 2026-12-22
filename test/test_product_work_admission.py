@@ -344,7 +344,8 @@ def test_queued_discovery_only_decodes_parents_needed_by_this_pass(runtime, monk
     loads = json.loads
 
     def observe(value, *args, **kwargs):
-        if "unrelated-saved-parent" in value:
+        # Count decoded parent records, not the outer list of raw SQL rows.
+        if value.startswith("{") and "unrelated-saved-parent" in value:
             decoded.append(value)
         return loads(value, *args, **kwargs)
 

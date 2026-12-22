@@ -18,7 +18,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
 from services.work_lifecycle import WorkLifecycleError, _blocked, _same_conversation
-from services.task_store import lease_may_be_live
+from services.task_store import TaskStore, lease_may_be_live
 
 
 def _ref(value):
@@ -366,16 +366,13 @@ def current_turn(store, db, owner, source, organization_id, kind, request_id, *,
 
 
 def state_snapshot(store, db, *, keys=None):
-    sql = "SELECT name,value FROM task_runtime WHERE name LIKE 'product_work:%'"
     if keys is None:
-        return {key: json.loads(raw) for key, raw in db.execute(sql)}
+        return TaskStore.dashboard_runtime(db, "product_work:%")
     wanted = [key for key in keys if isinstance(key, str)]
     result = {}
     for offset in range(0, len(wanted), 500):
         page = wanted[offset:offset + 500]
-        placeholders = ",".join("?" for _ in page)
-        for key, raw in db.execute(sql + f" AND name IN ({placeholders})", page):
-            result[key] = json.loads(raw)
+        result.update(TaskStore.dashboard_runtime(db, "product_work:%", keys=page))
     return result
 
 

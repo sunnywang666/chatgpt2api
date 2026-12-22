@@ -1885,7 +1885,7 @@ class AdmissionTests(unittest.TestCase):
         with patch.object(self.store, "_connect", side_effect=traced):
             context.before_send_with_marker()
         scans = [sql.split(" FROM ", 1)[1].split()[0] for sql in queries
-                 if sql.startswith("SELECT rowid,") and "_claim_receipt_projection" in sql]
+                 if "SELECT rowid," in sql and "_claim_receipt_projection" in sql]
         self.assertEqual(scans, ["requests", "image_requests"])
         self.assertTrue(self.read("text", "happy", "one-pass")["_submission_started"])
 
@@ -5758,6 +5758,87 @@ class AdmissionTests(unittest.TestCase):
         writes.assert_not_called()
         self.assertEqual(self.read("text", "happy", "blocked-diagnostic")["waiting"], initial)
 
+    def test_receipt_pages_keep_queued_identity_and_avoid_reopening_every_waiter(self):
+        self.accounts.update_account("fixture-token-0", {"managed_disabled": True}, quiet=True)
+        self.submit("seed")
+        seed = self.read("text", "happy", "seed")
+        keys = set()
+        with self.store.transaction() as db:
+            for i in range(270):
+                rid = f"queued-{i}"
+                key = "product_work:" + rid
+                keys.add(key)
+                self.store.set_runtime(db, key, {"key": key, "state": "active", "members": []})
+                row = {**seed, "request_id": rid, "_sequence": 500 + i,
+                       "client_conversation_id": "isolated-" + rid, "note": "原记录 " + rid}
+                db.execute("INSERT INTO requests VALUES (?,?,?,?)", ("happy", rid, "test-hash", json.dumps(row)))
+            self.store.set_runtime(db, "product_work:other", {"key": "other"})
+            crossings = []
+            def counted(cursor, row):
+                crossings.append(1)
+                return row
+            db.row_factory = counted
+            originals, _ = self.store.recovery_text_snapshot(db)
+            parents = product_work.state_snapshot(self.store, db, keys=keys)
+            active, _ = self.store.send_guard_receipts(db, ("running", "queued", "unknown"))
+            self.assertEqual(set(parents), keys)
+            expected = ["seed", *[f"queued-{i}" for i in range(270)]]
+            self.assertEqual([rid for _, _, rid, _ in originals], expected)
+            self.assertEqual([rid for _, _, rid, _ in active], expected)
+            self.assertEqual(active[-1][3]["note"], "原记录 queued-269")
+            self.assertLess(len(crossings), 50)
+        self.assertIsNone(self.admission.claim_next())
+        with (patch.object(self.store, "read_receipt", wraps=self.store.read_receipt) as reads,
+              patch.object(self.store, "write_receipt", wraps=self.store.write_receipt) as writes):
+            self.assertIsNone(self.admission.claim_next())
+        self.assertLess(reads.call_count, 10)
+        writes.assert_not_called()
+        self.assertIn("admission_diagnostics", self.read("text", "happy", "queued-269")["waiting"])
+
+    def test_changed_waits_keep_canonical_payloads_owner_and_commit_order(self):
+        changes = []
+        originals = {}
+        with self.store.transaction() as db:
+            for i in range(132):
+                kind = ("text", "image")[i % 2]
+                owner, rid = f"org-{i % 4}", f"step-{i // 4}"
+                row = {"owner_id": owner, "id": rid, "request_id": rid, "status": "queued",
+                       "_source": "internal:listing", "_product_work_key": f"product_work:{i}",
+                       "content": "原回复" if kind == "text" else None,
+                       "data": ["原图" * (40000 if i == 65 else 1)], "counter": 2**60 + i}
+                raw = json.dumps(row, ensure_ascii=False)[:-1] + ',"waiting":null,"waiting":{"old":true}}'
+                if kind == "text":
+                    db.execute("INSERT INTO requests VALUES (?,?,?,?)", (owner, rid, "hash", raw))
+                else:
+                    db.execute("INSERT INTO image_requests VALUES (?,?)", (owner + ":" + rid, raw))
+                originals[kind, owner, rid] = row
+                changes.append((kind, owner, rid, {"reasons": ["等待", str(i)], "next_check_at": None}))
+        with patch.object(self.store._local_order, "committed") as notified:
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                with self.store.transaction() as db:
+                    self.store.update_waiting(db, changes)
+                    raise RuntimeError("rollback")
+            notified.assert_not_called()
+            with self.store.transaction() as db:
+                self.assertEqual(self.store.read_receipt(db, *changes[0][:3])["waiting"], {"old": True})
+                queries = []
+                db.set_trace_callback(queries.append)
+                self.store.update_waiting(db, changes)
+                db.set_trace_callback(None)
+                notified.assert_not_called()
+                self.assertLess(len(queries), 20)
+                for kind, owner, rid, waiting in changes:
+                    current = self.store.read_receipt(db, kind, owner, rid)
+                    self.assertEqual(current, {**originals[kind, owner, rid], "waiting": waiting})
+                first = changes[0][:3]
+                self.store.update_waiting(db, [(*first, {"step": 1}), (*first, {"step": 2})])
+                self.assertEqual(self.store.read_receipt(db, *first)["waiting"], {"step": 2})
+            notified.assert_called_once()
+            committed = notified.call_args.args[0]
+            for owner in {o for _, o, _, _ in changes}:
+                self.assertEqual(list(committed[owner, "internal:listing"]),
+                                 [(k, rid) for k, o, rid, _ in changes if o == owner])
+
     def test_full_turn_poll_preserves_wait_until_capacity_or_real_pacing_changes(self):
         self.submit("running")
         running = self.admission.claim_next()
@@ -7951,6 +8032,16 @@ class WriterDiagnosticsTests(unittest.TestCase):
             with self.store.connect() as db:
                 self.assertEqual(db.execute('SELECT receipt FROM requests').fetchone()[0], '{}')
             warning.assert_not_called()
+
+    def test_slow_connection_reports_scope_after_close_without_query_details(self):
+        now = [10.0]
+        with patch.object(logger, "info") as log, patch.object(time, "perf_counter", side_effect=lambda: now[0]):
+            with self.store.connect() as db:
+                db.execute("BEGIN")
+                db.execute("SELECT ? FROM requests", ("private-id",)).fetchone()
+                now[0] += 2
+                log.assert_not_called()
+            log.assert_called_once_with({"event": "task_connection_slow", "caller": "other", "total_ms": 2000.0})
 
     def test_fifo_timeout_and_slow_writer_log_only_safe_metrics(self):
         entered, release = threading.Event(), threading.Event()

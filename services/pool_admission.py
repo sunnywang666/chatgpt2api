@@ -4049,7 +4049,7 @@ class PoolAdmission:
         # The claim projection's leading status expression avoids decoding
         # completed bodies. Read only the parents of those same rows here.
         # The writer later rebuilds the full snapshot for actual allocation.
-        rows = list(self.store.claim_receipts(db, statuses=statuses))
+        rows = list(self.store.claim_receipts(db, statuses=statuses, dashboard=True))
         keys = {r.get("_product_work_key") for _, _, _, r in rows}
         parents = product_work.state_snapshot(self.store, db, keys=keys)
         for item in rows:
@@ -4524,8 +4524,16 @@ class PoolAdmission:
             additional_quota_checks(self.store, db, snapshot, planning_rows, planning_receipts, quota_checks, now)
             product_work.release_quota_waits(self.store, db, product_state, receipts, quota_waits, now=now)
             waiting_active_work_counts = workflow_scheduling.active_work_counts(planning_receipts)
+            # Use the original rows from this writer, not the planner's provisional
+            # account bindings. An unchanged wait needs no second SQLite point read.
+            waiting_rows = {(kind, owner, rid): row for kind, owner, rid, row in receipts
+                            if row.get("status") in ("queued", "not_started")}
+            changed_waits = []
             for deferred in selection.deferred:
-                r = self.store.read_receipt(db, deferred.ref.kind, deferred.ref.owner, deferred.ref.request_id)
+                identity = deferred.ref.kind, deferred.ref.owner, deferred.ref.request_id
+                r = waiting_rows.get(identity)
+                if r is None:
+                    r = self.store.read_receipt(db, *identity)
                 dependency_reason = r.get("_image_thread_waiting_reason") or r.get("_public_previous_waiting_reason")
                 reasons = [dependency_reason] if dependency_reason else list(deferred.reasons)
                 works, clocks = workflow_state
@@ -4570,8 +4578,8 @@ class PoolAdmission:
                 if r.get("_public_previous_waiting"):
                     waiting.update(previous_request_id=r["_previous_request_id"], action="read_original_predecessor")
                 if not _same_waiting_projection(r.get("waiting"), waiting):
-                    r["waiting"] = waiting
-                    self.store.write_receipt(db, deferred.ref.kind, deferred.ref.owner, deferred.ref.request_id, r)
+                    changed_waits.append((*identity, waiting))
+            self.store.update_waiting(db, changed_waits)
             # Publish only metadata scheduling hints; the planner still
             # checks current authority for every claim, including early refill.
             self._quota_checks = quota_checks
