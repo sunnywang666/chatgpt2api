@@ -293,6 +293,71 @@ def resumes_program(store, db, parents, kind, owner, rid, row, texts):
 _ORIGINAL_CHECK_MINUTES = (5, 30, 120, 480)
 
 
+def due_held_image_original(store, db, owner, rid, row, now, *, held=None):
+    """A stopped, unanswered image at the current product step can still arrive late."""
+    from services.generation_completion import original_image_read_blocked
+    from services.pool_admission import _held_listing_turns
+    from services.product_work import current_product_session
+    from services.task_store import image_poll_window
+
+    ended, state = row.get("_attempt_finished_at"), row.get("_completion")
+    key, account = row.get("_product_work_key"), row.get("provider_account_identity")
+    if (type(ended) not in (int, float) or not 0 < ended <= now
+            or not isinstance(state, dict) or state.get("state") != "needs_attention"
+            or state.get("next_at") is not None or state.get("allow_unconfirmed_retry") is not False
+            or state.get("same_request_retry") is not True
+            or any(state.get(k) for k in ("replacement_id", "selected_id", "prepared_input", "quota_history",
+                                          "quota_failover", "read_only_original"))
+            or row.get("status") != "error" or row.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
+            or row.get("_source") != _SOURCE or row.get("id") != rid or row.get("owner_id") != owner
+            or row.get("_route", "chat") != "chat" or row.get("_submission_started") is not True
+            or not row.get("upstream_unfinished") or original_image_read_blocked(row, now)
+            or any(row.get(k) for k in ("_completion_of", "_retired_image_handoff", "_upstream_terminal",
+                    "_forward_protocol", "_image_thread", "_archived_account_exit", "_authoritative_failure_reason",
+                    "data", "result_file_ids", "result_sediment_ids", "_pending_image_result_ids", "_pending_image_output"))
+            or not all(isinstance(row.get(k), str) and row[k].strip() for k in ("client_conversation_id",
+                    "provider_binding_id", "provider_account_identity", "conversation_id", "request_message_id",
+                    "_product_work_key"))):
+        return None
+    if row.get("_listing_program"):
+        if (state.get("reason") != "COMPLETION_SINGLE_OUTPUT_REQUIRED"
+                or row.get("_attempt_reason") not in ("COMPLETION_SINGLE_OUTPUT_REQUIRED", "ORIGINAL_IMAGE_NO_FINAL")
+                or row.get("upstream_submission_started") is not True or row.get("upstream_outcome") != "unknown"):
+            return None
+    elif (state.get("reason") != "COMPLETION_ORIGINAL_END_UNCONFIRMED"
+          or row.get("_attempt_reason") != "ORIGINAL_IMAGE_NO_FINAL" or state.get("bound_retry") is not True
+          or state.get("max_extra_requests") != 0):
+        return None
+    prior = row.get("_listing_original_read", {"checks": 0, "at": ended})
+    if not isinstance(prior, dict):
+        return None
+    count, at = prior.get("checks"), prior.get("at")
+    if (type(count) is not int or not 0 <= count < len(_ORIGINAL_CHECK_MINUTES)
+            or type(at) not in (int, float) or not 0 < at <= now):
+        return None
+    poll, _, _ = image_poll_window(row, now)
+    due = max(ended, at) + _ORIGINAL_CHECK_MINUTES[count] * 60
+    if poll is None or max(due, poll) > now:
+        return None
+    if held is None:
+        held = _held_listing_turns(store, db, key)
+    if held.get((account, key)) != ("image", owner, rid):
+        return None
+    parent = store.runtime(db, key)
+    if (not current_product_session(parent, row) or parent.get("_listing_program") != row.get("_listing_program")
+            or parent["members"][-1].get("step_ref") != (row.get("_product_work") or {}).get("step_ref")):
+        return None
+    if row.get("_listing_program"):
+        program = store.runtime(db, _PROGRAM + key)
+        if (not program or program.get("id") != row["_listing_program"] or program.get("status") != "waiting"
+                or program.get("owner") != owner or not program.get("turns")):
+            return None
+        tail = program["turns"][-1]
+        if (tail.get("kind") != "image" or tail.get("step_ref") != row["_product_work"]["step_ref"]
+                or _turn_ids(tail) != [rid] or tail.get("client", program.get("client")) != row["client_conversation_id"]):
+            return None
+    return count + 1, max(due, poll)
+
 def due_program_original(store, db, owner, rid, row, now):
     """Return the next exact original lookup, never a generation or a new session."""
     from services.pool_admission import unknown_text_result

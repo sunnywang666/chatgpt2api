@@ -2245,6 +2245,12 @@ class ImageTaskService:
                     and updates.get("upstream_outcome") == "generated"):
                 task["_turn_reserved"] = False
                 wake_image_generation = True
+            if (saved_count and task.get("_listing_original_read") and context is not None
+                    and context.kind == "image" and task.get("_claim_id") == context.claim
+                    and updates.get("upstream_outcome") == "generated" and updates.get("upstream_unfinished") is False):
+                # This late reader has finished. Publish its terminal result and
+                # retire its own execution together, even if cleanup never runs.
+                task["_executing"] = False
             # Record the first newly observed qualified IDs atomically. An old
             # receipt or an unrelated status update must not invent this time.
             observed_ids = any(updates.get(field) for field in ("result_file_ids", "result_sediment_ids"))
@@ -2480,6 +2486,8 @@ class ImageTaskService:
         base_url: str = "",
         allow_unrecoverable_retry: bool = False,
         completion_recheck: bool = False,
+        *,
+        _held_original: bool = False,
     ) -> dict[str, Any]:
         """恢复对已超时任务的轮询，额外等待 extra_timeout_secs 秒。"""
         recovery_budget = float(extra_timeout_secs)
@@ -2488,11 +2496,18 @@ class ImageTaskService:
         recovery_deadline = time.monotonic() + max(0.0, recovery_budget)
         owner = _owner_id(identity)
         key = _task_key(owner, _clean(task_id))
-        with self._transaction(task_key=key):
+        with self._transaction(task_key=key) as db:
             task = self._tasks.get(key)
             if task is None:
                 raise ValueError("task not found")
             from services.generation_completion import original_image_read_blocked, read_only_original_state
+            late = None
+            if _held_original:
+                from services.listing_program import due_held_image_original
+                late = self.admission and due_held_image_original(
+                    self.store, db, owner, _clean(task_id), task, self.admission.clock())
+                if not late:
+                    return _public_task(task)
             if (completion_recheck and read_only_original_state(task.get("_completion"))
                     and original_image_read_blocked(task, self.admission.clock() if self.admission else time.time())):
                 return _public_task(task)
@@ -2501,7 +2516,8 @@ class ImageTaskService:
             saved_image = saved_image or bool(pending_image_result_ids(task))
             from services.generation_completion import ended_image_edit_recheck
             explicit_ended_recheck = completion_recheck and ended_image_edit_recheck(task)
-            if task.get("_recovery_suppressed") is True or task.get("_recovery_paused") is True or task.get("_attempt_finished_at") and not saved_image and not explicit_ended_recheck:
+            if (task.get("_recovery_suppressed") is True or task.get("_recovery_paused") is True
+                    or task.get("_attempt_finished_at") and not (saved_image or explicit_ended_recheck or late)):
                 # Keep this endpoint observational while an operator has
                 # explicitly stopped the old recovery path.
                 return _public_task(task)
@@ -2535,7 +2551,7 @@ class ImageTaskService:
             mode = task.get("mode", "generate")
             model = task.get("model", "gpt-image-2")
             arguments = (key, conversation_id, extra_timeout_secs, base_url, dict(identity), mode, model,
-                         bool(allow_unrecoverable_retry), bool(deadline_expired), recovery_deadline)
+                         bool(allow_unrecoverable_retry and not late), bool(deadline_expired and not late), recovery_deadline)
             name = f"image-resume-{_clean(task_id)[:16]}"
             recovery_context = None
             if self.admission is not None:
@@ -2546,6 +2562,10 @@ class ImageTaskService:
                 # receipt. A late or failed launch leaves the original alone.
                 if self.admission._start_worker(name, self._run_claimed_resume, recovery_context, arguments) is None:
                     return _public_task(task)
+                if late:
+                    # Reserve the interval, not an observation. A timeout or
+                    # restart before the GET must not use up the last check.
+                    task["_listing_original_read"] = {"at": self.admission.clock(), "checks": late[0] - 1}
                 # The exact-ID read changes "error" to "running". Preserve
                 # the unknown turn already counted by the scheduler until
                 # the read produces evidence, without reserving a new turn.
@@ -2954,19 +2974,20 @@ class ImageTaskService:
                 persisted_sediment_ids = list(task.get("result_sediment_ids") or []) if task else []
                 pending_ids = pending_image_result_ids(task) if task else {}
                 image_thread = (task or {}).get("_image_thread")
-                expected_parent = (task or {}).get("_image_thread_request_parent")
+                late_listing = bool((task or {}).get("_listing_original_read"))
+                expected_parent = (task or {}).get("parent_message_id" if late_listing else "_image_thread_request_parent")
                 predecessor_message = (task or {}).get("_image_thread_predecessor_message")
                 predecessor_ids = (task or {}).get("_image_thread_predecessor_result_ids")
                 previous = (image_thread or {}).get("previous_task_id")
                 retry_predecessor = (self.store.read_receipt(db, "image", _owner_id(identity), previous)
                                      if previous else None)
             def recovered_parent(backend, result_file_ids, result_sediment_ids):
-                if image_thread:
+                if image_thread or late_listing:
                     return finished_parent(backend._get_conversation(conversation_id), conversation_id,
                         request_message_id, expected_parent=expected_parent,
                         expected_result_ids=result_file_ids + result_sediment_ids,
                         predecessor_request_message_id=predecessor_message,
-                        predecessor_result_ids=predecessor_ids)
+                        predecessor_result_ids=predecessor_ids, require_final=late_listing)
                 return backend.get_conversation_parent_message_id(conversation_id)
             def downloaded_items(backend, files, sediments):
                 # A final conversation read may fail after download. Keep bytes
@@ -3082,7 +3103,14 @@ class ImageTaskService:
                     document = backend._get_conversation(conversation_id)
                     conversation_available = True
                     from services.generation_completion import retry_cursor
-                    self._update_task(key, _retry_cursor=retry_cursor(document, task, kind="image"))
+                    observation = {}
+                    if late_listing:
+                        if (not isinstance(document, dict) or document.get("conversation_id", conversation_id) != conversation_id
+                                or not isinstance(document.get("mapping"), dict)):
+                            raise ImageThreadError("IMAGE_THREAD_UPSTREAM_CHANGED")
+                        observed = task["_listing_original_read"]
+                        observation["_listing_original_read"] = {**observed, "checks": observed["checks"] + 1}
+                    self._update_task(key, _retry_cursor=retry_cursor(document, task, kind="image"), **observation)
                 except Exception as exc:
                     if _upstream_status_code(exc) != 404:
                         raise
@@ -3170,7 +3198,7 @@ class ImageTaskService:
                     strict_ids = None
                     confirmed_final_parent = None
                     extract_records = getattr(backend, "_extract_image_tool_records", None)
-                    if image_thread and callable(extract_records):
+                    if (image_thread or late_listing) and callable(extract_records):
                         records = extract_records(document, request_message_id)
                         files = list(dict.fromkeys(x for record in records for x in record["file_ids"]))
                         sediments = list(dict.fromkeys(x for record in records for x in record["sediment_ids"]))
@@ -3198,6 +3226,9 @@ class ImageTaskService:
                                         predecessor_result_ids=predecessor_ids, require_final=True)
                                 except ImageThreadError:
                                     pass  # A tool leaf may still acquire later assets.
+                    # One sparse GET, never a poll loop or a best-guess current node.
+                    if late_listing and (not confirmed_final_parent or len(set(files + sediments)) != 1):
+                        raise ImagePollTimeoutError("原图尚无可确认的单张终答。", conversation_id)
                     if strict_ids is None and pending_ids and config.image_settle_enabled:
                         # Query before sleeping so a strictly finished original
                         # can proceed immediately. A fallback settle still needs
@@ -3345,7 +3376,8 @@ class ImageTaskService:
             terminal = error_code in {"NO_IMAGE_GENERATED", "content_policy_violation"}
             # A captured image is a download obligation, even if earlier reads
             # exhausted the no-result budget. Keep its retry/cooldown evidence.
-            unrecoverable = qualified_reads >= UNRECOVERABLE_QUALIFIED_READS and not result_captured
+            unrecoverable = (qualified_reads >= UNRECOVERABLE_QUALIFIED_READS and not result_captured
+                             and not current.get("_listing_original_read"))
             recovery_phase = (
                 "download_image_result" if result_captured else "read_image_request"
             )

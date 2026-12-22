@@ -1128,6 +1128,210 @@ def test_twenty_four_started_programs_keep_product_places_across_wait_and_restar
     assert pool.claim_next() is None, "26th product started after only one place was released"
 
 
+def _held_ended_listing_image(runtime, *, legacy=False):
+    from services.generation_completion import GenerationCompletionService
+    from services.work_lifecycle import WorkLifecycleService
+    from test.test_product_work_admission import image_submit
+
+    clock, _, store, pool, text, images = runtime
+    one_slot(runtime)
+    if legacy:
+        image_submit(runtime, "legacy-result", owner=OWNER, source=SOURCE, product=PRODUCT, step="original-image")
+        claim = pool.claim_next()
+    else:
+        begin(runtime)
+        for _ in range(5):
+            series_answer(runtime, next_turn(runtime))
+        claim = next_turn(runtime)
+    assert claim and claim.kind == "image"
+    claim.before_send()
+    original = row(runtime, "image", OWNER, claim.request_id)
+    reason = "COMPLETION_ORIGINAL_END_UNCONFIRMED" if legacy else "COMPLETION_SINGLE_OUTPUT_REQUIRED"
+    finished = clock.now
+    update_receipt(runtime, "image", OWNER, claim.request_id,
+                   status="error", error_code="CONVERSATION_OUTCOME_UNKNOWN", data=[], _claim_until=finished,
+                   upstream_outcome="not_submitted" if legacy else "unknown", upstream_unfinished=True,
+                   upstream_submission_started=not legacy, _submission_started=True, _executing=False, _turn_reserved=False,
+                   _attempt_finished_at=finished, _attempt_reason="ORIGINAL_IMAGE_NO_FINAL" if legacy else reason,
+                   conversation_id=original.get("conversation_id") or "legacy-chat", request_message_id="image-question",
+                   active_attempt_deadline_at=finished, deadline_recovery_started=True, next_poll_at=finished + 5,
+                   _completion={"state": "needs_attention", "reason": reason, "next_at": None, "same_request_retry": True,
+                                "allow_unconfirmed_retry": False, "started_at": finished, "max_extra_requests": int(not legacy),
+                                **({"bound_retry": True} if legacy else {"automatic_failure_retry": True})})
+    completion = GenerationCompletionService(text, images, WorkLifecycleService(text, images, clock=clock), clock=clock)
+    pool.generation_completion = completion
+    return claim.request_id, completion
+
+
+@pytest.mark.parametrize("legacy, result", [(False, "late"), (True, "late"),
+    (False, "not_final"), (False, "foreign"), (False, "other_parent"), (False, "multiple"),
+    (False, "rate_limited"), (True, "not_final")])
+def test_held_ended_image_reads_the_same_late_result_once_and_never_generates(runtime, monkeypatch, legacy, result):
+    from contextlib import nullcontext
+    from services.openai_backend_api import OpenAIBackendAPI
+    from test.test_image_thread_continuity import node, tool_document
+    from unittest.mock import Mock
+    import time
+    import services.image_task_service as image_module
+    from services.account_service import account_service
+    clock, _, store, pool, _, images = runtime
+    rid, completion = _held_ended_listing_image(runtime, legacy=legacy)
+    fake_time = Mock(wraps=time)
+    fake_time.time = clock
+    monkeypatch.setattr(image_module, "time", fake_time)
+    if result == "rate_limited":
+        update_receipt(runtime, "image", OWNER, rid, recovery_no_result_reads=3)
+    before = row(runtime, "image", OWNER, rid)
+    cid = before["conversation_id"]
+    doc, file_id = tool_document(cid, before["request_message_id"], before.get("parent_message_id"))
+    doc["mapping"]["final"] = node("final", "assistant", doc["current_node"], end=True)
+    doc["current_node"] = "final"
+    if result == "not_final":
+        doc["mapping"]["final"]["message"]["end_turn"] = False
+    elif result == "foreign":
+        doc["conversation_id"] = "another-chat"
+    elif result == "other_parent":
+        doc["mapping"][before["request_message_id"]]["parent"] = "another-prompt"
+    elif result == "multiple":
+        parts = doc["mapping"]["image-question-image"]["message"]["content"]["parts"]
+        parts.append({**parts[0], "asset_pointer": "file-service://file_00001111222233334444555566667777"})
+    reads, callbacks, downloads = [], [], []
+
+    class Backend(OpenAIBackendAPI):
+        def __init__(self, **kwargs): pass
+        def _get_conversation(self, conv):
+            reads.append(conv)
+            assert conv == cid
+            if result == "rate_limited" and len(reads) <= 4:
+                error = RuntimeError("come back later")
+                error.status_code, error.retry_after = 429, 3600
+                raise error
+            return doc
+        def _query_backend_tasks(self, **kw): pytest.fail("unrelated task scan")
+        def _poll_image_results(self, *args, **kw): pytest.fail("late result must use only the exact GET")
+        def resolve_conversation_image_urls(self, conv, files, sediments, **kw):
+            assert conv == cid and files == [file_id] and not sediments
+            return ["https://fixture.invalid/late.png"]
+        def download_image_bytes(self, urls):
+            downloads.append(urls)
+            return [IMAGE]
+        def close(self): pass
+
+    def deliver(kind, owner, request_id, fn, receipt):
+        assert (kind, owner, request_id) == ("image", OWNER, rid)
+        callbacks.append(fn)
+        return True
+
+    workers = []
+    monkeypatch.setattr("services.openai_backend_api.OpenAIBackendAPI", Backend)
+    monkeypatch.setattr(account_service, "get_bound_account_identity", lambda key: before["provider_account_identity"])
+    monkeypatch.setattr(account_service, "get_bound_text_access_token", lambda *a, **kw: "fixture")
+    monkeypatch.setattr(account_service, "conversation_binding_lock", lambda *a: nullcontext())
+    monkeypatch.setattr(pool, "_dispatch_original_read", deliver)
+    monkeypatch.setattr(pool, "_start_worker", lambda name, fn, *args: workers.append((fn, args)) or True)
+    pool.recover_one(background=True)
+    assert not callbacks
+    clock.now += 301
+    pool.recover_one(background=True)
+    assert len(callbacks) == 1
+    with ThreadPoolExecutor(max_workers=2) as readers:
+        list(readers.map(lambda _: callbacks[0](OWNER, rid), range(2)))
+    assert len(workers) == 1
+    fn, args = workers.pop()
+    if not legacy and result == "late":
+        # Simulate a lost cleanup write after the image transaction committed.
+        update = pool.update_claim
+        def lose_cleanup(context, **changes):
+            if changes != {"_executing": False}:
+                update(context, **changes)
+        monkeypatch.setattr(pool, "update_claim", lose_cleanup)
+    fn(*args)
+    if result == "rate_limited":
+        for attempt in range(4):
+            failed = row(runtime, "image", OWNER, rid)
+            assert failed["_listing_original_read"] == {"checks": 0, "at": clock.now}
+            assert failed["recovery_retry_after_seconds"] == 3600 and failed["upstream_unfinished"]
+            assert not failed.get("data") and failed["_completion"] == before["_completion"]
+            clock.now += 3599
+            pool.recover_one(background=True)
+            assert len(callbacks) == attempt + 1
+            clock.now += 1
+            pool.recover_one(background=True)
+            assert len(callbacks) == attempt + 2
+            callbacks[-1](OWNER, rid)
+            fn, args = workers.pop()
+            fn(*args)
+    completion.process_one()
+    after = row(runtime, "image", OWNER, rid)
+    assert after["_listing_original_read"] == {"checks": int(result != "foreign"), "at": clock.now}
+    if result not in ("late", "rate_limited"):
+        assert reads == [cid] and not downloads and not after.get("result_file_ids")
+        assert after["status"] == "error" and not after.get("data") and not program.ready_keys(store)
+        assert after["_completion"] == before["_completion"] and after["request_message_id"] == before["request_message_id"]
+        pool.recover_one(background=True)
+        assert len(callbacks) == 1
+        return
+    assert reads == [cid] * (5 if result == "rate_limited" else 1) and len(downloads) == 1
+    assert after["status"] == "success", (after.get("error_code"), after.get("last_recovery_failure"))
+    assert after["parent_message_id"] == "final" and after["result_file_ids"] == [file_id]
+    assert after["_completion"]["selected_id"] == rid
+    assert not after["_completion"].get("replacement_id")
+    for field in ("id", "provider_account_identity", "provider_binding_id", "client_conversation_id",
+                  "conversation_id", "request_message_id", "_input_ref", "request_hash"):
+        assert after[field] == before[field]
+    pool.recover_one(background=True)
+    assert len(callbacks) == len(reads) and not after["_executing"]
+    if not legacy:
+        review = next_turn(runtime)
+        assert review.kind == "text" and row(runtime, "text", OWNER, review.request_id)["parent_message_id"] == "final"
+        series_answer(runtime, review)
+        assert next_turn(runtime) is None
+        assert program.read(store, OWNER, PRODUCT)["state"] == "completed"
+
+
+@pytest.mark.parametrize("change", ["pause", "released", "disabled", "lease", "retry_after", "complete",
+    "replacement", "other_member", "changed_account", "other_step", "no_message", "other_session",
+    "wrong_program", "exhausted", "changed_status"])
+def test_held_ended_image_rechecks_current_product_when_dispatch_is_delayed(runtime, monkeypatch, change):
+    clock, _, store, pool, _, images = runtime
+    rid, _ = _held_ended_listing_image(runtime)
+    clock.now += 301
+    callbacks = []
+    def collect(kind, owner, request_id, callback, _):
+        callbacks.append(callback)
+        return True
+    monkeypatch.setattr(pool, "_dispatch_original_read", collect)
+    pool.recover_one(background=True)
+    assert len(callbacks) == 1
+    with store.transaction() as db:
+        image = store.read_receipt(db, "image", OWNER, rid)
+        key = image["_product_work_key"]
+        parent = store.runtime(db, key)
+        if change == "pause": parent["admission_control"]["state"] = "paused"
+        if change == "released": parent["admission_control"]["slot_held"] = False
+        if change == "disabled": image["_recovery_suppressed"] = True
+        if change == "lease": image["_claim_until"] = clock.now + 60
+        if change == "retry_after":
+            image.update(recovery_retry_after_seconds=3600, next_poll_at=clock.now + 2400,
+                         recovery_error_code="RECOVERY_RATE_LIMITED")
+        if change == "complete": image["_completion"]["selected_id"] = rid
+        if change == "replacement": image["_completion"]["replacement_id"] = "someone"
+        if change == "other_member": parent["members"][-1]["request_id"] = "other"
+        if change == "changed_account": image["provider_account_identity"] = "different"
+        if change == "other_step": image["_product_work"]["step_ref"] = "other-step"
+        if change == "no_message": image["request_message_id"] = ""
+        if change == "other_session": image["client_conversation_id"] = "foreign"
+        if change == "wrong_program": image["_listing_program"] = "another"
+        if change == "exhausted": image["_listing_original_read"] = {"checks": 4, "at": clock.now - 1}
+        if change == "changed_status": image["status"] = "running"
+        store.set_runtime(db, key, parent)
+        store.write_receipt(db, "image", OWNER, rid, image)
+    before = row(runtime, "image", OWNER, rid)
+    monkeypatch.setattr(pool, "_start_worker", lambda *args: pytest.fail("must recheck before a GET"))
+    callbacks[0](OWNER, rid)
+    assert row(runtime, "image", OWNER, rid) == before
+
+
 def test_no_ten_second_handoff_between_text_image_and_review_and_release_on_completion(runtime):
     pool = one_slot(runtime)
     begin(runtime)

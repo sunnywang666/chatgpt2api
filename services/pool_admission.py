@@ -2106,7 +2106,18 @@ class PoolAdmission:
             from services.text_task_service import TextTaskService
             rows = []
             for row in receipts:
-                kind, _, _, receipt = row
+                kind, owner, request_id, receipt = row
+                if (background and kind == "image" and receipt.get("_attempt_finished_at")
+                        and held_turns and self.listing_executor is not None):
+                    from services.listing_program import due_held_image_original
+                    check = due_held_image_original(self.store, db, owner, request_id, receipt, now, held=held_turns)
+                    if check:
+                        def read_held_image(o, rid):
+                            return self.listing_executor.images.resume_poll(
+                                {"id": o, "role": "user"}, rid, _held_original=True)
+                        candidates.setdefault((kind, owner, request_id), (
+                            kind, owner, request_id, read_held_image, receipt, check[1]))
+                        continue
                 if (receipt.get("status") not in {"unknown", "failed", "error"}
                         and not (kind == "text" and TextTaskService._completed_reserved_original_recheck(receipt, now))):
                     continue
