@@ -249,7 +249,7 @@ jobs:
             test/test_product_compact_successor.py \
             test/test_listing_program.py \
             test/test_listing_program_adoption.py \
-            test/test_completed_image_continuation.py &
+            test/test_ci_fallback_workflow.py &
           admission_pid=$!
           run_suite recovery \
             test/test_product_fairness.py \
@@ -308,7 +308,7 @@ jobs:
             test/test_conversation_continuation.py \
             test/test_recovery_scan_progress.py \
             test/test_reconcile_queued_successor.py \
-            test/test_ci_fallback_workflow.py \
+            test/test_completed_image_continuation.py \
             test/test_ci_fallback_observer.py \
             test/test_external_image_access.py \
             test/test_image_retained_summary.py \

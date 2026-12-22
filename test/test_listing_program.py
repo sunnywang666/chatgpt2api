@@ -6746,6 +6746,15 @@ def test_twenty_five_saved_rounds_and_one_clarification_recheck_without_submissi
     assert program.certificate(store,OWNER,PRODUCT)['state']=='skipped'
 
 
+@pytest.fixture(scope="module")
+def answered_length_prefixes():
+    """Build the same 11 saved replies once per media variant. Never share a live task store."""
+    snapshots = {}
+    yield snapshots
+    for database, _, _ in snapshots.values():
+        database.close()
+
+
 @pytest.mark.parametrize("case", [
     "normal", "no_first_line", "unavailable", "late", "late_complete", "branch", "changed_answer",
     "not_held", "no_refusal", "departed", "already_saved",
@@ -6761,7 +6770,9 @@ def test_twenty_five_saved_rounds_and_one_clarification_recheck_without_submissi
     "registered_pause_race", "registered_answer_race", "registered_concurrent",
     "shared_turns", "shared_mixed", "shared_wrong_digest", "shared_other_file", "shared_changed_request",
 ])
-def test_length_refusal_continues_only_the_unanswered_clarification(runtime, monkeypatch, bound_chat, case):
+def test_length_refusal_continues_only_the_unanswered_clarification(
+    runtime, monkeypatch, bound_chat, case, answered_length_prefixes,
+):
     """SSE refusal of the one follow-up: 11 historical turns remain evidence, no resend."""
     import json, uuid
     from services.account_service import account_service
@@ -6793,18 +6804,34 @@ def test_length_refusal_continues_only_the_unanswered_clarification(runtime, mon
         return {"state": "next", "step": {"stage": "diagnose", "stepId": "source-facts:clarify",
                   "images": [], "prompt": "Using the original evidence, return the missing SKU judgments."}}
     pool.listing_executor = program.ListingExecutor(text, images, engine)
-    begin(runtime)
-    claims=[]
-    for n in range(11):
-        claim=next_turn(runtime, engine)
-        assert claim and claim.request_id == ids[n]
-        claims.append(claim.request_id)
-        series_answer(runtime, claim, last_answer if n==10 else f"本批次 {n+1} 已保存的原判断。")
+    if sample not in answered_length_prefixes:
+        import sqlite3
+        begin(runtime)
+        for n in range(11):
+            claim = next_turn(runtime, engine)
+            assert claim and claim.request_id == ids[n]
+            series_answer(runtime, claim, last_answer if n == 10 else f"本批次 {n+1} 已保存的原判断。")
+        snapshot = sqlite3.connect(":memory:")
+        with store.connect() as db:
+            db.backup(snapshot)
+        inputs = {f.name: f.read_bytes() for f in store.input_dir.iterdir()}
+        answered_length_prefixes[sample] = snapshot, inputs, clock.now
+    else:
+        snapshot, inputs, clock.now = answered_length_prefixes[sample]
+        with store.connect() as db:
+            snapshot.backup(db)
+        store.input_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for name, data in inputs.items():
+            path = store.input_dir / name
+            with path.open("xb") as file:
+                file.write(data)
+            path.chmod(0o600)
     key, = program.ready_keys(store)
     with store.connect() as db:
         state = store.runtime(db, program._PROGRAM+key)
         saved = program._verify_chain(store, db, key, state)
     assert len(saved)==11 and all(x["status"]=="succeeded" for x in saved)
+    assert [x["request_id"] for x in saved] == ids
     assert len({x["provider_account_identity"] for x in saved})==1
     assert {x["conversation_id"] for x in saved}=={"first-chat"}
     for n, prior in enumerate(saved):
