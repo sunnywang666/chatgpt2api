@@ -1469,16 +1469,35 @@ class TaskStore:
                           f"WHERE owner=? AND ? IN ({refs}) LIMIT 1", (owner, original_id)).fetchone() is not None
 
     @staticmethod
+    def text_successors(db, owner, original_id, *, include_fallback=False, with_receipts=False, exclude_id=None):
+        # Match against the existing expression index, including finished
+        # children. Only read the stored bodies of the matching children.
+        match = f"{_SUCCESSOR_PARENT}=?"
+        args = [owner, original_id]
+        if include_fallback:
+            match = f"({match} OR {_SUCCESSOR_FALLBACK}=?)"
+            args.append(original_id)
+        if exclude_id is not None:
+            match += " AND id<>?"
+            args.append(exclude_id)
+        source = f"FROM requests INDEXED BY requests_claim_receipt_projection WHERE owner=? AND {match}"
+        if with_receipts:
+            return db.execute(f"SELECT id,request_hash,receipt FROM requests WHERE rowid IN (SELECT rowid {source})",
+                              args)
+        return db.execute(f"SELECT id {source}", args)
+
+    @staticmethod
+    def queued_image_continuations(db, owner, image_id):
+        return db.execute(
+            "SELECT receipt FROM requests WHERE rowid IN ("
+            "SELECT rowid FROM requests INDEXED BY requests_claim_receipt_projection WHERE owner=? AND "
+            f"json_extract({_CLAIM_METADATA},'$.continue_before_queued_image_id')=?)",
+            (owner, image_id),
+        )
+
+    @staticmethod
     def sole_text_successor(db, owner, original_id):
-        # Check for competing children in the covering index. Fetch full text
-        # only for the one matching child, never for unrelated receipts.
-        metadata = _CLAIM_METADATA
-        rows = db.execute(
-            "SELECT id FROM requests INDEXED BY requests_claim_receipt_projection WHERE owner=? AND "
-            f"(json_extract({metadata},'$._supersedes_request_id')=? OR "
-            f"json_extract({metadata},'$._codex_fallback_of')=?) LIMIT 2",
-            (owner, original_id, original_id),
-        ).fetchall()
+        rows = TaskStore.text_successors(db, owner, original_id, include_fallback=True).fetchmany(2)
         if len(rows) == 1:
             return db.execute("SELECT id,request_hash,receipt FROM requests WHERE owner=? AND id=?",
                               (owner, rows[0][0])).fetchone()

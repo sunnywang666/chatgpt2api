@@ -1705,6 +1705,12 @@ class ImageTaskService:
             thread.start()
         return _public_task(task)
 
+    def _image_snapshot(self, key: str) -> dict[str, Any]:
+        """Read this task's committed state without occupying the task writer."""
+        with self.store.connect() as db:
+            row = db.execute("SELECT receipt FROM image_requests WHERE task_key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else {}
+
     def _run_task(
         self,
         key: str,
@@ -1713,13 +1719,12 @@ class ImageTaskService:
         identity: dict[str, object],
         model: str,
     ) -> None:
-        with self._transaction():
-            original = self._tasks.get(key) or {}
-            payload = {**payload, **{k: original[k] for k in ("_requested_account_ref", "_requested_account_identity") if original.get(k)}}
-            handoff = original.get("_image_account_handoff")
-            if handoff:
-                payload = {**payload, **{k: original[k] for k in (
-                    "provider_binding_id", "provider_account_identity", "client_conversation_id") if original.get(k)}}
+        original = self._image_snapshot(key)
+        payload = {**payload, **{k: original[k] for k in ("_requested_account_ref", "_requested_account_identity") if original.get(k)}}
+        handoff = original.get("_image_account_handoff")
+        if handoff:
+            payload = {**payload, **{k: original[k] for k in (
+                "provider_binding_id", "provider_account_identity", "client_conversation_id") if original.get(k)}}
         marker = original.get("_confirmed_terminal_successor")
         if marker and marker.get("proof_kind") != "bounded_no_image":
             # This fresh exact-chat read only checks a terminated image attempt.
@@ -1806,10 +1811,9 @@ class ImageTaskService:
                 with self._slot_condition:
                     self._slot_condition.wait(timeout=0.1)
         started = time.time()
-        with self._transaction():
-            current = self._tasks.get(key) or {}
-            active_started_at = current.get("active_attempt_started_at")
-            active_deadline_at = current.get("active_attempt_deadline_at")
+        current = self._image_snapshot(key)
+        active_started_at = current.get("active_attempt_started_at")
+        active_deadline_at = current.get("active_attempt_deadline_at")
         # Shared external routes can swap handlers and therefore do not infer
         # coverage from their normalized payload. Their receipt changes only
         # when the active bound-Chat attempt propagates an explicit marker.
@@ -1824,9 +1828,7 @@ class ImageTaskService:
         if submission_boundary_covered:
             self._update_task(key, upstream_submission_started=False)
         self._update_task(key, status=TASK_STATUS_RUNNING, error="")
-        with self._transaction():
-            task = self._tasks.get(key) or {}
-            request_message_id = _clean(task.get("request_message_id"))
+        request_message_id = _clean(self._image_snapshot(key).get("request_message_id"))
         if not request_message_id:
             request_message_id = str(uuid.uuid4())
             self._update_task(key, request_message_id=request_message_id)
@@ -1859,10 +1861,9 @@ class ImageTaskService:
 
         def start_active_attempt() -> float:
             nonlocal active_started_at, active_deadline_at
-            with self._transaction():
-                current = self._tasks.get(key) or {}
-                saved_start = current.get("active_attempt_started_at")
-                saved_deadline = current.get("active_attempt_deadline_at")
+            current = self._image_snapshot(key)
+            saved_start = current.get("active_attempt_started_at")
+            saved_deadline = current.get("active_attempt_deadline_at")
             if (
                 not isinstance(saved_start, (int, float))
                 or isinstance(saved_start, bool)
@@ -1892,13 +1893,13 @@ class ImageTaskService:
             nonlocal active_deadline_at
             if seconds <= 0 or active_deadline_at is None:
                 return
-            with self._transaction():
+            with self._transaction(task_key=key):
                 current = self._tasks.get(key) or {}
                 deadline = current.get("active_attempt_deadline_at")
                 if not isinstance(deadline, (int, float)) or deadline <= 0:
                     return
                 active_deadline_at = float(deadline) + seconds
-                self._update_task(key, active_attempt_deadline_at=active_deadline_at,
+                self._update_task(key, save_only_current=True, active_attempt_deadline_at=active_deadline_at,
                                   active_local_pacing_wait_secs=float(current.get("active_local_pacing_wait_secs") or 0) + seconds)
             progress_callback.active_deadline_at = active_deadline_at
             progress_callback.local_pacing_wait_secs = float(getattr(progress_callback, "local_pacing_wait_secs", 0)) + seconds
@@ -2031,8 +2032,7 @@ class ImageTaskService:
             if failure_phase == "handler_operation":
                 failure_phase = handler_failure_phase
             error_message = str(exc) or "image task failed"
-            with self._transaction():
-                current = dict(self._tasks.get(key) or {})
+            current = self._image_snapshot(key)
             account_email = _clean(getattr(exc, "account_email", ""))
             conversation_id = _clean(
                 getattr(exc, "conversation_id", "") or current.get("conversation_id")
@@ -2891,7 +2891,7 @@ class ImageTaskService:
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        with self._transaction():
+        with self._transaction(task_key=key):
             current = self._tasks.get(key) or {}
             actual = {"conversation_id": _clean(current.get("conversation_id")),
                       "request_message_id": _clean(current.get("request_message_id")),
@@ -2899,7 +2899,8 @@ class ImageTaskService:
                       "sediment_ids": list(current.get("result_sediment_ids") or [])}
             if actual != coverage:
                 raise AdmissionLost("original image output coverage changed")
-            self._update_task(key, _pending_image_output={"output_ref": ref, "coverage": coverage})
+            self._update_task(key, save_only_current=True,
+                              _pending_image_output={"output_ref": ref, "coverage": coverage})
 
     def _run_resume_poll(self, key, conversation_id, extra_timeout_secs, base_url, identity,
                          mode, model, allow_unrecoverable_retry, deadline_expired,

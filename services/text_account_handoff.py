@@ -9,6 +9,8 @@ import hashlib
 import json
 import math
 
+from services.task_store import TaskStore
+
 
 PROTOCOL = "text-account-handoff-v1"
 FIELD = "_text_account_handoff"
@@ -329,9 +331,7 @@ def exhausted_prior_child(store, db, owner, original_id, now, *, historical=Fals
     from services.conversation_binding_service import ConversationBindingError
     from services.text_task_service import TextTaskService
 
-    rows = db.execute("SELECT id,request_hash,receipt FROM requests WHERE owner=? AND "
-                      "json_extract(receipt,'$._supersedes_request_id')=?",
-                      (owner, original_id)).fetchall()
+    rows = TaskStore.text_successors(db, owner, original_id, with_receipts=True).fetchall()
     if len(rows) not in {1, 2}:
         return None
     try:
@@ -555,9 +555,7 @@ def _retired_review_proven(store, db, parent, root, first, active_id, now):
                    for item, row in zip(retired, (root, first)))
             or not order_link(root, first) or first[FIELD].get("expected_product_work_version") != parent.get("version", 1)
             or _redo_sent_count(first) != 1 or root.get("_supersedes_request_id")
-            or db.execute("SELECT id FROM requests WHERE owner=? AND "
-                          "json_extract(receipt,'$._supersedes_request_id')=?",
-                          (owner, root_id)).fetchall() != [(first_id,)]):
+            or TaskStore.text_successors(db, owner, root_id).fetchall() != [(first_id,)]):
         return False
     from services.text_task_service import TextTaskService
     try:
@@ -619,9 +617,8 @@ def _prior_redo_sends(store, db, owner, original, parent, now, *, historical=Fal
         return _copy_redo_sends(_copy_send_chain(store, db, parent, original), now)
     if _prior_copy_step(root):
         return _copy_redo_sends(_copy_send_chain(store, db, parent, original), now)
-    siblings = db.execute("SELECT id,receipt FROM requests WHERE owner=? AND "
-        "json_extract(receipt,'$._supersedes_request_id')=?", (owner, root_id)).fetchall()
-    first = [json.loads(raw) for request_id, raw in siblings
+    siblings = TaskStore.text_successors(db, owner, root_id, with_receipts=True).fetchall()
+    first = [json.loads(raw) for request_id, _, raw in siblings
              if request_id != original.get("request_id")]
     if len(first) > 1 or first and (isinstance(first[0].get(FIELD), dict)
             or not exhausted_prior_child(store, db, owner, root_id, now, historical=True)):
@@ -728,12 +725,8 @@ def exhausted_listing_handoff_failure(store, db, parent, now, *, rejected_copy=N
                     or any(not isinstance(r.get("conversation_id"), str) for r in (root, predecessor, final))
                     or len({r["conversation_id"] for r in (root, predecessor, final)}) != 3
                     or not gallery_history(store, db, parent, root, predecessor, now)
-                    or db.execute("SELECT id FROM requests WHERE owner=? AND "
-                                  "json_extract(receipt,'$._supersedes_request_id')=?",
-                                  (owner, predecessor_id)).fetchall() != [(final_id,)]
-                    or db.execute("SELECT 1 FROM requests WHERE owner=? AND "
-                                  "json_extract(receipt,'$._supersedes_request_id')=?",
-                                  (owner, final_id)).fetchone()):
+                    or TaskStore.text_successors(db, owner, predecessor_id).fetchall() != [(final_id,)]
+                    or TaskStore.text_successors(db, owner, final_id).fetchone()):
                 return None
             chain = [root, predecessor, final]
         elif not first:
@@ -1219,9 +1212,7 @@ def source(store, db, owner, original_id, now, *, input_hash=None, mode=None,
                                         historical=allow_late_original, active_id=gallery_child_id)
         if prior_sends is None or prior_sends >= 2:
             reject("CHAT_ACCOUNT_HANDOFF_PRODUCT_CONFLICT")
-        prior = db.execute("SELECT id FROM requests WHERE owner=? AND "
-            "json_extract(receipt,'$._supersedes_request_id')=?",
-            (owner, original_id)).fetchall()
+        prior = TaskStore.text_successors(db, owner, original_id).fetchall()
         exhausted = exhausted_prior_child(store, db, owner, original_id, now,
                                           historical=allow_late_original)
         if (len(prior) > (2 if exhausted else 1)
@@ -1511,9 +1502,7 @@ def gallery_history(store, db, parent, original, child, now):
         if (not order_link(original, child) or marker.get("mode") != UNAVAILABLE_SESSION_MODE
                 or marker.get("expected_product_work_version") != parent.get("version", 1)
                 or original.get("_product_work_key") != parent["key"]
-                or db.execute("SELECT id FROM requests WHERE owner=? AND "
-                              "json_extract(receipt,'$._supersedes_request_id')=?",
-                              (owner, rid)).fetchall() != [(child["request_id"],)]):
+                or TaskStore.text_successors(db, owner, rid).fetchall() != [(child["request_id"],)]):
             return
         digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, rid)).fetchone()[0]
         retained = store.load_input(original["_input_ref"])
@@ -1642,9 +1631,7 @@ def validate(store, db, owner, child, now, *, body=None, registering=False,
             reject("CHAT_ACCOUNT_HANDOFF_ORIGINAL_CHANGED")
     if not order_link(old, child):
         reject()
-    children = db.execute("SELECT id FROM requests WHERE owner=? AND "
-                          "json_extract(receipt,'$._supersedes_request_id')=?",
-                          (owner, original_id)).fetchall()
+    children = TaskStore.text_successors(db, owner, original_id).fetchall()
     exhausted = (exhausted_prior_child(store, db, owner, original_id, now,
         historical=switched)
         if unavailable else None)

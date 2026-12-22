@@ -260,7 +260,7 @@ def test_execution_rechecks_original_and_never_sends_after_drift(retry):
     assert read(service, "N")["error_code"] == "CHAT_UNSENT_RETRY_ORIGINAL_CHANGED"
 
 
-def test_send_guard_rechecks_original_after_run_validation_before_post(retry):
+def test_send_guard_rechecks_original_after_run_validation_before_post(retry, monkeypatch):
     service, admission, store, _, _, envelope, sent, _, _ = retry
     service.submit("owner", envelope, source=SOURCE)
 
@@ -276,7 +276,21 @@ def test_send_guard_rechecks_original_after_run_validation_before_post(retry):
     service.runner = pause_between_run_and_send
     context = admission.claim_next()
     assert context and context.request_id == "N"
+    validated = []
+    prepare = service._unsent_retry_body
+
+    def check_preparation(*args, **kwargs):
+        # Checking retained input must not reserve the writer needed by a
+        # concurrent heartbeat. The real send guard still checks P below.
+        with store.connect(busy_timeout_secs=0.1) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.rollback()
+        validated.append(True)
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_unsent_retry_body", check_preparation)
     admission.execute(context)
+    assert validated == [True]
     assert sent == []
     assert read(service, "N")["upstream_outcome"] == "not_sent"
 
