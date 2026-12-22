@@ -1578,7 +1578,11 @@ def waiting_text_keys(store):
             "AND nullif(json_extract(r.receipt,'$.provider_account_identity'),'') IS NOT NULL "
             "AND nullif(json_extract(r.receipt,'$.provider_binding_id'),'') IS NOT NULL "
             "OR (json_extract(r.receipt,'$.status')='failed' "
-            "AND json_type(r.receipt,'$._missing_successor_resume') IS NULL AND ("
+            "AND (json_type(r.receipt,'$._missing_successor_resume') IS NULL OR ("
+            "json_extract(r.receipt,'$._missing_successor_resume.state')='submitted' "
+            "AND json_type(r.receipt,'$._missing_successor_resume.prior._missing_successor_resume') IS NULL "
+            "AND json_type(r.receipt,'$._listing_original_read.checked_both')='true' "
+            "AND json_extract(t.value,'$.turns[#-1].step')='source-facts:clarify')) AND ("
             "json_extract(r.receipt,'$.original_http_status')=413 "
             "AND json_extract(r.receipt,'$.recovery_reason')='REQUEST_MESSAGE_NOT_FOUND' "
             "AND json_extract(r.receipt,'$._attempt_reason')='ORIGINAL_REQUEST_MESSAGE_NOT_FOUND' "
@@ -1688,7 +1692,81 @@ def _rejected_screen(text, key, state, old):
     return True
 
 
-def _rejected_clarification(text, key, state, old):
+def _shorter_question(text, key, state, old, step, rules):
+    """Ask the existing calculator for its current form of the same question.
+
+    Only a text-only legacy question repeating the entire SKU list can shrink.
+    The original descriptors and all saved replies stay untouched. No model
+    or network market lookup is part of this calculation.
+    """
+    from services.listing_sequence import _object
+    turns = state["turns"]
+    prompt = _object(step["prompt"])
+    if (not rules or set(prompt) != {"task", "context", "rules", "required", "responseRule"}
+            or prompt["task"] != "direct_listing_procurement_complete_original_answer"
+            or not isinstance(prompt["required"], list) or not prompt["required"]
+            or len(turns) != len(state["procurement_turns"]) + 1 or not _all_original_batches(state)
+            or "market" in state or any(t.get("quota_ids") for t in turns)):
+        return None
+    store = text.store
+    prefix = {**state, "turns": turns[:-1]}
+    with store.connect() as db:
+        db.execute("BEGIN")
+        if (store.runtime(db, _PROGRAM + key) != state
+                or not current_waiting_text(store, db, state["owner"], turns[-1]["rid"], old)):
+            return None
+        rows = _verify_chain(store, db, key, prefix)
+    if any(not row.get(k) or row[k] != old.get(k) for row in rows
+           for k in ("provider_binding_id", "provider_account_identity", "client_conversation_id", "conversation_id")):
+        return None
+    envelope = store.load_input(state["input"])
+    _require(_digest(envelope) == state["digest"] and envelope["product_ref"] == state["ref"]
+             and envelope["program_id"] == state["id"])
+    receipts = _history(store, key, prefix, rows, {}, rules)
+    result = rules("next", _evidence(store, state, envelope, receipts, _now()))
+    answer = result.get("step") if isinstance(result, dict) and result.get("state") == "next" else None
+    if (not isinstance(answer, dict) or not isinstance(answer.get("prompt"), str)
+            or {**answer, "prompt": step["prompt"]} != step):
+        return None
+    compact = _object(answer["prompt"])
+    if (set(compact) == {"task", "context", "responseRule"}
+            and all(compact[k] == prompt[k] for k in ("task", "context"))
+            and isinstance(compact["responseRule"], str) and compact["responseRule"].strip()
+            and len(answer["prompt"].encode()) < len(step["prompt"].encode())):
+        return answer["prompt"], rows[-1]
+    return None
+
+
+def prepared_short_question(text, owner, rid, row, body):
+    """Rebuild the same short form on execution, including after a restart."""
+    key = row["_product_work_key"]
+    marker = row["_missing_successor_resume"]
+    prior = marker["prior"]
+    if (not text._unsent_missing_successor(row) or not text._rejected_question_pair(prior)
+            or body.get("product_work") != prior["_product_work"]
+            or any(body.get(k) != prior.get(k) or not body.get(k) for k in (*_CURSOR, "client_conversation_id"))):
+        return None
+    with text.store.connect() as db:
+        state = text.store.runtime(db, _PROGRAM + key)
+        h = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, rid)).fetchone()
+    if not h or not state or state.get("status") != "waiting" or state["turns"][-1]["rid"] != rid:
+        return None
+    tail = state["turns"][-1]
+    step = text.store.load_input(tail["descriptor"])
+    retained = text.store.load_input(prior["_input_ref"])
+    if (_digest(step) != tail["descriptor_digest"] or step["stepId"] != _CLARIFY or step.get("images")
+            or retained.get("messages") != body.get("messages")
+            or body["messages"] != [{"role": "user", "content": _prompt_parts(step["prompt"], [])}]
+            or text._submission_identity(owner, retained) != (rid, h[0])):
+        return None
+    confirmed = _shorter_question(text, key, state, row, step, getattr(text.admission.listing_executor, "rules", None))
+    if not confirmed or confirmed[0] != marker.get("question") or confirmed[1]["parent_message_id"] != body["parent_message_id"]:
+        return None
+    return {**body, "messages": [{"role": "user", "content": _prompt_parts(confirmed[0], [])}],
+            "_rejected_question_parent": confirmed[1]["content"]}
+
+
+def _rejected_clarification(text, key, state, old, rules=None):
     """A rejected clarification is the same pending step, never another product or question."""
     from services.account_exit import _key as archive_key
 
@@ -1696,12 +1774,14 @@ def _rejected_clarification(text, key, state, old):
     tail = turns[-1]
     rid = tail["rid"]
     reads = old.get("recovery_no_result_reads")
+    twice = "_missing_successor_resume" in old
     if (len(turns) < 2 or tail.get("step") != _CLARIFY or tail.get("stage") != "diagnose"
             or tail.get("quota_ids") or old.get("request_id") != rid or old.get("_product_work_key") != key
             or not text._stopped_missing_successor(old)
             or not text._workbench_derived_mode_eligible(old, "413_request_missing", text._now())
             or type(reads) is not int or reads < text.UNRECOVERABLE_QUALIFIED_READS
-            or "_missing_successor_resume" in old
+            or twice and not text._rejected_question_pair(old)
+            or not text._recovery_due(old, text._now())
             or any(old.get(k) for k in ("_claim_id", "recovery_claim_id", "_recovery_claim_id", "_text_account_handoff",
                      "_supersedes_request_id", "_archived_account_exit", "_send_hold", "_upstream_terminal",
                      "_turn_end_evidence", "content", "result", "data", "result_file_ids", "result_sediment_ids",
@@ -1709,7 +1789,7 @@ def _rejected_clarification(text, key, state, old):
         return False
     timeline = old["_execution_timeline"]
     if (not all(isinstance(e, dict) for e in timeline)
-            or sum(e.get("stage") == "send_call_started" for e in timeline) != 1
+            or sum(e.get("stage") == "send_call_started" for e in timeline) != (2 if twice else 1)
             or any(e.get("stage") in ("first_output", "artifact_saved") for e in timeline)):
         return False
     # Only this text-only prompt may be reused. No attachment or earlier
@@ -1724,6 +1804,9 @@ def _rejected_clarification(text, key, state, old):
             or any(body.get(k) != old.get(k) or not body.get(k) for k in (*_CURSOR, "client_conversation_id"))
             or old.get("_submission_parent_message_id") not in (None, body["parent_message_id"])):
         return False
+    prompt = _shorter_question(text, key, state, old, step, rules) if twice else None
+    if twice and not prompt:
+        return False
     with store.transaction() as db:
         row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?", (owner, rid)).fetchone()
         if (not row or json.loads(row[1]) != old or text._submission_identity(owner, body) != (rid, row[0])
@@ -1735,11 +1818,11 @@ def _rejected_clarification(text, key, state, old):
         prior = _verify_chain(store, db, key, {**state, "turns":turns[:-1]})[-1]
         if any(prior.get(k) != body[k] for k in (*_CURSOR, "client_conversation_id")):
             return False
-        text._reserve_missing_message(db, owner, rid, old)
+        text._reserve_missing_message(db, owner, rid, old, question=prompt[0] if prompt else None)
     return True
 
 
-def recover_waiting_text(text, key):
+def recover_waiting_text(text, key, *, rules=None):
     """Move an unsent turn inside the pool. The caller never chooses an account."""
     store = text.store
     if text.admission._stop.is_set():
@@ -1767,7 +1850,7 @@ def recover_waiting_text(text, key):
     if state and len(ids) == 1 and old and old.get("status") == "failed" and not archived:
         if tail["step"] == "source-facts-batch:1":
             return _rejected_screen(text, key, state, old)
-        return _rejected_clarification(text, key, state, old)
+        return _rejected_clarification(text, key, state, old, rules)
     if state and len(ids) == 1 and old and old.get("status") == "succeeded":
         # A final may be saved after the startup pass or while the original
         # sender is still retiring. Reuse the same local notification once
@@ -2009,7 +2092,7 @@ class ListingExecutor:
                 # A read-only model check did not free or claim a place.
                 # Saved replies notify this executor on commit. A registered
                 # handoff needs ordinary admission immediately.
-                wake_admission = recover_waiting_text(self.text, key)
+                wake_admission = recover_waiting_text(self.text, key, rules=self.rules)
                 delay = 5
                 if wake_admission and admission.listing_executor is self and admission._thread is not None:
                     admission.continue_held(key)
