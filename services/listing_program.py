@@ -157,28 +157,35 @@ def incomplete_procurement_keys(store):
             "ORDER BY t.rowid DESC", (len(_PROGRAM) + 1, _MISSING_DECISION, _MISSING_DECISION, _INCOMPLETE_CONTENT))]
 
 
-def _current(store, db, key, state, *, reservation_account=None):
-    """Recheck ownership on both sides of any slow, read-only computation."""
+def _current_rows(store, db, key, state, *, reservation_account=None):
+    """Return the checked history for this snapshot. Only reservations need just the tail."""
     if not state or state.get("status") != "ready":
-        return False
+        return None
     parent = store.runtime(db, key)
     if not state["turns"]:
-        return parent is None and reservation_account is None
+        return [] if parent is None and reservation_account is None else None
     if (not parent or parent.get("owner") != state["owner"] or parent.get("source") != _SOURCE
             or parent.get("state") != "active" or parent.get("_listing_program") != state["id"]
             or parent.get("fairness") != state["fairness"]
             or admission_control(parent)["state"] != "active"
             or parent.get("members", []) != _program_members(state)):
-        return False
+        return None
     tail = state["turns"][-1]
     last = parent["members"][-1]
     if (last["kind"], last["request_id"], last["step_ref"]) != (tail["kind"], _turn_ids(tail)[-1], tail["step_ref"]):
-        return False
+        return None
     row = _turn_result(store, db, key, state, tail)
     if not _finished(row, tail["kind"], key, state, tail):
-        return False
-    return (reservation_account is None or (row["provider_account_identity"] == reservation_account
-                                            and tail.get("proof") == _proof(row, tail["kind"])))
+        return None
+    if reservation_account is not None:
+        if row["provider_account_identity"] != reservation_account or tail.get("proof") != _proof(row, tail["kind"]):
+            return None
+        return [row]
+    # An older receipt can have changed while the rules ran. Check every
+    # turn, without reopening a signed handoff at the tail a second time.
+    _require(tail.get("proof") == _proof(row, tail["kind"]), "LISTING_ORIGINAL_RESULT_CHANGED")
+    prefix = _verify_chain(store, db, key, {**state, "turns": state["turns"][:-1]})
+    return [*prefix, row]
 
 
 def _finished(row, kind, key, state, entry):
@@ -499,7 +506,7 @@ def continuation_places(store, db, parents, deferred):
             # result. A queued, quota-blocked member has no such result.
             state = store.runtime(db, _PROGRAM + key)
             if (control["version"] < 1 or not state or state.get("id") != marker["id"]
-                    or not _current(store, db, key, state, reservation_account=marker["account"])):
+                    or _current_rows(store, db, key, state, reservation_account=marker["account"]) is None):
                 continue
         places[key] = marker["account"]
     return places
@@ -601,14 +608,11 @@ def register_member(store, db, key, parent, member, row):
         # commits together with the ordinary, same-conversation text member.
         state["previous_procurement"] = {k: state.pop(k) for k in ("code", "evaluated_at", "output", "output_digest")}
         state["status"] = "ready"
-    _require(_current(store, db, key, state))
+    _require(_current_rows(store, db, key, state) is not None)
     _require(member == dict(kind=entry["kind"], owner=state["owner"], request_id=entry["rid"],
                             step_ref=entry["step_ref"]))
     _require(parent["key"] == key and parent["owner"] == state["owner"]
              and parent.get("fairness") == state["fairness"] and row["client_conversation_id"] == entry["client"])
-    # A correction to an old receipt made during calculation must prevent a
-    # successor derived from its previous answer, even if the tail is intact.
-    _verify_chain(store, db, key, state)
     if entry["stage"] == "procurement":
         from services.original_procurement import _scope_key
         require_registration(store.runtime(db, _scope_key(entry["rid"])), state["owner"], entry["rid"])
@@ -923,9 +927,16 @@ def archived_chat_source(store, db, parent):
     if (not state or state.get("id") != parent["_listing_program"]
             or state.get("status") not in {"completed","skipped"}):
         return None
+    return _resolved_clarification(store, db, parent, state)
+
+
+def _resolved_clarification(store, db, parent, state, *, verified_rows=None):
+    if not parent.get("retired_sessions"):
+        return None
     i = len(state["procurement_turns"])
     if len(state["turns"]) <= i:
         return None
+    key = parent["key"]
     turn = state["turns"][i]
     ids = _turn_ids(turn)
     if (turn["step"] != _CLARIFY or len(ids) != 2
@@ -935,7 +946,7 @@ def archived_chat_source(store, db, parent):
     original = store.read_receipt(db, "text", parent["owner"], ids[0])
     if not original or not _length_rejected(original):
         return None
-    child = _turn_result(store, db, key, state, turn)
+    child = verified_rows[i] if verified_rows is not None else _turn_result(store, db, key, state, turn)
     if (_finished(child, "text", key, state, turn) and turn.get("proof") == _proof(child, "text")
             and child["provider_account_identity"] == original["provider_account_identity"]
             and child["conversation_id"] != original["conversation_id"]):
@@ -1442,8 +1453,7 @@ def _calculated_image(store, key, state, position, row, descriptor, rules):
         try:
             with store.transaction() as db:
                 live = store.runtime(db, _PROGRAM + key)
-                _require(live == state and _current(store, db, key, live))
-                _verify_chain(store, db, key, live)
+                _require(live == state and _current_rows(store, db, key, live) is not None)
                 item.update(rendered=name, rendered_sha256=rendered["sha256"], original_sha256=_hash(original),
                             content_type=rendered["contentType"])
                 store.set_runtime(db, _PROGRAM + key, state)
@@ -1647,10 +1657,11 @@ def archive_parent(store, db, state):
              and admission_control(parent)["state"] == "active"
              and [(row["kind"], row["owner"], row["request_id"], row["step_ref"]) for row in parent["members"]]
              == [(item["kind"], item["owner"], item["request_id"], item["step_ref"]) for item in _program_members(state)])
-    _verify_chain(store, db, key, state)
+    rows = _verify_chain(store, db, key, state)
+    resolved = _resolved_clarification(store, db, parent, state, verified_rows=rows)
     # Removal and the normal per-conversation archive work commit together.
     db.execute("DELETE FROM task_runtime WHERE name=?", (_READY + key,))
-    return parent
+    return parent, resolved
 
 
 def _archive_saved(text, images, state):
@@ -1676,8 +1687,7 @@ def _record_market(store, key, state, body, rules):
     with store.connect() as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        _require(store.runtime(db, _PROGRAM + key) == state and _current(store, db, key, state))
-        _verify_chain(store, db, key, state)
+        _require(store.runtime(db, _PROGRAM + key) == state and _current_rows(store, db, key, state) is not None)
     try:
         value = rules("market", body)
         if type(value) is not dict or value.get("state") != "observed" or type(value.get("market")) is not dict:
@@ -1695,8 +1705,7 @@ def _record_market(store, key, state, body, rules):
     try:
         with store.transaction() as db:
             live = store.runtime(db, _PROGRAM + key)
-            _require(live == state and _current(store, db, key, live))
-            _verify_chain(store, db, key, live)
+            _require(live == state and _current_rows(store, db, key, live) is not None)
             state.update(market=name, market_digest=_digest(market))
             store.set_runtime(db, _PROGRAM + key, state)
     finally:
@@ -1718,10 +1727,11 @@ def advance_one(text, images, key, rules):
         if finish_only:
             if not store.runtime(db, _READY + key):
                 return False
-        elif _current(store, db, key, {**state, "status": "ready"} if review or clarified or gallery else state):
-            rows = _verify_chain(store, db, key, state)
         else:
-            return False
+            ready = {**state, "status": "ready"} if review or clarified or gallery else state
+            rows = _current_rows(store, db, key, ready)
+            if rows is None:
+                return False
     if finish_only:
         return _archive_saved(text, images, state)
     if clarified:
@@ -1768,8 +1778,8 @@ def advance_one(text, images, key, rules):
     try:
         with store.transaction() as db:
             live = store.runtime(db, _PROGRAM + key)
-            _require(live == state and _current(store, db, key, {**live, "status": "ready"} if clarified or gallery else live))
-            _verify_chain(store, db, key, live)
+            ready = {**live, "status": "ready"} if live and (clarified or gallery) else live
+            _require(live == state and _current_rows(store, db, key, ready) is not None)
             if clarified:
                 _clarification_block_inputs(store, live)
                 # Preserve this distinct blocked decision without replacing an

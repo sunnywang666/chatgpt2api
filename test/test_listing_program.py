@@ -6809,7 +6809,7 @@ def answered_length_prefixes():
     "catalog_expired", "target_catalog_expired", "length_cold", "registered_cold",
     "registered_pause_race", "registered_answer_race", "registered_concurrent",
     "shared_turns", "shared_mixed", "shared_wrong_digest", "shared_other_file", "shared_changed_request",
-    "adopted_order",
+    "adopted_order", "read_once", "archive_read_once", "archive_input_changed", "archive_binding_changed",
     "registered_expired", "registered_expired_local", "registered_expired_live",
     "registered_expired_response", "registered_expired_post", "registered_expired_parent",
     "registered_expired_scan", "registered_expired_reader", "registered_expired_paused",
@@ -7415,7 +7415,8 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
         return
     assert row(runtime,"text",OWNER,rid)==before
     assert len(reads)==(1 if case=="unavailable" else 2), (delivered.get("error_code"),delivered.get("_attempt_reason"))
-    if case not in {"normal", "no_first_line", "http_one", "http_two", "http_three", "http_last_headers_only", "http_repeat_headers"}:
+    if case not in {"normal", "no_first_line", "http_one", "http_two", "http_three", "http_last_headers_only",
+                    "http_repeat_headers", "read_once", "archive_read_once", "archive_input_changed", "archive_binding_changed"}:
         assert sent==[]
         return
     assert sent==[child["request_message_id"]]
@@ -7443,7 +7444,24 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
         archived.append((request_id,chat))
         return {"request_id":request_id, "conversation_id":chat, "archived":desired}
     monkeypatch.setattr(text, "archive_product_work", archive)
-    assert program.advance_one(text, images, key, lambda *_:{"state":"skipped","code":"NO_SUPPLIER_SELECTED"})
+    reads_of_history = []
+    if case in ("read_once", "archive_read_once"):
+        rebuild = program.queued_handoff_context
+
+        def capture(s, db, *args, **kwargs):
+            reads_of_history.append(db)
+            return rebuild(s, db, *args, **kwargs)
+        monkeypatch.setattr(program, "queued_handoff_context", capture)
+
+    def conclude(*_):
+        if case == "read_once":
+            assert len(reads_of_history) == 1
+        return {"state": "skipped", "code": "NO_SUPPLIER_SELECTED"}
+
+    assert program.advance_one(text, images, key, conclude)
+    if case == "read_once":
+        # Evaluate, commit, close. Each decision must have its own fresh read.
+        assert len(reads_of_history) == len(set(reads_of_history)) == 3
     current = service.get(identity, PRODUCT)
     assert current["state"] == "closing" and current["archive"]["pending"] == 2
     assert not current["admission_control"]["slot_held"] and not archived
@@ -7451,6 +7469,34 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
     assert cert["steps"][-1]["replacement_proof"] == {"kind":"conversation_length_rejected",
                                                       "previous_request_id":rid, "original_unsent":False}
     lifecycle = WorkLifecycleService(text, images, clock=clock)
+    if case in ("archive_read_once", "archive_input_changed", "archive_binding_changed"):
+        with store.transaction() as db:
+            closing = store.runtime(db, key)
+            target = store.runtime(db, closing["archive_keys"][0])
+            reads_of_history.clear()
+            service.load_archive_target(db, target)
+            if case == "archive_read_once":
+                assert reads_of_history == [db]
+            elif case == "archive_binding_changed":
+                wrong = deepcopy(closing)
+                wrong["active_session"]["provider_binding_id"] = "other-binding"
+                store.set_runtime(db, key, wrong)
+                with pytest.raises(WorkLifecycleError):
+                    service.load_archive_target(db, target)
+                store.set_runtime(db, key, closing)
+                assert not archived
+            else:
+                # Even a second guard on this connection must notice missing evidence.
+                path = store.input_dir / saved[0]["_input_ref"]
+                retained = path.read_bytes()
+                path.unlink()
+                try:
+                    with pytest.raises(WorkLifecycleError):
+                        service.load_archive_target(db, target)
+                    assert not archived
+                finally:
+                    path.write_bytes(retained)
+                    path.chmod(0o600)
     assert lifecycle.process_one() and lifecycle.process_one()
     assert {chat for _,chat in archived} == {"first-chat","second-chat"}
     assert len(archived)==2 and not lifecycle.process_one()

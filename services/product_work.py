@@ -825,7 +825,9 @@ def _rejected_chat_replaced(store, db, owner, receipt, members):
             try:
                 validate_handoff(store, db, owner, child, time.time(), require_target_current=False)
                 return True
-            except ConversationBindingError:
+            except (ConversationBindingError, OSError, ValueError, KeyError, TypeError):
+                # This chat remains unresolved. Let the normal per-product
+                # hold apply instead of aborting the whole archive selection.
                 continue
     return bool(
         rid
@@ -4075,11 +4077,21 @@ class ProductWorkService:
         return waived
 
     def archive_turns_ready(self, db, child, members):
-        """Apply exact resolved-history exceptions after the generic recheck."""
+        """Check outcome and per-turn archive eligibility together."""
         parent = self.store.runtime(db, child["_product_archive_parent"])
         if not parent:
             return False
         owned = self._members(db, parent)
+        # A single decision uses one snapshot of the members and the signed
+        # handoff. The next claim, send guard or acknowledgement checks anew.
+        resolved = None
+        if parent.get("_listing_program") and parent.get("retired_sessions"):
+            from services.listing_program import archived_chat_source
+            resolved = archived_chat_source(self.store, db, parent)
+        if parent.get("state") == "closing":
+            reasons = self._reasons(db, parent, owned, parent["outcome"], resolved_chat=resolved)
+            if reasons:
+                raise WorkLifecycleError(reasons[0])
         waived = self._missing_node_waivers(db, parent, owned)
         waived.update(self._no_final_successor_waivers(db, parent, owned))
         waived.update(self._unsent_retry_waivers(db, parent, owned))
@@ -4091,11 +4103,8 @@ class ProductWorkService:
         waived.update(_completed_gallery_waivers(self.store, db, parent, owned, float(self.clock())))
         waived.update(_retired_session_waivers(self.store, db, parent, owned, float(self.clock()),
                                               parent.get("outcome")))
-        if parent.get("_listing_program") and parent.get("retired_sessions"):
-            from services.listing_program import archived_chat_source
-            old_id = archived_chat_source(self.store, db, parent)
-            if old_id:
-                waived.add(old_id)
+        if resolved:
+            waived.add(resolved)
         if parent.get("outcome") == "failed":
             waived.update(_failed_reconciled_no_final_waivers(
                 self.store, db, parent, owned, float(self.clock())))
@@ -4113,7 +4122,7 @@ class ProductWorkService:
                        and (receipt.get("request_id") or receipt.get("id")) not in waived
                        for receipt in members)
 
-    def _reasons(self, db, parent, members, outcome=None, *, failed_review=(), failed_copy=()):
+    def _reasons(self, db, parent, members, outcome=None, *, failed_review=(), failed_copy=(), resolved_chat=None):
         outcome = outcome or parent.get("outcome")
         reasons = set()
         receipts = [r for _, r in members]
@@ -4192,7 +4201,12 @@ class ProductWorkService:
             if (receipt.get(TextTaskService.MISSING_NODE_RETRY_FIELD)
                     and receipt_id not in valid_continues):
                 reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
-            replaced = _rejected_chat_replaced(self.store, db, member["owner"], receipt, members)
+            # The completed-read proof also accepts inactive parents. The
+            # ordinary replacement check below requires active permission.
+            replaced = bool(resolved_chat and receipt_id == resolved_chat and member["kind"] == "text"
+                            and receipt.get("status") == "failed" and admission_control(parent)["state"] == "active")
+            if not replaced:
+                replaced = _rejected_chat_replaced(self.store, db, member["owner"], receipt, members)
             if not replaced and receipt_id not in waived and _unresolved(receipt, receipts):
                 reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
             status = receipt.get("status")
@@ -4625,13 +4639,14 @@ class ProductWorkService:
         if adopted is not None and outcome != "completed":
             raise WorkLifecycleError("PRODUCT_WORK_RECOGNITION_PROOF_INVALID", 400)
         with ExitStack() as authority, self.store.transaction() as db:
+            resolved_chat = None
             if saved_program is None:
                 parent = self._load(db, identity, product_ref)
             else:
                 from services.listing_program import archive_parent
                 if identity is not None or outcome != "completed" or product_ref != saved_program["ref"]:
                     raise WorkLifecycleError("LISTING_PROGRAM_CONFLICT")
-                parent = archive_parent(self.store, db, saved_program)
+                parent, resolved_chat = archive_parent(self.store, db, saved_program)
             version = parent.get("version", 1)
             if expected_version is None and version > 1:
                 raise WorkLifecycleError("PRODUCT_WORK_VERSION_REQUIRED")
@@ -4680,7 +4695,8 @@ class ProductWorkService:
                     self.store, db, parent, members, float(self.clock()), failed_review_resume)
                 if not failed_review:
                     raise WorkLifecycleError("PRODUCT_WORK_TURN_UNFINISHED")
-            reasons = self._reasons(db, parent, members, outcome, failed_review=failed_review, failed_copy=failed_copy)
+            reasons = self._reasons(db, parent, members, outcome, failed_review=failed_review,
+                                    failed_copy=failed_copy, resolved_chat=resolved_chat)
             if reasons:
                 raise WorkLifecycleError(reasons[0])
             targets = {}
@@ -4869,7 +4885,9 @@ class ProductWorkService:
             if not targets:
                 parent.update(state=outcome, slot_held=False, cleanup_pending=False)
             _save(self.store, db, parent)
-            result = self._projection(db, parent)
+            # The internal program close has no projection consumer. The
+            # ordinary interactive close still returns the full updated view.
+            result = None if saved_program is not None else self._projection(db, parent)
         admission = getattr(self.text, "admission", None)
         if admission:
             admission.wake()
@@ -4949,9 +4967,6 @@ class ProductWorkService:
                 or child.get("_product_archive_version", 1) != parent.get("version", 1)):
             raise WorkLifecycleError("PRODUCT_WORK_ARCHIVE_CONFLICT")
         members = self._members(db, parent)
-        reasons = self._reasons(db, parent, members, parent["outcome"])
-        if reasons:
-            raise WorkLifecycleError(reasons[0])
         if not self.archive_turns_ready(db, child, [receipt for _, receipt in members]):
             raise WorkLifecycleError("WORK_TURN_UNFINISHED")
         for chain in self._missing_node_chains(db, parent, members).values():
