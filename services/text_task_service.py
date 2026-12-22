@@ -3228,6 +3228,19 @@ class TextTaskService:
                             "claim_id": claim_id,
                         }
                     recovery_target = self._missing_successor_recovery_receipt(recovery_claim[1]) or recovery_claim[1]
+                    # After an interrupted read or a restart, the same GET must
+                    # still distinguish all physical IDs of the clarification.
+                    marker = self._missing_successor_attempt(previous)
+                    if (marker and previous.get("_listing_program")
+                            and isinstance(previous.get("_product_work"), dict)
+                            and previous["_product_work"].get("step_ref") == "source-facts:clarify"
+                            and marker["prior"].get("original_http_status") == 413):
+                        ids = [marker["original_request_message_id"], marker["request_message_id"]]
+                        if "question" in marker:
+                            prior = self._missing_successor_attempt(marker["prior"])
+                            ids.append(prior["request_message_id"] if prior else None)
+                        peers = [i for i in ids if i != recovery_target.get("request_message_id")]
+                        recovery_target = {**recovery_target, "_clarification_peers": peers}
                     prior_original = (self._late_413_original_scope(previous)
                                       if listing_check is not None or _explicit_ended_recheck else None)
                     if prior_original:

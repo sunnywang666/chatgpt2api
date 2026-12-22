@@ -3692,8 +3692,11 @@ def test_shorter_question_keeps_the_double_refusal_and_reserves_only_once(runtim
 
 
 @pytest.mark.parametrize("case", [
-    "sent", "lost", "early_first", "early_second", "late_first", "late_second",
-    "active_first", "active_second", "ambiguous", "timeout", "different_tail", "reservation_changed",
+    "sent", "lost", "lost_first", "lost_second", "lost_both", "lost_pending", "lost_current",
+    "early_first", "early_second", "late_first", "late_second",
+    "active_first", "active_second", "active_fork_first", "active_fork_second",
+    "active_other_pending_first", "active_other_pending_second", "active_dangling_first", "active_dangling_second",
+    "ambiguous", "timeout", "different_tail", "reservation_changed",
     "rules_unavailable", "rules_changed",
 ])
 def test_shorter_question_sends_only_after_two_fresh_checks(runtime, bound_chat, monkeypatch, case):
@@ -3749,6 +3752,17 @@ def test_shorter_question_sends_only_after_two_fresh_checks(runtime, bound_chat,
             value = answered(first if case.endswith("first") else second)
             if case.startswith("active_") and len(reads) <= 2:
                 value["mapping"][value["current_node"]]["message"].update(status="in_progress", end_turn=False)
+            elif case.startswith(("active_fork_", "active_other_pending_", "active_dangling_")):
+                other = second if case.endswith("first") else first
+                if "dangling" in case:
+                    value["mapping"]["orphan"] = {"parent": other}
+                else:
+                    peer = answered(other)
+                    tail = peer["current_node"]
+                    if "other_pending" in case:
+                        peer["mapping"][tail]["message"].update(status="in_progress", end_turn=False)
+                    value["mapping"].update({k: peer["mapping"][k] for k in (other, tail)})
+                    value["mapping"][parent]["children"] = [first, second]
             return value
         return fresh()
     def events(backend, **kwargs):
@@ -3760,7 +3774,7 @@ def test_shorter_question_sends_only_after_two_fresh_checks(runtime, bound_chat,
         current_request.get().before_send()
         sent.append(outgoing)
         backend.text_cursor_callback({"request_parent_message_id": parent, "_submission_parent_message_id": parent})
-        if case == "lost":
+        if case.startswith("lost"):
             raise TimeoutError
         yield {"type": "conversation.delta", "conversation_id": chat, "delta": "answer"}
 
@@ -3772,15 +3786,31 @@ def test_shorter_question_sends_only_after_two_fresh_checks(runtime, bound_chat,
     assert claim and claim.request_id == rid
     pool.execute(claim)
     result = row(runtime, "text", OWNER, rid)
-    assert sent == ([outgoing] if case in ("sent", "lost") else []), (reads, result.get("error_code"))
-    if case == "lost":
+    assert sent == ([outgoing] if case == "sent" or case.startswith("lost") else []), (reads, result.get("error_code"))
+    if case.startswith("lost"):
         assert result["status"] == "unknown"
         def recover(target):
             assert target["request_message_id"] == outgoing
-            return binding.ConversationBindingService._read_text_request_result(None, target, document=answered(outgoing))
+            doc = answered(outgoing)
+            if case == "lost_current":
+                doc["current_node"] = first
+            for user in {"lost_first": [first], "lost_second": [second], "lost_both": [first, second],
+                         "lost_pending": [first]}.get(case, []):
+                branch = answered(user)
+                tail = branch["current_node"]
+                if case == "lost_pending":
+                    branch["mapping"][tail]["message"].update(status="in_progress", end_turn=False)
+                doc["mapping"].update({k: branch["mapping"][k] for k in (user, tail)})
+                doc["mapping"][parent]["children"].append(user)
+            return binding.ConversationBindingService._read_text_request_result(None, target, document=doc)
         text.recovery_reader = recover
-        assert text.read(OWNER, rid)["status"] == "succeeded"
+        observed = text.read(OWNER, rid)
         result = row(runtime, "text", OWNER, rid)
+        if case == "lost":
+            assert observed["status"] == "succeeded"
+        else:
+            assert observed["status"] != "succeeded" and not result.get("content")
+            assert not program.ready_keys(store) and sent == [outgoing]
     if case in ("sent", "lost") or case.startswith(("early_", "late_")):
         assert result["status"] == "succeeded", (result.get("error_code"), reads)
         assert result["request_message_id"] == first and result["content"] == "answer"
@@ -3791,11 +3821,20 @@ def test_shorter_question_sends_only_after_two_fresh_checks(runtime, bound_chat,
     elif case.startswith("active_"):
         assert result["status"] == "unknown"
         assert result["_missing_successor_resume"]["request_message_id"] == second
-        text.recovery_reader = binding.ConversationBindingService().read_text_request
-        assert text.read(OWNER, rid, _scheduled_recovery=True)["status"] == "succeeded"
+        from test.test_pool_admission import build
+        from services.text_task_service import TextTaskService
+        _, reopened, restarted_pool = build(store.path.parent, clock)
+        restarted = TextTaskService(reopened.path, admission=restarted_pool, clock=clock,
+                                    recovery_reader=binding.ConversationBindingService().read_text_request)
+        restarted.read(OWNER, rid, _scheduled_recovery=True)
         saved = row(runtime, "text", OWNER, rid)
-        assert saved["parent_message_id"] == "final-" + (first if case == "active_first" else second)
-        assert not sent and program.ready_keys(store) == [key]
+        assert not sent and len(reads) == 3
+        if case in ("active_first", "active_second"):
+            assert saved["status"] == "succeeded" and program.ready_keys(store) == [key]
+            assert saved["parent_message_id"] == "final-" + (first if case == "active_first" else second)
+        else:
+            assert saved["status"] != "succeeded" and not saved.get("content")
+            assert not program.ready_keys(store)
     elif case in ("timeout", "rules_unavailable"):
         assert result["status"] == "queued" and result["_missing_successor_resume"]["request_message_id"] == outgoing
     else:

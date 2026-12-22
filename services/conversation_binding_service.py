@@ -2459,6 +2459,11 @@ class ConversationBindingService:
             key != "parent_message_id"
             or str(receipt[key] or "").strip()
         )}
+        if request_node is not None and any(
+                peer == document.get("current_node") or not ConversationBindingService._clarification_user_absent(mapping, peer)
+                for peer in receipt.get("_clarification_peers", ())):
+            return {**result, "binding_status": "unknown", "status": "running",
+                    "recovery_reason": TextRecoveryReason.REQUEST_RESULT_INCOMPLETE.value}
         if request_message_id and request_node is None:
             current_node_id = str(document.get("current_node") or "").strip()
             current_node = mapping.get(current_node_id)
@@ -3446,6 +3451,13 @@ class ConversationBindingService:
                 refuse()
 
     @classmethod
+    def _clarification_user_absent(cls, mapping, user):
+        return cls._missing_successor_node_absent(mapping, user) and all(
+            isinstance(node, dict) and node.get("parent") != user
+            and isinstance(node.get("children", []), list) and user not in node.get("children", [])
+            for node in mapping.values())
+
+    @classmethod
     def _question_preflight(cls, backend, document, body):
         """Use one fresh tree for both refused IDs and the still-unused shorter form."""
         prior = body["_missing_successor_original_receipt"]
@@ -3459,9 +3471,8 @@ class ConversationBindingService:
         for selected, other in ((first, second), (second, first)):
             if cls._missing_successor_node_absent(mapping, selected):
                 continue
-            if (any(not isinstance(node, dict) or node.get("parent") == outgoing
-                    or not isinstance(node.get("children", []), list) or outgoing in node.get("children", [])
-                    for node in mapping.values()) or not cls._missing_successor_node_absent(mapping, other)):
+            if (not cls._clarification_user_absent(mapping, outgoing)
+                    or not cls._clarification_user_absent(mapping, other)):
                 raise ConversationBindingError("clarification branch changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED")
             result = cls._late_clarification_result(backend, document, {**prior, "request_message_id": selected}, other)
             if result is not None:
