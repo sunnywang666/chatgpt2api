@@ -1944,6 +1944,23 @@ class TextTaskService:
         return meaningful_observation
 
     @classmethod
+    def _original_answer_grew(cls, current, observation):
+        """Only compare output on the same live assistant node of this request."""
+        previous = cls._safe_result_observation(current.get("_original_result_observation"), current)
+        if not previous:
+            return False
+        before = {node["id"]: node for node in previous["nodes"]}
+        for node in observation["nodes"]:
+            old = before.get(node["id"])
+            if (old and old["role"] == node["role"] == "assistant"
+                    and old["content_type"] == node["content_type"]
+                    and not old["end_turn"] and not node["end_turn"]
+                    and node["status"] in {"in_progress", "running"}
+                    and node["text_chars"] > old["text_chars"]):
+                return True
+        return False
+
+    @classmethod
     def _observation_stalled(cls, receipt):
         progress = receipt.get("_result_last_progress_at") or receipt["_result_observation_started_at"]
         return (receipt["_result_no_progress_reads"] >= cls.UNRECOVERABLE_QUALIFIED_READS
@@ -2574,7 +2591,14 @@ class TextTaskService:
                 }
                 if lookup.get("checked_both") is True or (checked_both and valid_observation):
                     updated["_listing_original_read"]["checked_both"] = True
-                if updated.get("upstream_outcome") == "unknown" and not resume_live_original:
+                if (incomplete_original and current.get("_attempt_reason") == "ORIGINAL_RESULT_INCOMPLETE"
+                        and updated.get("status") == "unknown" and updated.get("upstream_outcome") == "unknown"
+                        and self._original_answer_grew(current, observation)):
+                    # The proof of a stalled answer is obsolete. Keep the same
+                    # request, read budget and backoff, and let its reader finish.
+                    updated.pop("_attempt_finished_at", None)
+                    updated.pop("_attempt_reason", None)
+                elif updated.get("upstream_outcome") == "unknown" and not resume_live_original:
                     # Preserve the stopped turn, but keep its retry-after.
                     updated.update(_attempt_finished_at=current["_attempt_finished_at"],
                                    _attempt_reason=current["_attempt_reason"])

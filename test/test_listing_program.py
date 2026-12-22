@@ -6225,6 +6225,61 @@ def test_running_original_recheck_revokes_old_no_final_on_program_lane(runtime,s
     assert final['status']=='succeeded' and final['content']=='{\"received\":true}'
     assert program.ready_keys(store)==[original['_product_work_key']] and sent==[ORIGINAL]
 
+@pytest.mark.usefixtures("program_clocks")
+@pytest.mark.parametrize("case", ["more", "expired_claim", "unchanged", "shorter", "partial", "other_node", "queued"])
+def test_last_program_read_recognizes_new_output_on_stalled_original(runtime, case):
+    from services.conversation_binding_service import ConversationBindingService
+    from test.test_unknown_turn_recovery import document
+
+    original, sent, backend = stopped_program_turn(runtime, reason="ORIGINAL_RESULT_INCOMPLETE", status="unknown")
+    clock, _, store, pool, text, _ = runtime
+    final_reader, reads = text.recovery_reader, []
+    prior = {"_claim_id": "old-sender", "_claim_until": clock.now - 1} if case == "expired_claim" else {}
+    update_receipt(runtime, "text", OWNER, ORIGINAL, recovery_reason="REQUEST_RESULT_INCOMPLETE", **prior)
+
+    def running(receipt):
+        reads.append(receipt["request_id"])
+        doc = document(receipt)
+        user = doc["mapping"][receipt["request_message_id"]]
+        user["parent"] = receipt.get("request_parent_message_id") or receipt["parent_message_id"]
+        if case == "other_node" and len(reads) == 4:
+            alternate = doc["mapping"].pop(doc["current_node"])
+            doc["current_node"] = alternate["message"]["id"] = "alternate"
+            doc["mapping"]["alternate"] = alternate
+        msg = doc["mapping"][doc["current_node"]]["message"]
+        variant = case if len(reads) == 4 else "unchanged"
+        status = {"partial": "finished_partial_completion", "queued": "queued"}.get(variant, "in_progress")
+        part = {"unchanged": "thinking", "shorter": "th"}.get(variant, "thinking longer")
+        msg.update(status=status, end_turn=False, channel="analysis", content={"content_type": "text", "parts": [part]})
+        return ConversationBindingService._read_text_request_result(backend, receipt, document=doc)
+
+    text.recovery_reader = running
+    for index, minutes in enumerate((5, 30, 120, 480), 1):
+        clock.now += minutes * 60
+        pool.recover_one()
+        saved = row(runtime, "text", OWNER, ORIGINAL)
+        assert reads == [ORIGINAL] * index and saved["_listing_original_read"]["checks"] == index
+    assert not program.ready_keys(store)
+    text.recovery_reader = final_reader
+    if case in {"more", "expired_claim"}:
+        assert not saved.get("_attempt_finished_at")
+        assert saved["recovery_next_at"] > clock.now
+        clock.now = saved["recovery_next_at"] - 1
+        pool.recover_one()
+        assert not program.ready_keys(store)
+        clock.now = saved["recovery_next_at"]
+        pool.recover_one()
+        done = row(runtime, "text", OWNER, ORIGINAL)
+        assert done["status"] == "succeeded" and done["content"] == '{"received":true}'
+        assert program.ready_keys(store) == [original["_product_work_key"]]
+    else:
+        assert saved["_attempt_reason"] == "ORIGINAL_RESULT_INCOMPLETE"
+        clock.now += 24 * 3600
+        pool.recover_one()
+        assert not program.ready_keys(store)
+    assert sent == [ORIGINAL] and not backend.session.post.called
+
+
 @pytest.mark.usefixtures('program_clocks')
 def test_foreign_active_current_node_does_not_reopen_or_spend_observation(runtime):
     from services.conversation_binding_service import ConversationBindingService
