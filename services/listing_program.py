@@ -167,12 +167,23 @@ def _name(owner, ref):
     return _key(_SOURCE, owner, ref)
 
 
+def _signal_program(db, key, state):
+    # Opaque commit-only wakeup. Existing subscribers ignore the distinct key;
+    # opted-in subscribers reread and verify the current durable program.
+    from services.task_store import _ReceiptConnection
+    if isinstance(db, _ReceiptConnection) and isinstance(state.get("owner"), str):
+        if db.product_keys is None:
+            db.product_keys = {}
+        db.product_keys.setdefault((state["owner"], _SOURCE), {})[("program", key)] = (key, None)
+
+
 def _notify(store, db, key, state, account=None):
     store.set_runtime(db, _PROGRAM + key, state)
     marker = {"id": state["id"], "account": account,
               "tail": _turn_ids(state["turns"][-1])[-1] if state["turns"] else None}
     store.set_runtime(db, _READY + key, marker)
     db.listing_ready = True
+    _signal_program(db, key, state)
 
 
 def _active_parent(store, db, parents, key, program_id):
@@ -687,6 +698,91 @@ def read(store, owner, ref):
         state = store.runtime(db, _PROGRAM + key)
         _require(state and state["owner"] == owner and state["ref"] == ref, "LISTING_PROGRAM_NOT_FOUND")
     return _read_view(state)
+
+
+
+def program_notice(parent, state, tail_receipt, owner, source, organization_id):
+    """Return only a scoped wakeup hint for a durably adopted program.
+
+    This is not result verification or authority to send. The caller must
+    produce released only for a prior hint on the same subscription.
+    """
+    try:
+        if source != _SOURCE or not isinstance(parent, dict) or not isinstance(state, dict):
+            return None
+        ref, root = state['ref'], state['id']
+        key = _name(owner, ref)
+        origin, reservations, turns = state['origin'], state['procurement_turns'], state['turns']
+        if (not _id(root) or not isinstance(origin, dict) or not _id(origin.get('source_job_id'))
+                or not _id(origin.get('source_run_id'))
+                or not isinstance(origin.get('source_payload_hash'), str)
+                or not re.fullmatch('[a-f0-9]{64}', origin['source_payload_hash'])
+                or not isinstance(state.get('digest'), str)
+                or not re.fullmatch('[a-f0-9]{64}', state['digest'])
+                or not isinstance(state.get('input'), str) or not state['input']
+                or not isinstance(reservations, list) or not reservations
+                or not isinstance(turns, list) or not turns):
+            return None
+        first = reservations[0]
+        if (not isinstance(first, dict) or first.get('request_id') != root
+                or first.get('step_id') not in ('source-facts', 'source-facts-batch:1')
+                or first.get('step_ref') != f"direct-listing.procurement.source-facts:{origin['source_job_id']}:{first['step_id']}"
+                or turns[0].get('kind') != 'text' or turns[0].get('rid') != root
+                or turns[0].get('step') != first['step_id'] or turns[0].get('step_ref') != first['step_ref']):
+            return None
+        fairness = state['fairness']
+        status = state['status']
+        if (state.get('owner') != owner or parent.get('owner') != owner
+                or parent.get('key') != key or parent.get('source') != source
+                or parent.get('product_ref') != ref or parent.get('_listing_program') != root
+                or parent.get('fairness') != fairness or not isinstance(fairness, dict)
+                or fairness.get('organization_id') != organization_id
+                or admission_control(parent)['state'] != 'active'
+                or parent.get('members') != _program_members(state)
+                or status not in ('waiting', 'ready', 'completed', 'skipped')):
+            return None
+        last = parent['members'][-1]
+        if (not isinstance(tail_receipt, dict) or tail_receipt.get('_recovery_paused')
+                or tail_receipt.get('_send_hold') or tail_receipt.get('_source') != source
+                or tail_receipt.get('_product_work_key') != key
+                or tail_receipt.get('_listing_program') != root
+                or (tail_receipt.get('_product_work') or {}).get('product_ref') != ref
+                or (tail_receipt.get('_product_work') or {}).get('step_ref') != last['step_ref']
+                or (tail_receipt.get('_product_work') or {}).get('fairness') != fairness
+                or (tail_receipt.get('request_id') if last['kind'] == 'text' else tail_receipt.get('id')) != last['request_id']):
+            return None
+        if status in ('waiting', 'ready'):
+            if parent.get('state') not in ('active', 'queued') or parent.get('outcome') is not None:
+                return None
+        else:
+            if (parent.get('state') not in ('active', 'closing', 'completed')
+                    or not isinstance(state.get('output'), str) or not state['output']
+                    or not isinstance(state.get('output_digest'), str)
+                    or not re.fullmatch('[a-f0-9]{64}', state['output_digest'])
+                    or (parent.get('state') in ('closing', 'completed') and
+                        (parent.get('outcome') != 'completed' or parent.get('results_saved') is not True))):
+                return None
+        notice = {'program_id': root, 'product_ref': ref, 'state': status}
+        # A product adopted while Content was already in progress has a
+        # separate local owner. Address the last original Content write,
+        # even after the pool has moved on to a new physical request.
+        prepared = next((turn for turn in reversed(turns)
+                         if turn.get('prepared_input_hash') and turn.get('stage') != 'procurement'), None)
+        if prepared:
+            names = {'gallery': 'gallery.review', 'attributes': 'content.attributes',
+                     'copy': 'content.copy', 'image': 'content.image'}
+            stage = prepared['stage']
+            prefix = f'direct-listing.{names[stage]}:'
+            write = prepared['step_ref'].removeprefix(prefix)
+            if (not prepared['step_ref'].startswith(prefix) or not _id(write)
+                    or not re.fullmatch('[a-f0-9]{64}', prepared['prepared_input_hash'])
+                    or prepared['kind'] != ('image' if stage == 'image' else 'text')
+                    or (stage != 'image' and write != prepared['rid'])):
+                return None
+            notice['prepared_content_write_id'] = write
+        return notice
+    except (AttributeError, KeyError, TypeError, ValueError, WorkLifecycleError):
+        return None
 
 
 def _picture(raw):
@@ -1236,6 +1332,7 @@ def advance_one(text, images, key, rules):
             else:
                 store.set_runtime(db, _PROGRAM + key, state)
                 db.execute("DELETE FROM task_runtime WHERE name=?", (_READY + key,))
+                _signal_program(db, key, state)
             if rows:
                 from services.product_work import _save
                 parent = store.runtime(db, key)
