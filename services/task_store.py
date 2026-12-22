@@ -540,8 +540,17 @@ def _prior_unsent_finish(kind, receipt, timeline):
     for i, event in enumerate(timeline):
         if event["stage"] != "task_finished":
             continue
+        # A registered listing clarification may finish locally as unknown
+        # before its first POST. Only its immediately following, independently
+        # verified resumption retires that observation. All send events remain.
+        local_finish = (handoff_retry and receipt.get("_listing_program")
+                        and isinstance(receipt.get("_product_work"), dict)
+                        and receipt["_product_work"].get("step_ref") == "source-facts:clarify"
+                        and event.get("task_status") == "unknown" and i < marker
+                        and timeline[i + 1]["stage"] == "known_unsent_successor_resumed")
         if (i >= marker or event.get("image_count") not in (None, 0)
-                or event.get("task_status") != "failed" and not (handoff_retry and "task_status" not in event)):
+                or event.get("task_status") != "failed" and not local_finish
+                and not (handoff_retry and "task_status" not in event)):
             return None
     return [event for event in timeline if event["stage"] != "task_finished"]
 

@@ -6810,6 +6810,13 @@ def answered_length_prefixes():
     "registered_pause_race", "registered_answer_race", "registered_concurrent",
     "shared_turns", "shared_mixed", "shared_wrong_digest", "shared_other_file", "shared_changed_request",
     "adopted_order",
+    "registered_expired", "registered_expired_local", "registered_expired_live",
+    "registered_expired_response", "registered_expired_post", "registered_expired_parent",
+    "registered_expired_scan", "registered_expired_reader", "registered_expired_paused",
+    "registered_expired_duplicate", "registered_expired_other", "registered_expired_saved",
+    "registered_expired_count", "registered_expired_swapped", "registered_expired_lease",
+    "registered_expired_changed", "registered_expired_race", "registered_expired_late",
+    "registered_expired_missing_prefix", "registered_expired_sequence", "registered_expired_held",
 ])
 def test_length_refusal_continues_only_the_unanswered_clarification(
     runtime, monkeypatch, bound_chat, case, answered_length_prefixes,
@@ -7237,7 +7244,55 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
                        upstream_outcome="not_sent", _submission_started=False, _claim_id=None,
                        _claim_until=0, _executing=False, _turn_reserved=False, finished_at=clock.now,
                        _execution_timeline=history)
-        if case in {"registered_paused", "registered_released"}:
+        if case.startswith("registered_expired"):
+            # The rolling timeline can lose the original accepted event while the
+            # same registered child repeatedly expires during local preparation.
+            at = clock.now - 100
+            claimed = {"stage":"execution_claimed","at":at}
+            failure = {"stage":"pre_submit_failure","at":at,"phase":"before_submit",
+                       "reason":"claim_expired","error_type":"AdmissionLost",
+                       "request_ref":hashlib.sha256((OWNER+":"+child_id).encode()).hexdigest()[:24]}
+            local = case == "registered_expired_local"
+            history = [{"stage":"known_unsent_successor_resumed","at":at}]
+            history += [dict(event) for _ in range(12) for event in (claimed, failure)]
+            history += [dict(claimed) for _ in range(6)]
+            if local:
+                history.insert(0, {"stage":"task_finished","at":at,"task_status":"failed"})
+            else:
+                history.append({"stage":"task_finished","at":at,"task_status":"unknown"})
+            assert len(history) == 32
+            changes = dict(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN", upstream_outcome="unknown",
+                original_failure_phase="runner" if local else None, original_exception_category="other" if local else None,
+                _claim_id="expired-worker", _claim_until=at+30, _executing=local, upstream_unfinished=False,
+                _execution_timeline=history, _recovery_conversation_scan={"matches":[]}, recovery_attempt=9,
+                recovery_next_at=clock.now+400)
+            if case == "registered_expired_post":
+                history[-3] = {"stage":"send_call_started","at":at}
+            if case == "registered_expired_other":
+                history[-1]["task_status"] = "succeeded"
+            if case == "registered_expired_missing_prefix":
+                history.pop(0)
+            if case == "registered_expired_swapped":
+                history[2]["request_ref"] = "another-turn"
+            changes.update({
+                "registered_expired_live": {"_claim_until":clock.now+10},
+                "registered_expired_response": {"original_http_status":422},
+                "registered_expired_parent": {"_submission_parent_message_id":"maybe-sent"},
+                "registered_expired_scan": {"_recovery_conversation_scan":{"matches":["found"]}},
+                "registered_expired_reader": {"recovery_claim_id":"read","recovery_lease_until":clock.now+10},
+                "registered_expired_saved": {"content":"late"},
+                "registered_expired_count": {"_last_sent_sequence":0},
+                "registered_expired_sequence": {"_send_sequence":1},
+                "registered_expired_held": {"_send_hold":{"reason":"paused"}},
+                "registered_expired_lease": {"_claim_until":True},
+                "registered_expired_changed": {"_input_ref":before["_input_ref"]},
+            }.get(case, {}))
+            update_receipt(runtime,"text",OWNER,child_id,**changes)
+            if case == "registered_expired_duplicate":
+                update_receipt(runtime,"text",OWNER,child_id,_superseded_by_request_id="another-child")
+            if case == "registered_expired_late":
+                update_receipt(runtime,"text",OWNER,rid,content="late",status="succeeded",_upstream_terminal=True)
+        if case in {"registered_paused", "registered_released", "registered_expired_paused"}:
             with store.transaction() as db:
                 parent_row = store.runtime(db, key)
                 parent_row["admission_control"].update(
@@ -7254,7 +7309,7 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
                                 lambda *_: ("catalog_unavailable", None, None))
         if case == "registered_cold":
             refreshes = cold_directory()
-        if case in {"registered_pause_race", "registered_answer_race", "registered_concurrent"}:
+        if case in {"registered_pause_race", "registered_answer_race", "registered_concurrent", "registered_expired_race"}:
             from threading import Barrier
             barrier = Barrier(2)
             transaction = text.store.transaction
@@ -7274,7 +7329,7 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
                 return transaction(*args, **kwargs)
             with monkeypatch.context() as patch:
                 patch.setattr(text.store, "transaction", raced)
-                if case == "registered_concurrent":
+                if case in {"registered_concurrent", "registered_expired_race"}:
                     with ThreadPoolExecutor(2) as observers:
                         results = list(observers.map(lambda _: program.recover_waiting_text(text, key, rules=engine), range(2)))
                     assert sorted(results) == [False, True]
@@ -7282,14 +7337,15 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
                     assert not program.recover_waiting_text(text, key, rules=engine)
                     assert row(runtime,"text",OWNER,child_id)["status"] == "failed" and not sent and not reads
                     return
-        if case not in {"registered_original","registered_target","registered_concurrent","registered_cold"}:
+        if case not in {"registered_original","registered_target","registered_concurrent","registered_cold",
+                        "registered_expired","registered_expired_local","registered_expired_race"}:
             failed = row(runtime,"text",OWNER,child_id)
             assert not program.recover_waiting_text(text,key,rules=engine)
             assert row(runtime,"text",OWNER,child_id)==failed and not sent and not reads
             if case in {"registered_paused","registered_released","registered_foreign_error"}:
                 assert key not in program.waiting_text_keys(store)
             return
-        if case != "registered_concurrent":
+        if case not in {"registered_concurrent","registered_expired_race"}:
             assert key in program.waiting_text_keys(store)
             assert program.recover_waiting_text(text,key,rules=engine)
         if case == "registered_cold":
@@ -7297,6 +7353,10 @@ def test_length_refusal_continues_only_the_unanswered_clarification(
         assert not program.recover_waiting_text(text,key,rules=engine)
         revived = row(runtime,"text",OWNER,child_id)
         assert revived["status"]=="queued" and not sent and not reads
+        if case.startswith("registered_expired"):
+            assert revived["_execution_timeline"][:-1] == history[1:]
+            assert revived["upstream_outcome"]=="not_sent" and not revived["_executing"]
+            assert not revived.get("_claim_id") and not revived.get("recovery_next_at")
         for field in ("request_message_id","_input_ref","_product_work","_text_account_handoff",
                       "provider_binding_id","provider_account_identity","client_conversation_id"):
             assert revived[field]==child[field]
