@@ -7697,7 +7697,9 @@ class TextTaskService:
                 or not receipt.get("_listing_program")
                 or (receipt.get("_product_work") or {}).get("step_ref") != "source-facts:clarify"
                 or receipt.get("status") != "failed" or receipt.get("error_code") != "RESULT_UNRECOVERABLE"
-                or receipt.get("recovery_reason") != "REQUEST_MESSAGE_NOT_FOUND"
+                # A running current node suppresses branch selection for that
+                # document only. On the next read, check both IDs afresh.
+                or receipt.get("recovery_reason") not in ("REQUEST_MESSAGE_NOT_FOUND", "REQUEST_RESULT_INCOMPLETE")
                 or receipt.get("_attempt_reason") != "ORIGINAL_REQUEST_MESSAGE_NOT_FOUND"
                 or receipt.get("original_http_status") != 413
                 or receipt.get("original_failure_phase") != "stream_open"

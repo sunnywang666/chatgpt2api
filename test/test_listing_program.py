@@ -3242,7 +3242,7 @@ def test_rejected_clarification_reads_both_ids_in_one_document(runtime, bound_ch
 
 
 @pytest.mark.parametrize("case", ["late", "still_missing", "exhausted", "retry_after", "wrong_header",
-                                  "interrupted", "connection", "limited"])
+                                  "interrupted", "connection", "limited", "active_node"])
 def test_original_of_a_rejected_clarification_is_checked_on_the_same_remaining_read(
         runtime, bound_chat, monkeypatch, case):
     import services.conversation_binding_service as binding
@@ -3272,6 +3272,11 @@ def test_original_of_a_rejected_clarification_is_checked_on_the_same_remaining_r
         if case == "still_missing":
             return {"conversation_id": chat, "is_archived": False, "current_node": parent,
                     "mapping": {parent: {"children": []}}}
+        if case == "active_node" and len(calls) == 1:
+            in_progress = deepcopy(doc)
+            current = in_progress["mapping"][in_progress["current_node"]]["message"]
+            current.update(status="in_progress", end_turn=False)
+            return in_progress
         return deepcopy(doc)
 
     bound_chat.accounts.get_bound_account_identity.return_value = original["provider_account_identity"]
@@ -3327,6 +3332,15 @@ def test_original_of_a_rejected_clarification_is_checked_on_the_same_remaining_r
             pool.recover_one()
     assert calls == [original["conversation_id"]]
     saved = row(runtime, "text", OWNER, rid)
+    if case == "active_node":
+        assert saved["status"] == "failed" and not saved.get("content") and not program.ready_keys(store)
+        assert saved["recovery_reason"] == "REQUEST_RESULT_INCOMPLETE"
+        assert saved["_listing_original_read"]["checks"] == 3
+        assert "checked_both" not in saved["_listing_original_read"]
+        clock.now = saved["recovery_next_at"]
+        pool.recover_one()
+        assert len(calls) == 2
+        saved = row(runtime, "text", OWNER, rid)
     assert saved["_missing_successor_resume"]["request_message_id"] == marker["request_message_id"]
     assert not pool.claim_next()
     if case == "still_missing":
