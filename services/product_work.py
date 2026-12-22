@@ -4094,6 +4094,11 @@ class ProductWorkService:
         waived.update(_completed_gallery_waivers(self.store, db, parent, owned, float(self.clock())))
         waived.update(_retired_session_waivers(self.store, db, parent, owned, float(self.clock()),
                                               parent.get("outcome")))
+        if parent.get("_listing_program") and parent.get("retired_sessions"):
+            from services.listing_program import archived_chat_source
+            old_id = archived_chat_source(self.store, db, parent)
+            if old_id:
+                waived.add(old_id)
         if parent.get("outcome") == "failed":
             waived.update(_failed_reconciled_no_final_waivers(
                 self.store, db, parent, owned, float(self.clock())))
@@ -4153,6 +4158,9 @@ class ProductWorkService:
             allow_bounded_exhausted=outcome == "failed")
         waived.update(confirmed_waived)
         waived.update(late_original_waivers(self.store, db, parent, members, float(self.clock()))[0])
+        if parent.get("_listing_program"):
+            from services.listing_program import unused_clarification
+            waived.update(unused_clarification(self.store, db, parent, members))
         # A strict quota terminal is retained for audit and old-session
         # archive, but its one proved fresh-account child resolves that exact
         # ProductWork step.  No generic error/UNKNOWN is waived here.
@@ -4734,6 +4742,9 @@ class ProductWorkService:
             chains.update(invalid_image_chains)
             from services.confirmed_terminal_attempt import late_original_waivers
             _, late_unsent = late_original_waivers(self.store, db, parent, members, float(self.clock()))
+            if parent.get("_listing_program"):
+                from services.listing_program import unused_clarification
+                late_unsent.update(unused_clarification(self.store, db, parent, members))
             adopted_waived = _adopted_recognition_waivers(self.store, db, parent, members)
             retired_waived = _retired_session_waivers(self.store, db, parent, members,
                                                       float(self.clock()), outcome)
@@ -4967,6 +4978,13 @@ class ProductWorkService:
         if (not parent or parent["state"] != "closing" or child["key"] not in parent["archive_keys"]
                 or child.get("_product_archive_version", 1) != parent.get("version", 1)):
             return
+        if parent.get("_listing_program") and parent.get("retired_sessions") and child["kind"] == "text":
+            from services.listing_program import archived_chat_source
+            for row in parent["retired_sessions"]:
+                if (row["request_id"] == child["last_request_id"] and row["archive_status"] == "pending"
+                        and row["request_id"] == archived_chat_source(self.store, db, parent)):
+                    row.update(archive_status="confirmed", archive_confirmed_at=float(self.clock()))
+                    _save(self.store, db, parent)
         if parent.get("outcome") == "failed" and child["kind"] == "text":
             for row in parent.get("retired_sessions", []):
                 if (row.get("request_id") == child["last_request_id"] and row.get("archive_status") == "pending"

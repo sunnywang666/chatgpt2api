@@ -6321,3 +6321,261 @@ def test_twenty_five_saved_rounds_and_one_clarification_recheck_without_submissi
     assert program.advance_one(text,images,key,skip)
     assert calls==['next'] and pool.claim_next() is None
     assert program.certificate(store,OWNER,PRODUCT)['state']=='skipped'
+
+
+@pytest.mark.parametrize("case", [
+    "normal", "no_first_line", "unavailable", "late", "late_complete", "branch", "changed_answer",
+    "not_held", "no_refusal", "departed", "already_saved",
+])
+def test_length_refusal_continues_only_the_unanswered_clarification(runtime, monkeypatch, bound_chat, case):
+    """SSE refusal of the one follow-up: 11 historical turns remain evidence, no resend."""
+    import json, uuid
+    from services.account_service import account_service
+    from services.model_service import model_catalog_service
+    import time
+    clock, accounts, store, pool, text, images = runtime
+    clock.now = int(time.time()) - 400
+    plan = deepcopy(PLAN)
+    ids = [ORIGINAL] + [str(uuid.uuid5(uuid.UUID(ORIGINAL), f"length-prior-{i}")) for i in range(1, 11)]
+    plan["procurement_turns"] = procurement_turns(JOB, ids)
+    media = [{**MEDIA, "sourceImageRef":f"wb-{j}", "url":f"https://example.invalid/{j}"} for j in range(16)]
+    plan["media"] = [{**item, "data":"data:image/png;base64," + base64.b64encode(IMAGE).decode()} for item in media]
+    groups = [media[n*2:n*2+2] if n<5 else [media[n+5]] for n in range(11)]
+    assert [x["sourceImageRef"] for group in groups for x in group] == [x["sourceImageRef"] for x in media]
+    monkeypatch.setitem(globals(), "PLAN", plan)
+    last_answer = '无法输出 JSON，请补充所有 SKU 的判断。'
+    def engine(action, evidence):
+        assert action == "next"
+        receipts = evidence["receipts"]
+        position = len(receipts)
+        if position < 11:
+            return {"state": "next", "step": {"stage": "procurement", "stepId": plan["procurement_turns"][position]["step_id"],
+                "prompt": json.dumps({"batch": position+1, "images": [x["sourceImageRef"] for x in groups[position]], "instruction": "Retain the original image and all SKU facts"}),
+                "images": groups[position], "context": {}}}
+        assert position == 11 and receipts[-1]["result"] == last_answer
+        return {"state": "next", "step": {"stage": "diagnose", "stepId": "source-facts:clarify",
+                  "images": [], "prompt": "Using the original evidence, return the missing SKU judgments."}}
+    pool.listing_executor = program.ListingExecutor(text, images, engine)
+    begin(runtime)
+    claims=[]
+    for n in range(11):
+        claim=next_turn(runtime, engine)
+        assert claim and claim.request_id == ids[n]
+        claims.append(claim.request_id)
+        series_answer(runtime, claim, last_answer if n==10 else f"本批次 {n+1} 已保存的原判断。")
+    key, = program.ready_keys(store)
+    with store.connect() as db:
+        state = store.runtime(db, program._PROGRAM+key)
+        saved = program._verify_chain(store, db, key, state)
+    assert len(saved)==11 and all(x["status"]=="succeeded" for x in saved)
+    assert len({x["provider_account_identity"] for x in saved})==1
+    assert {x["conversation_id"] for x in saved}=={"first-chat"}
+    for n, prior in enumerate(saved):
+        body = store.load_input(prior["_input_ref"])
+        parts = body["messages"][-1]["content"]
+        assert sum(p.get("type")=="image_url" for p in parts)==len(groups[n])
+        assert all(x["sourceImageRef"] in " ".join(p.get("text", "") for p in parts if p.get("type")=="text") for x in groups[n])
+        assert any(p.get("type")=="text" and f'"batch": {n+1}' in p.get("text","") for p in parts)
+    assert program.advance_one(text, images, key, engine)
+    claim=pool.claim_next(); assert claim and claim.request_id not in ids
+    claim.before_send(); rid=claim.request_id
+    original=row(runtime,"text",OWNER,rid); stamp=clock.now
+    timeline=[{"stage":s,"at":stamp} for s in ("accepted","execution_claimed","send_guard_passed","send_call_started","response_headers_received","stream_finished","task_finished")]
+    timeline[4]["status_code"]=200
+    timeline[5].update(stream_end="consumer_closed",sse_error_event=True,sse_parse_errors=0,sse_terminal_assistant_events=2,
+       upstream_error={"message":"你已达到此对话的长度上限，你可以开始新聊天以继续对话。"})
+    if case != "no_first_line":
+        timeline.insert(5, {"stage":"first_output", "at":stamp})
+    if case == "already_saved":
+        timeline.insert(-1, {"stage":"artifact_saved", "at":stamp})
+    update_receipt(runtime,"text",OWNER,rid,status="failed",error_code="RESULT_UNRECOVERABLE",upstream_outcome="unknown",
+        _submission_started=True,_submission_parent_message_id=original["parent_message_id"],_execution_wait_ended_at=stamp,
+        _attempt_finished_at=stamp,_attempt_reason="ORIGINAL_REQUEST_MESSAGE_NOT_FOUND",recovery_reason="REQUEST_MESSAGE_NOT_FOUND",
+        _turn_reserved=False,_executing=False,_claim_id=None,_claim_until=None,recovery_next_at=None,
+        recovery_no_result_reads=6,recovery_attempt=8,original_failure_phase="cursor_read",original_exception_category="provider_error",
+        original_upstream_request_stage=None,original_http_status=None,_execution_timeline=timeline)
+    clock.now+=350
+    before=row(runtime,"text",OWNER,rid)
+    assert before["original_http_status"] is None
+    from services.conversation_binding_service import ConversationBindingError, ConversationBindingService
+    parent = saved[-1]["parent_message_id"]
+    assert parent == original["parent_message_id"]
+    doc={"conversation_id":"first-chat", "is_archived":False, "current_node":parent,
+         "mapping": {parent:{"children":[], "message":{"id":parent,"author":{"role":"assistant"},
+            "status":"finished_successfully","end_turn":True,"channel":"final","recipient":"all",
+            "content":{"content_type":"text","parts":[last_answer]}}}}}
+    with pytest.raises(ConversationBindingError) as absent:
+        ConversationBindingService._read_text_request_result(None,before,document=doc)
+    assert absent.value.recovery_reason == "REQUEST_MESSAGE_NOT_FOUND"
+    assert doc["current_node"] == parent and before["request_message_id"] not in doc["mapping"]
+    bound = before["provider_account_identity"]
+    monkeypatch.setattr(account_service, "admission_accounts", accounts.admission_accounts)
+    monkeypatch.setattr(account_service, "resolve_public_chat_account", accounts.resolve_public_chat_account)
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    account = next(a for a in accounts.admission_accounts() if a["provider_account_identity"] == bound)
+    def create_binding(**kwargs):
+        assert kwargs["requested_account_identity"] == bound
+        with accounts._lock:
+            return accounts._conversation_binding_for_token_locked(account["access_token"]), bound
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", create_binding)
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", clock.now, None))
+    assert key in program.waiting_text_keys(store)
+    if case in {"no_refusal", "already_saved"}:
+        if case == "no_refusal":
+            timeline[6]["upstream_error"]["message"] = "transport interrupted"
+        update_receipt(runtime,"text",OWNER,rid,_execution_timeline=timeline)
+        assert not program.recover_waiting_text(text, key, rules=engine)
+        return
+    if case == "not_held":
+        with store.transaction() as db:
+            work = store.runtime(db, key)
+            work["admission_control"]["slot_held"] = False
+            store.set_runtime(db, key, work)
+        assert not program.recover_waiting_text(text, key, rules=engine)
+        return
+    if case == "departed":
+        from services.account_exit import _key as archive_key
+        with store.connect() as db:
+            waiting = store.runtime(db, program._PROGRAM + key)
+        submit = text.submit_account_handoff
+        def depart_first(*args, **kwargs):
+            with store.transaction() as db:
+                store.set_runtime(db, archive_key(before), {"status": "confirmed"})
+            return submit(*args, **kwargs)
+        monkeypatch.setattr(text, "submit_account_handoff", depart_first)
+        with pytest.raises(ConversationBindingError, match="account handoff evidence changed"):
+            program.recover_waiting_text(text, key, rules=engine)
+        with store.connect() as db:
+            assert store.runtime(db, program._PROGRAM + key) == waiting
+        assert pool.claim_next() is None
+        return
+    assert program.recover_waiting_text(text, key, rules=engine)
+    assert not program.recover_waiting_text(text, key, rules=engine)
+    with store.connect() as db:
+        after = store.runtime(db, program._PROGRAM + key)
+        first, child_id = after["turns"][-1]["quota_ids"]
+        child = store.read_receipt(db, "text", OWNER, child_id)
+    assert first == rid and row(runtime, "text", OWNER, rid) == before
+    assert len(after["turns"]) == 12 and after["turns"][:-1] == state["turns"]
+    assert child["provider_account_identity"] == bound
+    assert child["provider_binding_id"] != before["provider_binding_id"]
+    assert child["client_conversation_id"] != before["client_conversation_id"]
+    assert child["_text_account_handoff"]["mode"] == "unavailable_new_session"
+    assert [x["request_id"] for x in child["_text_account_handoff"]["context_refs"]] == ids
+    body = store.load_input(child["_input_ref"])
+    assert body["messages"][-1] == store.load_input(before["_input_ref"])["messages"][-1]
+    assert [m["content"] for m in body["messages"] if m["role"]=="assistant"] == [r["content"] for r in saved]
+    assert all(row(runtime,"text",OWNER,i)["status"]=="succeeded" for i in ids)
+
+    import services.conversation_binding_service as binding
+    from services.request_context import current_request
+    from test.test_unknown_turn_recovery import document
+    bound_chat.accounts.get_bound_account_identity.return_value = bound
+    sent, reads = [], []
+    answer = "已补充判断"
+    def get(backend, conversation, **kwargs):
+        if conversation == "second-chat":
+            assert sent == [child["request_message_id"]]
+            value = document({**child, "conversation_id":conversation})
+            value["mapping"][value["current_node"]]["message"]["content"]["parts"]=[answer]
+            return {**value, "is_archived":False}
+        assert conversation == before["conversation_id"] and not sent
+        reads.append(conversation)
+        if case=="unavailable":
+            raise TimeoutError
+        fresh=deepcopy(doc)
+        if len(reads)>1:
+            if case=="late_complete":
+                late = {**document(before), "is_archived":False}
+                late["mapping"][parent] = fresh["mapping"][parent]
+                late["mapping"][parent]["children"] = [before["request_message_id"]]
+                late["mapping"][before["request_message_id"]]["parent"] = parent
+                late["mapping"][late["current_node"]]["message"]["content"]["parts"] = [answer]
+                return late
+            if case=="late":
+                return {**document(before), "is_archived":False}
+            if case=="branch":
+                fresh["mapping"][parent]["children"]=["someone-else"]
+            if case=="changed_answer":
+                fresh["mapping"][parent]["message"]["content"]["parts"]=["different result"]
+        return fresh
+    def events(backend, **kwargs):
+        assert not kwargs.get("conversation_id") and kwargs.get("parent_message_id") != parent
+        assert kwargs["messages"] == body["messages"]
+        backend.text_pre_send_check(None)
+        current_request.get().before_send()
+        assert len(reads)==2
+        sent.append(backend.text_request_message_id)
+        backend.text_cursor_callback({"request_parent_message_id":"parent","_submission_parent_message_id":"parent"})
+        yield {"type":"conversation.delta","conversation_id":"second-chat","delta":answer}
+    monkeypatch.setattr(binding.OpenAIBackendAPI,"_get_conversation",get)
+    monkeypatch.setattr(binding,"conversation_events",events)
+    text.runner=bound_chat.service.complete_text
+    pool.register("text", lambda ctx, raw:text._run(ctx.owner,ctx.request_id,raw))
+    claim=pool.claim_next()
+    assert claim and claim.request_id==child_id
+    pool.execute(claim)
+    delivered=row(runtime,"text",OWNER,child_id)
+    if case == "late_complete":
+        assert not sent and len(reads)==2
+        assert delivered["error_code"]=="CHAT_SUPERSEDE_ORIGINAL_FOUND"
+        assert delivered["_submission_started"] is False
+        original = row(runtime,"text",OWNER,rid)
+        assert original["status"]=="succeeded" and original["content"]==answer
+        assert original["request_message_id"] == before["request_message_id"]
+        assert original["conversation_id"]=="first-chat" and key in program.ready_keys(store)
+        with store.connect() as db:
+            restored = store.runtime(db,program._PROGRAM+key)
+            assert program._verify_chain(store,db,key,restored)[-1]["request_id"] == rid
+        assert program.advance_one(text,images,key,lambda *_:{"state":"skipped","code":"NO_SUPPLIER_SELECTED"})
+        late_cert=program.certificate(store,OWNER,PRODUCT)
+        assert "replacement_proof" not in late_cert["steps"][-1]
+        from test.test_original_procurement_intake import _series_controls
+        service, identity = _series_controls(runtime)
+        closed = service.get(identity,PRODUCT)
+        assert not closed["admission_control"]["slot_held"]
+        assert closed["archive"]["pending"] == 1
+        return
+    assert row(runtime,"text",OWNER,rid)==before
+    assert len(reads)==(1 if case=="unavailable" else 2), (delivered.get("error_code"),delivered.get("_attempt_reason"))
+    if case not in {"normal", "no_first_line"}:
+        assert sent==[]
+        return
+    assert sent==[child["request_message_id"]]
+    assert (delivered["status"], delivered.get("content"))==("succeeded",answer)
+    assert delivered["conversation_id"]=="second-chat"
+    # As with ordinary queued replacements, the save wakes the executor
+    # outside the writer; no other model call or workbench poll is needed.
+    assert key in program.waiting_text_keys(store)
+    assert not program.recover_waiting_text(text, key, rules=engine)
+    with store.connect() as db:
+        from services.text_account_handoff import validate
+        validate(store,db,OWNER,delivered,clock.now,require_target_current=False,completed_read=True)
+        done=store.runtime(db,program._PROGRAM+key)
+        assert done["status"]=="ready"
+        assert program._verify_chain(store,db,key,done)[-1]["request_id"]==child_id
+
+    # The material decision is usable immediately. Both conversations
+    # archive independently, after the slot has already been released.
+    from services.work_lifecycle import WorkLifecycleService
+    from test.test_original_procurement_intake import _series_controls
+    service, identity = _series_controls(runtime)
+    archived = []
+    def archive(owner, request_id, desired):
+        chat = row(runtime, "text", owner, request_id)["conversation_id"]
+        archived.append((request_id,chat))
+        return {"request_id":request_id, "conversation_id":chat, "archived":desired}
+    monkeypatch.setattr(text, "archive_product_work", archive)
+    assert program.advance_one(text, images, key, lambda *_:{"state":"skipped","code":"NO_SUPPLIER_SELECTED"})
+    current = service.get(identity, PRODUCT)
+    assert current["state"] == "closing" and current["archive"]["pending"] == 2
+    assert not current["admission_control"]["slot_held"] and not archived
+    cert = program.certificate(store, OWNER, PRODUCT)
+    assert cert["steps"][-1]["replacement_proof"] == {"kind":"conversation_length_rejected",
+                                                      "previous_request_id":rid, "original_unsent":False}
+    lifecycle = WorkLifecycleService(text, images, clock=clock)
+    assert lifecycle.process_one() and lifecycle.process_one()
+    assert {chat for _,chat in archived} == {"first-chat","second-chat"}
+    assert len(archived)==2 and not lifecycle.process_one()
+    assert service.get(identity, PRODUCT)["state"]=="completed"
+    assert program.certificate(store, OWNER, PRODUCT)==cert
