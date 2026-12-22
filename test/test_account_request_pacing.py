@@ -4,14 +4,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from services.account_request_pacing import AccountRequestClock
 from services import account_request_pacing as pacing
 from services.config import config
-from services.request_context import executing
+from services.request_context import current_sender_exact_read, executing
 from services.openai_backend_api import OpenAIBackendAPI as _PreparedActualBackend
 from test import test_image_thread_continuity as _prepared_images
 
@@ -624,6 +624,62 @@ class ProductionOrdinaryReadEdgeTests(unittest.TestCase):
         ctx.record_stage = Mock()
         ctx.log_fields = lambda: {}
         return ctx
+
+    def test_sent_program_exact_read_uses_credit_but_not_history_fifo(self):
+        with self.clock.lock:
+            self.book(); self.clock.next_conversation_read=10003; self.clock._save()
+        ctx=self._held();ctx._send_committed=True
+        ctx.admission._stop.set()  # already-sent original may still finish its read
+        ctx._sender_exact_until=self.now[0]+300
+        ctx.owns_sender_exact_read=Mock(return_value=True)
+        marker=current_sender_exact_read.set((ctx,'identity','active','message'))
+        try:
+            with executing(ctx), patch.object(pacing.time,'sleep',side_effect=self.advance):
+                self.clock.request(self.send,'GET','https://chatgpt.com/backend-api/conversation/active',
+                                   _account_request_deadline_monotonic=10005)
+        finally: current_sender_exact_read.reset(marker)
+        self.assertEqual(self.sent,[('GET','active',10003)])
+        self.assertEqual([r['owner'] for r in self.clock.ordinary_read_queue],['original-reader'])
+        ctx.owns_sender_exact_read.assert_called()
+
+    def test_lost_during_real_floor_wait_demotes_before_http(self):
+        with self.clock.lock:
+            self.book(); self.clock.next_conversation_read=10002; self.clock._save()
+        ctx=self._held();ctx._send_committed=True;ctx._sender_exact_until=self.now[0]+300
+        ctx.owns_sender_exact_read=Mock(side_effect=[True,False])
+        marker=current_sender_exact_read.set((ctx,'identity','active','message'))
+        try:
+            with executing(ctx), patch.object(pacing.time,'sleep',side_effect=self.advance), \
+                 patch.object(pacing.uuid,'uuid4',return_value=type('U',(),{'hex':'other-reader'})), \
+                 self.assertRaises(pacing.AccountRequestDeadlineExceeded):
+                self.clock.request(self.send,'GET','https://chatgpt.com/backend-api/conversation/active',
+                                   _account_request_deadline_monotonic=10005)
+        finally: current_sender_exact_read.reset(marker)
+        self.assertEqual(self.sent,[])
+        self.assertEqual(ctx.owns_sender_exact_read.call_count,2)
+
+    def test_lost_or_unscoped_context_remains_ordinary(self):
+        for mode in ('lost','other_chat','archive','recovery','no_marker'):
+            self.now[0]+=100
+            self.sent.clear()
+            with self.clock.lock: self.book();self.clock._save()
+            ctx=self._held();ctx._send_committed=True
+            ctx._sender_exact_until=self.now[0]+300
+            ctx.owns_sender_exact_read=Mock(return_value=mode!='lost')
+            marker=current_sender_exact_read.set(None if mode=='no_marker' else (ctx,'identity','active','message'))
+            recovery=pacing.current_original_read_owner.set('recovery' if mode=='recovery' else None)
+            archive=pacing.current_archive_guard.set((lambda:None) if mode=='archive' else None)
+            try:
+                with executing(ctx), patch.object(pacing.time,'sleep',side_effect=self.advance), \
+                     patch.object(pacing.uuid,'uuid4',return_value=type('U',(),{'hex':'other-reader'})), \
+                     self.assertRaises(pacing.AccountRequestDeadlineExceeded):
+                    name='different' if mode=='other_chat' else 'active'
+                    self.clock.request(self.send,'GET','https://chatgpt.com/backend-api/conversation/'+name,
+                                        _account_request_deadline_monotonic=self.now[0]+3)
+            finally:
+                pacing.current_archive_guard.reset(archive);pacing.current_original_read_owner.reset(recovery)
+                current_sender_exact_read.reset(marker)
+            self.assertEqual(self.sent,[])
 
     def test_held_conversation_preflight_uses_real_read_credit_without_queueing_after_history(self):
         with self.clock.lock:

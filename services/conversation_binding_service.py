@@ -22,7 +22,7 @@ from services.protocol.conversation import conversation_events, sanitize_output_
 from services.request_context import (ARCHIVE_OPERATION_BUDGET_SECONDS, bounded_lock,
                                       manual_conversation_read_budget, operation_budget,
                                       operation_effective_deadline, current_operation_deadline,
-                                      current_request)
+                                      current_request, current_sender_exact_read)
 from services.receipt_inputs import TERMINAL_EMPTY_REASON, TURN_END_EVIDENCE_FIELD
 from services.task_store import sqlite_diagnostics
 from utils.helper import UpstreamHTTPError
@@ -3898,12 +3898,20 @@ class ConversationBindingService:
                                    and exact_request_message_id and not body.get("_public_session_ref"))
                         with (manual_conversation_read_budget(seconds, 120.0) if product else nullcontext()):
                             deadline = operation_effective_deadline() if product else time.monotonic() + seconds
-                            recovered = self._read_text_request_result(backend, {
-                                "provider_binding_id": binding_id, "provider_account_identity": account_identity,
-                                "client_conversation_id": client_conversation_id, "conversation_id": exact_conversation_id,
-                                "request_message_id": exact_request_message_id,
-                                "request_parent_message_id": getattr(backend, "text_request_parent_message_id", ""),
-                            }, deadline_monotonic=deadline)
+                            sender = current_request.get()
+                            token = current_sender_exact_read.set(
+                                (sender, account_identity, exact_conversation_id, exact_request_message_id)
+                                if product else None
+                            )
+                            try:
+                                recovered = self._read_text_request_result(backend, {
+                                    "provider_binding_id": binding_id, "provider_account_identity": account_identity,
+                                    "client_conversation_id": client_conversation_id, "conversation_id": exact_conversation_id,
+                                    "request_message_id": exact_request_message_id,
+                                    "request_parent_message_id": getattr(backend, "text_request_parent_message_id", ""),
+                                }, deadline_monotonic=deadline)
+                            finally:
+                                current_sender_exact_read.reset(token)
                     except Exception as exc:
                         # The model turn was sent. An unproven GET result must
                         # retain occupancy and original-request recovery, even

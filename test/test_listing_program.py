@@ -3112,6 +3112,17 @@ def test_rejected_clarification_checks_the_bound_chat_before_any_send(runtime, b
     from services.request_context import current_request
     from test.test_unknown_turn_recovery import document
     _, _, store, pool, text, _ = runtime
+    from services.request_context import current_request, current_sender_exact_read
+    original_reader=binding.ConversationBindingService._read_text_request_result
+    scoped=[]
+    def observed_reader(backend, receipt, **kwargs):
+        marker=current_sender_exact_read.get()
+        if marker is not None:
+            assert marker[0] is current_request.get()
+            assert marker[1:] == (receipt['provider_account_identity'],receipt['conversation_id'],receipt['request_message_id'])
+            scoped.append(True)
+        return original_reader(backend,receipt,**kwargs)
+    monkeypatch.setattr(binding.ConversationBindingService,'_read_text_request_result',staticmethod(observed_reader))
     key, rid, before = _rejected_judgment(runtime)
     assert program.recover_waiting_text(text, key)
     parent = before["parent_message_id"]
@@ -3159,6 +3170,8 @@ def test_rejected_clarification_checks_the_bound_chat_before_any_send(runtime, b
     pool.execute(pool.claim_next())
     found = row(runtime, "text", OWNER, rid)
     marker = found["_missing_successor_resume"]
+    assert current_sender_exact_read.get() is None
+    if late == "none": assert scoped == [True]
     assert found["request_message_id"] == before["request_message_id"]
     assert found["provider_account_identity"] == before["provider_account_identity"]
     assert marker["prior"] == before and not program.recover_waiting_text(text, key)
@@ -4657,3 +4670,34 @@ def test_saved_final_retires_expired_sender_without_second_get(runtime, monkeypa
     assert program.ready_keys(store) == [saved["_product_work_key"]]
     clock.now += 5
     assert next_turn(runtime).request_id == PRIOR
+
+
+def test_sent_program_priority_checks_durable_original_and_slot(runtime):
+    clock, _, store, pool, _, _ = runtime
+    one_slot(runtime)
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    claim = next_turn(runtime)
+    claim.before_send()
+    receipt = row(runtime, 'text', OWNER, claim.request_id)
+    assert claim.held_listing_conversation
+    account, conversation, message = (receipt['provider_account_identity'], receipt['conversation_id'],
+                                      receipt['request_message_id'])
+    assert claim.owns_sender_exact_read(account,conversation,message)
+    assert not claim.owns_sender_exact_read('other',conversation,message)
+    assert not claim.owns_sender_exact_read(account,'other',message)
+    assert not claim.owns_sender_exact_read(account,conversation,'other')
+    claim._renewal_ended.set()
+    assert not claim.owns_sender_exact_read(account,conversation,message)
+    claim._renewal_ended.clear()
+    for key,value in [('_claim_id','another'),('_claim_until',clock.now-1),('_executing',False),
+                      ('conversation_id','other'),('request_message_id','other')]:
+        before = row(runtime,'text',OWNER,claim.request_id)
+        update_receipt(runtime,'text',OWNER,claim.request_id,**{key:value})
+        assert not claim.owns_sender_exact_read(account,conversation,message), key
+        update_receipt(runtime,'text',OWNER,claim.request_id,**{key:before.get(key)})
+    with store.transaction() as db:
+        parent=store.runtime(db,receipt['_product_work_key'])
+        parent['admission_control']['slot_held']=False
+        store.set_runtime(db,receipt['_product_work_key'],parent)
+    assert not claim.owns_sender_exact_read(account,conversation,message)

@@ -1264,6 +1264,7 @@ class ExecutionContext:
         self.claimed_at = claimed_at
         self.queued_behind = frozenset()
         self.held_listing_conversation = None
+        self._sender_exact_until = 0.0
         self._attempt_timing = {}
         self._send_committed = False
         self._stream_marker = None
@@ -1282,6 +1283,36 @@ class ExecutionContext:
     def is_preparing(self):
         # The readback path also uses an ExecutionContext, without claimed_at.
         return self.claimed_at is not None and not self._send_committed
+
+    def owns_sender_exact_read(self, account, conversation, message):
+        """Check the foreground receipt in one short read, outside the account clock."""
+        if (self.kind != "text" or not self._send_committed or self.claimed_at is None
+                or self._renewal_ended.is_set() or not self.held_listing_conversation):
+            return False
+        try:
+            from services.listing_program import current_waiting_text, owns_program_place
+            from services.text_task_service import TextTaskService
+            with self.admission.store.connect(busy_timeout_secs=0.1) as db:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                row = self.admission.store.read_receipt(db, self.kind, self.owner, self.request_id) or {}
+                marker = TextTaskService._missing_successor_attempt(row)
+                message_ok = (row.get("request_message_id") == message and marker is None
+                              or marker and marker.get("state") == "submitted"
+                              and marker.get("request_message_id") == message)
+                at = time.monotonic()
+                now = float(self.admission.clock())
+                valid = bool(row.get("_claim_id") == self.claim and row.get("status") == "running"
+                    and _live_claim_deadline(row, now)
+                    and row.get("_submission_started") is True and row.get("_executing") is True
+                    and row.get("provider_account_identity") == account and row.get("conversation_id") == conversation
+                    and message_ok and current_waiting_text(self.admission.store, db, self.owner, self.request_id, row)
+                    and owns_program_place(self.admission.store, db, None, "text", self.owner, self.request_id, row))
+                if valid:
+                    self._sender_exact_until = at + max(0., float(row["_claim_until"]) - now)
+                return valid
+        except Exception:
+            return False
 
     def check_preparation_owner(self):
         # Never acquire SQLite under the account clock. An unrelated storage

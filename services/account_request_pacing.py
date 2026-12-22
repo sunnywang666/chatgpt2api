@@ -25,7 +25,7 @@ from services.account_state_lock import BackgroundReadStopped, background_read_s
 from utils.log import logger
 from services.request_context import (current_request, current_archive_guard, current_archive_read_owner,
                                       current_archive_observation, current_archive_step,
-                                      current_original_read_owner)
+                                      current_original_read_owner, current_sender_exact_read)
 
 
 # libcurl times are cumulative from request start, not individual phase durations.
@@ -703,12 +703,18 @@ class AccountRequestClock:
         # A live product is continuing its own conversation. Its pre-send
         # check and next message need no place behind background lookups.
         # Use the same read credit, concurrency, cooldown and send clocks.
-        held = preparing.held_listing_conversation if preparing is not None else None
+        sender = current_sender_exact_read.get() if binding_read else None
+        sender_context = (context if isinstance(context, ExecutionContext) and isinstance(sender, tuple)
+                          and len(sender) == 4 and sender[0] is context else None)
+        held = (preparing.held_listing_conversation if preparing is not None else
+                sender_context.held_listing_conversation if sender_context is not None else None)
         same_account = bool(held and held[0] == self.account_key)
-        live_check = (same_account and binding_read
-                      and raw_path == "/backend-api/conversation/" + held[1] and not parsed_url.query)
+        sender_check = bool(sender_context and same_account and sender[2] == held[1]
+                            and raw_path == "/backend-api/conversation/" + held[1] and not parsed_url.query)
+        live_check = bool(same_account and binding_read and raw_path == "/backend-api/conversation/" + held[1]
+                          and not parsed_url.query and (preparing is not None or sender_check))
         target_conversation = body.get("conversation_id") if isinstance(body, dict) else transport_conversation
-        live_send = (same_account and (text_preparation or (
+        live_send = (preparing is not None and same_account and (text_preparation or (
             str(method).upper() == "POST" and target_conversation == held[1]
             and raw_path in ("/backend-api/conversation", "/backend-api/f/conversation",
                              "/backend-api/f/conversation/prepare"))))
@@ -932,7 +938,18 @@ class AccountRequestClock:
 
         try:
             while True:
+                # This check is read-only and deliberately outside the account
+                # lock. Loss of authority demotes only priority, never the read.
+                if sender_check and live_check and not sender_context.owns_sender_exact_read(*sender[1:]):
+                    live_check = False
+                    ordinary_owner = uuid.uuid4().hex
                 acquire_with_budget(self.lock)
+                if (sender_check and live_check and (sender_context._renewal_ended.is_set()
+                        or time.monotonic() >= sender_context._sender_exact_until)):
+                    self.lock.release()
+                    live_check = False
+                    ordinary_owner = uuid.uuid4().hex
+                    continue
                 try:
                     now = time.monotonic()
                     wait_reason = "account_pace"
