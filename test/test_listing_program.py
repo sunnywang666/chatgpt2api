@@ -6923,6 +6923,7 @@ def _race_handoff_read_with_claim(monkeypatch, runtime, run):
     "registered_lock_order", "execution_lock_order",
     "upload_resume", "upload_expired", "upload_paused", "upload_late",
     "declined", "declined_ambiguous", "declined_paused", "declined_race",
+    "declined_resumed", "declined_prior", "declined_prior_ambiguous",
     "shared_turns", "shared_mixed", "shared_wrong_digest", "shared_other_file", "shared_changed_request",
     "adopted_order", "read_once", "archive_read_once", "archive_input_changed", "archive_binding_changed",
     "registered_expired", "registered_expired_local", "registered_expired_live",
@@ -7705,6 +7706,47 @@ def _declined_transfer(runtime, case, key, state, child, original):
         parent = store.runtime(db, key)
         assert parent["admission_control"]["slot_held"]
         store.write_receipt(db, "text", OWNER, cid, rejected)
+    if case in ("declined_resumed", "declined_prior", "declined_prior_ambiguous"):
+        # One request first ended locally before sending. The same request
+        # was then claimed again and rejected while opening the conversation.
+        current = [{"stage": "execution_claimed"}, {"stage": "pre_submit_failure"}] * 13 + [
+            {"stage": "task_finished", "task_status": "unknown"},
+            {"stage": "known_unsent_successor_resumed"}, {"stage": "execution_claimed"},
+            {"stage": "send_guard_passed"}, {"stage": "send_call_started"},
+            {"stage": "response_headers_received", "status_code": 422}]
+        current = [{**event, "at": clock.now - 40 + n} for n, event in enumerate(current)]
+        rejected.update(_execution_timeline=current, finished_at=clock.now - 5,
+                        recovery_attempt=0, recovery_no_result_reads=0)
+        with store.transaction() as db:
+            store.write_receipt(db, "text", OWNER, cid, rejected)
+        if case == "declined_resumed":
+            from services.pool_admission import ExecutionContext
+            context = ExecutionContext(pool, "text", OWNER, cid, rejected["_claim_id"])
+            context.record_outcome()
+            context.record_outcome()
+            rejected = context.receipt()
+            events = rejected["_execution_timeline"]
+            assert events[:-1] == current[1:]
+            assert events[-1]["stage"] == "task_finished" and events[-1]["task_status"] == "unknown"
+        if case == "declined_prior_ambiguous":
+            def changed(index, **values):
+                return {"_execution_timeline": [dict(e, **values) if i == len(current) + index else e
+                                                 for i, e in enumerate(current)]}
+            for changes in ({"finished_at": None}, {"finished_at": clock.now - 10}, {"finished_at": clock.now + 1},
+                            {"_claim_until": clock.now + 1}, {"_executing": True}, {"_turn_reserved": True},
+                            {"recovery_claim_id": "reader"}, {"upstream_unfinished": True}, {"content": "late output"},
+                            {"_execution_timeline": current[-4:]}, {"_execution_timeline": current + [current[-1]]},
+                            changed(-1, status_code=503), changed(-1, at=None), changed(-3, stage="first_output"),
+                            changed(-4, stage="send_call_started"), changed(-5, stage="pre_submit_failure"),
+                            changed(-6, task_status="succeeded"), changed(-6, image_count=1),
+                            changed(-7, stage="send_call_started"), changed(-7, stage="first_output")):
+                with store.transaction() as db:
+                    store.write_receipt(db, "text", OWNER, cid, {**rejected, **changes})
+                assert not program.recover_waiting_text(text, key), changes
+                with store.connect() as db:
+                    assert store.runtime(db, key) == parent
+                    assert store.read_receipt(db, "text", OWNER, cid) == {**rejected, **changes}
+            return
     if case == "declined_ambiguous":
         for changes in ({"_executing": True}, {"_turn_reserved": True},
                         {"_claim_until": clock.now + 60}, {"_claim_until": None},
@@ -7715,6 +7757,9 @@ def _declined_transfer(runtime, case, key, state, child, original):
                         {"original_http_status": 503}, {"original_upstream_error_form": "opaque"},
                         {"_execution_timeline": timeline[:-2]}, {"_execution_timeline": timeline + timeline},
                         {"_execution_timeline": [*timeline[:-1], {"stage": "first_output"}, timeline[-1]]},
+                        {"_execution_timeline": [*timeline[:-1], {"stage": "upstream_terminal"}, timeline[-1]]},
+                        {"_execution_timeline": [*timeline[:-1], {"stage": "stream_handoff"}, timeline[-1]]},
+                        {"_execution_timeline": [*timeline[:-1], {**timeline[-1], "task_status": "succeeded"}]},
                         {"_execution_timeline": [*timeline[:-2], {**timeline[-2], "status_code": 200}, timeline[-1]]},
                         {"conversation_id": "already-opened"}, {"content": ""}, {"_turn_end_evidence": {"ok": True}},
                         {"provider_account_identity": "other"}, {"_text_account_handoff": {}},
