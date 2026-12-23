@@ -361,21 +361,38 @@ def _group_inputs(store, owner, envelope, originals, sources):
         p._require(all(tuple(image) in media for image in _input_identity(template)['images']))
 
 
+def _selected_reservations(original, count):
+    p._require(type(count) is int and 1 <= count <= len(original))
+    return [original[0]] if count == 1 else [*original[:count-1], original[-1]]
+
+
 def original_group_turn(store, state, envelope, position, body):
     """Register the exact frozen turn, with only its already verified live cursor."""
     with store.connect() as db:
         first = store.read_receipt(db, 'text', state['owner'], state['id'])
     p._require(first and first.get('_listing_program') == state['id']
                and first.get('_listing_activation', {}).get('activation_id') == envelope['original_series_activation'])
+    selected = state.get('queued_selection') == 'image-search-v2'
+    if selected:
+        original, active = envelope['procurement_turns'], state['procurement_turns']
+        p._require(active == _selected_reservations(original, len(active))
+                   and state.get('adopted_first') is True and 'original_prefix' not in envelope
+                   and state['turns'][0].get('original_descriptor_digest')
+                   and 0 < position < len(active) and active[position]['request_id'] == body['client_request_id'])
+        if position == len(active)-1:
+            position = len(original)-1
     entry = first['_listing_series'][position]
     template = store.load_input(first['_listing_inputs'][position-1])
     # A proved account handoff may change the physical client. Compare with
     # the frozen logical client before applying that physical cursor.
     logical = {k: v for k, v in body.items() if k not in p._CURSOR}
     logical['client_conversation_id'] = state['client']
-    p._require(type(template) is dict and entry == [body['client_request_id'], text_request_hash(template)]
-               and _same_initial_request(template, logical))
-    return {**template, 'client_conversation_id': body['client_conversation_id'],
+    p._require(type(template) is dict and entry == [body['client_request_id'], text_request_hash(template)])
+    # The activated group still owns its signed reservation. Only a question
+    # rederived from the selected plan may replace its unsent message parts.
+    actual = {**template, 'messages': body['messages']} if selected else template
+    p._require(_same_initial_request(actual, logical))
+    return {**actual, 'client_conversation_id': body['client_conversation_id'],
             **{k: body[k] for k in p._CURSOR}}
 
 
@@ -579,3 +596,111 @@ def adopt(store, owner, envelope, rules):
         for entry in state['turns']:
             if 'descriptor' in entry:
                 p._clean(store, entry['descriptor'], record, 'descriptor')
+
+
+def selected_message(envelope, sources, step):
+    """The first send and any later reconstruction display identical labels."""
+    slot = envelope['procurement_turns'][0]
+    message, = _inputs(envelope, slot, step, sources, None)['messages']
+    p._format_chat_parts(message['content'], step)
+    return message
+
+
+def _first_not_sent(row):
+    from services.task_store import _has_send_evidence
+    return (row.get('_submission_started') is False and not _has_send_evidence(row)
+            and not row.get('_supersedes_request_id') and not row.get('result_file_ids')
+            and not row.get('result_sediment_ids') and row.get('_upstream_call_count') in (0, None)
+            and not any(row.get(field) is not None for field in (
+                'recovery_claim_id', 'recovery_claimed_at', 'recovery_lease_until',
+                '_recovery_claim_id', '_recovery_claim_until')))
+
+
+def selected_first_input(admission, context, row, body):
+    """Choose once under the actual first claim, before any external send.
+
+    The registered request, its input file, all reservations and original plan
+    remain immutable. Only the execution copy and its answer descriptors use
+    the calculator's view of the original search. No historical prefix may
+    enter this transition.
+    """
+    from services.content_filter import check_request
+
+    store, owner, rid = admission.store, context.owner, context.request_id
+    key = row.get('_product_work_key')
+    if (not key or row.get('_listing_program') != rid or row.get('_source') != p._SOURCE
+            or not (row.get('_product_work') or {}).get('step_ref', '').endswith(':source-facts-batch:1')):
+        return body
+    with store.connect() as db:
+        db.execute('BEGIN')
+        state = store.runtime(db, p._PROGRAM + key)
+        if not state or state.get('adopted_first') is not True:
+            return body
+        parent = store.runtime(db, key)
+
+    head, = state['turns']
+    selected = state.get('queued_selection')
+    p._require(('original_descriptor' in head) == ('original_descriptor_digest' in head) == bool(selected))
+    if not selected and not _first_not_sent(row):
+        return body
+    p._require(state['owner'] == owner and state['id'] == head['rid'] == rid and state['status'] == 'waiting'
+               and head['stage'] == 'procurement' and head['step'] == 'source-facts-batch:1'
+               and 'proof' not in head and 'prepared_input_hash' not in head and not head.get('quota_ids')
+               and not any(k in state for k in ('previous_procurement', 'market', 'output')))
+    envelope = store.load_input(state['input'])
+    p._require(p._digest(envelope) == state['digest'] and envelope['program_id'] == rid
+               and envelope['product_ref'] == state['ref'] and envelope['fairness'] == state['fairness'])
+    original = envelope['procurement_turns']
+    if not selected:
+        proc = envelope['input'].get('procurement', {})
+        screen = proc.get('initialScreen') or {}
+        if (len(original) < 2 or 'original_prefix' in envelope or 'preparedContent' in proc
+                or screen.get('skuScope') not in (None, 'image-search-v1')
+                or not any(link.get('search_sku_ids') for link in screen.get('search', {}).get('candidates', []))):
+            return body
+    first = store.load_input(head.get('original_descriptor', head['descriptor']))
+    p._require(p._digest(first) == head.get('original_descriptor_digest', head['descriptor_digest']))
+    sources = p._sources(envelope['media'])
+    p._require(_same_initial_request(body, _inputs(envelope, original[0], first, sources, None)))
+    if selected:
+        step = store.load_input(head['descriptor'])
+        p._require(selected == 'image-search-v2' and p._digest(step) == head['descriptor_digest'])
+        count = len(state['procurement_turns'])
+    else:
+        p._require(state['procurement_turns'] == original and admission.listing_executor is not None)
+        request = p._evidence(store, state, envelope, [], p._now())
+        result = admission.listing_executor.rules('next', {**request, 'queuedSelection': 'image-search-v2'})
+        if result == {'state': 'unchanged'}:
+            return body
+        p._require(type(result) is dict and result.get('state') == 'next'
+                   and result.get('originalTurns') == len(original))
+        step, count = result['step'], result['selectedTurns']
+    active = _selected_reservations(original, count)
+    messages = [selected_message(envelope, sources, step)]
+    check_request(step['prompt'])
+    # The potentially large plan and the local calculation never occupy the
+    # writer. Recheck the exact live claim, admission, ownership and every
+    # remaining reservation in the same transaction as the choice.
+    with store.transaction() as db:
+        current = store.read_receipt(db, 'text', owner, rid)
+        stored_hash, = db.execute('SELECT request_hash FROM requests WHERE owner=? AND id=?', (owner, rid)).fetchone()
+        p._require(current and current.get('status') == 'running' and current.get('_claim_id') == context.claim
+                   and current.get('_executing') is True and current.get('_claim_until', 0) > admission.clock()
+                   and (stored_hash, current.get('_input_ref')) == context._prepared_input_identity
+                   and _first_not_sent(current)
+                   and store.runtime(db, key) == parent and store.runtime(db, p._PROGRAM + key) == state
+                   and parent.get('members') == p._program_members(state) and admission_control(parent)['slot_held']
+                   and p.current_waiting_text(store, db, owner, rid, current))
+        permit = p._reservation(owner, state['ref'], rid)
+        for turn in original[1:]:
+            request_id = turn['request_id']
+            p._require(store.runtime(db, _scope_key(request_id)) == permit
+                       and not db.execute('SELECT 1 FROM requests WHERE id=? LIMIT 1', (request_id,)).fetchone())
+        if selected:
+            p._require(state['procurement_turns'] == active)
+        else:
+            head.update(original_descriptor=head['descriptor'], original_descriptor_digest=head['descriptor_digest'],
+                        descriptor=store.save_input(step), descriptor_digest=p._digest(step))
+            state.update(queued_selection='image-search-v2', procurement_turns=active)
+            store.set_runtime(db, p._PROGRAM + key, state)
+    return {**body, 'messages': messages}

@@ -5819,6 +5819,9 @@ class PoolAdmission:
                             self.store.write_receipt(db, context.kind, context.owner, context.request_id, current)
                     return
                 frozen_body = body
+                if r.get("_listing_program") == context.request_id:
+                    from services.listing_program_adoption import selected_first_input
+                    body = selected_first_input(self, context, r, body)
                 try:
                     body = _compact_queued_combined_copy(context, r, body, self.store, self.clock)
                 except Exception as exc:

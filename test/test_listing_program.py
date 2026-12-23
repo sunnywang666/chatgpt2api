@@ -7779,3 +7779,245 @@ def _declined_transfer(runtime, case, key, state, child, original):
         assert claim and claim.request_id == "competing"
         assert claim.receipt()["provider_account_identity"] == original["provider_account_identity"]
     assert pool.claim_next() is None
+
+
+def _queued_selection(rt, count, *, before_reply=None, answer=True):
+    """Start with the actual legacy submission, adoption and physical claim."""
+    from test.test_listing_program_adoption import setup_original, adoption
+    import uuid
+    plan = deepcopy(PLAN)
+    plan["input"]["procurement"] = {"initialScreen": {
+        "search": {"candidates": [{"search_sku_ids": ["12"]}]}}}
+    plan["procurement_turns"] = procurement_turns(JOB, [ORIGINAL, str(uuid.uuid4()), str(uuid.uuid4()), PRIOR])
+    calls, sends = [], []
+
+    def engine(action, body):
+        if "queuedSelection" not in body:
+            return rules(action, body)
+        assert body["queuedSelection"] == "image-search-v2" and body["input"] == plan["input"]
+        assert body["images"] == [MEDIA]
+        calls.append(len(body["receipts"]))
+        if not body["receipts"]:
+            if before_reply:
+                before_reply()
+            if not count:
+                return {"state": "unchanged"}
+            return {"state": "next", "selectedTurns": count, "originalTurns": 4, "step": {
+                "stage": "procurement", "stepId": step_id(0), "prompt": "Selected question", "images": [MEDIA]}}
+        first = body["receipts"][0]
+        assert first["descriptor"]["prompt"] == "Selected question"
+        if len(body["receipts"]) == count:
+            return {"state": "skipped", "code": "NO_MATCH"}
+        return {"state": "next", "step": {"stage": "procurement", "stepId": "source-facts",
+                "prompt": "Selected final", "images": [MEDIA]}}
+
+    original = setup_original(rt, plan, engine, unclaimed=True)
+    admission = one_slot(rt, engine)
+    assert adoption.adopt(rt[2], OWNER, plan, engine)["state"] == "waiting"
+
+    def send(claim, body):
+        if answer:
+            series_answer(rt, claim)
+        if count:
+            assert body["messages"][0]["content"][1]["text"] == '\nAttached image 1: "wb-1"'
+        sends.append((claim.request_id, body["messages"][0]["content"][0]["text"]))
+
+    admission.register("text", send)
+    return admission, plan, original, engine, calls, sends
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_unsent_adoption_reuses_first_and_last_only_and_proves_actual_questions(runtime, count):
+    admission, plan, original, engine, calls, sends = _queued_selection(runtime, count)
+    store = runtime[2]
+    head = row(runtime, "text", OWNER, ORIGINAL)
+    key = head["_product_work_key"]
+    with store.connect() as db:
+        saved = store.runtime(db, program._PROGRAM + key)
+        digest, = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (OWNER, ORIGINAL)).fetchone()
+    claim = admission.claim_next()
+    assert claim and claim.request_id == ORIGINAL
+    admission.execute(claim)
+    assert sends == [(ORIGINAL, "Selected question")]
+    if count == 2:
+        # Continue from durable state, with a new executor instance.
+        admission.listing_executor = program.ListingExecutor(runtime[4], runtime[5], engine)
+        following = next_turn(runtime, engine)
+        assert following.request_id == PRIOR
+        admission.execute(following)
+        assert sends[-1] == (PRIOR, "Selected final")
+    assert program.advance_one(runtime[4], runtime[5], key, engine)
+    cert = program.certificate(store, OWNER, PRODUCT)
+    assert cert["state"] == "skipped" and cert["queued_selection"] == "image-search-v2"
+    assert cert["evidence"]["queuedSelection"] == cert["queued_selection"]
+    assert cert["evidence"]["input"] == plan["input"]
+    assert [s["request_id"] for s in cert["steps"]] == [ORIGINAL, PRIOR][:count]
+    assert [s["descriptor"]["prompt"] for s in cert["evidence"]["receipts"]] == [s[1] for s in sends]
+    assert calls == list(range(count + 1))
+    assert store.load_input(head["_input_ref"]) == original
+    with store.connect() as db:
+        actual = store.runtime(db, program._PROGRAM + key)
+        assert actual["input"] == saved["input"] and actual["digest"] == saved["digest"]
+        assert store.load_input(actual["input"]) == plan
+        assert db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (OWNER, ORIGINAL)).fetchone() == (digest,)
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner=?", (OWNER,)).fetchone() == (count,)
+        assert all(not store.read_receipt(db, "text", OWNER, t["request_id"]) for t in plan["procurement_turns"][1:-1])
+
+
+def test_unsent_adoption_keeps_original_when_calculator_finds_no_selection(runtime):
+    pool, plan, original, engine, calls, sends = _queued_selection(runtime, 0)
+    pool.execute(pool.claim_next())
+    assert sends == [(ORIGINAL, "Frozen step 0")] and calls == [0]
+    state = program.read(runtime[2], OWNER, PRODUCT)
+    assert "queued_selection" not in state and state["procurement_turns"] == plan["procurement_turns"]
+
+
+@pytest.mark.parametrize("change", ["paused", "claim", "late", "reservation", "complete", "input", "execution", "expiry"])
+def test_unsent_adoption_loses_right_to_change_during_calculation(runtime, change):
+    from services.original_procurement import _scope_key
+    store = runtime[2]
+
+    def mutate():
+        with store.transaction() as db:
+            record = store.read_receipt(db, "text", OWNER, ORIGINAL)
+            key = record["_product_work_key"]
+            if change == "paused":
+                parent = store.runtime(db, key)
+                parent["admission_control"]["state"] = "paused"
+                store.set_runtime(db, key, parent)
+            elif change == "reservation":
+                store.set_runtime(db, _scope_key(plan["procurement_turns"][1]["request_id"]), {"state": "consumed"})
+            elif change == "complete":
+                prior = store.runtime(db, program._PROGRAM + key)
+                prior["status"] = "completed"
+                store.set_runtime(db, program._PROGRAM + key, prior)
+            elif change == "input":
+                db.execute("UPDATE requests SET request_hash='different' WHERE owner=? AND id=?", (OWNER, ORIGINAL))
+            else:
+                record.update({"claim": {"_claim_id": "other"}, "late": {"content": "arrived"},
+                               "execution": {"_upstream_call_count": 1}, "expiry": {"_claim_until": 1}}[change])
+                store.write_receipt(db, "text", OWNER, ORIGINAL, record)
+
+    pool, plan, original, _, calls, sends = _queued_selection(runtime, 2, before_reply=mutate, answer=False)
+    pool.execute(pool.claim_next())
+    assert calls == [0] and not sends
+    state = program.read(store, OWNER, PRODUCT)
+    assert "queued_selection" not in state and state["procurement_turns"] == plan["procurement_turns"]
+    assert store.load_input(row(runtime, "text", OWNER, ORIGINAL)["_input_ref"]) == original
+
+
+def test_unsent_adoption_restarts_from_attested_projection_without_second_choice(runtime):
+    pool, plan, original, engine, calls, sends = _queued_selection(runtime, 2)
+    attempts = []
+
+    def interrupted(claim, body):
+        attempts.append(deepcopy(body["messages"]))
+        if len(attempts) == 1:
+            raise ConnectionError("before upstream submission")
+        series_answer(runtime, claim)
+
+    pool.register("text", interrupted)
+    first = pool.claim_next()
+    pool.execute(first)
+    assert row(runtime, "text", OWNER, ORIGINAL)["_submission_started"] is False
+    assert program.read(runtime[2], OWNER, PRODUCT)["queued_selection"] == "image-search-v2"
+    runtime[0].now += 120
+    pool.listing_executor = program.ListingExecutor(runtime[4], runtime[5], engine)
+    second = pool.claim_next()
+    assert second and second.request_id == ORIGINAL and second.claim != first.claim
+    pool.execute(second)
+    assert calls == [0] and len(attempts) == 2 and attempts[0] == attempts[1]
+    assert attempts[1][0]["content"][0]["text"] == "Selected question"
+    assert row(runtime, "text", OWNER, ORIGINAL)["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("bad", ["count", "other", "reservation", "malformed", "image", "unavailable"])
+def test_unsent_adoption_does_not_issue_an_unverifiable_projection(runtime, bad):
+    pool, plan, original, engine, calls, sends = _queued_selection(runtime, 2, answer=False)
+
+    def altered(action, request):
+        reply = engine(action, request)
+        if bad == "unavailable":
+            raise ConnectionError("interrupted calculation")
+        if bad == "image":
+            reply["step"]["images"] = [{**MEDIA, "sha256": "0" * 64}]
+        elif bad == "other":
+            reply["step"]["stepId"] = "source-facts"
+        elif bad == "reservation":
+            reply["originalTurns"] += 1
+        else:
+            reply["selectedTurns"] = False if bad == "malformed" else 5
+        return reply
+
+    pool.listing_executor = program.ListingExecutor(runtime[4], runtime[5], altered)
+    pool.execute(pool.claim_next())
+    assert calls == [0] and not sends
+    state = program.read(runtime[2], OWNER, PRODUCT)
+    assert "queued_selection" not in state and state["procurement_turns"] == plan["procurement_turns"]
+    assert row(runtime, "text", OWNER, ORIGINAL)["status"] == "queued"
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_unsent_adoption_keeps_activated_tail_template_and_identity(runtime, monkeypatch, corrupt):
+    from test.test_listing_program_adoption import activated_group, adoption
+    store = runtime[2]
+    plan, original, ids, _ = activated_group(runtime, 0, monkeypatch)
+    plan['input']['procurement'] = {'initialScreen': {'search': {'candidates': [{'search_sku_ids': ['7']}]}}}
+
+    def engine(action, request):
+        if 'queuedSelection' not in request:
+            return original(action, request)
+        index = len(request['receipts'])
+        logical = 0 if index == 0 else 2
+        item = plan['media'][logical]
+        return {'state': 'next', 'selectedTurns': 2, 'originalTurns': 3,
+                'step': {'stepId': plan['procurement_turns'][logical]['step_id'], 'stage': 'procurement',
+                         'prompt': 'Selected ' + str(index), 'images': [{k: v for k, v in item.items() if k != 'data'}]}}
+
+    pool = one_slot(runtime, engine)
+    assert adoption.adopt(store, OWNER, plan, engine)['state'] == 'waiting'
+    original_row = row(runtime, 'text', OWNER, ids[0])
+    key = original_row['_product_work_key']
+    files = original_row['_listing_inputs']
+    signed = [store.load_input(name) for name in files]
+    sent = []
+
+    def answer(claim, body):
+        sent.append((claim.request_id, body['messages'][0]['content'][0]['text']))
+        series_answer(runtime, claim)
+
+    pool.register('text', answer)
+    pool.execute(pool.claim_next())
+    assert sent == [(ids[0], 'Selected 0')]
+    if corrupt:
+        update_receipt(runtime, 'text', OWNER, ids[0], _listing_inputs=list(reversed(files)))
+        with pytest.raises(WorkLifecycleError):
+            program.advance_one(runtime[4], runtime[5], key, engine)
+        assert row(runtime, 'text', OWNER, ids[2]) is None
+    else:
+        assert program.advance_one(runtime[4], runtime[5], key, engine)
+        pool.execute(pool.claim_next())
+        assert sent == [(ids[0], 'Selected 0'), (ids[2], 'Selected 1')]
+    assert row(runtime, 'text', OWNER, ids[1]) is None
+    assert [store.load_input(name) for name in files] == signed
+
+
+def test_unsent_adoption_never_replans_a_group_with_a_saved_prefix(runtime, monkeypatch):
+    from test.test_listing_program_adoption import activated_group, adoption
+    store = runtime[2]
+    plan, original, ids, _ = activated_group(runtime, 1, monkeypatch)
+    plan['input']['procurement'] = {'initialScreen': {'search': {'candidates': [{'search_sku_ids': ['7']}]}}}
+
+    def engine(action, request):
+        assert 'queuedSelection' not in request
+        return original(action, request)
+
+    pool = one_slot(runtime, engine)
+    assert adoption.adopt(store, OWNER, plan, engine)['state'] == 'waiting'
+    pool.register('text', lambda claim, body: series_answer(runtime, claim))
+    second = pool.claim_next()
+    assert second.request_id == ids[1]
+    pool.execute(second)
+    assert row(runtime, 'text', OWNER, ids[1])['status'] == 'succeeded'
+    assert 'queued_selection' not in program.read(store, OWNER, PRODUCT)
+    assert next_turn(runtime, engine).request_id == ids[2]
