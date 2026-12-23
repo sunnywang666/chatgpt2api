@@ -2240,7 +2240,7 @@ def _declined_transfer(store, db, key, state, child, now):
     This decision never retries the rejected body or certifies a business result.
     """
     from services.account_exit import _key as archive_key
-    from services.pool_admission import original_turn_ended
+    from services.pool_admission import unopened_transfer_rejected
     from services.product_work import _no_saved_result
     from services.text_task_service import TextTaskService
 
@@ -2249,8 +2249,7 @@ def _declined_transfer(store, db, key, state, child, now):
     marker = child.get("_text_account_handoff") or {}
     if (child.get("status") != "unknown" or child.get("upstream_outcome") != "unknown"
             or child.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
-            or not original_turn_ended("text", child) or child.get("_upstream_terminal")
-            or child.get("original_upstream_error_form") != "validation"
+            or not unopened_transfer_rejected(child, now)
             or child.get("_submission_started") is not True or not child.get("request_message_id")
             or child.get("_operation", "text") != "text" or child.get("_public_session_ref")
             or not isinstance(marker, dict) or marker.get("mode") != "unavailable_new_session"
@@ -2270,14 +2269,6 @@ def _declined_transfer(store, db, key, state, child, now):
             or "winner_id" in tail or "market" in state or not _all_original_batches(state)
             or len(state["turns"]) != len(state["procurement_turns"]) + 1
             or tail.get("quota_ids") != [rid, cid] or cid != _text_handoff_id(state, rid)):
-        return False
-    events = child.get("_execution_timeline")
-    if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
-        return False
-    wire = [e for e in events if e.get("stage") in ("send_call_started", "response_headers_received",
-            "first_output", "stream_finished", "artifact_saved", "task_finished")]
-    if ([e["stage"] for e in wire] != ["send_call_started", "response_headers_received", "task_finished"]
-            or type(wire[1].get("status_code")) is not int or wire[1]["status_code"] != 422):
         return False
     parent = store.runtime(db, key)
     if (not parent or not current_waiting_text(store, db, owner, cid, child)

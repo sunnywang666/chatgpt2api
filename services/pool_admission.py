@@ -1058,6 +1058,33 @@ def unfinished(kind, receipt):
     return receipt.get("status") in {"queued", "running", "not_started"} or unknown_text_result(receipt)
 
 
+def _resumed_listing_attempt(receipt):
+    """Separate the local unsent finish from the one later conversation POST."""
+    handoff = receipt.get("_text_account_handoff")
+    work = receipt.get("_product_work")
+    if (receipt.get("_source") != "internal:listing" or not receipt.get("_listing_program")
+            or not isinstance(handoff, dict) or handoff.get("mode") != "unavailable_new_session"
+            or not isinstance(work, dict) or work.get("step_ref") != "source-facts:clarify"
+            or receipt.get("_submission_started") is not True):
+        return None
+    events = receipt.get("_execution_timeline")
+    if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
+        return None
+    stages = [e.get("stage") for e in events]
+    if stages.count("known_unsent_successor_resumed") != 1:
+        return None
+    start = stages.index("known_unsent_successor_resumed")
+    if (start < 2 or stages[start - 1] != "task_finished"
+            or events[start - 1].get("task_status") != "unknown"
+            or events[start - 1].get("image_count") not in (None, 0)
+            or "execution_claimed" not in stages[:start - 1]
+            or any(stage not in ("accepted", "execution_claimed", "pre_submit_failure")
+                   for stage in stages[:start - 1])):
+        return None
+    # No send, output or terminal marker may be hidden behind the boundary.
+    return events[start + 1:]
+
+
 def original_turn_ended(kind, receipt):
     if receipt.get("_upstream_terminal") is True:
         return True
@@ -1074,6 +1101,39 @@ def original_turn_ended(kind, receipt):
             and receipt.get("original_exception_category") == "http"
             and receipt.get("original_upstream_request_stage") == "conversation"
             and type(receipt.get("original_http_status")) is int and receipt["original_http_status"] == 422)
+
+
+def unopened_transfer_rejected(receipt, now):
+    """Prove the only send ended with a validation refusal before any output."""
+    if (not original_turn_ended("text", receipt) or receipt.get("_upstream_terminal")
+            or receipt.get("original_upstream_error_form") != "validation"):
+        return False
+    events = receipt.get("_execution_timeline")
+    if not isinstance(events, list) or not all(isinstance(e, dict) for e in events):
+        return False
+    attempt = _resumed_listing_attempt(receipt)
+    wire = [e for e in (attempt if attempt is not None else events) if e.get("stage") in (
+        "send_call_started", "response_headers_received", "first_output", "stream_finished",
+        "stream_handoff", "upstream_terminal", "artifact_saved", "task_finished")]
+    if (len(wire) not in (2, 3) or wire[0]["stage"] != "send_call_started"
+            or wire[1]["stage"] != "response_headers_received"
+            or type(wire[1].get("status_code")) is not int or wire[1]["status_code"] != 422):
+        return False
+    if len(wire) == 3:
+        return (wire[2]["stage"] == "task_finished" and wire[2].get("task_status") in (None, "unknown")
+                and wire[2].get("image_count") in (None, 0))
+    # Earlier writers deduplicated task_finished across this entire request.
+    # Only the exact local resume with a durable finish clock and its own
+    # guarded POST may omit the second event. Never infer this from age.
+    if attempt is None or len(attempt) < 4 or not receipt.get("_claim_id"):
+        return False
+    finished = scheduling_time(receipt.get("finished_at"))
+    times = [scheduling_time(event.get("at")) for event in events]
+    return (finished is not None and None not in times and times == sorted(times)
+            and times[-1] <= finished <= now
+            and [e.get("stage") for e in attempt[-4:]] == [
+                "execution_claimed", "send_guard_passed", "send_call_started", "response_headers_received"]
+            and all(e.get("stage") in ("execution_claimed", "pre_submit_failure") for e in attempt[:-4]))
 
 
 def rejected_listing_successor_releases_order(store, db, owner, original, child, now):
@@ -1510,8 +1570,9 @@ class ExecutionContext:
                 and (receipt.get("result_file_ids") or receipt.get("result_sediment_ids"))):
             return  # Output download is unfinished, not a failed generation.
         outcome = "succeeded" if status in {"success", "succeeded"} else "unknown" if status == "unknown" or receipt.get("upstream_unfinished") is True or receipt.get("upstream_outcome") == "unknown" else "failed"
-        if any(item.get("stage") == "task_finished" and item.get("task_status") == outcome
-               for item in receipt.get("_execution_timeline", [])):
+        attempt = _resumed_listing_attempt(receipt) if self.kind == "text" else None
+        events = attempt if attempt is not None else receipt.get("_execution_timeline", [])
+        if any(item.get("stage") == "task_finished" and item.get("task_status") == outcome for item in events):
             return
         images = len(receipt["data"]) if outcome == "succeeded" and self.kind == "image" and isinstance(receipt.get("data"), list) else None
         if outcome == "succeeded" and receipt.get("_operation") == "image" and type(receipt.get("_completed_slot")) is int:
