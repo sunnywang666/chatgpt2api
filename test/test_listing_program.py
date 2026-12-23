@@ -1169,6 +1169,104 @@ def test_restarted_product_pool_reserves_distinct_originals_from_one_read(restar
     assert all(row(runtime, "text", OWNER, first)["status"] == "queued" for first in waiting)
 
 
+def test_overlapping_saved_replies_share_one_followup_read(restarted_product_pool, monkeypatch):
+    import threading
+
+    runtime, held, waiting = restarted_product_pool
+    clock, _, store, pool, _, _ = runtime
+    choices = {}
+    for key, first, second, _ in held:
+        account = row(runtime, "text", OWNER, first)["provider_account_identity"]
+        choices.setdefault(account, []).append((key, second))
+    first, second, third, delayed = [c[0] for c in choices.values()]
+    unrelated = next(iter(choices.values()))[1]
+    for _, rid in (first, second, third, delayed, unrelated):
+        update_receipt(runtime, "text", OWNER, rid, _ready_at=clock.now)
+
+    started, release = threading.Event(), threading.Event()
+    waves, scans = [], []
+    read = store.claim_receipts
+
+    def observe(*args, **kwargs):
+        scans.append(True)
+        return read(*args, **kwargs)
+
+    def launch(claims):
+        waves.append({c.request_id for c in claims})
+        if len(waves) == 1:
+            started.set()
+            assert release.wait(10)
+
+    monkeypatch.setattr(store, "claim_receipts", observe)
+    monkeypatch.setattr(pool, "_launch_claims", launch)
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        driver = workers.submit(pool.continue_held, first[0])
+        try:
+            assert started.wait(5)
+            for key, _ in (first, second, third, delayed, second):
+                workers.submit(pool.continue_held, key).result(timeout=3)
+            update_receipt(runtime, "text", OWNER, delayed[1], _ready_at=clock.now + 60)
+        finally:
+            release.set()
+        driver.result(timeout=5)
+    assert waves == [{first[1]}, {second[1], third[1]}]
+    assert len(scans) == 2
+    assert all(row(runtime, "text", OWNER, rid)["status"] == "queued"
+               for rid in [delayed[1], unrelated[1], *waiting])
+    clock.now += 60
+    pool.continue_held(delayed[0])
+    assert waves[-1] == {delayed[1]}
+    assert pool.claim_next().request_id == unrelated[1]
+
+
+def test_notified_siblings_on_one_account_do_not_wait_for_model_discovery(restarted_product_pool, monkeypatch):
+    runtime, held, _ = restarted_product_pool
+    clock, _, _, pool, _, _ = runtime
+    first = held[0]
+    account = row(runtime, "text", OWNER, first[1])["provider_account_identity"]
+    siblings = [x for x in held if row(runtime, "text", OWNER, x[1])["provider_account_identity"] != account]
+    other = row(runtime, "text", OWNER, siblings[0][1])["provider_account_identity"]
+    siblings = [x for x in siblings if row(runtime, "text", OWNER, x[1])["provider_account_identity"] == other][:2]
+    assert len(siblings) == 2
+    for _, _, rid, _ in (first, *siblings):
+        update_receipt(runtime, "text", OWNER, rid, _ready_at=clock.now)
+    waves = []
+
+    def notify_on_launch(claims):
+        waves.append([claim.request_id for claim in claims])
+        if len(waves) == 1:
+            for key, _, _, _ in siblings:
+                pool.continue_held(key)
+
+    monkeypatch.setattr(pool, "_launch_claims", notify_on_launch)
+    pool.continue_held(first[0])
+    assert waves[0] == [first[2]]
+    assert [len(wave) for wave in waves] == [1, 1, 1]
+    assert {wave[0] for wave in waves[1:]} == {entry[2] for entry in siblings}
+
+
+def test_failed_immediate_claim_does_not_hide_another_saved_reply(restarted_product_pool, monkeypatch):
+    runtime, held, _ = restarted_product_pool
+    clock, _, _, pool, _, _ = runtime
+    first, second = held[:2]
+    for _, _, rid, _ in (first, second):
+        update_receipt(runtime, "text", OWNER, rid, _ready_at=clock.now)
+    launched = []
+    read = pool._read_account_authority
+
+    def fail_once():
+        monkeypatch.setattr(pool, "_read_account_authority", read)
+        pool.continue_held(second[0])
+        raise TimeoutError("catalog busy")
+
+    monkeypatch.setattr(pool, "_read_account_authority", fail_once)
+    monkeypatch.setattr(pool, "_launch_claims", launched.extend)
+    pool.continue_held(first[0])
+    assert [c.request_id for c in launched] == [second[2]]
+    assert pool.claim_next().request_id == first[2]
+    assert not pool.claim_next()
+
+
 def test_restarted_product_pool_limits_and_racing_consumers(restarted_product_pool):
     runtime, held, waiting = restarted_product_pool
     clock, _, _, pool, _, _ = runtime

@@ -700,12 +700,12 @@ def _listing_places(recent, parents):
     return places
 
 
-def _held_listing_turns(store, db, only_key=None):
+def _held_listing_turns(store, db, only_keys=None):
     """Read only the current membership of the account places in this snapshot."""
     recent = store.runtime(db, "fairness", {}).get("products") or {}
     keys = {key for group in recent.values() for key in group if isinstance(key, str)}
-    if only_key is not None:
-        keys.intersection_update((only_key,))
+    if only_keys is not None:
+        keys.intersection_update(only_keys)
         if not keys:
             return {}
     parents = product_work.state_snapshot(store, db, keys=keys)
@@ -1668,6 +1668,7 @@ class PoolAdmission:
         # finish while an admitted request is still saving its receipt.
         self._worker_lock = threading.RLock()
         self._listing_uploads = {}
+        self._held_wakes = None
         self._workers = set()
         # Local hint for speculative preparation only. SQLite and the
         # account guard still decide every actual capacity reservation.
@@ -4324,11 +4325,11 @@ class PoolAdmission:
                             "phase": "claim", "reason": "account_authority_busy"})
             return ()
 
-    def _held_conversations(self, db, only_key=None):
+    def _held_conversations(self, db, only_keys=None):
         """Only the unsent next message of the same live product conversation."""
         turns = {}
         now = float(self.clock())
-        for (account, key), (kind, owner, rid) in _held_listing_turns(self.store, db, only_key).items():
+        for (account, key), (kind, owner, rid) in _held_listing_turns(self.store, db, only_keys).items():
             if kind not in ("text", "image") or not rid:
                 continue
             row = self.store.read_receipt(db, kind, owner, rid)
@@ -4355,18 +4356,18 @@ class PoolAdmission:
         return turns
 
     def _claim_held(self, only_key=None):
-        claims = self._claim_held_batch(only_key, limit=1)
+        claims, _ = self._claim_held_batch(None if only_key is None else (only_key,), limit=1)
         return claims[0] if claims else None
 
-    def _claim_held_batch(self, only_key=None, *, limit):
+    def _claim_held_batch(self, only_keys=None, *, limit):
         """Continue on the original accounts without discovering or assigning new ones."""
         if self.listing_executor is None or self._stop.is_set():
-            return ()
+            return (), ()
         with self.store.connect() as db:
             db.execute("BEGIN DEFERRED")
-            pending = self._held_conversations(db, only_key)
+            pending = self._held_conversations(db, only_keys)
         if not pending:
-            return ()
+            return (), ()
         types = {}
         for ref, (account, _, model, *_) in pending.items():
             if ref.kind == "text" and (account, model) not in types:
@@ -4383,15 +4384,15 @@ class PoolAdmission:
                 types[account, model] = route
         if all(ref.kind == "text" and not types[turn[0], turn[2]]
                for ref, turn in pending.items()):
-            return ()
+            return (), ()
         rows = self._read_account_authority()
         with self._settings_guard(), ExitStack() as guard, self.store.transaction(writer_role="plan") as db:
             if self._stop.is_set():
-                return ()
-            continuing = {ref: turn[0] for ref, turn in self._held_conversations(db, only_key).items()
+                return (), ()
+            continuing = {ref: turn[0] for ref, turn in self._held_conversations(db, only_keys).items()
                           if pending.get(ref) == turn}
             if not continuing:
-                return ()
+                return (), ()
             # Live occupancy and earlier conversation members still count.
             # Completed, unrelated bodies and the global waiting list do not
             # need to be reconciled to send this already registered turn.
@@ -4412,30 +4413,63 @@ class PoolAdmission:
                                       db=db, continuing=continuing)
             selection = choose_next(snapshot, now, continuing=continuing)
             if not selection.dispatch or self._stop.is_set():
-                return ()
+                return (), ()
             guard.enter_context(self._bounded_account_guard(loaded=True))
             final_rows = copy.deepcopy(self._rows())
             if self._stop.is_set() or not self._same_account_authority(rows, final_rows):
-                return ()
+                return (), ()
             claims, _ = self._reserve_ready(
                 db, snapshot, selection, now, limit, settings, final_rows, receipts, parents,
                 continuing=continuing)
-            return claims
+            # A direct callback can be ahead of a slow ordinary discovery.
+            # This pass took at most one turn per account. Revisit only the
+            # notified siblings that shared a successful account, never an
+            # unrelated wait. No claim means no next pass.
+            if not only_keys or not claims or len(claims) == len(only_keys):
+                return claims, ()
+            chosen = {RequestRef(c.owner, c.kind, c.request_id) for c in claims}
+            served = {continuing[ref] for ref in chosen}
+            return claims, tuple(pending[ref][1] for ref, account in continuing.items()
+                                 if account in served and ref not in chosen)
 
     def continue_held(self, key):
-        """The normal admission loop can race this call or recover after a restart."""
+        """Start the first saved turn now. Fold overlapping notifications into
+        the next account batch instead of making every callback wait for a writer.
+        Only keys travel between callers. The original claim still decides which
+        turns are current, eligible, and on independent accounts.
+        """
+        with self._worker_lock:
+            if self._held_wakes is not None:
+                self._held_wakes.add(key)
+                return
+            pending = self._held_wakes = set()
+        keys = (key,)
         try:
-            claim = self._claim_held(key)
-            if claim is not None:
-                self._launch_claims((claim,))
-        except Exception as exc:
-            # Registration already committed. The ordinary wake follows even
-            # if a local worker could not start or an account became unavailable.
-            logger.warning({"event": "task_admission_unavailable", "layer": "provider",
-                            "phase": "continue_held", **sqlite_diagnostics(exc)})
+            while not self._stop.is_set():
+                remaining = ()
+                try:
+                    claims, remaining = self._claim_held_batch(keys, limit=None)
+                    if claims:
+                        self._launch_claims(claims)
+                except Exception as exc:
+                    # Each registration is durable and also wakes ordinary
+                    # admission. One failed batch must not hide later signals.
+                    logger.warning({"event": "task_admission_unavailable", "layer": "provider",
+                                    "phase": "continue_held", **sqlite_diagnostics(exc)})
+                with self._worker_lock:
+                    pending.update(remaining)
+                    if not pending:
+                        self._held_wakes = None
+                        return
+                    keys = tuple(pending)
+                    pending.clear()
+        finally:
+            with self._worker_lock:
+                if self._held_wakes is pending:
+                    self._held_wakes = None
 
     def _claim_next(self, limit):
-        held = self._claim_held_batch(limit=limit)
+        held, _ = self._claim_held_batch(limit=limit)
         if held:
             return held
         inspected_series = None

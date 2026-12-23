@@ -347,7 +347,7 @@ def due_held_image_original(store, db, owner, rid, row, now, *, held=None):
     if poll is None or max(due, poll) > now:
         return None
     if held is None:
-        held = _held_listing_turns(store, db, key)
+        held = _held_listing_turns(store, db, (key,))
     if held.get((account, key)) != ("image", owner, rid):
         return None
     parent = store.runtime(db, key)
