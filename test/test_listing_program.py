@@ -6168,6 +6168,138 @@ def test_program_stream_skipped_wakes_original_not_a_fake_step(runtime, monkeypa
     asyncio.run(receive())
 
 
+@pytest.mark.parametrize("outcome,archive", [("completed", True), ("skipped", True), ("skipped", False)])
+def test_reconnect_delivers_saved_program_before_open_turns(runtime, monkeypatch, outcome, archive):
+    import asyncio
+    import json
+    from contextlib import aclosing
+    from types import SimpleNamespace
+    from api import product_works as api
+    from services.product_work import _key
+    from test.test_task_events import _listing_turn
+
+    _, _, store, _, text, images = runtime
+    begin(runtime)
+    claim = next_turn(runtime)
+    key = program._name(OWNER, PRODUCT)
+    if not archive:
+        monkeypatch.setattr(program, "_archive_saved", lambda *args: True)
+    if outcome == "skipped":
+        series_answer(runtime, claim)
+        assert program.advance_one(text, images, key, lambda *a: {"state": "skipped", "code": "NO_MATCH"})
+    else:
+        for stage in STEPS:
+            if stage == "image":
+                image_answer(runtime, claim)
+            else:
+                series_answer(runtime, claim)
+            claim = next_turn(runtime)
+        assert claim is None
+
+    # Repeated short connections used to start from the same full page of
+    # ordinary waits. The exact result is already durable before subscribing.
+    earlier = (str(n) for n in range(10000) if _key(SOURCE, OWNER, str(n)) < key)
+    for _ in range(33):
+        item = next(earlier)
+        _listing_turn(store, "text", "wait-" + item, product=item, owner=OWNER, status="running")
+    identity = {"id": OWNER, "role": "admin", "_trusted_source": SOURCE}
+    monkeypatch.setattr(api, "require_identity", lambda *args, **kwargs: identity.copy())
+    monkeypatch.setattr(api, "product_identity", lambda value, request: value)
+
+    async def connected():
+        return False
+
+    request = SimpleNamespace(query_params={"include_programs": "true", "include_waiting": "true"},
+                              is_disconnected=connected)
+
+    async def receive(short):
+        seen = []
+        async with aclosing(api.product_events(request, "auth", SimpleNamespace(store=store), OWNER, SOURCE,
+                                                FAIR["organization_id"])) as events:
+            async for frame in events:
+                event = next(line[7:] for line in frame.splitlines() if line.startswith("event: "))
+                if event == "subscribed":
+                    continue
+                if event == "caught_up":
+                    break
+                data = next(json.loads(line[6:]) for line in frame.splitlines() if line.startswith("data: "))
+                seen.append((event, data))
+                if short:
+                    break
+        return seen
+
+    async def reconnect():
+        expected = ("product_program", {"program_id": ORIGINAL, "product_ref": PRODUCT, "state": outcome})
+        assert await asyncio.wait_for(receive(True), 5) == [expected]
+        replay = await asyncio.wait_for(receive(False), 5)
+        assert replay[0] == expected and len(replay) == 34
+        assert all(event == "product_wait" and data["waiting"] for event, data in replay[1:])
+        assert len({data["request_id"] for _, data in replay[1:]}) == 33
+        if not archive:
+            # A snapshot is only an address. A pause after selection suppresses
+            # the next replay, including the same address on the ordinary pass.
+            original = api._ready_turns
+
+            def pause_before_read(*args, **kwargs):
+                monkeypatch.setattr(api, "_ready_turns", original)
+                with store.transaction() as db:
+                    parent = store.runtime(db, key)
+                    parent["admission_control"]["state"] = "paused"
+                    store.set_runtime(db, key, parent)
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(api, "_ready_turns", pause_before_read)
+            paused = await asyncio.wait_for(receive(False), 5)
+            assert len(paused) == 33 and all(kind == "product_wait" for kind, _ in paused)
+
+    asyncio.run(reconnect())
+
+
+def test_saved_program_replay_pages_are_scoped_and_keep_recent_release_window(runtime):
+    import time
+    from services.product_work import pending_turn_page
+
+    store = runtime[2]
+    now = time.time()
+    with store.transaction() as db:
+        def add(n, **changes):
+            key = "product_work:" + f"{n:064x}"
+            parent = dict(owner=OWNER, source=SOURCE, state="closing", results_saved=True, outcome="completed",
+                          members=[dict(kind="text", request_id=str(n))], updated_at=now, fairness=FAIR,
+                          _listing_program=ORIGINAL)
+            store.set_runtime(db, key, {**parent, **changes})
+
+        for n in range(33):
+            add(n)
+        add(33, state="completed")
+        add(34, state="completed", updated_at=now - 301)
+        add(35, owner="another")
+        add(36, source="internal:content")
+        add(37, fairness={**FAIR, "organization_id": "another"})
+        add(38, admission_control={"state": "paused"})
+        add(39, outcome="cancelled")
+        add(40, results_saved=False)
+        add(41, _listing_program=None)
+        for n, status in enumerate(("waiting", "ready", "blocked", "skipped"), 42):
+            add(n, state="active", results_saved=False, outcome=None)
+            key = "product_work:" + f"{n:064x}"
+            store.set_runtime(db, program._PROGRAM + key, {"status": status})
+            store.set_runtime(db, program._READY + key, {"id": ORIGINAL})
+
+    with pytest.raises(ValueError, match="opted-in"):
+        pending_turn_page(store, OWNER, SOURCE, FAIR["organization_id"], "", saved_programs_only=True)
+
+    def page(after):
+        return pending_turn_page(store, OWNER, SOURCE, FAIR["organization_id"], after,
+                                 include_programs=True, saved_programs_only=True)
+
+    first = page("")
+    assert [rid for _, _, rid in first] == [str(n) for n in range(32)]
+    second = page(first[-1][0])
+    assert [(kind, rid) for _, kind, rid in second] == [("text", "32"), ("archive:text", "33"), ("text", "45")]
+    assert not page(second[-1][0])
+
+
 def test_program_ready_notification_follows_commit_and_owner_scope(runtime):
     _,_,store,_,_,_=runtime
     begin(runtime); next_turn(runtime)

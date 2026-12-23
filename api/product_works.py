@@ -403,6 +403,10 @@ async def product_events(request, authorization, service, owner, source, organiz
 
     # Subscribe before the replay scan. A concurrent commit is visible in
     # either or both paths. The original receipt is the only replay store.
+    # A short connection must be able to deliver saved results even when
+    # there are thousands of older waits. Replay ordinary addresses in full
+    # afterwards. The same snapshot checks and subscription dedup cover both.
+    saved_first = include_programs
     after = ""
     replay_due = False
     deadline = loop.time() + 240
@@ -425,15 +429,20 @@ async def product_events(request, authorization, service, owner, source, organiz
                     replay_due = False
                     if include_programs:
                         page = await run_in_threadpool(pending_turn_page, service.store, owner, source,
-                                                       organization_id, after, include_programs=True)
+                                                       organization_id, after, include_programs=True,
+                                                       saved_programs_only=saved_first)
                     else:
                         page = await run_in_threadpool(pending_turn_page, service.store, owner, source, organization_id, after)
                     if not page:
+                        if saved_first:
+                            saved_first = False
+                            after = ""
+                            continue
                         after = None
                         yield _event("caught_up", {})
                         continue
                     after = page[-1][0]
-                    keys = [(kind, rid) for _, kind, rid in page]
+                    keys = [] if saved_first else [(kind, rid) for _, kind, rid in page]
                     if include_programs:
                         keys += [("program", key) for key, _, _ in page]
                 else:
