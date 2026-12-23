@@ -1033,7 +1033,8 @@ def one_slot(runtime, engine=rules):
     return pool
 
 
-def test_twenty_four_started_programs_keep_product_places_across_wait_and_restart(runtime):
+@pytest.fixture
+def restarted_product_pool(runtime):
     """A saved reply frees the transport, not its unfinished product place."""
     import uuid
     from collections import Counter
@@ -1111,9 +1112,17 @@ def test_twenty_four_started_programs_keep_product_places_across_wait_and_restar
     runtime = (clock, accounts, store, pool, text, images)
     assert pool.claim_next() is None
 
+    return runtime, [entry for entry in entries if entry[1] not in by_first], by_first
+
+
+def test_twenty_four_started_programs_keep_product_places_across_wait_and_restart(restarted_product_pool):
+    from test.test_product_work_admission import finish
+
+    runtime, held, by_first = restarted_product_pool
+    clock, _, _, pool, text, images = runtime
     # The original successor can use its product place and skip exactly that
     # product. One of the two waiting first turns may then take the vacancy.
-    key, _, second, _ = next(entry for entry in entries if entry[1] not in by_first)
+    key, _, second, _ = held[0]
     update_receipt(runtime, "text", OWNER, second, _ready_at=clock.now)
     continuation = pool.claim_next()
     assert continuation and continuation.request_id == second
@@ -1126,6 +1135,58 @@ def test_twenty_four_started_programs_keep_product_places_across_wait_and_restar
     admitted = pool.claim_next()
     assert admitted and admitted.request_id in by_first
     assert pool.claim_next() is None, "26th product started after only one place was released"
+
+
+def test_restarted_product_pool_reserves_distinct_originals_from_one_read(restarted_product_pool, monkeypatch):
+    runtime, held, waiting = restarted_product_pool
+    clock, _, store, pool, _, _ = runtime
+    expected = {}
+    for _, first, second, _ in held:
+        saved = row(runtime, "text", OWNER, first)
+        expected[second] = tuple(saved[k] for k in ("provider_account_identity", "provider_binding_id",
+                                                   "client_conversation_id", "conversation_id", "parent_message_id"))
+        update_receipt(runtime, "text", OWNER, second, _ready_at=clock.now)
+    scans = []
+    read = store.claim_receipts
+
+    def observe(*args, **kwargs):
+        scans.append(True)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(store, "claim_receipts", observe)
+    batch = pool.claim_ready()
+    assert len(scans) == 1
+    assert len(batch) == 4
+    assert {expected[c.request_id][0] for c in batch} == {f"account-{i}" for i in range(4)}
+    for claim in batch:
+        current = row(runtime, "text", OWNER, claim.request_id)
+        assert current["status"] == "running" and not current["_submission_started"]
+        assert tuple(current[k] for k in ("provider_account_identity", "provider_binding_id",
+                                          "client_conversation_id", "conversation_id",
+                                          "parent_message_id")) == expected[claim.request_id]
+        claim.before_send()
+        assert row(runtime, "text", OWNER, claim.request_id)["_submission_started"] is True
+    assert all(row(runtime, "text", OWNER, first)["status"] == "queued" for first in waiting)
+
+
+def test_restarted_product_pool_limits_and_racing_consumers(restarted_product_pool):
+    runtime, held, waiting = restarted_product_pool
+    clock, _, _, pool, _, _ = runtime
+    due = {}
+    for _, first, second, _ in held:
+        account = row(runtime, "text", OWNER, first)["provider_account_identity"]
+        if account not in due.values():
+            due[second] = account
+            update_receipt(runtime, "text", OWNER, second, _ready_at=clock.now)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        claims = list(workers.map(lambda _: pool.claim_ready(limit=2), range(2)))
+    assert [len(group) for group in claims] == [2, 2]
+    assert {c.request_id for group in claims for c in group} == set(due)
+    assert not pool.claim_ready()
+    assert all(row(runtime, "text", OWNER, first)["status"] == "queued" for first in waiting)
+    assert all(row(runtime, "text", OWNER, rid)["status"] == "queued"
+               for _, _, rid, _ in held if rid not in due)
 
 
 def _held_ended_listing_image(runtime, *, legacy=False):

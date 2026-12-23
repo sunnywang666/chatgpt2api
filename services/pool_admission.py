@@ -4355,14 +4355,18 @@ class PoolAdmission:
         return turns
 
     def _claim_held(self, only_key=None):
-        """Continue on the original account without discovering or assigning another one."""
+        claims = self._claim_held_batch(only_key, limit=1)
+        return claims[0] if claims else None
+
+    def _claim_held_batch(self, only_key=None, *, limit):
+        """Continue on the original accounts without discovering or assigning new ones."""
         if self.listing_executor is None or self._stop.is_set():
-            return None
+            return ()
         with self.store.connect() as db:
             db.execute("BEGIN DEFERRED")
             pending = self._held_conversations(db, only_key)
         if not pending:
-            return None
+            return ()
         types = {}
         for ref, (account, _, model, *_) in pending.items():
             if ref.kind == "text" and (account, model) not in types:
@@ -4379,15 +4383,15 @@ class PoolAdmission:
                 types[account, model] = route
         if all(ref.kind == "text" and not types[turn[0], turn[2]]
                for ref, turn in pending.items()):
-            return None
+            return ()
         rows = self._read_account_authority()
         with self._settings_guard(), ExitStack() as guard, self.store.transaction(writer_role="plan") as db:
             if self._stop.is_set():
-                return None
+                return ()
             continuing = {ref: turn[0] for ref, turn in self._held_conversations(db, only_key).items()
                           if pending.get(ref) == turn}
             if not continuing:
-                return None
+                return ()
             # Live occupancy and earlier conversation members still count.
             # Completed, unrelated bodies and the global waiting list do not
             # need to be reconciled to send this already registered turn.
@@ -4406,16 +4410,17 @@ class PoolAdmission:
             snapshot = self._snapshot(rows, receipts, settings, types, now, cursor,
                                       workflow_scheduling.state_snapshot(self.store, db), parents,
                                       db=db, continuing=continuing)
-            pick = choose_next(snapshot, now, continuing=continuing).dispatch
-            if not pick or self._stop.is_set():
-                return None
+            selection = choose_next(snapshot, now, continuing=continuing)
+            if not selection.dispatch or self._stop.is_set():
+                return ()
             guard.enter_context(self._bounded_account_guard(loaded=True))
             final_rows = copy.deepcopy(self._rows())
             if self._stop.is_set() or not self._same_account_authority(rows, final_rows):
-                return None
-            r = self.store.read_receipt(db, pick.ref.kind, pick.ref.owner, pick.ref.request_id)
-            return self._reserve_dispatch(db, snapshot, pick, r, settings, final_rows,
-                                          receipts, (), None, parents)
+                return ()
+            claims, _ = self._reserve_ready(
+                db, snapshot, selection, now, limit, settings, final_rows, receipts, parents,
+                continuing=continuing)
+            return claims
 
     def continue_held(self, key):
         """The normal admission loop can race this call or recover after a restart."""
@@ -4430,9 +4435,9 @@ class PoolAdmission:
                             "phase": "continue_held", **sqlite_diagnostics(exc)})
 
     def _claim_next(self, limit):
-        held = self._claim_held()
-        if held is not None:
-            return (held,)
+        held = self._claim_held_batch(limit=limit)
+        if held:
+            return held
         inspected_series = None
         if listing_text := getattr(self, "listing_text", None):
             from services.listing_sequence import advance
@@ -4654,35 +4659,49 @@ class PoolAdmission:
                 return None
             if self.codex is not None:
                 self._reconcile_queued_codex_bindings(final_rows, receipts, db=db)
-            # One history read can fill distinct accounts. A claim can change
-            # its parent's eligibility, so do not reuse a parent or an account
-            # within this writer transaction. Every send still checks live state.
-            claims = []
-            used_turns, used_products = set(), set()
-            last_pick_reserved = False
-            while selection.dispatch and not self._stop.is_set():
-                pick = selection.dispatch
-                r = self.store.read_receipt(db, pick.ref.kind, pick.ref.owner, pick.ref.request_id)
-                turn = self._independent_product_turn(snapshot, pick, r, product_state)
-                if claims and (not turn or turn in used_turns or r.get("_product_work_key") in used_products):
-                    break
-                context = self._reserve_dispatch(db, snapshot, pick, r, settings, final_rows,
-                                                 receipts, provisional, bounded_original_saved, product_state)
-                if context is None:
-                    break
-                claims.append(context)
-                if (not turn or (limit is not None and len(claims) >= limit) or len(claims) >= len(final_rows)
-                        or self._stop.is_set()):
-                    last_pick_reserved = True
-                    break
-                used_turns.add(turn)
-                used_products.add(r["_product_work_key"])
-                snapshot = after_product_reservation(snapshot, pick, self.store.runtime(db, "fairness"))
-                now = float(self.clock())
-                selection = choose_next(snapshot, now)
+            claims, observation = self._reserve_ready(
+                db, snapshot, selection, now, limit, settings, final_rows, receipts, product_state,
+                provisional=provisional, bounded_original_saved=bounded_original_saved)
         if self.listing_executor is not None:
-            self._prefetch_observation = (time.monotonic(), snapshot, selection, now, last_pick_reserved)
-        return tuple(claims)
+            self._prefetch_observation = (time.monotonic(), *observation)
+        return claims
+
+    def _reserve_ready(self, db, snapshot, selection, now, limit, settings, final_rows, receipts, product_state,
+                       *, continuing=None, provisional=(), bounded_original_saved=None):
+        # One history read can fill distinct accounts. A claim can change
+        # its parent's eligibility, so do not reuse a parent or an account
+        # within this writer transaction. Every send still checks live state.
+        claims = []
+        used_turns, used_products = set(), set()
+        last_pick_reserved = False
+        while selection.dispatch and not self._stop.is_set():
+            pick = selection.dispatch
+            r = self.store.read_receipt(db, pick.ref.kind, pick.ref.owner, pick.ref.request_id)
+            turn = self._independent_product_turn(snapshot, pick, r, product_state)
+            if claims and (not turn or turn in used_turns or r.get("_product_work_key") in used_products):
+                break
+            context = self._reserve_dispatch(db, snapshot, pick, r, settings, final_rows,
+                                             receipts, provisional, bounded_original_saved, product_state)
+            if context is None:
+                break
+            claims.append(context)
+            if (not turn or (limit is not None and len(claims) >= limit) or len(claims) >= len(final_rows)
+                    or self._stop.is_set()):
+                last_pick_reserved = True
+                break
+            used_turns.add(turn)
+            used_products.add(r["_product_work_key"])
+            snapshot = after_product_reservation(snapshot, pick, self.store.runtime(db, "fairness"))
+            now = float(self.clock())
+            if continuing is not None:
+                # Keep every conversation in the snapshot for ordering and
+                # capacity. Only remove the account we just used from the
+                # set of eligible bound turns for this transaction.
+                continuing = {ref: account for ref, account in continuing.items() if account != pick.account}
+                if not continuing:
+                    break
+            selection = choose_next(snapshot, now, continuing=continuing)
+        return tuple(claims), (snapshot, selection, now, last_pick_reserved)
 
     @staticmethod
     def _independent_product_turn(snapshot, pick, r, product_state):
