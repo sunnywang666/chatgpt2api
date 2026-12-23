@@ -312,13 +312,32 @@ def _key(source, owner, ref):
     return "product_work:" + hashlib.sha256(raw.encode()).hexdigest()
 
 
-def pending_turn_page(store, owner, source, organization_id, after, limit=32, *, include_programs=False):
+def pending_turn_page(store, owner, source, organization_id, after, limit=32, *,
+                      include_programs=False, saved_programs_only=False):
     """Rejoin open tails and recent releases after a lost archive event.
     A subscriber reconnects within 240 seconds. The original owner's durable
     archive CHECK also covers an outage longer than this replay window.
     """
+    saved, extra = "", ()
+    if saved_programs_only:
+        if not include_programs:
+            raise ValueError("program replay requires an opted-in subscription")
+        # A product can still be active between committing its final result
+        # and closing the conversation. Only look up those programs with a durable
+        # advance marker. Never read every historical program on reconnect.
+        from services.listing_program import _PROGRAM, _READY
+        saved = """
+              AND json_type(value,'$._listing_program')='text'
+              AND ((json_extract(value,'$.state') IN ('closing','completed')
+                    AND json_extract(value,'$.results_saved')=1 AND json_extract(value,'$.outcome')='completed')
+                   OR name IN (
+                     SELECT substr(m.name,?) FROM task_runtime m
+                     JOIN task_runtime s ON s.name=? || substr(m.name,?)
+                     WHERE m.name GLOB ? AND json_extract(s.value,'$.status') IN ('completed','skipped')))"""
+        extra = (len(_READY) + 1, _PROGRAM, len(_READY) + 1, _READY + "*")
     with store.connect() as db:
-        return db.execute("""
+        return db.execute(
+            """
             SELECT name,CASE WHEN json_extract(value,'$.state')='completed' THEN 'archive:' ELSE '' END
                    ||json_extract(value,'$.members[#-1].kind'),
                    json_extract(value,'$.members[#-1].request_id')
@@ -329,7 +348,9 @@ def pending_turn_page(store, owner, source, organization_id, after, limit=32, *,
                    AND json_type(value,'$.updated_at') IN ('real','integer') AND json_extract(value,'$.updated_at')>=?))
               AND coalesce(json_extract(value,'$.admission_control.state'),'active')='active'
               AND coalesce(json_extract(value,'$.fairness.organization_id'),?)=?
-            ORDER BY name LIMIT ?""", (after, owner, source, include_programs, time.time() - 300, organization_id, organization_id, limit)).fetchall()
+            """ + saved + " ORDER BY name LIMIT ?",
+            (after, owner, source, include_programs, time.time() - 300,
+             organization_id, organization_id, *extra, limit)).fetchall()
 
 
 def current_turn(store, db, owner, source, organization_id, kind, request_id, *, archived=False):
