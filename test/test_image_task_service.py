@@ -496,6 +496,99 @@ class ImageTaskServiceTests(unittest.TestCase):
                 else:
                     self.assertIsNone(result)
 
+    def test_terminal_listing_read_retires_only_its_local_turn_before_fresh_cursor_proof(self):
+        from services.pool_admission import ExecutionContext, PoolAdmission
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = Path(tmp_dir) / "image_tasks.json"
+            write_policy_task(path)
+            service = self.make_service(path)
+            pool = PoolAdmission(service.store, None)
+            self.addCleanup(pool.stop)
+            owner, rid, now = OWNER["id"], "policy-task", time.time()
+            with service.store.connect() as db:
+                original = service.store.read_receipt(db, "image", owner, rid)
+            original.update(
+                _source="internal:listing", _product_work_key="product_work:" + "1" * 64, _route="chat",
+                _executing=False, _turn_reserved=True, _claim_id="read-lease", _claim_until=now - 10,
+                _submission_started=True, upstream_submission_started=True, upstream_outcome="unknown",
+                recovery_retryable=False, last_recovery_failure={"type": "ImageContentPolicyError", "phase": "read_image_request"},
+                _execution_timeline=[{"stage": "send_call_started"}, {"stage": "task_finished", "task_status": "unknown"}],
+            )
+
+            def record(**overrides):
+                with service.store.transaction() as db:
+                    service.store.write_receipt(db, "image", owner, rid, {**original, **overrides})
+
+            def current():
+                with service.store.connect() as db:
+                    return service.store.read_receipt(db, "image", owner, rid)
+
+            def restart():
+                with service.store.transaction() as db:
+                    receipts = service.store.admission_receipts(db, service.store.admission_products(db))
+                    pool._recover_claims(db, receipts, now)
+
+            for change in ({"_executing": True}, {"_claim_until": now + 90}, {"_claim_until": "bad"},
+                           {"_source": "external"}, {"_product_work_key": None}, {"_submission_started": False},
+                           {"upstream_unfinished": True}, {"upstream_outcome": "generated"},
+                           {"_expected_sends": 2}, {"_route": "codex"}, {"_claim_id": None}, {"_send_hold": True},
+                           {"recovery_lease_until": now + 1}, {"_recovery_claim_until": "invalid"}, {"_completion": {"kind": "image"}},
+                           {"_recovery_claim_id": "other"}, {"upstream_submission_started": False}, {"binding_status": None},
+                           {"parent_message_id": ""}, {"last_recovery_failure": {"type": "AuthoritativeImageTaskFailure",
+                                                                                 "phase": "read_image_request"}},
+                           {"error_code": "CONVERSATION_OUTCOME_UNKNOWN"}, {"last_recovery_failure": {}},
+                           {"last_recovery_failure": {"type": "ConnectionError", "phase": "read_image_request"}},
+                           {"last_recovery_failure": {"type": "ImageContentPolicyError", "phase": "stream_open"}},
+                           {"binding_status": "unavailable"}, {"request_message_id": None},
+                           {"recovery_claim_id": "another"}, {"_recovery_paused": True}, {"_recovery_suppressed": True},
+                           {"result_file_ids": ["existing"]}, {"_pending_image_result_ids": ["existing"]},
+                           {"data": [{"url": "https://example.invalid/image.png"}]}, {"waiting": {"reason": "recovery"}}):
+                with self.subTest(change=change):
+                    record(**change)
+                    restart()
+                    self.assertEqual(current(), {**original, **change})
+            record()
+            with (
+                mock.patch("services.account_service.account_service.get_bound_account_identity", return_value="account-1"),
+                mock.patch("services.account_service.account_service.get_bound_text_access_token", return_value="read-token"),
+                mock.patch("services.account_service.account_service.conversation_binding_lock", return_value=nullcontext()),
+                mock.patch("services.openai_backend_api.OpenAIBackendAPI", FailureCursorBackend),
+            ):
+                FailureCursorBackend.reads = 0
+                self.assertIsNone(service.failure_continuation(OWNER, rid))
+                restart()
+                restart()
+                self.assertEqual(current(), {**original, "_turn_reserved": False})
+                self.assertEqual(FailureCursorBackend.reads, 0)
+                for change in ("branch", "later_user", "imageasset", "running", "wrongchat"):
+                    FailureCursorBackend.document = failure_cursor_document(change=change)
+                    self.assertIsNone(service.failure_continuation(OWNER, rid))
+                FailureCursorBackend.document = failure_cursor_document()
+                proof = service.failure_continuation(OWNER, rid)
+                self.assertEqual(proof["source_request_message_id"], original["request_message_id"])
+                self.assertEqual(proof["parent_message_id"], "fresh-terminal")
+                self.assertEqual(FailureCursorBackend.reads, 6)
+                self.assertEqual(current(), {**original, "_turn_reserved": False})
+
+            for code in ("NO_IMAGE_GENERATED", "content_policy_violation"):
+                record(error_code=code, upstream_outcome="failed",
+                       last_recovery_failure={"type": "AuthoritativeImageTaskFailure", "phase": "read_image_request"})
+                before = current()
+                restart()
+                self.assertEqual(current(), {**before, "_turn_reserved": False})
+
+            # The exiting original reader can retire its own reservation while
+            # its deadline remains in the future. A stale reader cannot.
+            lease = now + 120
+            record(_executing=True, _claim_until=lease)
+            from services.request_context import AdmissionLost
+            with self.assertRaises(AdmissionLost):
+                pool.update_claim(ExecutionContext(pool, "image", owner, rid, "retired"), _executing=False)
+            self.assertTrue(current()["_turn_reserved"])
+            pool.update_claim(ExecutionContext(pool, "image", owner, rid, original["_claim_id"]), _executing=False)
+            self.assertEqual(current(), {**original, "_claim_until": lease, "_turn_reserved": False})
+
     def test_failure_continuation_refuses_account_change_without_provider_read(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = Path(tmp_dir) / "image_tasks.json"
