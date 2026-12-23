@@ -3449,6 +3449,36 @@ def test_live_program_setup_keeps_one_shared_slot_without_blocking_a_spare(runti
     assert original.receipt()["_submission_started"] is True
 
 
+@pytest.mark.parametrize("image_slots", [1, 2])
+def test_program_image_setup_counts_once_before_send_and_releases_after_save(runtime, image_slots):
+    from test.test_product_work_admission import image_submit
+    pool = one_slot(runtime)
+    pool.settings = lambda: {"chat_account_concurrency": 6, "image_account_concurrency": image_slots,
+                             "codex_max_concurrency": 4}
+    begin(runtime)
+    for _ in range(STEPS.index("image")):
+        series_answer(runtime, next_turn(runtime))
+    first = next_turn(runtime)
+    assert first.kind == "image" and first.receipt()["_submission_started"] is False
+    image_submit(runtime, "independent-image", product=None)
+    other = pool.claim_next()
+    if image_slots == 1:
+        assert other is None
+        # Image setup never consumes a second product slot or a text slot.
+        text_submit(runtime, "spare-chat", product=None)
+        spare = pool.claim_next()
+        assert spare and spare.request_id == "spare-chat"
+    else:
+        assert other and other.request_id == "independent-image"
+    image_answer(runtime, first)
+    runtime[0].now += 6
+    if image_slots == 1:
+        other = pool.claim_next()
+    assert other and other.request_id == "independent-image"
+    other.before_send()
+    assert other.receipt()["_submission_started"] is True
+
+
 def test_ready_next_turn_cannot_lose_its_account_to_an_older_independent_chat(runtime):
     pool = one_slot(runtime)
     begin(runtime)

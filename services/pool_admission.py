@@ -3265,15 +3265,19 @@ class PoolAdmission:
                     if (r.get("_submission_started") is True and r.get("_upstream_terminal") is True
                             and r.get("_turn_reserved") is False):
                         finishing_text += 1
-            if resource and not program_local and (not capacity_only or dashboard) and _preparing_chat(r):
+            if resource and (not capacity_only or dashboard) and _preparing_chat(r):
                 family = "image" if kind == "image" or r.get("_operation") == "image" else "text"
-                preparing[family, resource] = preparing.get((family, resource), 0) + 1
+                # Program preparation already owns its product/chat place.
+                # It still needs one of the account's image setup places
+                # until the send guard takes over generation accounting.
+                if not program_local or family == "image":
+                    preparing[family, resource] = preparing.get((family, resource), 0) + 1
                 # Setup can legitimately overlap across transports, but both
                 # draw from one physical pool of new-product places. A live
                 # preparation holds one place, not a committed send or quota.
-                if live_claim and r.get("_product_work_key"):
+                if not program_local and live_claim and r.get("_product_work_key"):
                     product_setup.setdefault(resource, []).append(deadline)
-                if live_claim and r.get("_claim_id") not in checking_send:
+                if not program_local and live_claim and r.get("_claim_id") not in checking_send:
                     # Only the current claim counts. A fresh wave, or a stale
                     # attempt for this same request, must not grow the budget.
                     claimed = next((e.get("at") for e in reversed(r.get("_execution_timeline") or [])
