@@ -2900,7 +2900,8 @@ class PoolAdmission:
         return indexed
 
     def _snapshot(self, rows, receipts, settings, types, now, cursor, workflow_state=None, product_state=None, *, db=None,
-                  capacity_only=False, dashboard=False, inspected_series=None, queued_behind=(), continuing=None):
+                  capacity_only=False, dashboard=False, inspected_series=None, queued_behind=(), continuing=None,
+                  partial_history=False):
         # Both dashboard views have every original, including UNKNOWN and
         # terminal transfer evidence. Only a live scoped second slot needs
         # the planner's exact queued/bound candidate check.
@@ -3112,9 +3113,9 @@ class PoolAdmission:
             if item.get("_completed_successor_evidence") or item.get("_supersedes_incomplete") or session:
                 advanced_products.add(product_key)
         if db is not None and advanced_products:
-            # A planner or dashboard has all terminal evidence. The final
-            # send guard has only occupancy; include successful and fresh-
-            # session children from the same SQLite snapshot before pruning.
+            # Compact planning keeps every transfer candidate. Send and held
+            # checks start from occupancy only, so read their candidates from
+            # the same SQLite snapshot. Only the dashboard has every sibling.
             filtered = (capacity_only and not dashboard) or continuing is not None
             candidates = self.store.capacity_transfer_candidates(db) if filtered else receipts
             for _, _, _, item in candidates:
@@ -3131,7 +3132,7 @@ class PoolAdmission:
                     self.store, db, key, now, proof=proof))
             for key in session_proofs:
                 advanced_released.update(product_work.advanced_session_capacity_originals(
-                    self.store, db, key, now, all_receipts=None if filtered else receipts))
+                    self.store, db, key, now, all_receipts=None if filtered or partial_history else receipts))
             for kind, owner, request_id, candidate in receipts:
                 if (kind == "text" and candidate.get("_product_work_key") in advanced_products
                         and candidate.get("status") in {"queued", "running"}
@@ -4380,7 +4381,7 @@ class PoolAdmission:
                for ref, turn in pending.items()):
             return None
         rows = self._read_account_authority()
-        with self._settings_guard(), ExitStack() as guard, self.store.transaction() as db:
+        with self._settings_guard(), ExitStack() as guard, self.store.transaction(writer_role="plan") as db:
             if self._stop.is_set():
                 return None
             continuing = {ref: turn[0] for ref, turn in self._held_conversations(db, only_key).items()
@@ -4501,7 +4502,7 @@ class PoolAdmission:
                 if candidates:
                     self._codex_probe_index = (start + scanned) % len(candidates)
         planning_rows = self._read_account_authority()
-        with self._settings_guard(), ExitStack() as final_account_guard, self.store.transaction() as db:
+        with self._settings_guard(), ExitStack() as final_account_guard, self.store.transaction(writer_role="plan") as db:
             # Discovery and the writer wait may outlive stop(). Don't replan
             # a claim returned by the drain or overwrite its original reason.
             if self._stop.is_set():
@@ -4513,8 +4514,6 @@ class PoolAdmission:
             sessions = {before["client_conversation_id"] for before, _ in proofs.values()
                         if isinstance(before.get("client_conversation_id"), str)}
             receipts = self.store.admission_receipts(db, product_state, sessions=sessions)
-            # Quarantine contradictory legacy queues before either scheduling expiry
-            # or the planner can reinterpret them as permission for a first send.
             for kind, owner, request_id, r in receipts:
                 if (r.get("status") in ("queued", "not_started") and original_send_uncertain(kind, r)
                         and not durable_image_forward.can_resume_unsent_slot(kind, owner, request_id, r)):
@@ -4577,7 +4576,7 @@ class PoolAdmission:
                     for kind, owner, rid, r in planning_receipts]
             snapshot = self._snapshot(planning_rows, planning_receipts, settings, types, now,
                                       self.store.runtime(db, "fairness", {}), workflow_state, product_state, db=db,
-                                      inspected_series=inspected_series)
+                                      inspected_series=inspected_series, partial_history=True)
             selection = choose_next(snapshot, now)
             from services.quota_wait import depleted_checks
             quota_checks, quota_waits, quota_exclusive = depleted_checks(snapshot, planning_rows, now)
@@ -4942,7 +4941,7 @@ class PoolAdmission:
                    if busy_timeout_secs is None else busy_timeout_secs)
         requested_at = float(self.clock())
         with self.store.transaction(busy_timeout_secs=timeout, writer_deadline=writer_deadline,
-                                    cancelled=cancelled) as db:
+                                    cancelled=cancelled, writer_role="renew") as db:
             r = self.store.read_receipt(db, context.kind, context.owner, context.request_id)
             if r is None or r.get("_claim_id") != context.claim:
                 raise AdmissionLost("original task claim changed")

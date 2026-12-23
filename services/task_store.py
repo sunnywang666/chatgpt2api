@@ -1126,7 +1126,7 @@ class TaskStore:
                     self._local_order.listing_signal.set()
 
     @contextmanager
-    def transaction(self, *, busy_timeout_secs=30.0, writer_deadline=None, cancelled=None):
+    def transaction(self, *, busy_timeout_secs=30.0, writer_deadline=None, cancelled=None, writer_role="ordinary"):
         # SQLite retries a busy writer at increasing intervals. Repeated
         # planning can otherwise overtake an earlier heartbeat or result
         # between polls. Order only this database's local writers. Readers and
@@ -1142,10 +1142,19 @@ class TaskStore:
             with self.connect(busy_timeout_secs=busy_timeout_secs) as db:
                 remaining = None
                 with order.condition:
-                    turn = object()
+                    turn = (writer_role, object())
                     queued_at = time.perf_counter()
                     queue_depth = len(order.turns)
-                    order.turns.append(turn)
+                    # Lease updates may pass only an unstarted tail of planning
+                    # scans. Never pass the current writer, a result, a control
+                    # change, a send guard or another renewal. Once a renewal
+                    # starts, new arrivals join behind the waiting plans.
+                    pos = queue_depth
+                    if (writer_role == "renew" and writer_deadline is not None
+                            and pos > 1 and order.turns[0][0] != "renew"):
+                        while pos > 1 and order.turns[pos - 1][0] == "plan":
+                            pos -= 1
+                    order.turns.insert(pos, turn)
                     if writer_deadline is not None:
                         # A heartbeat has one lease budget. Preserve its queue
                         # position across short cancellation checks, but keep
@@ -1586,7 +1595,7 @@ class TaskStore:
 
         Only completed, independent answers can be left behind. A saved answer
         may still be the cursor for a queued request, own a turn, contradict a
-        successor or be a sibling of an active product. Keep those relationships
+        successor or fence a whole-product decision. Keep those relationships
         across owners and both kinds. Never use this view for customer history.
         """
         values = []
@@ -1606,6 +1615,28 @@ class TaskStore:
                   f"json_type({meta},'$._turn_reserved') IS NOT 'false')) ")
         # A verified unsent preparation may be reassigned only if no other
         # work, including another owner's saved answer, uses its client session.
+        # Keep *all* siblings when a turn can run, be recovered, hand off
+        # quota or release a place. A completed step can give a continuation
+        # priority even if it isn't the direct predecessor. Pausing and legacy
+        # products retain their complete view, including unregistered members.
+        # Only passive listing history can use the narrower evidence below.
+        if parents:
+            parents = {key for key, parent in parents.items()
+                       if (parent.get("source") != "internal:listing"
+                           or not isinstance(parent.get("admission_control"), dict)
+                           or parent["admission_control"].get("state") not in ("active", "paused"))}
+            # Keep the status lookup below the recovery predicate. Combining
+            # both with OR lets SQLite seek by status but reopen raw receipts
+            # for every matching row, even when metadata is in the index.
+            live = "'queued','not_started','running'"
+            recoverable = (f"WHERE state IN ({live}) OR json_type(info,'$._submission_started')='false' "
+                           "OR json_extract(info,'$.error_code')='MODEL_NOT_FOUND'")
+            for table, states, check in (("requests", live + ",'unknown','failed'", recoverable),
+                                         ("image_requests", live, "")):
+                sql = (f"WITH scope(state,info) AS (SELECT {_CLAIM_STATUS},{meta} FROM {table} "
+                       f"INDEXED BY {table}_claim_receipt_projection WHERE {_CLAIM_STATUS} IN ({states}) LIMIT -1) "
+                       f"SELECT json_group_array(json_extract(info,'$._product_work_key')) FROM scope {check}")
+                parents.update(key for key in json.loads(db.execute(sql).fetchone()[0]) if isinstance(key, str))
         for field, selected in (("_product_work_key", parents), ("client_conversation_id", sessions)):
             if selected:
                 common += f"OR json_extract({meta},'$.{field}') IN (SELECT value FROM json_each(?)) "
@@ -1614,6 +1645,7 @@ class TaskStore:
         # Include predecessors even when they finished after the discovery read.
         text = (f" WHERE {_RECOVERY_TEXT}=1 OR {common}"
                 f"OR json_type({meta},'$.continue_before_queued_image_id')='text' "
+                f"OR json_type({meta},'$._gallery_recognition') IS NOT NULL "
                 f"OR (owner,id) IN (SELECT owner,{_SUCCESSOR_PARENT} FROM requests "
                 f"INDEXED BY requests_claim_receipt_projection WHERE {_SUCCESSOR_PARENT} IS NOT NULL) ")
         for field in ("_previous_request_id", "_completion_of"):
@@ -1649,6 +1681,23 @@ class TaskStore:
                 "WHERE r.owner=json_extract(link.value,'$[0]') AND r.id=json_extract(link.value,'$[1]')",
                 (json.dumps(list(parents)),))}
         return rows, hashes
+
+    @staticmethod
+    def _receipt_batches(db, sql, values, identity):
+        """Read identity and its compact receipt together, without encoding JSON twice."""
+        # Only meta is already JSON (the covering json_remove expression).
+        # Escape all scalar fields, including user-provided keys, in json_array.
+        # LIMIT -1 keeps the indexed projection below the aggregate. Grouping
+        # by 512 rowids bounds each step while reducing GIL handoffs on a busy
+        # writer. Each header travels with its body, regardless of index order.
+        query = (f"WITH src(rid,{identity},meta,ct,dt) AS ({sql} LIMIT -1) "
+                 f"SELECT '[' || group_concat('[' || json_array(rid,{identity},ct,dt) || ',' "
+                 "|| coalesce(meta,'null') || ']') || ']' FROM src GROUP BY rid >> 9")
+        for batch, in db.execute(query, values):
+            for header, receipt in json.loads(batch):
+                if not isinstance(receipt, dict):
+                    raise ValueError("invalid scheduling receipt")
+                yield (*header[:-2], receipt, *header[-2:])
 
     def _projected_receipts(self, db, where, values, *, dashboard=False, text_only=False, text_where=None):
         # Large claim indexes are scanned repeatedly by short-lived connections.
@@ -1688,22 +1737,22 @@ class TaskStore:
         text_sql = (f"SELECT rowid,owner,id,{_CLAIM_METADATA},{_CONTENT_TYPE},{_DATA_TYPE}" +
                     " FROM requests INDEXED BY requests_claim_receipt_projection" +
                     (text_where if text_where is not None else where).format(owner="owner"))
-        text_rows = list(self._dashboard_rows(db, text_sql, values, "rid,owner,id,meta,ct,dt")
+        text_rows = list(self._receipt_batches(db, text_sql, values, "owner,id")
                          if dashboard else db.execute(text_sql, values))
         text_rows.sort(key=lambda row: row[0])
         for _rowid, owner, request_id, raw, content, data in text_rows:
-            rows.append(projected("text", owner, request_id, json.loads(raw), content, data))
+            rows.append(projected("text", owner, request_id, raw if dashboard else json.loads(raw), content, data))
         del text_rows
         if text_only:
             return rows
         image_sql = (f"SELECT rowid,task_key,{_CLAIM_METADATA},{_CONTENT_TYPE},{_DATA_TYPE}" +
                      " FROM image_requests INDEXED BY image_requests_claim_receipt_projection" +
                      where.format(owner=f"json_extract({_CLAIM_METADATA},'$.owner_id')"))
-        image_rows = list(self._dashboard_rows(db, image_sql, values, "rid,task_key,meta,ct,dt")
+        image_rows = list(self._receipt_batches(db, image_sql, values, "task_key")
                           if dashboard else db.execute(image_sql, values))
         image_rows.sort(key=lambda row: row[0])
         for _rowid, _task_key, raw, content, data in image_rows:
-            compact_receipt = json.loads(raw)
+            compact_receipt = raw if dashboard else json.loads(raw)
             rows.append(projected("image", compact_receipt["owner_id"], compact_receipt["id"], compact_receipt, content, data))
         return rows
 

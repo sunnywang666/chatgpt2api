@@ -1923,6 +1923,26 @@ class AdmissionTests(unittest.TestCase):
                           and str(op[5]).startswith(("json_extract(", "json_type(", "json_remove("))]
                 self.assertEqual(parses, [], query[:120])
 
+    def test_batched_projection_keeps_each_receipt_with_its_identity_across_rowid_ranges(self):
+        with self.store.transaction() as db:
+            for i in range(520):
+                owner, rid = 'team-"\\\n' + str(i % 3), str(600 - i) + '\t"] , ["'
+                row = {"id": rid, "owner_id": owner, "status": ("running", "failed", "unknown")[i % 3],
+                       "_sequence": i, "note": ['a \n b', {"literal": "null", "n": 1e-7, "flag": True}],
+                       "content": None if i % 2 else "body-" + str(i)}
+                db.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, rid, "hash", json.dumps(row)))
+                if i % 30 == 0:
+                    row.pop("content")
+                    row["data"] = [{"url": "test-" + str(i)}]
+                    db.execute("INSERT INTO image_requests VALUES(?,?)", (owner + ":" + rid, json.dumps(row)))
+            direct = self.store.claim_receipts(db)
+            batched = self.store.claim_receipts(db, dashboard=True)
+            self.assertEqual([(k, o, r, dict(v)) for k, o, r, v in batched],
+                             [(k, o, r, dict(v)) for k, o, r, v in direct])
+            db.execute("INSERT INTO requests VALUES('owner','invalid','hash',NULL)")
+            with self.assertRaises((TypeError, ValueError)):
+                self.store.claim_receipts(db, dashboard=True)
+
     def test_shared_projection_reads_keep_writer_and_unmapped_reader_consistent(self):
         self.submit("preserve-read")
         with self.store.transaction() as db:
@@ -3643,6 +3663,60 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(set(parents), {"product_work:" + rid for rid in history})
         self.assertLess(len(rows), 128)
 
+    def test_claim_does_not_reopen_all_finished_steps_of_parked_products(self):
+        """Being part of a product is not an active reservation or a cross-turn proof."""
+        with self.store.transaction() as db:
+            def product(i, state="active"):
+                key = "product_work:parked-" + str(i)
+                row = dict(key=key, state="active", slot_held=True, source="internal:listing",
+                           owner="prior", product_ref="product-work-v1:" + str(i),
+                           members=[dict(kind="text", owner="prior", request_id=f"tail-{i}", step_ref="tail")],
+                           admission_control=dict(state=state, version=1, slot_held=state == "pausing"))
+                self.store.set_runtime(db, key, row)
+                return key
+
+            def save(key, rid, *, owner="prior", kind="text", **fields):
+                row = dict(owner_id=owner, request_id=rid, id=rid, _product_work_key=key,
+                           status="succeeded" if kind == "text" else "success",
+                           _claim_id="retired", _turn_reserved=False, _executing=False,
+                           upstream_outcome="completed", content="retained", data=[{"url": rid}])
+                row.update(fields)
+                if kind == "text":
+                    db.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, rid, "hash", json.dumps(row)))
+                else:
+                    db.execute("INSERT INTO image_requests VALUES(?,?)", (owner + ":" + rid, json.dumps(row)))
+
+            for i in range(40):
+                key = product(i, "active" if i % 2 else "paused")
+                for t in range(10):
+                    save(key, f"done-{i}-{t}", kind="text" if t % 2 else "image")
+                save(key, f"tail-{i}", status="unknown", upstream_outcome="unknown")
+            save(key, "live", _turn_reserved=True)
+            save(key, "review", _gallery_recognition={"queued": True})
+            save(key, "correction", _same_session_retry_of="tail-39")
+            active = product("queued")
+            save(active, "cursor")
+            save(active, "older-step")
+            save(active, "after-cursor", status="queued", _previous_request_id="cursor")
+            save(key, "ongoing", kind="image", upstream_unfinished=True)
+            save(product("pausing", "pausing"), "finishing")
+            rejected = product("reject")
+            save(rejected, "rejected", status="failed", error_code="MODEL_NOT_FOUND")
+            save(rejected, "conflict", owner="other", kind="image")
+            parents = self.store.admission_products(db)
+            selected = self.store.admission_receipts(db, parents)
+            ids = {rid for _, _, rid, _ in selected}
+            self.assertEqual(ids, {f"tail-{i}" for i in range(40)} | {
+                "live", "review", "correction", "cursor", "older-step", "after-cursor", "ongoing",
+                "finishing", "rejected", "conflict"})
+            # A first-turn reallocation checks both product and session uniqueness.
+            save(key, "other-session", owner="other", client_conversation_id="still-active")
+            save("product_work:parked-0", "resume", status="queued", kind="image")
+            scoped = self.store.admission_receipts(db, parents, sessions={"still-active"})
+            self.assertEqual({rid for _, _, rid, _ in scoped} - ids,
+                             {"other-session", "resume"} | {f"done-0-{t}" for t in range(10)})
+            self.assertEqual(self.store.read_receipt(db, "text", "prior", "done-0-1")["content"], "retained")
+
     def test_admission_reads_live_siblings_original_cursors_and_uncertain_turns_from_indexes(self):
         with self.store.transaction() as db:
             open_key = "product_work:open"
@@ -3699,11 +3773,13 @@ class AdmissionTests(unittest.TestCase):
                              "saved answer")
             tables = {row[0] for row in db.execute(
                 "SELECT rootpage FROM sqlite_master WHERE name IN ('requests','image_requests')")}
-            queries = [sql for sql in statements if sql.startswith("WITH src")]
-            self.assertEqual(len(queries), 2)
+            # Include both active-parent lookups. An apparent index search with
+            # MULTI-INDEX OR can still decode every original prompt and image.
+            queries = [sql for sql in statements if "_claim_receipt_projection" in sql]
+            self.assertEqual(len(queries), 4)
             for sql in queries:
                 plan = list(db.execute("EXPLAIN " + sql))
-                raw = {p[2] for p in plan if p[1] == "OpenRead" and p[3] in tables}
+                raw = {p[2] for p in plan if p[1] in ("OpenRead", "ReopenIdx") and p[3] in tables}
                 self.assertFalse([op for op in plan if op[2] in raw and op[1] in ("Column", "RowData")])
 
     def test_dashboard_overlapping_views_share_only_inflight_history(self):
@@ -7303,6 +7379,82 @@ class AdmissionTests(unittest.TestCase):
         self.assertNotEqual(current.claim, claim.claim)
         self.admission.execute(current)
         self.assertEqual(len(self.calls), 1)
+
+    def test_live_renewal_can_finish_before_unstarted_admission_scan(self):
+        self.submit("same-owner")
+        claim = self.admission.claim_next()
+        self.assertTrue(claim)
+        original = self.admission._snapshot
+        self.clock.now += 20
+        order = self.store._local_order
+        observed = []
+
+        def slow_scan(*args, **kwargs):
+            observed.append(self.store.read_receipt(kwargs["db"], "text", "happy", claim.request_id)["_claim_until"])
+            self.clock.now += 12  # The scan lasts longer than the remaining 10s.
+            return original(*args, **kwargs)
+
+        def renew():
+            return self.admission.renew_claim(claim, writer_deadline=time.monotonic() + 5)
+
+        def queued(n):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                with order.condition:
+                    if len(order.turns) == n:
+                        return
+                time.sleep(.002)
+            self.fail("writer did not reach the local queue")
+
+        with patch.object(self.admission, "_snapshot", side_effect=slow_scan), ThreadPoolExecutor(2) as pool:
+            with self.store.transaction():
+                planner = pool.submit(self.admission.claim_next)
+                queued(2)
+                heartbeat = pool.submit(renew)
+                queued(3)
+            self.assertTrue(heartbeat.result(timeout=5))
+            self.assertIsNone(planner.result(timeout=5))
+        self.assertEqual(len(observed), 1)
+        row = self.read("text", "happy", claim.request_id)
+        self.assertEqual(row["_claim_id"], claim.claim)
+        self.assertEqual(observed[0], row["_claim_until"])
+        self.assertGreater(row["_claim_until"], self.clock())
+        self.assertFalse(row["_submission_started"])
+        self.assertFalse(self.calls)
+
+    def test_renewals_never_pass_a_pending_control_write_or_starve_a_plan(self):
+        order = self.store._local_order
+        calls = []
+
+        def write(name, role):
+            with self.store.transaction(writer_role=role, writer_deadline=time.monotonic() + 5):
+                calls.append(name)
+
+        def queue(pool, name, role, count):
+            job = pool.submit(write, name, role)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                with order.condition:
+                    if len(order.turns) == count:
+                        return job
+                time.sleep(.002)
+            self.fail("writer did not reach the local queue")
+
+        with ThreadPoolExecutor(5) as pool:
+            with self.store.transaction():
+                jobs = [queue(pool, name, role, i + 2) for i, (name, role) in enumerate([
+                    ("older", "plan"), ("pause", "ordinary"), ("next", "plan"),
+                    ("text", "renew"), ("image", "renew")])]
+            for job in jobs:
+                job.result(timeout=5)
+            self.assertEqual(calls, ["older", "pause", "text", "image", "next"])
+            with self.store.transaction(writer_role="renew", writer_deadline=time.monotonic() + 5):
+                pending = queue(pool, "due", "plan", 2)
+                later = queue(pool, "late", "renew", 3)
+            pending.result(timeout=5)
+            later.result(timeout=5)
+            self.assertEqual(calls[-2:], ["due", "late"])
+        self.assertFalse(order.turns)
 
     def test_queued_text_and_image_renewals_keep_ownership_and_cancel_individually(self):
         self.write_accounts(3)
