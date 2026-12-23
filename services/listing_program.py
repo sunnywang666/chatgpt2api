@@ -1401,6 +1401,8 @@ def certificate(store, owner, ref):
         state = store.runtime(db, _PROGRAM + key)
         _require(state and state["owner"] == owner and state["ref"] == ref
                  and state["status"] in ("completed", "skipped"))
+        if "delivered" in state:
+            raise WorkLifecycleError("LISTING_PROGRAM_MATERIAL_RELEASED", 410)
         rows = _verify_chain(store, db, key, state)
         _require(all(item["kind"] != "image" or item.get("rendered") for item in state["turns"]))
     result = store.load_input(state["output"])
@@ -1509,6 +1511,23 @@ def asset_bytes(store, owner, ref, rid, original=False):
         db.execute("BEGIN")
         state = store.runtime(db, _PROGRAM + key)
         _require(state and state["owner"] == owner and state["ref"] == ref and state["status"] == "completed")
+        if "delivered" in state:
+            if not original:
+                raise WorkLifecycleError("LISTING_PROGRAM_MATERIAL_RELEASED", 410)
+            saved = state["delivered"]["originals"].get(rid)
+            matches = [t for t in state["turns"] if t["kind"] == "image" and t["rid"] == rid]
+            _require(saved and len(matches) == 1 and matches[0]["original_sha256"] == saved,
+                     "LISTING_PROGRAM_IMAGE_NOT_FOUND")
+            # Delivery verified the original-to-winner chain before retiring
+            # its inputs. Read that exact image by id, never select again.
+            winner = matches[0].get("winner_id", rid)
+            _require(winner in _turn_ids(matches[0]))
+            row = store.read_receipt(db, "image", owner, winner)
+            _require(_finished(row, "image", key, state, matches[0])
+                     and row["id"] == winner and row["owner_id"] == owner)
+            data = saved_image_bytes(row)
+            _require(_hash(data) == saved)
+            return data
         result = store.load_input(state["output"])
         _require(_digest(result) == state["output_digest"] and result["state"] == "completed")
         selected = [image for image in result["material"]["content"]["images"]
