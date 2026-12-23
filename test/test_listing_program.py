@@ -2033,6 +2033,162 @@ def test_saved_reply_launches_its_bound_successor_without_waiting_for_the_main_l
     assert row(runtime, "text", OWNER, PRIOR)["_submission_started"] is True
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_saved_turn_starts_before_an_unrelated_waiting_scan_finishes(runtime, monkeypatch, restart):
+    import threading
+
+    pool = one_slot(runtime)
+    begin(runtime)
+    store = runtime[2]
+    cursor = series_answer(runtime, next_turn(runtime))
+    key, = program.ready_keys(store)
+    if restart:
+        with store._local_order.condition:
+            store._local_order.listing_result_keys.clear()
+        store._local_order.listing_signal.clear()
+        pool.listing_executor = program.ListingExecutor(runtime[4], runtime[5], rules)
+    executor = pool.listing_executor
+    scanning, release, started = threading.Event(), threading.Event(), threading.Event()
+    launches = []
+
+    def history(_store):
+        scanning.set()
+        assert release.wait(5)
+        return []
+
+    def launched(claims):
+        launches.extend(claims)
+        started.set()
+
+    monkeypatch.setattr(program, "waiting_text_keys", history)
+    monkeypatch.setattr(pool, "_thread", threading.current_thread())
+    monkeypatch.setattr(pool, "_launch_claims", launched)
+    worker = threading.Thread(target=executor.run)
+    worker.start()
+    try:
+        assert scanning.wait(3)
+        assert started.wait(2), (key, executor._errors)
+    finally:
+        release.set()
+        pool._stop.set()
+        executor.signal.set()
+        worker.join(5)
+        assert not worker.is_alive()
+        pool._stop.clear()
+    claim, = launches
+    assert claim.request_id == PRIOR
+    assert all(row(runtime, "text", OWNER, PRIOR)[k] == v for k, v in cursor.items())
+    claim.before_send()
+    assert row(runtime, "text", OWNER, PRIOR)["_submission_started"] is True
+
+
+def test_signal_bursts_do_not_repeat_history_or_hide_the_next_cross_process_commit(runtime, monkeypatch):
+    from types import SimpleNamespace
+
+    pool = one_slot(runtime)
+    executor = pool.listing_executor
+    clock = [10.0]
+    scans, deliveries, wakeups = [], [], []
+    monkeypatch.setattr(program, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(program, "ready_keys", lambda _: [])
+    monkeypatch.setattr(program, "incomplete_procurement_keys", lambda _: [])
+
+    def history(_):
+        scans.append(clock[0])
+        return ["other-process"] if clock[0] >= 11 else []
+
+    def deliver(kind, callback, key):
+        deliveries.append((key, clock[0]))
+        return True
+
+    def wake(timeout):
+        wakeups.append(timeout)
+        executor._running.clear()
+        if len(wakeups) == 1:
+            with runtime[2]._local_order.condition:
+                runtime[2]._local_order.listing_result_keys.add("saved")
+        if len(wakeups) == 12:
+            pool._stop.set()
+        clock[0] += .125
+
+    monkeypatch.setattr(program, "waiting_text_keys", history)
+    monkeypatch.setattr(pool, "_start_worker", deliver)
+    monkeypatch.setattr(executor.signal, "wait", wake)
+    try:
+        executor.run()
+    finally:
+        pool._stop.clear()
+    assert scans == [10.0, 11.0]
+    assert deliveries[0] == ("saved", 10.125)
+    assert any(name == "other-process" and 11 <= at <= 11.125 for name, at in deliveries)
+
+
+def test_newly_registered_turn_is_not_probed_twice_in_its_discovery_round(runtime, monkeypatch):
+    from types import SimpleNamespace
+
+    pool = one_slot(runtime)
+    executor = pool.listing_executor
+    clock = [0.0]
+    ready = ["ready-" + str(i) for i in range(24)]
+    launched, times = [], []
+    monkeypatch.setattr(program, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(program, "ready_keys", lambda _: list(ready))
+    monkeypatch.setattr(program, "incomplete_procurement_keys", lambda _: [])
+
+    def history(_):
+        times.append(clock[0])
+        # The first workers committed their next queued turns during the scan.
+        return list(launched)
+
+    def worker(kind, callback, key):
+        assert key in ready, "a newly registered turn was probed again"
+        launched.append(key)
+        ready.remove(key)
+        return True
+
+    def tick(_):
+        assert len(executor._running) == 4
+        executor._running.clear()
+        clock[0] += .1
+        if not ready:
+            pool._stop.set()
+
+    monkeypatch.setattr(program, "waiting_text_keys", history)
+    monkeypatch.setattr(pool, "_start_worker", worker)
+    monkeypatch.setattr(executor.signal, "wait", tick)
+    try:
+        executor.run()
+    finally:
+        pool._stop.clear()
+    assert len(launched) == len(set(launched)) == 24
+    assert times == [0.0]
+
+
+def test_waiting_name_is_not_permission_after_pause(runtime, monkeypatch):
+    from test.test_original_procurement_intake import _series_controls
+
+    pool = one_slot(runtime)
+    _, _, store, _, text, images = runtime
+    control, identity = _series_controls(runtime)
+    begin(runtime)
+    series_answer(runtime, next_turn(runtime))
+    key, = program.ready_keys(store)
+    assert program.advance_one(text, images, key, rules)
+    assert program.waiting_text_keys(store) == [key]
+    assert control.admission_control(identity, PRODUCT, True, 0)["admission_control"]["state"] == "paused"
+    before = row(runtime, "text", OWNER, PRIOR)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a cached name cannot authorize account or handoff work")
+
+    monkeypatch.setattr(text, "read_account_handoff", unexpected)
+    monkeypatch.setattr("services.text_account_handoff.original_bound_model_eligibility", unexpected)
+    with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_ADMISSION_PAUSED"):
+        program.recover_waiting_text(text, key, rules=rules)
+    assert row(runtime, "text", OWNER, PRIOR) == before
+    assert not program.ready_keys(store) and pool.claim_next() is None
+
+
 def test_bound_catalog_failure_does_not_prevent_another_account_working(runtime, monkeypatch):
     pool = one_slot(runtime)
     begin(runtime)
