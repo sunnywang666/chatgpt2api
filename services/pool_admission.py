@@ -30,7 +30,7 @@ from services.first_turn_allocation import inspect_preparations, provisional_all
 from services.request_context import AdmissionLost, executing, safe_account_ref, reserving_original_read
 from services.task_store import (EXECUTION_TIMELINE_LIMIT, TaskStore, original_lookup_gap, original_send_uncertain,
                                  pending_image_result_ids, sqlite_diagnostics, sqlite_writer_busy,
-                                 recovery_lease_available, retire_unsent_image_failure, scheduling_time)
+                                 recovery_lease_available, retire_finished_image_turn, scheduling_time)
 from services import durable_image_forward, workflow_scheduling, product_work
 from utils.log import logger
 
@@ -3852,7 +3852,7 @@ class PoolAdmission:
             # They have neither an open execution wait nor a recoverable claim.
             if kind == "text" and r.get("status") == "succeeded":
                 continue
-            if kind == "image" and retire_unsent_image_failure(r, now):
+            if kind == "image" and retire_finished_image_turn(r, now):
                 self.store.write_receipt(db, kind, owner, request_id, r)
             # Older expired-unsent recovery cleared the claim but left its
             # execution marker behind. No worker without a claim can send;
@@ -4982,6 +4982,8 @@ class PoolAdmission:
             if r is None or r.get("_claim_id") != context.claim:
                 raise AdmissionLost("original task claim changed")
             r.update(changes)
+            if context.kind == "image" and changes.get("_executing") is False:
+                retire_finished_image_turn(r, float(self.clock()), exiting_claim=context.claim)
             self.store.write_receipt(db, context.kind, context.owner, context.request_id, r)
         # Only recording a stage does not change the available turns. The
         # actual release, status change or handoff wakes the planner itself.
@@ -6087,7 +6089,7 @@ class PoolAdmission:
                         from services.text_task_service import TextTaskService
                         TextTaskService.retire_recovered_final_after_sender_exit(r, context.claim)
                     elif context.kind == "image":
-                        retire_unsent_image_failure(r, float(self.clock()), exiting_claim=context.claim)
+                        retire_finished_image_turn(r, float(self.clock()), exiting_claim=context.claim)
                     if (not original_send_uncertain(context.kind, r) and scheduling_time(r.get("_claim_until")) is not None
                             and r.get("error_code") in {"CONVERSATION_OUTCOME_UNKNOWN", "CONVERSATION_BINDING_UNAVAILABLE",
                                                         "IMAGE_RESOURCE_UNAVAILABLE"}):

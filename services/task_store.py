@@ -210,22 +210,11 @@ def retire_unsent_image_failure(receipt, now, *, exiting_claim=None):
     return True
 
 
-def proven_unsent_image_failure(receipt, now, *, exiting_claim=None):
-    """Read the durable pre-send evidence, also after its reservation was released."""
-    failure = receipt.get("last_recovery_failure")
+def _image_executor_exited(receipt, now, exiting_claim):
     claim = receipt.get("_claim_id")
-    if (receipt.get("status") != "error" or receipt.get("error_code") != "RESULT_UNRECOVERABLE"
-            or receipt.get("upstream_outcome") != "not_submitted"
-            or receipt.get("_submission_started") is not False
-            or receipt.get("upstream_submission_started") is not False
-            or receipt.get("upstream_unfinished") is not False
+    if (receipt.get("status") != "error" or receipt.get("upstream_unfinished") is not False
             or receipt.get("_executing") is not False
-            or receipt.get("recovery_retryable") is not True
             or not isinstance(claim, str) or not claim.strip()
-            or not isinstance(failure, dict) or failure.get("type") != "ImageGenerationError"
-            # Uploading the reference precedes the image generation call. It
-            # still needs the same expired claim and no-send proof as bootstrap.
-            or failure.get("phase") not in {"upload_image_reference", "bootstrap", "chat_requirements", "prepare_conversation"}
             or any(receipt.get(key) for key in ("recovery_claim_id", "_recovery_claim_id", "_send_hold",
                 "_recovery_paused", "_recovery_suppressed", "_completion", "_completion_of",
                 "result_file_ids", "result_sediment_ids", "_pending_image_result_ids", "_pending_image_output"))):
@@ -239,7 +228,56 @@ def proven_unsent_image_failure(receipt, now, *, exiting_claim=None):
         if ((key == "_claim_until" or lease is not None)
                 and (type(lease) not in {int, float} or not math.isfinite(lease) or not 0 <= lease <= now)):
             return False
+    return True
+
+
+def proven_unsent_image_failure(receipt, now, *, exiting_claim=None):
+    """Read the durable pre-send evidence, also after its reservation was released."""
+    failure = receipt.get("last_recovery_failure")
+    if (receipt.get("error_code") != "RESULT_UNRECOVERABLE"
+            or receipt.get("upstream_outcome") != "not_submitted"
+            or receipt.get("_submission_started") is not False
+            or receipt.get("upstream_submission_started") is not False
+            or receipt.get("recovery_retryable") is not True
+            or not isinstance(failure, dict) or failure.get("type") != "ImageGenerationError"
+            # Uploading the reference precedes the image generation call. It
+            # still needs the same expired claim and no-send proof as bootstrap.
+            or failure.get("phase") not in {"upload_image_reference", "bootstrap", "chat_requirements", "prepare_conversation"}
+            or not _image_executor_exited(receipt, now, exiting_claim)):
+        return False
     return image_failure_has_no_send_evidence(receipt)
+
+
+def retire_finished_image_turn(receipt, now, *, exiting_claim=None):
+    """Give back only the local turn. A sent failure still needs a fresh cursor read."""
+    if receipt.get("_turn_reserved") is not True:
+        return False
+    if retire_unsent_image_failure(receipt, now, exiting_claim=exiting_claim):
+        return True
+    # A terminal original read can retain the send's historical UNKNOWN. Never
+    # turn that into "unsent", retire a live request, or discard a captured asset.
+    failure = receipt.get("last_recovery_failure")
+    if (receipt.get("_source") != "internal:listing" or not receipt.get("_product_work_key")
+            or receipt.get("_route", "chat") != "chat" or receipt.get("_expected_sends", 1) != 1
+            or receipt.get("_submission_started") is not True or receipt.get("upstream_submission_started") is not True
+            or receipt.get("binding_status") != "bound" or receipt.get("recovery_retryable") is not False
+            or not isinstance(failure, dict) or failure.get("phase") != "read_image_request"
+            or not _image_executor_exited(receipt, now, exiting_claim)):
+        return False
+    code = receipt.get("error_code")
+    if not ((code == "content_policy_violation" and failure.get("type") == "ImageContentPolicyError"
+             and receipt.get("upstream_outcome") == "unknown")
+            or (code in ("content_policy_violation", "NO_IMAGE_GENERATED")
+                and failure.get("type") == "AuthoritativeImageTaskFailure" and receipt.get("upstream_outcome") == "failed")):
+        return False
+    if (any(not isinstance(receipt.get(field), str) or not receipt[field].strip() for field in (
+            "provider_binding_id", "provider_account_identity", "client_conversation_id",
+            "conversation_id", "request_message_id", "parent_message_id"))
+            or any(receipt.get(key) for key in ("waiting", "adopted_source_request_message_id",
+                "adopted_source_image_message_id", "data"))):
+        return False
+    receipt["_turn_reserved"] = False
+    return True
 
 
 def image_failure_has_no_send_evidence(receipt):
