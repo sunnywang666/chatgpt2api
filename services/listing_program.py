@@ -2377,12 +2377,23 @@ def recover_waiting_text(text, key, *, rules=None):
         else:
             if state.get("status") != "waiting" or not state.get("turns"):
                 return False
+            # This name can predate a pause or the replacement of a program.
+            # Do not start even the account review on a stale discovery.
+            parent = store.runtime(db, key)
+            if not parent or parent.get("_listing_program") != state.get("id"):
+                return False
             tail = state["turns"][-1]
             if tail["kind"] != "text":
                 return False
             ids = tail.get("quota_ids") or [tail["rid"]]
             owner = state["owner"]
             old = store.read_receipt(db, "text", owner, ids[-1])
+            if admission_control(parent)["state"] != "active":
+                # The handoff of a queued input is a new submission. An
+                # observation of an existing attempt is simply a no-op.
+                if old and old.get("status") == "queued" and old.get("_submission_started") is False:
+                    raise WorkLifecycleError("PRODUCT_WORK_ADMISSION_PAUSED")
+                return False
             from services.account_exit import _key as archive_key
             archived = old and store.runtime(db, archive_key(old))
     if state and len(ids) == 2 and old and old.get("status") in ("failed", "unknown") and not archived:
@@ -2533,12 +2544,15 @@ class ListingExecutor:
         rules_socket = None
         sharing = None
         last_ready = last_waiting = None
+        waiting = []
+        next_wait_scan = 0.0
         next_lane = 0
         while not admission._stop.is_set():
             self.signal.clear()
             try:
+                # A committed answer has its own durable marker. Dispatch it
+                # before looking for older turns that may need recovery.
                 ready = ready_keys(self.text.store)
-                waiting = waiting_text_keys(self.text.store)
                 with self.text.store._local_order.condition:
                     results = set(self.text.store._local_order.listing_result_keys)
                 # Workbench can replace just the calculator while the pool
@@ -2581,6 +2595,7 @@ class ListingExecutor:
             except (ValueError, OSError, sqlite3.Error):
                 admission._stop.wait(1.0)
                 continue
+            dispatched = set()
             for key, lane in keys.items():
                 if admission._stop.is_set():
                     return
@@ -2596,6 +2611,7 @@ class ListingExecutor:
                     if not admission._start_worker("listing-result", callback, key):
                         self._running.discard(key)
                         return
+                    dispatched.add(key)
                     if first:
                         next_lane = (lane + 1) % len(lanes)
                         first = False
@@ -2618,8 +2634,25 @@ class ListingExecutor:
                     sharing = admission._start_worker("listing-saved-pictures", self._share_saved)
             except (sqlite3.Error, ValueError, OSError):
                 pass  # The committed answer stays pending until the next tick.
-            # Also discover commits made by a different service process.
-            self.signal.wait(1.0)
+            # Refresh only the names of possible recovery jobs, never a
+            # decision to send. Both advance_one and recover_waiting_text
+            # reread the product. Completions may wake this loop many times
+            # per second; they should not each scan all historical programs.
+            # A request just registered by this pass belongs to ordinary
+            # admission. Do not immediately schedule another worker to probe it.
+            waiting = [key for key in waiting if key not in dispatched]
+            if not admission._stop.is_set() and time.monotonic() >= next_wait_scan:
+                try:
+                    refreshed = [key for key in waiting_text_keys(self.text.store) if key not in dispatched]
+                    if set(refreshed).difference(waiting):
+                        self.signal.set()
+                    waiting = refreshed
+                except (ValueError, OSError, sqlite3.Error):
+                    waiting = []
+                next_wait_scan = time.monotonic() + 1.0
+            # A stream of local notifications cannot postpone the next
+            # discovery of a commit from another service process.
+            self.signal.wait(max(0.0, min(1.0, next_wait_scan - time.monotonic())))
 
     def _process_probe(self, key):
         self.process(key, probe=True)
