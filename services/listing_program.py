@@ -1080,7 +1080,15 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
         digest = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, row["request_id"])).fetchone()
         retained = store.load_input(row["_input_ref"], verified_plan=verified_plan)
         _require(digest and TextTaskService._submission_identity(owner, retained) == (row["request_id"], digest[0]))
-        message = _retained_message(state, entry, descriptor, parts, retained)
+        if index == 0 and state.get("queued_selection") == "image-search-v2":
+            from services.listing_program_adoption import _inputs, _same_initial_request, selected_message
+            first = store.load_input(entry["original_descriptor"])
+            slot = envelope["procurement_turns"][0]
+            _require(_digest(first) == entry["original_descriptor_digest"]
+                     and _same_initial_request(retained, _inputs(envelope, slot, first, sources, None)))
+            message = selected_message(envelope, sources, descriptor)
+        else:
+            message = _retained_message(state, entry, descriptor, parts, retained)
         # Retained inputs are signed templates. Reconstruct what the chat
         # actually saw only after the original template and answer both match.
         if index == 0 and listing_screen.used(row):
@@ -1124,6 +1132,7 @@ def _view(state):
     return {"program_id": state["id"], "product_ref": state["ref"], "state": state["status"],
             "procurement_turns": state["procurement_turns"], **state["origin"],
             **({"adopted_first": True} if state.get("adopted_first") is True else {}),
+            **({"queued_selection": state["queued_selection"]} if "queued_selection" in state else {}),
             "steps": [{"request_id": t["rid"], "kind": t["kind"], "stage": t["stage"],
                        "step_id": t["step"], "saved": "proof" in t} for t in state["turns"]],
             **({"code": state["code"]} if "code" in state else {})}
@@ -1370,7 +1379,7 @@ def activate(store, owner, ref, program_id, activation_id):
 
 
 def _evidence(store, state, envelope, receipts, instant):
-    extra = {}
+    extra = {"queuedSelection": state["queued_selection"]} if "queued_selection" in state else {}
     if "market" in state:
         market = store.load_input(state["market"])
         _require(_digest(market) == state["market_digest"], "LISTING_MARKET_RECEIPT_CHANGED")
@@ -1612,7 +1621,7 @@ def _submit(text, images, key, state, step, sources, envelope, cursor):
         if kind == "text":
             content = _prompt_parts(step["prompt"], media)
             frozen_group = position < len(turns) and "original_series_activation" in envelope
-            if not frozen_group:
+            if not frozen_group or "queued_selection" in state:
                 _format_chat_parts(content, step)
             body = dict(client_request_id=rid, client_conversation_id=client, **cursor,
                         model=(envelope["copy_model"] if step["stage"] in ("attributes", "copy", "category")
