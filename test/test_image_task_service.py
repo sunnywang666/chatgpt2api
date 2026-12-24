@@ -2105,6 +2105,7 @@ class ImageTaskServiceTests(unittest.TestCase):
             class DownloadBackend:
                 polls = 0
                 reads = 0
+                downloads = 0
 
                 def __init__(self, access_token=None, proxy_url=None):
                     self.access_token = access_token
@@ -2123,6 +2124,7 @@ class ImageTaskServiceTests(unittest.TestCase):
                     return ["https://provider.test/generated.png"]
 
                 def download_image_bytes(self, _urls):
+                    type(self).downloads += 1
                     return [b"generated"]
 
                 def get_conversation_parent_message_id(self, _conversation_id):
@@ -2137,21 +2139,22 @@ class ImageTaskServiceTests(unittest.TestCase):
                 mock.patch("services.account_service.account_service.conversation_binding_lock", return_value=nullcontext()),
                 mock.patch("services.openai_backend_api.OpenAIBackendAPI", DownloadBackend),
             ):
-                service.admission.recover_one()
-                succeeded = wait_for_task(service, OWNER, "download-task", "success")
-                # Success commits before the recovery worker clears its claim.
-                # Keep fixtures alive through that cleanup instead of removing
-                # the temporary database underneath the worker.
-                for worker in threading.enumerate():
-                    if worker.name == "image-resume-download-task":
-                        worker.join(timeout=2)
-                        self.assertFalse(worker.is_alive())
+                try:
+                    service.admission.recover_one()
+                finally:
+                    # Drain this scheduler's real worker before dropping its
+                    # backend or SQLite directory, even if recovery raises.
+                    self.assertTrue(service.admission.stop(timeout=10), "image recovery did not finish")
+                succeeded = service.list_tasks(OWNER, ["download-task"])["items"][0]
+                self.assertEqual(succeeded["status"], "success")
+                self.assertFalse(succeeded["recovery_control"]["in_flight"])
 
             self.assertEqual(succeeded["image_session_parent_id"], "result-parent")
             self.assertEqual(succeeded["active_attempt_started_at"], active_started_at)
             self.assertEqual(succeeded["active_attempt_deadline_at"], active_deadline_at)
             self.assertEqual(DownloadBackend.polls, 0)
             self.assertEqual(DownloadBackend.reads, 0)
+            self.assertEqual(DownloadBackend.downloads, 1)
             self.assertEqual(service._tasks["owner-1:download-task"]["_first_qualified_image_assets_observed_at"], first_assets_observed)
 
     def test_complete_final_recovery_reuses_proof_but_tool_leaf_keeps_publication_check(self):

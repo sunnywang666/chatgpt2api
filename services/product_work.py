@@ -1696,6 +1696,33 @@ def _failed_copy_turns(store, db, parent, members, now, proof):
     return exhausted_listing_handoff_failure(store, db, parent, now, rejected_copy=child)
 
 
+def _retired_session_claim(store, db, parent, old, child, now):
+    """A saved, registered successor can outlive the old sender's claim ID.
+
+    Keep the UNKNOWN receipt and its audit identity. Ordinary claims, other
+    readers and an expired lease without a finished lookup still block.
+    """
+    if not _claims(old):
+        return False
+    from services.text_account_handoff import registered_new_session
+    marker = child.get("_text_account_handoff")
+    ended, expiry = old.get("_attempt_finished_at"), old.get("_claim_until")
+    if (old.get("status") != "unknown" or not old.get("_claim_id") or old.get("manual_result")
+            or type(ended) not in (int, float) or type(expiry) not in (int, float) or not 0 < expiry <= ended <= now
+            or admission_control(parent)["state"] != "active" or not isinstance(marker, dict)
+            or not _saved_current_session_result(child) or child.get("_supersedes_request_id") != old.get("request_id")
+            or marker.get("child_request_id") != child.get("request_id")
+            or marker.get("expected_product_work_version") != parent.get("version", 1)
+            or marker.get("child_client_conversation_id") != child.get("client_conversation_id")
+            or child.get("_source") != parent.get("source") or not old.get("provider_account_identity")
+            or child.get("provider_account_identity") != old["provider_account_identity"]
+            or not registered_new_session(store, db, parent["owner"], old["request_id"], child, now)):
+        return True
+    row = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                     (parent["owner"], old["request_id"])).fetchone()
+    return not row or row[0] != marker.get("original_input_hash")
+
+
 def _retired_session_waivers(store, db, parent, members, now, outcome=None):
     """Resolve only old UNKNOWN turns with a confirmed archive and saved tail."""
     retired = parent.get("retired_sessions", [])
@@ -1736,7 +1763,8 @@ def _retired_session_waivers(store, db, parent, members, now, outcome=None):
             return set()
         children = [child for child in by_id.values() if child.get("_supersedes_request_id") == old_id
                     and isinstance(child.get("_text_account_handoff"), dict)]
-        if not old or len(children) != 1 or _claims(old) or old.get("_product_work_key") != parent["key"]:
+        if (not old or len(children) != 1 or old.get("_product_work_key") != parent["key"]
+                or _retired_session_claim(store, db, parent, old, children[0], now)):
             return set()
         child = children[0]
         marker = child["_text_account_handoff"]
@@ -4409,7 +4437,8 @@ class ProductWorkService:
                     or current.get("provider_binding_id") != active.get("provider_binding_id")
                     or current.get("provider_account_identity") != active.get("provider_account_identity")
                     or old.get("client_conversation_id") != row.get("client_conversation_id")
-                    or not result_saved or _claims(old)):
+                    or not result_saved or (_claims(old) if kind == "image"
+                                            else _retired_session_claim(self.store, db, parent, old, current, now))):
                 raise WorkLifecycleError("PRODUCT_WORK_SESSION_NOT_READY")
             gallery_chain = None
             if kind == "text":

@@ -1413,6 +1413,89 @@ def test_bound_compact_copy_handoff_uses_proven_old_step_only(h, monkeypatch, dr
     assert len(bound_accounts) == (1 if drift is None else 0)
 
 
+@pytest.mark.parametrize("block", [None, "owner", "sender", "reserved", "reader", "paused", "unfinished",
+                                    "wrong_child", "wrong_hash", "wrong_version", "different_account", "changed_parent",
+                                    "manual", "turn_changed", "parent_paused"])
+def test_retired_unavailable_sender_is_not_an_active_claim_after_saved_handoff(h, monkeypatch, block):
+    service, store, _target, digest, _context = h
+    original_ref = AccountService.pool_account_ref(next(row for row in account_service.admission_accounts()
+        if row["provider_account_identity"] == "old-account"))
+    monkeypatch.setattr(account_service, "inspect_bound_text_model_account", lambda *_: "ready")
+    monkeypatch.setattr(model_catalog_service, "inspect_prepared_bound_model", lambda *_: ("listed", 1000.0, None))
+    monkeypatch.setattr(account_service, "create_text_conversation_binding", lambda **_: ("old-binding", "old-account"))
+    with store.transaction() as db:
+        old = store.read_receipt(db, "text", "owner", "first")
+        old.pop("content")
+        old.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN", upstream_outcome=None,
+            _upstream_terminal=None, _attempt_finished_at=service._now(), _attempt_reason="REQUEST_PARENT_MISMATCH",
+            _claim_id="exited", _claim_until=service._now()-20, request_parent_message_id="old-answer",
+            _submission_parent_message_id="old-answer", request_message_id="old-request",
+            recovery_reason="REQUEST_PARENT_MISMATCH", recovery_error_code="CONVERSATION_BINDING_MISMATCH",
+            recovery_phase="conversation_detail", recovery_attempt=2, recovery_next_at=None,
+            recovery_last_read_error={"phase": "conversation_detail", "category": "other",
+                "http_status": None, "retry_after_seconds": None, "candidate_ref": None,
+                "observed_parent_ref": hashlib.sha256(b"different-parent").hexdigest()[:16],
+                "expected_parent_present": False, "submission_parent_present": False})
+        store.write_receipt(db, "text", "owner", "first", old)
+    service.submit_account_handoff("owner", "first", {
+        "client_request_id": "child", "original_input_hash": digest,
+        "target_account_ref": original_ref, "context_refs": [],
+        "product_work": {"product_ref": "one-product", "step_ref": "recognition"},
+        "messages": [{"role": "user", "content": "current frozen step"}],
+        "mode": "unavailable_new_session", "expected_product_work_version": 1}, source="internal:listing")
+    claim = service.admission.claim_next()
+    assert claim and claim.request_id == "child"
+    service.admission.execute(claim)
+    product = ProductWorkService(service, None, clock=service.clock)
+    identity = {"id": "owner", "role": "admin", "_trusted_source": "internal:listing"}
+    with store.transaction() as db:
+        old = store.read_receipt(db, "text", "owner", "first")
+        child = store.read_receipt(db, "text", "owner", "child")
+        assert child["status"] == "succeeded" and old["_claim_id"] == "exited"
+        fields = {"owner": {"_claim_until": service._now()+90}, "sender": {"_executing": True},
+                  "reserved": {"_turn_reserved": True}, "reader": {"recovery_claim_id": "reader"},
+                  "paused": {"_recovery_paused": True}, "unfinished": {"_attempt_finished_at": None}}
+        if block in fields:
+            old.update(fields[block])
+        if block == "changed_parent":
+            old["recovery_last_read_error"]["submission_parent_present"] = True
+        if block == "parent_paused":
+            parent = store.runtime(db, old["_product_work_key"])
+            parent["admission_control"] = {"state": "paused", "version": 2, "slot_held": False}
+            store.set_runtime(db, parent["key"], parent)
+        if block == "manual":
+            old["manual_result"] = True
+        if block == "turn_changed":
+            child["_product_work"]["step_ref"] = "other-step"
+        if block == "wrong_child":
+            child["_supersedes_request_id"] = "elsewhere"
+        if block == "wrong_hash":
+            child["_text_account_handoff"]["original_input_hash"] = "0"*64
+        if block == "wrong_version":
+            child["_text_account_handoff"]["expected_product_work_version"] = 2
+        if block == "different_account":
+            old["provider_account_identity"] = "other-account"
+        store.write_receipt(db, "text", "owner", "first", old)
+        store.write_receipt(db, "text", "owner", "child", child)
+    observed = []
+    def confirm(row, value):
+        observed.append((row["request_id"], value))
+        return {"archived": True}
+    monkeypatch.setattr("services.conversation_binding_service.conversation_binding_service.set_archived", confirm)
+    if block:
+        with pytest.raises(WorkLifecycleError, match="PRODUCT_WORK_SESSION_NOT_READY"):
+            product.archive_retired_session(identity, "one-product", "first", 1)
+        assert not observed
+    else:
+        assert product.archive_retired_session(identity, "one-product", "first", 1)["retired_sessions"][0]["archive_status"] == "confirmed"
+        assert product.close(identity, "one-product", expected_version=1)["state"] == "closing"
+        assert observed == [("first", True)]
+        assert service.admission.claim_next() is None
+    with store.connect() as db:
+        assert store.read_receipt(db, "text", "owner", "first") == old
+        assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+
+
 @pytest.mark.parametrize("invalid", ["empty_content", "unfinished_outcome", "nonterminal_marker"])
 def test_retired_session_archive_requires_saved_completed_child(h, monkeypatch, invalid):
     service, store, _target, digest, _context = h
