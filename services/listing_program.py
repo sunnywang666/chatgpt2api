@@ -1269,10 +1269,13 @@ def _validate(owner, envelope):
              and envelope["client_conversation_id"] == "direct-listing-product:" + ref
              and envelope["image_model"] == "gpt-image-2"
              and envelope["image_size"] == "1152x1536"
-             and envelope["image_conversation_model"] == "gpt-5-6-instant"
+             # Old plans pinned Instant. New image conversations use the selected recognition model.
+             and envelope["image_conversation_model"] in ("gpt-5-6-instant", envelope["text_model"])
              and envelope["copy_effort"] == ("high" if envelope["copy_model"] == "gpt-5-6-thinking" else "standard")
              and all(isinstance(envelope[key], str) and re.fullmatch(
-                 r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", envelope[key]) for key in ("text_model", "copy_model")))
+                 r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", envelope[key])
+                 and not re.match(r"(?:auto$|(?:gpt-image|codex)(?:-|$))", envelope[key], re.I)
+                 for key in ("text_model", "copy_model")))
     normalize_product_work(dict(product_ref=ref, step_ref="listing", fairness=envelope["fairness"]))
     _require(type(envelope["input"]) is dict and type(envelope["input"].get("content")) is dict)
     job = envelope["input"]["content"]
@@ -1644,7 +1647,8 @@ def _submit(text, images, key, state, step, sources, envelope, cursor):
                 _format_chat_parts(content, step)
             body = dict(client_request_id=rid, client_conversation_id=client, **cursor,
                         model=(envelope["copy_model"] if step["stage"] in ("attributes", "copy", "category")
-                               else "gpt-5-6-instant" if step["stage"] == "diagnose" and step["stepId"] != _CLARIFY
+                               else envelope["image_conversation_model"]
+                               if step["stage"] == "diagnose" and step["stepId"] != _CLARIFY
                                else envelope["text_model"]),
                         thinking_effort=(envelope["copy_effort"] if step["stage"] in ("attributes", "copy", "category")
                                          else "standard"),

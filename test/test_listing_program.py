@@ -311,6 +311,49 @@ def test_failed_reference_upload_never_restarts_an_unrelated_or_sent_image(runti
     assert pool.claim_next() is None
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_product_uses_frozen_catalog_models_through_diagnosis_and_image(runtime, monkeypatch, legacy):
+    # Old programs pinned their image conversation independently of recognition.
+    visual = "gpt-5-6-instant" if legacy else "gpt-6-mini"
+    plan = dict(PLAN, text_model="gpt-6-mini", copy_model="gpt-6-2-thinking", image_conversation_model=visual)
+    monkeypatch.setitem(globals(), "PLAN", plan)
+    monkeypatch.setitem(globals(), "STEPS", [*STEPS[:3], "diagnose", "category", *STEPS[3:]])
+    begin(runtime)
+    requests = []
+    for stage in STEPS:
+        claim = next_turn(runtime)
+        assert claim and claim.request_id not in requests
+        requests.append(claim.request_id)
+        record = row(runtime, claim.kind, OWNER, claim.request_id)
+        if stage == "image":
+            assert record["model"] == "gpt-image-2" and record["upstream_model"] == visual
+            image_answer(runtime, claim)
+        else:
+            body = runtime[2].load_input(record["_input_ref"])
+            expected = plan["copy_model"] if stage in ("attributes", "copy", "category") else (
+                visual if stage == "diagnose" else plan["text_model"])
+            assert (body["model"], body["thinking_effort"]) == (expected, "standard")
+            series_answer(runtime, claim)
+    assert next_turn(runtime) is None
+    final = program.certificate(runtime[2], OWNER, PRODUCT)
+    assert final["state"] == "completed"
+    assert final["model_settings"] == {key: plan[key] for key in final["model_settings"]}
+    assert [s["request_id"] for s in final["steps"]] == requests
+
+
+@pytest.mark.parametrize("change", [
+    {"image_conversation_model": "unrelated"},
+    {"text_model": "gpt-image-2", "image_conversation_model": "gpt-image-2"},
+    {"text_model": "auto", "image_conversation_model": "auto"},
+    {"copy_model": "codex-test"}, {"copy_model": "gpt-6-mini", "copy_effort": "high"},
+])
+def test_product_refuses_unbound_or_non_chat_model_before_registration(runtime, change):
+    with pytest.raises(WorkLifecycleError):
+        program.prepare(runtime[2], OWNER, {**PLAN, **change})
+    assert not program.ready_keys(runtime[2])
+    assert runtime[3].claim_next() is None
+
+
 def test_single_activation_drives_all_ai_steps_without_a_workbench_observer(runtime):
     prepared = begin(runtime)
     requests = []
