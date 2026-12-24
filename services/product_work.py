@@ -4732,6 +4732,9 @@ class ProductWorkService:
                     if (not child or failed_review_resume != {"request_id": child_id,
                             "resumed_at": failed_review_resume_at(child, float(self.clock()))}):
                         raise WorkLifecycleError("PRODUCT_WORK_CLOSE_CONFLICT")
+                # An interrupted cleanup may leave a prefix of local inputs.
+                # A repeated close can retire those files without replaying any turn.
+                self.store.retire_completed_inputs(db, parent)
                 return self._projection(db, parent)
             if adopted is not None:
                 parent["adopted_recognition_rejections"] = adopted
@@ -4934,6 +4937,7 @@ class ProductWorkService:
                 parent["archive_keys"].append(key)
             if not targets:
                 parent.update(state=outcome, slot_held=False, cleanup_pending=False)
+                self.store.retire_completed_inputs(db, parent)
             _save(self.store, db, parent)
             # The internal program close has no projection consumer. The
             # ordinary interactive close still returns the full updated view.

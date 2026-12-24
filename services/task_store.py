@@ -1084,6 +1084,18 @@ class TaskStore:
             db.product_keys = {}
         db.product_keys.setdefault((parent["owner"], parent["source"]), {})[
             ("archive:" + member["kind"], member["request_id"])] = (parent["key"], None)
+        self.retire_completed_inputs(db, parent)
+
+    @staticmethod
+    def retire_completed_inputs(db, parent):
+        if (not isinstance(db, _ReceiptConnection) or parent.get("state") != "completed"
+                or not parent.get("members") or parent.get("source") != "internal:listing"):
+            return
+        # Reuse the post-commit media worker. Its only inputs are opaque
+        # receipt identities. Neither a rollback nor a failed turn queues a purge.
+        if db.listing_answers is None:
+            db.listing_answers = {}
+        db.listing_answers["completed", parent["owner"], parent["key"], parent.get("version", 1)] = parent["key"]
 
     @staticmethod
     def invalidate_product_tail(db, parent):

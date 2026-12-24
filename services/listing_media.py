@@ -255,6 +255,95 @@ def _verify(body, kind, owner, rid, work, digest):
               and _request_hash(body["mode"], body["payload"]) == digest)
 
 
+def _completed_inputs(store, db, owner, key, version):
+    parent = store.runtime(db, key)
+    if (not parent or parent.get("source") != program._SOURCE or parent.get("owner") != owner
+            or parent.get("key") != key or parent.get("version", 1) != version
+            or parent.get("state") != "completed" or parent.get("outcome") != "completed"
+            or parent.get("results_saved") is not True or parent.get("cleanup_pending") is not False
+            or parent.get("slot_held") is not False
+            or parent.get("_listing_series") or not parent.get("members")):
+        return None
+    control = program.admission_control(parent)
+    if control["state"] != "active" or control["slot_held"]:
+        return None
+    ref = parent["product_ref"]
+    if key != program._key(program._SOURCE, owner, ref):
+        return None
+    # Program evidence and generated assets have their own files; none
+    # may be mistaken for an individual model request. Recovery chains can
+    # still need their original bodies to verify an account handoff.
+    plan = store.runtime(db, program._PROGRAM + key)
+    if plan or parent.get("_listing_program"):
+        if (not plan or not plan.get("id") or plan["id"] != parent.get("_listing_program")
+                or plan["owner"] != owner or plan["ref"] != ref or plan["status"] not in ("completed", "skipped")
+                or plan.get("fairness") != parent.get("fairness") or not plan.get("turns")
+                or any(t.get("quota_ids") or t.get("retired_image_id") or t.get("prior_image_members")
+                       for t in plan["turns"])
+                or program._program_members(plan) != parent["members"]):
+            return None
+        program._verify_chain(store, db, key, plan)
+    inputs = {}
+    for member in parent["members"]:
+        kind, rid = member["kind"], member["request_id"]
+        if member["owner"] != owner or kind not in ("text", "image"):
+            return None
+        saved = _saved(store, db, kind, owner, rid)
+        if not saved:
+            return None
+        row, digest = saved
+        work = row.get("_product_work") or {}
+        name = row["_input_ref"]
+        if (row.get("_product_work_key") != key or row.get("_listing_program") != parent.get("_listing_program")
+                or name in inputs or work.get("product_ref") != ref
+                or work.get("fairness") != parent.get("fairness") or work.get("step_ref") != member["step_ref"]):
+            return None
+        inputs[name] = (kind, rid, work, digest)
+    if plan and (any(name in inputs for name in (plan["input"], plan["output"], plan.get("market")))
+                 or any(t.get(field) in inputs for t in plan["turns"] for field in ("descriptor", "rendered"))):
+        return None
+    return inputs
+
+
+def _retire_completed(store, db, folder, owner, key, version):
+    # Keep the first literal until every dependent input has been verified
+    # and removed. A crash leaves a readable prefix for an idempotent retry.
+    db.execute("BEGIN")
+    try:
+        inputs = _completed_inputs(store, db, owner, key, version)
+    finally:
+        db.rollback()
+    if not inputs:
+        return "not_applicable", 0
+    files = {}
+    for name, (kind, rid, work, digest) in inputs.items():
+        try:
+            before = _stat(folder, name)
+        except FileNotFoundError:
+            continue
+        _verify(store.load_input(name), kind, owner, rid, work, digest)
+        files[name] = before
+    if not files:
+        return "retired", 0
+    # Use the compactor's final read and directory lock. No writer can
+    # commit a pause or resume between this check and the last unlink.
+    db.execute("BEGIN")
+    try:
+        if _completed_inputs(store, db, owner, key, version) != inputs:
+            return "not_applicable", 0
+        check(db.execute("PRAGMA journal_mode").fetchone()[0] in ("delete", "truncate", "persist"))
+        with store.input_directory(review=True) as locked:
+            check(os.path.samestat(os.fstat(folder), os.fstat(locked)))
+            for name, before in files.items():
+                check(_identity(_stat(locked, name)) == _identity(before))
+            for name in reversed(files):
+                os.unlink(name, dir_fd=locked)
+    finally:
+        db.rollback()
+    os.fsync(folder)
+    return "retired", sum(st.st_size for st in files.values())
+
+
 def share_saved(store, turn):
     uri = store.path.absolute().as_uri() + "?mode=ro"
     # Only the independent file worker waits for a busy SQLite reader.
@@ -263,6 +352,8 @@ def share_saved(store, turn):
         db.execute("PRAGMA query_only=ON")
         folder = os.open(store.input_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
+            if turn[0] == "completed":
+                return _retire_completed(store, db, folder, *turn[1:])
             return share(store, db, turn, folder, apply=True)
         finally:
             os.close(folder)
