@@ -180,7 +180,7 @@ jobs:
     # GitHub contributor approval and runner-group policy remain independent controls.
     if: ${{ github.repository == 'sunnywang666/chatgpt2api' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/codex/')))) }}
     runs-on: ${{ inputs.github_hosted == true && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64","hugsweet-linux-ci"]') }}
-    timeout-minutes: ${{ inputs.github_hosted == true && 20 || 25 }}
+    timeout-minutes: ${{ inputs.github_hosted == true && 20 || 27 }}
     env:
       SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
       CHATGPT2API_AUTH_KEY: isolated-pool02-fixture
