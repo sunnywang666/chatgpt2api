@@ -3844,6 +3844,30 @@ def _codex_rejected_retry_chain(store, db, parent, receipt, members):
     return {"original": original, "rejected": rejected, "retry": receipt, "resolved": [original, rejected]}
 
 
+def confirmed_product_archives(store, db, parent, version, keys, members):
+    """Read confirmed child receipts tied to this cycle's original members."""
+    if not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
+        return None
+    originals = {(m["kind"], m["owner"], m["request_id"]): r for m, r in members}
+    archives = []
+    for key in keys:
+        row = store.runtime(db, key)
+        if not row:
+            return None
+        archive = row.get("archive") or {}
+        original = originals.get((row.get("kind"), row.get("owner"), row.get("last_request_id")))
+        if (row.get("key") != key or row.get("_product_archive_parent") != parent["key"]
+                or row.get("_product_archive_version", 1) != version or row.get("version") != version
+                or archive.get("version") != version or archive.get("status") != "confirmed"
+                or archive.get("desired") is not True or archive.get("claim")
+                or archive.get("request_id") != row.get("last_request_id") or not original
+                or any(not original.get(k) or row.get("target", {}).get(k) != original[k] for k in (
+                    "provider_binding_id", "provider_account_identity", "conversation_id"))):
+            return None
+        archives.append(row)
+    return archives
+
+
 class ProductWorkService:
     def __init__(self, text_service, image_service, *, clock=time.time):
         self.text, self.images, self.store, self.clock = text_service, image_service, text_service.store, clock
@@ -3930,29 +3954,6 @@ class ProductWorkService:
                 chains[receipt["request_id"]] = chain
         return chains
 
-    def _confirmed_archives(self, db, parent, version, keys, members):
-        """Read confirmed child receipts tied to this cycle's original members."""
-        if not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
-            return None
-        originals = {(m["kind"], m["owner"], m["request_id"]): r for m, r in members}
-        archives = []
-        for key in keys:
-            row = self.store.runtime(db, key)
-            if not row:
-                return None
-            archive = row.get("archive") or {}
-            original = originals.get((row.get("kind"), row.get("owner"), row.get("last_request_id")))
-            if (row.get("key") != key or row.get("_product_archive_parent") != parent["key"]
-                    or row.get("_product_archive_version", 1) != version or row.get("version") != version
-                    or archive.get("version") != version or archive.get("status") != "confirmed"
-                    or archive.get("desired") is not True or archive.get("claim")
-                    or archive.get("request_id") != row.get("last_request_id") or not original
-                    or any(not original.get(k) or row.get("target", {}).get(k) != original[k] for k in (
-                        "provider_binding_id", "provider_account_identity", "conversation_id"))):
-                return None
-            archives.append(row)
-        return archives
-
     def _closed_missing_node_chains(self, db, parent, members):
         """Revalidate resolved historical chains within their confirmed cycle.
 
@@ -3981,7 +3982,7 @@ class ProductWorkService:
                 previous.append(found)
             if len(previous) != len(saved_members):
                 continue
-            archives = self._confirmed_archives(db, parent, version, keys, previous)
+            archives = confirmed_product_archives(self.store, db, parent, version, keys, previous)
             if archives is None:
                 continue
             for request_id, chain in self._missing_node_chains(db, parent, previous).items():
@@ -4197,7 +4198,7 @@ class ProductWorkService:
         retired = _retired_session_waivers(self.store, db, parent, members, float(self.clock()), outcome)
         if parent.get("state") in {"failed", "completed"} and any(
                 "_gallery_recognition" in r and r.get("request_id") in retired for r in receipts):
-            archives = self._confirmed_archives(db, parent, parent.get("version", 1), parent.get("archive_keys"), members)
+            archives = confirmed_product_archives(self.store, db, parent, parent.get("version", 1), parent.get("archive_keys"), members)
             if not archives or not any(a["last_request_id"] == parent["active_session"]["request_id"] for a in archives):
                 reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
         waived.update(retired)
@@ -4219,6 +4220,16 @@ class ProductWorkService:
         # A strict quota terminal is retained for audit and old-session
         # archive, but its one proved fresh-account child resolves that exact
         # ProductWork step.  No generic error/UNKNOWN is waived here.
+        delivered = set()
+        if parent.get("material_released") and parent.get("state") == outcome == "completed":
+            # A completed delivery is irreversible. Its verified replacement
+            # chain no longer has request files for a fresh handoff replay.
+            from services import listing_program as program
+            plan = self.store.runtime(db, program._PROGRAM + parent["key"])
+            if (plan and plan.get("delivered") and plan["id"] == parent.get("_listing_program")
+                    and plan["owner"] == parent["owner"] and program._program_members(plan) == parent["members"]):
+                delivered = {rid for entry in plan["turns"] for rid in program._turn_ids(entry)
+                             if rid != entry.get("winner_id", entry["rid"])}
         by_id = {(row.get("request_id") or row.get("id")): row for _member, row in members}
         for _member, child in members:
             original_id = child.get("_completion_of")
@@ -4236,6 +4247,10 @@ class ProductWorkService:
         from services.text_task_service import TextTaskService
         for member, receipt in members:
             receipt_id = receipt.get("request_id") or receipt.get("id")
+            if (receipt_id in delivered and receipt.get("upstream_unfinished") is False
+                    and receipt.get("_listing_program") == parent["_listing_program"]
+                    and not any(receipt.get(k) for k in ("_executing", "_turn_reserved", "_recovery_paused", "_send_hold"))):
+                continue
             cancelled_unsent = _cancelled_unsent_step(self.store, db, parent, member, receipt)
             if receipt.get(_CANCELLED_UNSENT_STEP) and not cancelled_unsent:
                 reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
@@ -4570,6 +4585,8 @@ class ProductWorkService:
                     return self._projection(db, parent)
                 if version != expected_version:
                     raise WorkLifecycleError("PRODUCT_WORK_VERSION_CONFLICT")
+                if parent.get("material_released"):
+                    raise WorkLifecycleError("LISTING_PROGRAM_MATERIAL_RELEASED", 410)
                 if parent["state"] != "completed" or parent.get("outcome") != "completed":
                     raise WorkLifecycleError("PRODUCT_WORK_RESUME_NOT_COMPLETED")
                 if parent.get("results_saved") is not True:
@@ -4581,7 +4598,7 @@ class ProductWorkService:
                 if reasons:
                     raise WorkLifecycleError(reasons[0])
                 keys = parent.get("archive_keys", [])
-                archives = self._confirmed_archives(db, parent, version, keys, members)
+                archives = confirmed_product_archives(self.store, db, parent, version, keys, members)
                 if (parent.get("cleanup_pending") or parent.get("slot_held")
                         or not keys and any(r.get("conversation_id") for _, r in members)
                         or archives is None):

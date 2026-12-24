@@ -84,6 +84,8 @@ on:
       - test/test_product_work_admission.py
       - test/test_original_procurement_intake.py
       - test/test_listing_program.py
+      - test/test_listing_input_retirement.py
+      - test/test_listing_delivery.py
       - test/test_listing_program_adoption.py
       - test/test_result_commit_recovery.py
       - test/test_admission_planner.py
@@ -103,6 +105,7 @@ on:
       - services/listing_sequence.py
       - services/listing_program.py
       - services/listing_media.py
+      - services/listing_delivery.py
       - services/listing_program_adoption.py
       - scripts/review_original_procurement.py
       - scripts/compact_listing_inputs.py
@@ -248,6 +251,8 @@ jobs:
             test/test_original_operation_budget.py \
             test/test_product_compact_successor.py \
             test/test_listing_program.py \
+            test/test_listing_input_retirement.py \
+            test/test_listing_delivery.py \
             test/test_listing_program_adoption.py \
             test/test_ci_fallback_workflow.py &
           admission_pid=$!

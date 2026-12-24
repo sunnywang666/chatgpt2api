@@ -1616,10 +1616,13 @@ class ImageTaskService:
                                                        marker["previous_request_id"])
                 task["_product_work_key"] = predecessor["_product_work_key"]
                 task["_product_work"] = predecessor["_product_work"]
+            reserved_input = None
             if payload.get("_retired_image_handoff") is not None:
                 from services.retired_image_handoff import attach
                 original = attach(self.store, self._transaction_local.db, owner, task, payload,
                                   self._transaction_local.authority, time.time())
+                if original.get("_listing_program"):
+                    reserved_input = original["_retired_image_reservation"]["prepared_input"]
                 task["_product_work_key"] = original["_product_work_key"]
                 task["_product_work"] = original["_product_work"]
             if is_codex_image_model(task["model"]):
@@ -1672,6 +1675,8 @@ class ImageTaskService:
             original = self.store.read_receipt(self._transaction_local.db, "image", owner, previous_id) if previous_id else None
             if original is not None:
                 self._tasks[_task_key(owner, previous_id)] = original
+                if original.get("_listing_program") and task.get("_image_quota_failover"):
+                    reserved_input = original["_completion"]["prepared_input"]
             if original and original.get("_product_work"):
                 from services.work_lifecycle import WorkLifecycleError
                 if product is not None and product != original["_product_work"]:
@@ -1686,7 +1691,15 @@ class ImageTaskService:
             if parent is None:
                 ensure_work(self.store, self._transaction_local.db, "image", owner, task_id, task,
                             source=task["_source"], scheduling=task.get("_scheduling"))
-            task["_input_ref"] = self.store.save_input({"payload": payload, "identity": {k: identity[k] for k in ("id", "name", "role", "external_image_client", "_trusted_source") if k in identity}, "mode": mode})
+            body = {"payload": payload, "identity": {k: identity[k] for k in (
+                "id", "name", "role", "external_image_client", "_trusted_source") if k in identity}, "mode": mode}
+            # An authorized replacement already has a durable request file.
+            # Reuse it only for this exact program and body. A second account
+            # transition then leaves no orphan file behind the old reservation.
+            if reserved_input and task.get("_listing_program") and self.store.load_input(reserved_input) == body:
+                task["_input_ref"] = reserved_input
+            else:
+                task["_input_ref"] = self.store.save_input(body)
             self._tasks[key] = task
             # attach_replacement may already have updated the original in
             # SQLite. Never overwrite it with a pre-registration snapshot.

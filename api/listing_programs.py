@@ -1,11 +1,14 @@
 """Company listing only. No user supplied owner, endpoint, prompt or successor."""
 import json
+from typing import Literal
 
 from fastapi import Header, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.key_policy import require_image_policy
+from api.product_works import ProductFairnessInput
+from services.request_context import trusted_source
 from services import listing_program as program
 from services import listing_program_adoption
 from services.task_store import LISTING_STREAM_LIMIT as _STREAM_LIMIT
@@ -67,18 +70,35 @@ class ProductActivation(BaseModel):
     activation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
+class DeliveryOrigin(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source_job_id: str = Field(pattern=r"^[0-9a-f-]{36}$")
+    source_run_id: str = Field(pattern=r"^[0-9a-f-]{36}$")
+    source_payload_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class DeliveredProgram(ProductActivation):
+    fairness: ProductFairnessInput
+    origin: DeliveryOrigin
+    state: Literal["completed", "skipped"]
+    version: int = Field(ge=1)
+    originals: list[str] = Field(max_length=100)
+
+
 def install_listing_routes(router, service, authenticate):
-    def caller(request, authorization, response):
+    def caller(request, authorization, response, *, release=False):
         identity, _ = authenticate(request, authorization)
         require_image_policy(identity, "gpt-image-2")
+        if release and trusted_source(identity, request) != "internal:listing":
+            raise HTTPException(403, detail={"code": "LISTING_DELIVERY_FORBIDDEN"})
         if not identity.get("id") or getattr(service.admission, "listing_executor", None) is None:
             raise HTTPException(404, detail={"code": "TASK_NOT_FOUND"})
         response.headers["Cache-Control"] = "private, no-store"
         return str(identity["id"])
 
-    async def invoke(method, owner, *args):
+    async def invoke(method, owner, *args, **kwargs):
         try:
-            return await run_in_threadpool(method, service.store, owner, *args)
+            return await run_in_threadpool(method, service.store, owner, *args, **kwargs)
         except WorkLifecycleError as exc:
             status = 404 if exc.code == "LISTING_PROGRAM_NOT_FOUND" else exc.status
             raise HTTPException(status, detail={"code": exc.code}) from None
@@ -123,6 +143,13 @@ def install_listing_routes(router, service, authenticate):
                        authorization: str | None = Header(default=None)):
         return await invoke(program.activate, caller(request, authorization, response),
                             ref, body.program_id, body.activation_id)
+
+    @router.post("/api/product-programs/{ref}/delivered")
+    async def delivered(ref: str, body: DeliveredProgram, request: Request, response: Response,
+                        authorization: str | None = Header(default=None)):
+        from services.listing_delivery import release_material
+        owner = caller(request, authorization, response, release=True)
+        return await invoke(release_material, owner, ref, **body.model_dump())
 
     @router.get("/api/product-programs/{ref}/result")
     async def result(ref: str, request: Request, response: Response, authorization: str | None = Header(default=None)):

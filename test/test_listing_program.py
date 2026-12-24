@@ -681,6 +681,41 @@ def test_retired_account_image_continues_in_program_without_quota_fiction(runtim
         assert any(chat == "retired-child-chat" for _, chat in archived)
 
 
+    assert_retired_delivery(runtime, monkeypatch)
+
+
+def assert_retired_delivery(runtime, monkeypatch):
+    """A proven replacement keeps one immutable original even after an ack retry."""
+    from services.listing_delivery import release_material
+    from services.work_lifecycle import WorkLifecycleService
+    from test.test_original_procurement_intake import _series_controls
+    clock, _, store, pool, text, images = runtime
+    service, caller = _series_controls(runtime)
+    key = program._name(OWNER, PRODUCT)
+    def archive(owner, rid, desired):
+        saved = row(runtime, "image", owner, rid) or row(runtime, "text", owner, rid)
+        return {"request_id": rid, "conversation_id": saved["conversation_id"], "archived": desired}
+    monkeypatch.setattr(text, "archive_product_work", archive)
+    monkeypatch.setattr(images, "archive_product_work", archive)
+    lifecycle = WorkLifecycleService(text, images, clock=clock)
+    for _ in range(20):
+        if not lifecycle.process_one():
+            break
+    with store.connect() as db:
+        state = store.runtime(db, program._PROGRAM + key)
+        assert store.runtime(db, key)["state"] == "completed"
+    image_id = next(t["rid"] for t in state["turns"] if t["kind"] == "image")
+    before = program.asset_bytes(store, OWNER, PRODUCT, image_id, True)
+    args = dict(program_id=state["id"], activation_id=state["token"], fairness=state["fairness"],
+                origin=state["origin"], state="completed", version=1, originals=[hashlib.sha256(before).hexdigest()])
+    for _ in range(2):
+        assert release_material(store, OWNER, PRODUCT, **args)["released"]
+    assert not list(store.input_dir.iterdir())
+    assert program.asset_bytes(store, OWNER, PRODUCT, image_id, True) == before
+    assert service.get(caller, PRODUCT)["blocked_reasons"] == []
+    assert pool.claim_next() is None
+
+
 def interrupted_program_answer(runtime, claim):
     """One real send path, a dropped stream, then only the original branch GET."""
     from unittest.mock import Mock
@@ -2564,6 +2599,7 @@ def test_listing_image_quota_refusal_automatically_continues_on_another_account(
         if not lifecycle.process_one(): break
     assert image.request_id in archived
     assert late_original == "before_child" or replacement in archived
+    assert_retired_delivery(runtime, monkeypatch)
 
 
 def test_listing_missing_model_capacity_releases_new_product_and_resumes_original(runtime):
@@ -2796,6 +2832,8 @@ def test_listing_bound_text_quota_should_progress_without_client_handoff(runtime
     update_receipt(runtime, "text", OWNER, PRIOR, _submission_started=True)
     with pytest.raises(WorkLifecycleError):
         program.certificate(store, OWNER, PRODUCT)
+    update_receipt(runtime, "text", OWNER, PRIOR, _submission_started=False)
+    assert_retired_delivery(runtime, monkeypatch)
 
 
 @pytest.mark.parametrize("after", ["early", "periodic", "peer"])

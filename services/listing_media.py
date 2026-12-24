@@ -58,7 +58,7 @@ def _selection(store, db, kind, owner, rid):
     parent = store.runtime(db, key)
     if (not parent or parent.get("key") != key or parent.get("owner") != owner
             or parent.get("product_ref") != ref or parent.get("source") != program._SOURCE
-            or parent.get("fairness") != work.get("fairness")
+            or parent.get("fairness") != work.get("fairness") or parent.get("material_released")
             or program.admission_control(parent)["state"] != "active"):
         return None
     members = parent.get("members", [])
@@ -255,14 +255,35 @@ def _verify(body, kind, owner, rid, work, digest):
               and _request_hash(body["mode"], body["payload"]) == digest)
 
 
-def _completed_inputs(store, db, owner, key, version):
+def _resolved_input(store, db, kind, owner, rid):
+    """A superseded member from an already proven, closed program only."""
+    row = store.read_receipt(db, kind, owner, rid)
+    if (not row or row.get("_source") != program._SOURCE or not row.get("_input_ref")
+            or row.get("upstream_unfinished") is not False or row.get("_upstream_terminal", True) is not True
+            or any(row.get(k) for k in ("_executing", "_turn_reserved", "_recovery_paused", "_send_hold",
+                                        "manual_result", "_recovery_claim_id", "recovery_claim_id"))):
+        return None
+    if kind == "text":
+        if (row.get("request_id") != rid or row.get("status") != "cancelled"
+                or row.get("upstream_outcome") != "not_sent" or row.get("_submission_started") is not False):
+            return None
+        digest, = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?", (owner, rid)).fetchone()
+    else:
+        if (row.get("owner_id") != owner or row.get("id") != rid or row.get("status") not in ("error", "success", "queued")
+                or row["status"] == "queued" and row.get("_submission_started") is not False):
+            return None
+        digest = row["request_hash"]
+    return row, digest
+
+
+def _completed_inputs(store, db, owner, key, version, *, delivered=False):
     parent = store.runtime(db, key)
     if (not parent or parent.get("source") != program._SOURCE or parent.get("owner") != owner
             or parent.get("key") != key or parent.get("version", 1) != version
             or parent.get("state") != "completed" or parent.get("outcome") != "completed"
             or parent.get("results_saved") is not True or parent.get("cleanup_pending") is not False
             or parent.get("slot_held") is not False
-            or parent.get("_listing_series") or not parent.get("members")):
+            or parent.get("_listing_series") or parent.get("material_released") or not parent.get("members")):
         return None
     control = program.admission_control(parent)
     if control["state"] != "active" or control["slot_held"]:
@@ -278,17 +299,23 @@ def _completed_inputs(store, db, owner, key, version):
         if (not plan or not plan.get("id") or plan["id"] != parent.get("_listing_program")
                 or plan["owner"] != owner or plan["ref"] != ref or plan["status"] not in ("completed", "skipped")
                 or plan.get("fairness") != parent.get("fairness") or not plan.get("turns")
-                or any(t.get("quota_ids") or t.get("retired_image_id") or t.get("prior_image_members")
-                       for t in plan["turns"])
+                or any(t.get("prior_image_members") or (not delivered and (
+                    t.get("quota_ids") or t.get("retired_image_id"))) for t in plan["turns"])
                 or program._program_members(plan) != parent["members"]):
             return None
         program._verify_chain(store, db, key, plan)
+    # Only the final delivery may consume a replacement chain. Verification
+    # above reconstructs each winner and its rejected or unsent predecessors.
+    history = {(t["kind"], rid) for t in plan["turns"] if t.get("quota_ids") or t.get("retired_image_id")
+               for rid in program._turn_ids(t)} if delivered and plan else set()
     inputs = {}
     for member in parent["members"]:
         kind, rid = member["kind"], member["request_id"]
         if member["owner"] != owner or kind not in ("text", "image"):
             return None
         saved = _saved(store, db, kind, owner, rid)
+        if not saved and (kind, rid) in history:
+            saved = _resolved_input(store, db, kind, owner, rid)
         if not saved:
             return None
         row, digest = saved
