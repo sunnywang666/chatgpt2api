@@ -2351,6 +2351,21 @@ class TextTaskService:
                     "recovery_reason": None,
                     "recovery_requires_new_conversation": False,
                 }
+            if (current.get("_source") == "internal:listing" and current.get("_product_work_key")
+                    and current.get("_route") == "chat" and current.get("_operation") == "text"
+                    and current.get("_submission_started") is True
+                    and "upstream_unfinished" not in current and "upstream_unfinished" not in changes
+                    and ((changes.get("_upstream_terminal") is True
+                          and changes.get("_turn_reserved") is False
+                          and changes.get("recovery_reason") == TextRecoveryReason.REQUEST_RESULT_TERMINAL_EMPTY.value
+                          and isinstance(changes.get(TURN_END_EVIDENCE_FIELD), dict))
+                         or (current.get("_confirmed_terminal_successor")
+                             and changes.get("status") == "succeeded"
+                             and changes.get("_upstream_terminal") is not False
+                             and isinstance(changes.get("content"), str) and changes["content"].strip()))):
+                # Both paths have passed the exact original-read validator.
+                # Keep the terminal proof explicit for bounded continuation.
+                changes["upstream_unfinished"] = False
             if (current.get("_stale_parent_result") and changes.get("status") == "succeeded"
                     and changes.get(TURN_END_EVIDENCE_FIELD)):
                 changes.update(_upstream_terminal=True, upstream_unfinished=False)
@@ -8521,6 +8536,9 @@ class TextTaskService:
                 # handoff can observe idle without losing the sender identity
                 # used by outcome logging and late-result guards.
                 result = {**result, "_claim_until": 0}
+                if (receipt.get("_source") == "internal:listing" and receipt.get("_confirmed_terminal_successor")
+                        and "upstream_unfinished" not in receipt and "upstream_unfinished" not in result):
+                    result["upstream_unfinished"] = False
             self._update(owner, request_id, **{**result, "status": "succeeded", "finished_at": self._now(),
                                               "_executing": False, "_turn_reserved": False})
             if missing_attempt and "_missing_successor_resume" not in result:

@@ -45,13 +45,32 @@ def _no_live_owner(receipt: dict, now: float) -> bool:
     return True
 
 
+def _listing_end_flag(receipt: dict) -> bool:
+    # Older internal text recovery wrote a verified per-message end but
+    # omitted the redundant unfinished flag. Never override a stored value.
+    # The caller still verifies the full end evidence and all live claims.
+    if "upstream_unfinished" in receipt:
+        return receipt["upstream_unfinished"] is False
+    return bool(receipt.get("_source") == "internal:listing"
+                and receipt.get("_route") == "chat" and receipt.get("_operation") == "text"
+                and not receipt.get("_public_session_ref")
+                and isinstance(receipt.get("_product_work"), dict)
+                and receipt["_product_work"].get("product_ref") and receipt["_product_work"].get("step_ref")
+                and receipt.get("_product_work_key")
+                and receipt.get("error_code") == "CONVERSATION_OUTCOME_UNKNOWN"
+                and receipt.get("upstream_outcome") == "unknown"
+                and receipt.get("recovery_requires_new_conversation") is False
+                and all(isinstance(receipt.get(key), str) and receipt[key].strip() for key in (
+                    "client_conversation_id", "provider_binding_id", "provider_account_identity")))
+
+
 def saved_text_terminal_kind(receipt: dict, now: float) -> str | None:
     """Positive exact-turn terminal without usable text; never infer from age."""
     if (not isinstance(receipt, dict) or not _no_live_owner(receipt, now)
             or receipt.get("_route", "chat") != "chat"
             or receipt.get("_operation", "text") != "text"
             or receipt.get("_forward_protocol") or receipt.get("_submission_started") is not True
-            or receipt.get("upstream_unfinished") is not False
+            or not _listing_end_flag(receipt)
             or receipt.get("_upstream_terminal") is not True
             or receipt.get("content") or receipt.get("result")
             or receipt.get("upstream_outcome") == "completed"):
