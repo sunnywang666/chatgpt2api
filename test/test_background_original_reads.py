@@ -1576,3 +1576,57 @@ def test_released_only_account_progresses_after_initial_contributor_head_start(r
         assert all(rid.startswith("busy-") for rid in scans[0])
     assert "released-only-account" in scans[1]
     assert any(rid.startswith("busy-") for rid in scans[-1])
+
+def test_overdue_listing_read_does_not_lose_every_turn_to_new_account_waits(recovery, monkeypatch):
+    r = recovery
+    admitted = []
+    offered = []
+
+    def seed(rid, reason, due, **more):
+        r.original(rid, _source="internal:listing", _operation="text", _route="chat",
+                   _submission_started=True, _turn_reserved=False, _executing=False,
+                   error_code="CONVERSATION_OUTCOME_UNKNOWN", recovery_attempt=1, recovery_error_code=reason)
+        r.text._update("owner", rid, recovery_next_at=due, **more)
+
+    def first(kind, owner, rid, function, receipt):
+        # One available original-read permit for this account in each scan.
+        offered.append(rid)
+        if len(offered) != 1:
+            return False
+        admitted.append(rid)
+        return True
+
+    r.admission.recoveries["text"] = lambda *_: pytest.fail("dispatch test must not contact upstream")
+    monkeypatch.setattr(r.admission, "_dispatch_original_read", first)
+    seed("rate-limited", "RECOVERY_RATE_LIMITED", r.clock() + 16, recovery_retry_after_seconds=16)
+    seed("later", "RECOVERY_RATE_LIMITED", r.clock() + 600)
+    seed("paused", "RECOVERY_READ_FAILED", None, _recovery_paused=True)
+    seed("reading", "RECOVERY_READ_FAILED", None, recovery_claim_id="reader", recovery_lease_until=r.clock()+600)
+    r.clock.now += 3
+    seed("first-wait", "RECOVERY_READ_FAILED", None)
+    r.admission.recover_one(background=True)
+    assert offered == ["first-wait"]
+    r.text._update("owner", "first-wait", status="succeeded", content="finished")
+
+    for index in range(4):
+        r.clock.now += 30
+        seed(f"new-wait-{index}", "RECOVERY_READ_FAILED", None)
+        offered.clear()
+        r.admission.recover_one(background=True)
+        assert not {"later", "paused", "reading"}.intersection(offered)
+        r.text._update("owner", admitted[-1], status="succeeded", content="finished")
+    assert admitted == ["first-wait", "rate-limited", "new-wait-0", "new-wait-1", "new-wait-2"]
+
+def test_listing_without_a_retry_clock_keeps_its_place_when_it_really_is_older(recovery, monkeypatch):
+    r = recovery
+    offered = []
+    r.admission.recoveries["text"] = lambda *_: pytest.fail("do not send")
+    monkeypatch.setattr(r.admission, "_dispatch_original_read",
+                        lambda _kind, _owner, rid, *_: offered.append(rid) or False)
+    for rid, due in (("first", None), ("second", 1025), ("third", None)):
+        r.original(rid, _source="internal:listing", _submission_started=True,
+                   error_code="CONVERSATION_OUTCOME_UNKNOWN", _turn_reserved=False, _executing=False)
+        r.text._update("owner", rid, recovery_next_at=due)
+        r.clock.now += 20
+    r.admission.recover_one(background=True)
+    assert offered == ["first", "second", "third"]
