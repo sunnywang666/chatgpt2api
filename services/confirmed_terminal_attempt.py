@@ -205,9 +205,9 @@ def text_body(store, db, owner: str, root_id: str, root_hash: str,
                                "client_conversation_id", "conversation_id", "model"))):
         reject()
     child_id = attempt_id(owner, "text", root_id, ordinal)
-    existing = db.execute("SELECT id FROM requests WHERE owner=? AND "
-                          "json_extract(receipt,'$._supersedes_request_id')=?",
-                          (owner, preceding_id)).fetchall()
+    # This proof also runs inside image send admission. Match the same
+    # supersedes field on the existing projection without parsing unrelated bodies.
+    existing = store.text_successors(db, owner, preceding_id).fetchmany(2)
     if existing and existing != [(child_id,)]:
         reject()
     marker = {"root_request_id": root_id, "root_input_hash": root_hash,
