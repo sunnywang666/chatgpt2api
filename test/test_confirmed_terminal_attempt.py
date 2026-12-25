@@ -65,9 +65,9 @@ def listing(tmp_path):
     }]))
     clock = Clock()
     _, store, admission = build(tmp_path, clock)
-    def runner(_body, _on_cursor):
+    def runner(_body, on_cursor):
         current_request.get().before_send()
-        return {"content": "local answer", "parent_message_id": "answer"}
+        return {"content": "local answer", "parent_message_id": "answer", "_upstream_terminal": True}
     text = TextTaskService(store.path, runner=runner, clock=clock, admission=admission)
     admission.register("text", lambda context, body: text._run(context.owner, context.request_id, body))
     body = {"client_request_id": "original", "client_conversation_id": "session",
@@ -1692,3 +1692,113 @@ def test_late_bounded_image_original_retires_only_second_unsent_child(image_list
     assert unsent == {second["request_id"]}
     view = completion.read_bounded_no_image(identity, "original-image")
     assert view["retired_unsent_attempt_ids"] == [second["request_id"]]
+
+def test_original_bound_turn_with_saved_end_and_legacy_omission_is_resumable(listing):
+    text, completion, clock, digest = listing
+    identity = {"role": "admin", "id": "admin"}
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.pop("upstream_unfinished")
+        root.update(upstream_outcome="unknown", recovery_requires_new_conversation=False)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    for change in (
+        {"upstream_unfinished": None}, {"upstream_unfinished": 0}, {"upstream_unfinished": True},
+        {"_source": "internal:other"}, {"_product_work_key": None}, {"_product_work": None},
+        {"_recovery_paused": True}, {"_executing": True}, {"_turn_reserved": True},
+        {"_claim_id": "active", "_claim_until": clock() + 1}, {"_upstream_terminal": False},
+        {"_turn_end_evidence": None}, {"recovery_requires_new_conversation": True},
+        {"_turn_end_evidence": {**root["_turn_end_evidence"], "request_message_id": "other"}},
+        {"error_code": "CLAIM_CANCELLED"}, {"upstream_outcome": "not_sent"},
+        {"recovery_reason": "REQUEST_MESSAGE_NOT_FOUND"}, {"content": "real answer"},
+    ):
+        assert saved_text_terminal_kind({**root, **change}, clock()) is None, change
+    view = completion.read_confirmed_terminal("text", identity, "original")
+    assert (view["state"], view["proof_kind"]) == ("eligible", "terminal_empty")
+    first = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    duplicate = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    assert duplicate["request_id"] == first["request_id"] and duplicate["existing"] is True
+    with text.store.connect() as db:
+        child = text.store.read_receipt(db, "text", "admin", first["request_id"])
+        assert child["conversation_id"] == root["conversation_id"]
+        assert child["provider_binding_id"] == root["provider_binding_id"]
+        assert child["_product_work"] == root["_product_work"]
+        assert text.store.read_receipt(db, "text", "admin", "original") == root
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 2
+
+def test_bound_text_successor_saved_by_real_runner_can_close_product(listing):
+    from services.product_work import ProductWorkService
+    text, completion, clock, digest = listing
+    identity = {"role": "admin", "id": "admin", "_trusted_source": "internal:listing"}
+    first = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    context = text.admission.claim_next()
+    assert context and context.request_id == first["request_id"]
+    text.admission.execute(context)
+    with text.store.connect() as db:
+        child = text.store.read_receipt(db, "text", "admin", first["request_id"])
+        assert child["status"] == "succeeded" and child["content"] == "local answer", (
+            child.get("error_code"), child.get("waiting"), child.get("upstream_outcome"))
+        assert child["_submission_started"] is True and child["_executing"] is False
+        assert child["upstream_unfinished"] is False
+        original = text.store.read_receipt(db, "text", "admin", "original")
+        assert original["status"] == "unknown" and not original.get("content")
+    work = ProductWorkService(text, Mock(), clock=clock)
+    assert work.close(identity, "product", outcome="completed")["state"] == "closing"
+
+def test_original_read_persists_verified_empty_for_known_listing(listing):
+    text, completion, clock, digest = listing
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        evidence = root.pop("_turn_end_evidence")
+        for field in ("_upstream_terminal", "upstream_unfinished", "recovery_reason"):
+            root.pop(field)
+        root.update(upstream_outcome="unknown", recovery_next_at=clock() - 1,
+                    recovery_requires_new_conversation=False, recovery_retryable=True)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    def read_exact(request):
+        return {"status": "unknown", "recovery_reason": "REQUEST_RESULT_TERMINAL_EMPTY",
+                **{key: request[key] for key in ("provider_binding_id", "provider_account_identity",
+                   "client_conversation_id", "conversation_id")}, "_turn_end_evidence": evidence}
+    text.recovery_reader = read_exact
+    visible = text.recover("admin", "original")
+    assert visible["status"] == "unknown" and visible["recovery_reason"] == "REQUEST_RESULT_TERMINAL_EMPTY"
+    with text.store.connect() as db:
+        saved = text.store.read_receipt(db, "text", "admin", "original")
+        assert saved["_turn_end_evidence"] == evidence
+        assert saved["upstream_unfinished"] is False and saved["_upstream_terminal"] is True
+    view = completion.read_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original")
+    assert (view["state"], view["proof_kind"], view["original_request_hash"]) == ("eligible", "terminal_empty", digest)
+
+def test_bound_successor_recovers_original_result_without_new_registration(listing):
+    from services.product_work import ProductWorkService
+    text, completion, clock, digest = listing
+    identity = {"role": "admin", "id": "admin", "_trusted_source": "internal:listing"}
+    first = completion.start_confirmed_terminal("text", identity, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)
+    context = text.admission.claim_next()
+    assert context and context.request_id == first["request_id"]
+    context.before_send()
+    with text.store.transaction() as db:
+        child = text.store.read_receipt(db, "text", "admin", first["request_id"])
+        child.update(status="unknown", error_code="CONVERSATION_OUTCOME_UNKNOWN", upstream_outcome="unknown",
+                     _executing=False, _turn_reserved=False, _claim_until=0, recovery_next_at=clock() - 1,
+                     recovery_requires_new_conversation=False, recovery_retryable=True)
+        text.store.write_receipt(db, "text", "admin", first["request_id"], child)
+    def read_saved(request):
+        assert request["request_id"] == first["request_id"]
+        return {"status": "succeeded", "binding_status": "bound", "content": "saved child",
+                **{key: request[key] for key in ("provider_binding_id", "provider_account_identity",
+                   "client_conversation_id", "conversation_id")}, "parent_message_id": "answer",
+                "_turn_end_evidence": {"conversation_id": request["conversation_id"],
+                    "request_message_id": request["request_message_id"], "final_message_id": "answer",
+                    "observed_at": clock()}}
+    text.recovery_reader = read_saved
+    assert text.recover("admin", first["request_id"])["status"] == "succeeded"
+    with text.store.connect() as db:
+        child = text.store.read_receipt(db, "text", "admin", first["request_id"])
+        assert child["upstream_unfinished"] is False
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 2
+    work = ProductWorkService(text, Mock(), clock=clock)
+    assert work.close(identity, "product", outcome="completed")["state"] == "closing"
