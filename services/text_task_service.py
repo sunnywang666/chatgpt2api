@@ -2062,6 +2062,7 @@ class TextTaskService:
         phase=None, recovery_reason=None, retry_after_seconds=None, *, count_unrecoverable=False,
         read_error=None, original_result_get_attempted=False, original_result_get_waited=False,
         observed_read_status=None, stale_copy_scope=None, late_original_scope=None, checked_both=False,
+        scheduled_recovery=False,
     ):
         now = self._now()
         with self.store.transaction() as db:
@@ -2638,6 +2639,16 @@ class TextTaskService:
             if updated.get(RECOVERY_CONVERSATION_SCAN_FIELD) == {} or not error_code:
                 updated.pop(RECOVERY_CONVERSATION_SCAN_FIELD, None)
             self.store.update_text_result(db, owner, request_id, updated, expected=row[0])
+            if (scheduled_recovery and not dependent_read and not program_read
+                    and original_result_get_attempted and observed_read_status == "unknown"
+                    and error_code == "UPSTREAM_OUTCOME_UNKNOWN"
+                    and recovery_reason == TextRecoveryReason.REQUEST_RESULT_TERMINAL_EMPTY.value
+                    and current.get("_source") == "internal:listing" and current.get("_product_work_key")
+                    and not current.get("_public_session_ref") and isinstance(recovered, dict)):
+                from services.confirmed_terminal_attempt import blocked_text_successor
+                child = blocked_text_successor(self.store, db, owner, updated, recovered, now)
+                if child:
+                    self._requeue_known_unsent(db, owner, child["request_id"], child)
             return self._public(updated)
 
     def _update_recovery_claim(self, owner, receipt, **changes):
@@ -3378,6 +3389,7 @@ class TextTaskService:
                     original_result_get_attempted=True,
                     observed_read_status=recovered.get("status") if isinstance(recovered, dict) else None, stale_copy_scope=stale_copy_scope,
                     late_original_scope=late_original_scope, checked_both=late_read_scope is not None,
+                    scheduled_recovery=_scheduled_recovery,
                 )
             except ConversationBindingError as exc:
                 recovery_scan = self._safe_recovery_scan(getattr(exc, "recovery_scan", None))
@@ -8053,6 +8065,22 @@ class TextTaskService:
             and (claim_until or 0) <= now
         )
 
+    def _requeue_known_unsent(self, db, owner, request_id, current):
+        updated = dict(current)
+        for key in ("error_code", "upstream_outcome", "finished_at", "waiting", "_ready_at",
+                    "_claim_id", "_claim_until"):
+            updated.pop(key, None)
+        updated.update(status="queued", boot=self.boot, updated_at=self._now(),
+                       _executing=False, _turn_reserved=False, _submission_started=False)
+        timeline = list(updated.get("_execution_timeline") or [])
+        event = {"stage": "known_unsent_resumed", "at": self._now()}
+        if current.get("_confirmed_terminal_successor"):
+            event["prior_error"] = current["error_code"]
+        timeline.append(event)
+        updated["_execution_timeline"] = timeline[-EXECUTION_TIMELINE_LIMIT:]
+        self.store.write_receipt(db, "text", owner, request_id, updated)
+        return updated
+
     def resume_unsent_terminal_empty(self, owner: str, request_id: str):
         """Explicitly requeue one proved-unsent correction using only its saved input.
 
@@ -8105,16 +8133,7 @@ class TextTaskService:
                     or not self._known_unsent_terminal_empty_correction(current, self._now())
                     or not self._fresh_terminal_empty_continuation(latest_previous, current, proven)):
                 raise ConversationBindingError("original terminal proof changed", code="CHAT_TERMINAL_EMPTY_UNVERIFIED")
-            updated = dict(current)
-            for key in ("error_code", "upstream_outcome", "finished_at", "waiting", "_ready_at",
-                        "_claim_id", "_claim_until"):
-                updated.pop(key, None)
-            updated.update(status="queued", boot=self.boot, updated_at=self._now(),
-                           _executing=False, _turn_reserved=False, _submission_started=False)
-            timeline = list(updated.get("_execution_timeline") or [])
-            timeline.append({"stage": "known_unsent_resumed", "at": self._now()})
-            updated["_execution_timeline"] = timeline[-EXECUTION_TIMELINE_LIMIT:]
-            self.store.write_receipt(db, "text", owner, request_id, updated)
+            updated = self._requeue_known_unsent(db, owner, request_id, current)
         if self.admission is not None:
             self.admission.wake()
         else:
@@ -8391,6 +8410,14 @@ class TextTaskService:
                     guard_message_id = (receipt["request_message_id"] if missing_attempt
                                         else previous["request_message_id"])
                     body = {**body, "_supersedes_request_message_id": guard_message_id}
+                    if receipt.get("_confirmed_terminal_successor") and not missing_attempt:
+                        # Only the stored, revalidated predecessor may select
+                        # this branch. Never take it from a submitted body.
+                        context = current_request.get()
+                        if not context:
+                            raise ConversationBindingError("confirmed terminal admission missing",
+                                                           code="CHAT_CONFIRMED_TERMINAL_INVALID")
+                        context.confirmed_terminal_original = previous
                 if (previous.get("_supersedes_no_final") is True
                         and self._rejected_chat_successor_source(previous, allow_no_final_successor=True)):
                     actual_parent = previous.get("request_parent_message_id")

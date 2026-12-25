@@ -262,6 +262,81 @@ def validate_text_receipt(store, db, owner: str, receipt: dict, now: float) -> d
     return predecessor
 
 
+def blocked_text_successor(store, db, owner, previous, fresh, now):
+    """Find only the existing child refused by the old missing-node guard.
+
+    Called under the scheduled reader's transaction. The upstream user node
+    was *required* for this kind of continuation, so the old guard stopped
+    before its first send. Never infer an unsent request from age or failure.
+    """
+    from services.conversation_binding_service import ConversationBindingError
+    from services.product_work import admission_control, current_product_session
+    from services.task_store import original_send_uncertain
+    from services.text_task_service import TextTaskService
+
+    ended = fresh.get("_turn_end_evidence")
+    empty = fresh.get("_empty_reply_evidence")
+    if (not saved_text_terminal_kind(previous, now)
+            or not previous.get("request_id") or previous.get("recovery_requires_new_conversation")
+            or previous.get("_superseded_by_request_id") or previous.get("_product_unsent_cancelled")
+            or not isinstance(ended, dict) or not isinstance(empty, dict)
+            or ended != previous["_turn_end_evidence"] or empty != previous.get("_empty_reply_evidence")
+            or empty.get("observed_at", now + 1) > now
+            or any(ended[k] != empty.get(k) for k in ("conversation_id", "request_message_id", "final_message_id"))
+            or empty.get("retry_parent_message_id") != ended["final_message_id"]):
+        return None
+    marker = previous.get(FIELD)
+    if marker is None:
+        root_id, ordinal = previous["request_id"], 1
+    elif isinstance(marker, dict) and marker.get("ordinal") == 1 and marker.get("max_extra_requests") == 2:
+        root_id, ordinal = marker.get("root_request_id"), 2
+    else:
+        return None
+    if not isinstance(root_id, str) or not root_id:
+        return None
+    child_id = attempt_id(owner, "text", root_id, ordinal)
+    row = db.execute("SELECT request_hash,receipt FROM requests WHERE owner=? AND id=?",
+                     (owner, child_id)).fetchone()
+    if not row:
+        return None
+    try:
+        child = json.loads(row[1])
+        if (not isinstance(child, dict) or child.get("status") != "failed"
+                or child.get("error_code") != "CHAT_SUPERSEDE_ORIGINAL_FOUND"
+                or child.get("upstream_outcome") != "not_sent"
+                or child.get("_submission_started") is not False or child.get("_claim_id") is not None
+                or child.get("_source") != "internal:listing" or child.get("_route") != "chat"
+                or child.get("_operation") != "text" or child.get("request_id") != child_id
+                or not child.get("request_message_id")
+                or child.get("request_message_id") == previous["request_message_id"]
+                or any(child.get(k) for k in ("_public_session_ref", "_product_unsent_cancelled",
+                    "_superseded_by_request_id", "_completion", "_completion_of", "_forward_protocol",
+                    "_missing_successor_resume", "_confirmed_terminal_body", "_paused"))
+                or not _no_live_owner(child, now) or original_send_uncertain("text", child)
+                or [e["stage"] for e in child["_execution_timeline"]] != ["accepted", "execution_claimed"]
+                or child.get("_product_work_key") != previous["_product_work_key"]
+                or child.get("_product_work") != previous["_product_work"]):
+            return None
+        parent = store.runtime(db, previous["_product_work_key"])
+        members = parent.get("members") if isinstance(parent, dict) else None
+        if (not isinstance(members, list) or not members or not isinstance(members[-1], dict)
+                or any(members[-1].get(k) != v for k, v in {
+                    "owner": owner, "kind": "text", "request_id": child_id,
+                    "step_ref": previous["_product_work"]["step_ref"]}.items())
+                or parent.get("slot_held") is not True or admission_control(parent)["slot_held"] is not True
+                or not current_product_session(parent, child)):
+            return None
+        body = store.load_input(child["_input_ref"])
+        if (TextTaskService._submission_identity(owner, body) != (child_id, row[0])
+                or validate_text_receipt(store, db, owner,
+                    {**child, "_confirmed_terminal_body": body}, now) != previous):
+            return None
+        return child
+    except (ConversationBindingError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        # A retired input or changed chain must not discard the original read.
+        return None
+
+
 def saved_image_terminal_kind(receipt: dict, now: float) -> str | None:
     """The local half of the image proof; a fresh exact-chat read is also required."""
     from services.generation_completion import read_only_original_completion

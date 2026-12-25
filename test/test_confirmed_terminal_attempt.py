@@ -1802,3 +1802,293 @@ def test_bound_successor_recovers_original_result_without_new_registration(listi
         assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone()[0] == 2
     work = ProductWorkService(text, Mock(), clock=clock)
     assert work.close(identity, "product", outcome="completed")["state"] == "closing"
+
+def _internal_empty_doc(original):
+    from test.test_unknown_turn_recovery import document
+    doc = document(original)
+    user = original["request_message_id"]
+    end = original["_turn_end_evidence"]["final_message_id"]
+    final = doc["mapping"].pop(doc["current_node"])
+    final["message"]["id"] = end
+    doc["mapping"][end] = final
+    doc["mapping"][user]["parent"] = original.get("request_parent_message_id") or original.get("_submission_parent_message_id")
+    doc.update(current_node=end, is_archived=False)
+    return doc
+
+
+def _run_bound_empty(listing, monkeypatch, child_id, *, change=None, late=False):
+    from contextlib import nullcontext
+    from copy import deepcopy
+    from services import conversation_binding_service as binding
+    from test.test_unknown_turn_recovery import document
+
+    text = listing[0]
+    with text.store.connect() as db:
+        child = text.store.read_receipt(db, "text", "admin", child_id)
+        prior = text.store.read_receipt(db, "text", "admin", child["_supersedes_request_id"])
+    doc = _internal_empty_doc(prior)
+    checked = deepcopy(doc)
+    if change:
+        change(checked if late else doc, child)
+    answer = document(child)
+    answer["mapping"][child["request_message_id"]]["parent"] = checked["current_node"]
+    answer["mapping"][answer["current_node"]]["message"]["content"]["parts"] = ["bound answer"]
+    answer.update(is_archived=False)
+    answer["mapping"].update(checked["mapping"])
+    backend = Mock(text_result_check_due=False)
+    backend._get_conversation.side_effect = [doc, checked, answer]
+    monkeypatch.setattr(binding, "OpenAIBackendAPI", lambda **kw: backend)
+    monkeypatch.setattr(binding.account_service, "get_bound_account_identity", lambda *a: prior["provider_account_identity"])
+    monkeypatch.setattr(binding.account_service, "get_bound_text_access_token", lambda *a, **kw: "fixture")
+    monkeypatch.setattr(binding.account_service, "conversation_binding_lock", lambda *a: nullcontext())
+    monkeypatch.setattr(binding.account_service, "mark_text_used", lambda *a: None)
+    calls = []
+
+    def events(actual, **kw):
+        actual.text_request_parent_message_id = kw["parent_message_id"]
+        actual.text_pre_send_check(object())
+        current_request.get().before_send()
+        calls.append((kw["conversation_id"], kw["parent_message_id"], actual.text_request_message_id))
+        yield {"type": "conversation.delta", "conversation_id": prior["conversation_id"], "delta": "bound answer"}
+
+    monkeypatch.setattr(binding, "conversation_events", events)
+    monkeypatch.setattr(text, "runner", binding.ConversationBindingService().complete_text)
+    context = text.admission.claim_next()
+    assert context and context.request_id == child_id
+    text.admission.execute(context)
+    with text.store.connect() as db:
+        current = text.store.read_receipt(db, "text", "admin", child_id)
+    return current, calls, backend._get_conversation.call_count
+
+
+def _register_first_bound(listing):
+    _, completion, _, digest = listing
+    return completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=1)["request_id"]
+
+
+def test_internal_bound_empty_turn_can_continue_after_its_actual_user_node(listing, monkeypatch):
+    child_id = _register_first_bound(listing)
+    child, calls, reads = _run_bound_empty(listing, monkeypatch, child_id)
+    assert calls == [("conversation", "final", child["request_message_id"])], (child.get("error_code"), reads)
+    assert reads == 3 and child["status"] == "succeeded" and child["content"] == "bound answer"
+    assert child["_submission_started"] is True
+    assert _register_first_bound(listing) == child_id
+    assert listing[0].admission.claim_next() is None
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("drift", ["answer", "advanced", "successor", "archived", "foreign",
+                                   "unfinished", "fork", "duplicate", "reparented"])
+def test_internal_bound_empty_rechecks_before_sending(listing, monkeypatch, drift, late):
+    child_id = _register_first_bound(listing)
+
+    def change(doc, child):
+        mapping = doc["mapping"]
+        if drift == "answer":
+            mapping["final"]["message"]["content"]["parts"] = ["late original"]
+        elif drift == "advanced":
+            doc["current_node"] = "elsewhere"
+        elif drift == "successor":
+            outgoing = child["request_message_id"]
+            mapping[outgoing] = {"parent": "other", "message": {"id": outgoing, "author": {"role": "user"}}}
+        elif drift == "archived":
+            doc["is_archived"] = True
+        elif drift == "foreign":
+            doc["conversation_id"] = "other"
+        elif drift == "unfinished":
+            mapping["final"]["message"]["end_turn"] = False
+        elif drift == "fork":
+            mapping["other"] = {"parent": "final", "message": {"id": "other"}}
+        elif drift == "duplicate":
+            mapping["other"] = {**mapping["final"], "parent": "other-parent"}
+        else:
+            mapping["request"]["parent"] = "other-parent"
+
+    current, calls, reads = _run_bound_empty(listing, monkeypatch, child_id, change=change, late=late)
+    assert not calls and current["_submission_started"] is False
+    assert reads == 1 + int(late)
+    assert current["status"] == "failed" and current["upstream_outcome"] == "not_sent"
+    with listing[0].store.connect() as db:
+        previous = listing[0].store.read_receipt(db, "text", "admin", "original")
+        assert previous["request_message_id"] == "request" and previous["_submission_started"] is True
+
+
+def test_internal_bound_empty_second_attempt_uses_first_attempt_as_its_parent(listing, monkeypatch):
+    text, completion, _, digest = listing
+    first = _register_first_bound(listing)
+    with text.store.transaction() as db:
+        child = text.store.read_receipt(db, "text", "admin", first)
+        child.update(receipt(), request_message_id=child["request_message_id"],
+                     _turn_end_evidence={"conversation_id": "conversation",
+                         "request_message_id": child["request_message_id"],
+                         "final_message_id": "second-final", "observed_at": 100.0})
+        text.store.write_receipt(db, "text", "admin", first, child)
+    second = completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
+        expected_original_request_hash=digest, max_extra_requests=2, ordinal=2)["request_id"]
+    done, calls, reads = _run_bound_empty(listing, monkeypatch, second)
+    assert calls == [("conversation", "second-final", done["request_message_id"])]
+    assert done["status"] == "succeeded" and reads == 3 and text.admission.claim_next() is None
+
+def _old_guard_failure(listing, monkeypatch):
+    from services.conversation_binding_service import ConversationBindingError
+    text, _, clock, _ = listing
+    cid = _register_first_bound(listing)
+
+    def reject_before_send(*args, **kw):
+        raise ConversationBindingError("existing original", code="CHAT_SUPERSEDE_ORIGINAL_FOUND")
+
+    monkeypatch.setattr(text, "runner", reject_before_send)
+    claim = text.admission.claim_next()
+    assert claim and claim.request_id == cid
+    text.admission.execute(claim)
+    with text.store.transaction() as db:
+        child = text.store.read_receipt(db, "text", "admin", cid)
+        assert child["status"] == "failed" and child["upstream_outcome"] == "not_sent"
+        assert child["error_code"] == "CHAT_SUPERSEDE_ORIGINAL_FOUND"
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        root.update(recovery_next_at=clock.now - 1, upstream_outcome="unknown",
+                    recovery_requires_new_conversation=False, recovery_attempt=57)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+    return child
+
+
+def _reread_original(listing, monkeypatch, *, scheduled=True, answer=None):
+    from services.conversation_binding_service import ConversationBindingService
+    text, _, clock, _ = listing
+    seen = []
+
+    def read(r):
+        assert r["request_id"] == "original"
+        seen.append(r["request_id"])
+        doc = _internal_empty_doc(r)
+        if answer is not None:
+            doc["mapping"]["final"]["message"]["content"]["parts"] = [answer]
+        result = ConversationBindingService()._read_text_request_result(None, r, document=doc)
+        for key in ("_retry_cursor", "_turn_end_evidence", "_empty_reply_evidence"):
+            if key in result:
+                result[key]["observed_at"] = clock.now
+        return result
+
+    monkeypatch.setattr(text, "recovery_reader", read)
+    if scheduled == "worker":
+        import threading
+        done, outputs = threading.Event(), []
+
+        def recover(owner, request_id):
+            try:
+                outputs.append(text.read(owner, request_id, _scheduled_recovery=True))
+            finally:
+                done.set()
+
+        text.admission.recoveries["text"] = recover
+        text.admission.recover_one(background=True)
+        assert done.wait(3)
+        result, = outputs
+    else:
+        result = text.read("admin", "original", _scheduled_recovery=scheduled)
+    assert seen == ["original"]
+    return result
+
+
+def test_internal_bound_empty_resumes_only_existing_never_sent_child(listing, monkeypatch):
+    text, _, clock, _ = listing
+    before = _old_guard_failure(listing, monkeypatch)
+    cid = before["request_id"]
+    recovered = _reread_original(listing, monkeypatch, scheduled="worker")
+    assert recovered["status"] == "unknown"
+    with text.store.connect() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        assert root["_turn_end_evidence"]["observed_at"] == clock.now
+        current = text.store.read_receipt(db, "text", "admin", cid)
+        assert current["status"] == "queued"
+        assert current["_execution_timeline"][:-1] == before["_execution_timeline"]
+        assert current["_execution_timeline"][-1]["prior_error"] == "CHAT_SUPERSEDE_ORIGINAL_FOUND"
+        for field in ("request_message_id", "_input_ref", "_confirmed_terminal_successor",
+                      "_product_work_key", "provider_account_identity", "conversation_id"):
+            assert current[field] == before[field]
+    assert _register_first_bound(listing) == cid
+    done, calls, reads = _run_bound_empty(listing, monkeypatch, cid)
+    assert calls == [("conversation", "final", before["request_message_id"])]
+    assert done["status"] == "succeeded" and reads == 3
+    view = listing[1].read_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original")
+    assert view["state"] == "result_ready" and not view["original_result_ready"]
+    assert view["attempts"][0] == {"status": "succeeded", "submission_state": "started",
+                                   "ordinal": 1, "request_id": cid, "result_ready": True}
+    assert view["attempts"][1]["status"] == "not_found"
+    clock.now += 301
+    _reread_original(listing, monkeypatch)
+    assert text.admission.claim_next() is None
+    with text.store.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM requests WHERE owner='admin'").fetchone() == (2,)
+        assert text.store.read_receipt(db, "text", "admin", cid)["status"] == "succeeded"
+
+@pytest.mark.parametrize("case", [
+    "ordinary_read", "late_result", "parent_paused", "released", "closed", "foreign_session", "newer_member",
+    "not_confirmed", "different_parent", "different_error", "no_input", "different_hash", "made_send",
+    "uncertain_send", "sent_timeline", "held", "cancelled", "recovery_paused", "claimed",
+    "already_requeued", "other_account", "wrong_work", "other_request", "public", "no_fresh_empty",
+])
+def test_internal_bound_empty_refuses_ineligible_historical_child(listing, monkeypatch, case):
+    text, _, clock, _ = listing
+    before = _old_guard_failure(listing, monkeypatch)
+    cid = before["request_id"]
+    with text.store.transaction() as db:
+        parent = text.store.runtime(db, before["_product_work_key"])
+        child = text.store.read_receipt(db, "text", "admin", cid)
+        if case == "parent_paused":
+            parent["admission_control"]["state"] = "paused"
+        elif case == "released":
+            parent["admission_control"]["slot_held"] = False
+        elif case == "closed":
+            parent.update(state="closed", slot_held=False)
+        elif case == "foreign_session":
+            parent["active_session"] = {"client_conversation_id": "another"}
+        elif case == "newer_member":
+            parent["members"].append({**parent["members"][-1], "request_id": "another"})
+        elif case == "not_confirmed":
+            child.pop("_confirmed_terminal_successor")
+        elif case == "different_parent":
+            child["_submission_parent_message_id"] = "other"
+        elif case == "different_error":
+            child["error_code"] = "CHAT_TERMINAL_EMPTY_UNVERIFIED"
+        elif case == "no_input":
+            child.pop("_input_ref")
+        elif case == "different_hash":
+            db.execute("UPDATE requests SET request_hash='other' WHERE owner='admin' AND id=?", (cid,))
+        elif case == "made_send":
+            child["_submission_started"] = True
+        elif case == "uncertain_send":
+            child["_last_sent_sequence"] = 0
+        elif case == "sent_timeline":
+            child["_execution_timeline"].append({"stage": "send_call_started", "at": clock.now})
+        elif case == "held":
+            child["_send_hold"] = True
+        elif case == "cancelled":
+            child["_product_unsent_cancelled"] = True
+        elif case == "recovery_paused":
+            child["_recovery_paused"] = True
+        elif case == "claimed":
+            child.update(_claim_id="live", _claim_until=clock.now + 300)
+        elif case == "already_requeued":
+            child["_execution_timeline"].append({"stage": "known_unsent_resumed", "at": clock.now})
+        elif case == "other_account":
+            child["provider_account_identity"] = "other"
+        elif case == "wrong_work":
+            child["_product_work_key"] = "other"
+        elif case == "other_request":
+            child["_supersedes_request_id"] = "other"
+        elif case == "public":
+            child["_public_session_ref"] = "external"
+        elif case == "no_fresh_empty":
+            from services import conversation_binding_service as binding
+            monkeypatch.setattr(binding, "_empty_reply_evidence", lambda *a: None)
+        text.store.write_receipt(db, "text", "admin", cid, child)
+        text.store.set_runtime(db, parent["key"], parent)
+    result = _reread_original(listing, monkeypatch, scheduled=case != "ordinary_read",
+                              answer="recovered" if case == "late_result" else None)
+    if case == "late_result":
+        assert result["status"] == "succeeded" and result["content"] == "recovered"
+    with text.store.connect() as db:
+        saved = text.store.read_receipt(db, "text", "admin", cid)
+        assert saved == child
+    assert text.admission.claim_next() is None

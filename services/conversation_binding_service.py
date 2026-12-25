@@ -3662,6 +3662,44 @@ class ConversationBindingService:
             if (body.get("_public_session_ref") or body.get("_supersedes_request_message_id")
                     or advanced_original or body.get("product_work") is not None):
                 backend.text_cursor_callback = on_cursor
+            def check_supersession(document):
+                user = body["_supersedes_request_message_id"]
+                previous = getattr(context, "confirmed_terminal_original", None)
+                if not isinstance(previous, dict):
+                    return self._check_superseded_original(document, conversation_id, parent_message_id, user)
+                # The private continuation was registered against a completed
+                # empty reply. Its user node must be present on both reads.
+                # A missing-node replacement requires the opposite evidence.
+                def reject():
+                    raise ConversationBindingError("confirmed empty turn changed",
+                                                   code="CHAT_TERMINAL_EMPTY_UNVERIFIED")
+                mapping = document.get("mapping") if isinstance(document, dict) else None
+                prior = previous.get("request_parent_message_id") or previous.get("_submission_parent_message_id")
+                if (not isinstance(mapping, dict) or document.get("is_archived") is not False
+                        or document.get("conversation_id") != conversation_id
+                        or document.get("current_node") != parent_message_id
+                        or previous.get("request_message_id") != user
+                        or not _unique_review_ids(mapping, user, parent_message_id)
+                        or not isinstance(mapping.get(user), dict)
+                        or (prior and mapping[user].get("parent") != prior)
+                        or not self._missing_successor_node_absent(mapping, backend.text_request_message_id)
+                        or not isinstance(mapping.get(parent_message_id), dict)
+                        or mapping[parent_message_id].get("children")
+                        or any(not isinstance(node, dict) or node.get("parent") == parent_message_id
+                               for node in mapping.values())):
+                    reject()
+                saved = previous[TURN_END_EVIDENCE_FIELD]
+                fresh = self._read_text_request_result(backend, previous, document=document)
+                ended = fresh.get(TURN_END_EVIDENCE_FIELD) or {}
+                empty = fresh.get("_empty_reply_evidence") or {}
+                if (fresh.get("status") != "unknown"
+                        or fresh.get("recovery_reason") != TextRecoveryReason.REQUEST_RESULT_TERMINAL_EMPTY.value
+                        or fresh.get("content") or saved["final_message_id"] != parent_message_id
+                        or empty.get("retry_parent_message_id") != parent_message_id
+                        or any(saved[k] != ended.get(k) or saved[k] != empty.get(k)
+                               for k in ("conversation_id", "request_message_id", "final_message_id"))):
+                    reject()
+
             missing_no_final_context = None
             rejected_context = None
             verified_original = None
@@ -3799,8 +3837,7 @@ class ConversationBindingService:
                                 "incomplete original branch changed", code="CHAT_SUPERSEDE_CURSOR_CHANGED",
                             )
                     else:
-                        self._check_superseded_original(fresh, conversation_id, parent_message_id,
-                                                        body["_supersedes_request_message_id"])
+                        check_supersession(fresh)
                         if body.get("_missing_successor_attempt_message_id"):
                             self._check_missing_successor_replacement_absent(
                                 fresh, body["_missing_successor_attempt_message_id"],
@@ -3989,8 +4026,7 @@ class ConversationBindingService:
                             if on_cursor:
                                 on_cursor({"request_parent_message_id": parent_message_id})
                         else:
-                            self._check_superseded_original(document, conversation_id, parent_message_id,
-                                                            body["_supersedes_request_message_id"])
+                            check_supersession(document)
                             if body.get("_missing_successor_attempt_message_id"):
                                 self._check_missing_successor_replacement_absent(
                                     document, body["_missing_successor_attempt_message_id"],
