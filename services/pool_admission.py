@@ -2198,6 +2198,15 @@ class PoolAdmission:
                 raw = TextTaskService._recovery_due_at(receipt) if kind == "text" else receipt.get("next_poll_at")
                 due_at = scheduling_time(raw, missing=0.0)
                 if due_at is not None and due_at <= now:
+                    # An interrupted read without a next clock is due now. It
+                    # must not jump ahead of every older, already due retry
+                    # on this account just because its missing clock sorts as 0.
+                    if (background and kind == "text" and raw is None
+                            and receipt.get("_source") == "internal:listing"
+                            and TextTaskService._normal_sent_chat_result_recovery(receipt)):
+                        observed = scheduling_time(receipt.get("updated_at"))
+                        if observed is not None and 0 < observed <= now:
+                            due_at = observed
                     rows.append((due_at, row))
             _, transferred_empty_turns = self._empty_turn_transfers(receipts)
         # Use the existing persisted retry timestamps. A short-backoff legacy
