@@ -2923,6 +2923,56 @@ def advanced_continuation_required(store, db, receipt):
     return False
 
 
+def image_follows_saved_empty_retry(store, db, owner, image, original, now):
+    """Use the same bounded empty-turn proof as close, then prove the exact path to this image."""
+    from services.confirmed_terminal_attempt import confirmed_chain_resolution, saved_text_terminal_kind
+    from services.text_task_service import TextTaskService
+
+    key = image.get("_product_work_key")
+    metadata = original.get("_product_work")
+    step = metadata.get("step_ref") if isinstance(metadata, dict) else None
+    if (not key or not step or original.get("_product_work_key") != key
+            or image.get("_source") != "internal:listing" or original.get("_source") != image["_source"]):
+        return False
+    parent = store.runtime(db, key)
+    if (not parent or parent.get("key") != key or parent.get("owner") != owner
+            or parent.get("state") != "active" or admission_control(parent)["state"] != "active"):
+        return False
+    members = [m for m in parent.get("members", []) if m.get("step_ref") == step]
+    if len(members) not in (2, 3):
+        return False
+    chain = []
+    for m in members:
+        if m.get("kind") != "text" or m.get("owner") != owner:
+            return False
+        row = store.read_receipt(db, "text", owner, m["request_id"])
+        if (not row or row.get("request_id") != m["request_id"] or row.get("_product_work") != _metadata(parent, step)
+                or any(not row.get(k) or row[k] != image.get(k) for k in (
+                    "_source", "_product_work_key", "provider_binding_id", "provider_account_identity",
+                    "client_conversation_id", "conversation_id"))
+                or any(row.get(k) for k in ("_completion", "_completion_of", "_forward_protocol", "_public_session_ref"))):
+            return False
+        if chain:
+            previous = chain[-1][1]
+            if (not saved_text_terminal_kind(previous, now)
+                    or not TextTaskService._strict_successor_sequence(previous, row)
+                    or not isinstance(row.get("_confirmed_terminal_successor"), dict)
+                    or row.get("_supersedes_input_hash") != row["_confirmed_terminal_successor"].get("previous_input_hash")
+                    or row.get("_supersedes_request_id") != previous["request_id"]
+                    or row.get("_submission_parent_message_id") != previous["_turn_end_evidence"]["final_message_id"]):
+                return False
+        chain.append((m, row))
+    child = chain[-1][1]
+    if (not _advanced_session_terminal(child, now, require_end_evidence=True)
+            or not child.get("parent_message_id") or not child.get("request_message_id")
+            or not TextTaskService._strict_successor_sequence(child, image)):
+        return False
+    resolved, exhausted = confirmed_chain_resolution(store, db, parent, chain, now)
+    return (not exhausted and original.get("request_id") in resolved
+            and resolved == {m["request_id"] for m in members[:-1]}
+            and completed_text_image_continuation(store, db, owner, image, child, now))
+
+
 def completed_text_image_continuation(store, db, owner, image, child, now):
     """Prove normal completed text steps between an owned replacement and image.
 
@@ -3039,7 +3089,7 @@ def completed_text_image_continuation(store, db, owner, image, child, now):
         used_steps.add(candidate_member["step_ref"])
         previous = candidate
         index = candidate_index + 1
-    return bool(later and image_members[0]["step_ref"] not in used_steps
+    return bool(image_members[0]["step_ref"] not in used_steps
                 and previous.get("parent_message_id") == image.get("parent_message_id"))
 
 
@@ -3296,7 +3346,7 @@ def advanced_session_capacity_originals(store, db, product_key, now, *, all_rece
     return released
 
 
-def _advanced_session_terminal(receipt, now):
+def _advanced_session_terminal(receipt, now, *, require_end_evidence=False):
     ended = receipt.get("_turn_end_evidence")
     recovered_terminal = (isinstance(ended, dict)
         and set(ended) == {"conversation_id", "request_message_id", "final_message_id", "observed_at"}
@@ -3311,7 +3361,7 @@ def _advanced_session_terminal(receipt, now):
                 and receipt.get("_submission_started") is True
                 and isinstance(receipt.get("content"), str) and receipt["content"].strip()
                 and receipt.get("upstream_unfinished") is not True
-                and (receipt.get("_upstream_terminal") is True or recovered_terminal)
+                and (recovered_terminal or not require_end_evidence and receipt.get("_upstream_terminal") is True)
                 and not _claims(receipt) and not receipt.get("_executing")
                 and not receipt.get("_turn_reserved"))
 

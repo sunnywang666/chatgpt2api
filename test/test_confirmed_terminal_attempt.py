@@ -2092,3 +2092,155 @@ def test_internal_bound_empty_refuses_ineligible_historical_child(listing, monke
         saved = text.store.read_receipt(db, "text", "admin", cid)
         assert saved == child
     assert text.admission.claim_next() is None
+
+
+def _image_after_empty_reply(listing, monkeypatch, tmp_path, later=3, ordinal=1):
+    from datetime import datetime, timezone
+    from services.image_task_service import ImageTaskService
+
+    text, completion, clock, digest = listing
+    child_id = _register_first_bound(listing)
+    if ordinal == 2:
+        with text.store.transaction() as db:
+            first = text.store.read_receipt(db, "text", "admin", child_id)
+            first.update(receipt(), request_message_id=first["request_message_id"],
+                         _turn_end_evidence={"conversation_id": "conversation",
+                             "request_message_id": first["request_message_id"],
+                             "final_message_id": "second-empty", "observed_at": 100.0})
+            text.store.write_receipt(db, "text", "admin", child_id, first)
+        child_id = completion.start_confirmed_terminal("text", {"role": "admin", "id": "admin"}, "original",
+            expected_original_request_hash=digest, max_extra_requests=2, ordinal=2)["request_id"]
+    child, calls, _ = _run_bound_empty(listing, monkeypatch, child_id)
+    assert len(calls) == 1 and child["status"] == "succeeded"
+    assert child["content"] == "bound answer"
+    # The binding service timestamps actual turn evidence using wall time.
+    clock.now = time.time()
+    with text.store.connect() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+    previous = child
+    keys = ("provider_binding_id", "provider_account_identity", "client_conversation_id",
+            "conversation_id", "parent_message_id")
+    for name in ("second-review", "attributes", "description")[:later]:
+        def runner(body, on_cursor):
+            current_request.get().before_send()
+            return {"content": "accepted", "parent_message_id": body["client_request_id"] + "-answer",
+                    "upstream_outcome": "completed", "upstream_unfinished": False, "_upstream_terminal": True}
+
+        body = text.store.load_input(root["_input_ref"])
+        body.update({k: previous[k] for k in keys})
+        body.update(client_request_id=name, product_work={**child["_product_work"], "step_ref": name})
+        monkeypatch.setattr(text, "runner", runner)
+        text.submit("admin", body, source="internal:listing")
+        claim = text.admission.claim_next()
+        assert claim and claim.request_id == name
+        text.admission.execute(claim)
+        with text.store.connect() as db:
+            previous = text.store.read_receipt(db, "text", "admin", name)
+        assert previous["status"] == "succeeded"
+    text.admission.accounts.update_account("fixture", {
+        "limits_progress": [{"feature_name": "image_gen", "remaining": 99}],
+        "capacity_observed_at": datetime.now(timezone.utc).isoformat()})
+    images = ImageTaskService(tmp_path / "images.json", admission=text.admission, store=text.store)
+    images.submit_generation({"id": "admin", "role": "admin", "_trusted_source": "internal:listing"},
+        client_task_id="next-image", prompt="frozen image", model="gpt-image-2", size="1024x1024",
+        **{k: previous[k] for k in keys}, product_work={**child["_product_work"], "step_ref": "main-image"})
+    claim = text.admission.claim_next()
+    assert claim and claim.request_id == "next-image"
+    return claim, child_id
+
+
+@pytest.mark.parametrize("later,ordinal", [(3, 1), (0, 1), (3, 2)])
+def test_next_image_after_saved_empty_reply_continuation(listing, monkeypatch, tmp_path, later, ordinal):
+    from services.request_context import AdmissionLost
+
+    claim, child_id = _image_after_empty_reply(listing, monkeypatch, tmp_path, later, ordinal)
+    store = listing[0].store
+    with store.connect() as db:
+        before = [store.read_receipt(db, "text", "admin", rid) for rid in ("original", child_id)]
+    claim.before_send_with_marker()
+    with store.connect() as db:
+        assert store.read_receipt(db, "image", "admin", "next-image")["_submission_started"] is True
+        assert before == [store.read_receipt(db, "text", "admin", rid) for rid in ("original", child_id)]
+    with pytest.raises(AdmissionLost):
+        claim.before_send_with_marker()
+
+
+@pytest.mark.parametrize("change", [
+    "original_live", "original_late", "child_held", "reply_missing", "wrong_cursor", "unverified_end",
+    "bad_marker", "wrong_binding", "wrong_step", "bad_sequence", "missing_input", "changed_tail",
+    "unknown_elsewhere", "parent_paused", "wrong_image", "duplicate", "changed_origin",
+    "second_child", "missing_marker", "hash_drift", "changed_frozen_input", "new_lease", "paused_tail",
+])
+def test_image_guard_rechecks_empty_reply_chain_at_send(listing, monkeypatch, tmp_path, change):
+    from services.request_context import AdmissionLost
+
+    claim, child_id = _image_after_empty_reply(listing, monkeypatch, tmp_path)
+    store = listing[0].store
+    with store.transaction() as db:
+        root = store.read_receipt(db, "text", "admin", "original")
+        child = store.read_receipt(db, "text", "admin", child_id)
+        parent = store.runtime(db, root["_product_work_key"])
+        if change == "original_live":
+            root.update(_executing=True, _turn_reserved=True)
+        elif change == "original_late":
+            root["content"] = "late answer"
+        elif change == "child_held":
+            child["_send_hold"] = True
+        elif change == "reply_missing":
+            child["content"] = ""
+        elif change == "wrong_cursor":
+            child["_submission_parent_message_id"] = "another-turn"
+        elif change == "unverified_end":
+            child["_turn_end_evidence"]["observed_at"] = listing[2]() + 60
+        elif change == "bad_marker":
+            child["_confirmed_terminal_successor"]["root_input_hash"] = "mismatched"
+        elif change == "wrong_binding":
+            child["provider_binding_id"] = "other-binding"
+        elif change == "wrong_step":
+            child["_product_work"]["step_ref"] = "other-step"
+        elif change == "bad_sequence":
+            child["_sequence"] = root["_sequence"]
+        elif change == "missing_input":
+            child.pop("_input_ref")
+        elif change == "changed_tail":
+            tail = store.read_receipt(db, "text", "admin", "attributes")
+            tail["_submission_parent_message_id"] = "different"
+            store.write_receipt(db, "text", "admin", "attributes", tail)
+        elif change == "unknown_elsewhere":
+            other = {**root, "request_id": "other", "_product_work_key": "another-product"}
+            store.insert_text_request(db, "admin", "other", "foreign", other)
+            assert store.read_receipt(db, "text", "admin", "other") == other
+        elif change == "parent_paused":
+            parent["admission_control"]["state"] = "paused"
+        elif change == "wrong_image":
+            image = store.read_receipt(db, "image", "admin", "next-image")
+            image["parent_message_id"] = "unrelated"
+            store.write_receipt(db, "image", "admin", "next-image", image)
+        elif change == "duplicate":
+            parent["members"].append(dict(parent["members"][1]))
+        elif change == "changed_origin":
+            root["_turn_end_evidence"]["request_message_id"] = "other"
+        elif change == "second_child":
+            other = {**child, "request_id": "conflicting-child"}
+            store.insert_text_request(db, "admin", "conflicting-child", "foreign", other)
+        elif change == "missing_marker":
+            child.pop("_confirmed_terminal_successor")
+        elif change == "hash_drift":
+            child["_supersedes_input_hash"] = "wrong"
+        elif change == "changed_frozen_input":
+            body = store.load_input(child["_input_ref"])
+            body["messages"][0]["content"] = "another request"
+            child["_input_ref"] = store.save_input(body)
+        elif change == "new_lease":
+            root.update(_claim_id="busy", _claim_until=listing[2]() + 10)
+        elif change == "paused_tail":
+            tail = store.read_receipt(db, "text", "admin", "description")
+            tail["_recovery_paused"] = True
+            store.write_receipt(db, "text", "admin", "description", tail)
+        store.write_receipt(db, "text", "admin", "original", root)
+        store.write_receipt(db, "text", "admin", child_id, child)
+        store.set_runtime(db, parent["key"], parent)
+    with pytest.raises(AdmissionLost):
+        claim.before_send_with_marker()
+    with store.connect() as db:
+        assert store.read_receipt(db, "image", "admin", "next-image")["_submission_started"] is False
