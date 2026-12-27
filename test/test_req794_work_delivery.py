@@ -25,18 +25,24 @@ def attach_input(store, db, member, row):
     store.write_receipt(db,member['kind'],'owner',rid,row)
 
 
-def setup_work(runtime, skipped=False):
+def setup_work(runtime, skipped=False, *, provider_failure=True):
     service, lifecycle, store, _, _, _, add = runtime
     common = {'upstream_unfinished': False, '_executing': False, '_turn_reserved': False}
     add('image', kind='image', step='direct-listing.content.image:image',
         **common, upstream_outcome='generated', binding_status='bound', result_file_ids=['file'], request_hash='fixture',
         data=[{'b64_json': base64.b64encode(b'original-main').decode(), 'revised_prompt':'temporary'}])
+    if skipped and not provider_failure:
+        add('copy',step='direct-listing.content.copy:copy',content='saved copy',**common)
     reviews=[]
     for i in range(5 if skipped else 1):
+        if i and not provider_failure:
+            add(f'image{i}',kind='image',step=f'direct-listing.content.image:image{i}',**common,
+                upstream_outcome='generated',binding_status='bound',result_file_ids=[f'file{i}'],
+                request_hash='fixture',data=[{'b64_json':base64.b64encode(f'image{i}'.encode()).decode()}])
         rid = f'00000000-0000-4000-8000-{i:012d}'; reviews.append(rid)
         add(rid, step='direct-listing.content.main-image-review:' + rid,
             **common, content='saved review')
-    if skipped:
+    if skipped and provider_failure:
         add('terminal-failure', status='failed', upstream_outcome='failed', **common)
     key = _key('internal:listing', 'owner', 'P')
     with store.transaction() as db:
@@ -64,6 +70,58 @@ def test_completed_preserves_image_and_is_idempotent(runtime):
         assert 'content' not in store.read_receipt(db,'text','owner','00000000-0000-4000-8000-000000000000')
     with pytest.raises(WorkLifecycleError): service.resume(IDENTITY, 'P', 1)
     with pytest.raises(WorkLifecycleError): service.deliver(IDENTITY, **{**req,'originals':['a'*64]})
+
+
+def test_all_saved_reviews_can_close_after_bodies_are_retired(runtime):
+    # All provider calls succeeded. Only the review decision rejected the images.
+    service,store,key,req=setup_work(runtime,skipped=True,provider_failure=False)
+    with store.connect() as db:
+        before=service._members(db,store.runtime(db,key))
+        names=[r['_input_ref'] for m,r in before]
+        assert len([m for m,r in before if m['kind']=='image'])==5
+        assert len([m for m,r in before if m['kind']=='text'])==6
+    proof=service.deliver(IDENTITY, **req)
+    assert proof['released'] and service.deliver(IDENTITY,**req)==proof
+    assert not any((store.input_dir/name).exists() for name in names)
+    with store.connect() as db:
+        parent=store.runtime(db,key)
+        members=service._members(db,parent)
+        assert all('content' not in r for m,r in members if m['kind']=='text')
+        assert all(r['data'][0]['b64_json'] for m,r in members if m['kind']=='image')
+        assert not service._reasons(db,parent,members)
+        # Neither a stale receipt nor a different set of reviews proves a skip.
+        import copy
+        for change in ({'product_ref':'other'}, {'expected_version':2}, {'fairness':{}},
+                       {'state':'completed'}, {'review_request_ids':req['review_request_ids'][1:]},
+                       {'skip_reason':'unrelated'}):
+            altered=copy.deepcopy(parent)
+            altered['work_delivery']['request'].update(change)
+            assert 'PRODUCT_WORK_FAILURE_REQUIRED' in service._reasons(db,altered,members)
+        for field,value in (('upstream_outcome','unknown'),('_submission_started',False),('_upstream_terminal',False)):
+            changed=copy.deepcopy(members)
+            next(r for m,r in changed if m['kind']=='text')[field]=value
+            assert 'PRODUCT_WORK_FAILURE_REQUIRED' in service._reasons(db,parent,changed)
+    final=service.get(IDENTITY,'P')
+    assert final['state']=='failed' and not final['slot_held'] and not final['blocked_reasons']
+
+
+@pytest.mark.parametrize('change',['missing_copy','missing_review','missing_image_ids','changed_order'])
+def test_business_skip_does_not_authorize_early_retirement(runtime,change):
+    service,store,key,req=setup_work(runtime,skipped=True,provider_failure=False)
+    with store.transaction() as db:
+        members=service._members(db,store.runtime(db,key))
+        if change=='changed_order':
+            req['review_request_ids'].reverse()
+        else:
+            rid={'missing_copy':'copy','missing_review':req['review_request_ids'][0],'missing_image_ids':'image'}[change]
+            member,row=next((m,r) for m,r in members if m['request_id']==rid)
+            row.pop('result_file_ids' if change=='missing_image_ids' else 'content')
+            store.write_receipt(db,member['kind'],'owner',rid,row)
+    with pytest.raises(WorkLifecycleError):
+        service.deliver(IDENTITY,**req)
+    with store.connect() as db:
+        assert not store.runtime(db,key).get('material_released')
+        assert all((store.input_dir/r['_input_ref']).exists() for m,r in members)
 
 
 def test_failed_exhausted_requires_all_ordered_reviews(runtime):

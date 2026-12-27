@@ -1569,14 +1569,22 @@ def _unsent(receipt):
             and not _claims(receipt))
 
 
-def _saved_current_session_result(receipt):
+def _completed_session_turn(receipt):
     return bool(receipt and receipt.get("status") == "succeeded"
         and receipt.get("upstream_outcome") == "completed"
         and receipt.get("_upstream_terminal") is not False
         and not receipt.get("upstream_unfinished")
         and receipt.get("_submission_started") is True
-        and isinstance(receipt.get("content"), str) and receipt["content"].strip()
         and not _claims(receipt))
+
+
+def _saved_current_session_result(receipt):
+    return bool(_completed_session_turn(receipt)
+                and isinstance(receipt.get("content"), str) and receipt["content"].strip())
+
+
+def _retired_session_result(receipt):
+    return _completed_session_turn(receipt) and "content" not in receipt
 
 
 def _saved_current_image_result(receipt):
@@ -4334,8 +4342,13 @@ class ProductWorkService:
                 reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
         # A trusted listing caller may save a business review rejection after
         # every Provider result was saved; the business skip is its own outcome.
-        business_failed_after_success = bool(members) and all(
-            _saved_current_session_result(receipt) if member["kind"] == "text" else
+        text_result = _saved_current_session_result
+        if outcome == "failed" and parent.get("material_released") is True:
+            from services.listing_delivery import retired_review_delivery
+            if retired_review_delivery(parent, members):
+                text_result = _retired_session_result
+        business_failed_after_success = outcome == "failed" and bool(members) and all(
+            text_result(receipt) if member["kind"] == "text" else
             _saved_current_image_result(receipt) if member["kind"] == "image" else False
             for member, receipt in members)
         if (outcome == "failed" and not confirmed_exhausted and not failed_handoff

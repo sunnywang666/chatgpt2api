@@ -160,8 +160,38 @@ def release_material(store, owner, ref, **request):
     return {"program_id": request["program_id"], "product_ref": ref, "released": True}
 
 
-def _bound_work(service, db, identity, request):
+def _matches_review_delivery(request, members):
+    """Bind the final decision to the exact ordered review turns, without their text."""
     import re
+    ids = request.get('review_request_ids')
+    prefix = 'direct-listing.content.main-image-review:'
+    reviews = [m for m, _ in members if m['kind'] == 'text' and m['step_ref'].startswith(prefix)]
+    return (request.get('state') == 'skipped'
+            and request.get('skip_reason') == 'DIRECT_LISTING_MAIN_IMAGE_REVIEW_REPAIR_EXHAUSTED'
+            and request.get('originals') == [] and isinstance(ids, list) and bool(ids)
+            and all(isinstance(rid, str) and re.fullmatch(
+                r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', rid) for rid in ids)
+            and ids == [m['request_id'] for m in reviews] and len(ids) == len(set(ids))
+            and all(m['step_ref'] == prefix + m['request_id'] for m in reviews))
+
+
+def retired_review_delivery(parent, members):
+    """Only a committed (or atomically committing) skip can outlive its reply bodies."""
+    delivery = parent.get('work_delivery')
+    request = delivery.get('request') if isinstance(delivery, dict) else None
+    return (isinstance(request, dict) and parent.get('material_released') is True
+            and parent.get('state') == parent.get('outcome') == 'failed'
+            and parent.get('source') == 'internal:listing' and not parent.get('_listing_program')
+            and not parent.get('_listing_series') and parent.get('results_saved') is True
+            and parent.get('slot_held') is False and parent.get('cleanup_pending') is False
+            and request.get('product_ref') == parent['product_ref']
+            and request.get('fairness') == parent['fairness']
+            and type(request.get('expected_version')) is int
+            and request['expected_version'] == parent.get('version', 1)
+            and _matches_review_delivery(request, members))
+
+
+def _bound_work(service, db, identity, request):
     from services.product_work import (_claims, admission_control, _saved_current_session_result,
                                        confirmed_product_archives)
     _check(identity.get('_trusted_source') == 'internal:listing')
@@ -199,18 +229,10 @@ def _bound_work(service, db, identity, request):
                                           parent.get('archive_keys'), members)
     _check(archives is not None and (archives or not any(r.get('conversation_id') for _, r in members)))
     _check(not service._reasons(db, parent, members, parent['outcome']))
-    reviews = [(m, r) for m, r in members if m['kind'] == 'text'
-               and m['step_ref'].startswith('direct-listing.content.main-image-review:')]
     if request['state'] == 'skipped':
-        ids = request.get('review_request_ids')
-        _check(request.get('skip_reason') == 'DIRECT_LISTING_MAIN_IMAGE_REVIEW_REPAIR_EXHAUSTED'
-               and request['originals'] == [] and isinstance(ids, list) and bool(ids)
-               and all(isinstance(rid, str) and re.fullmatch(
-                   r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', rid) for rid in ids)
-               and ids == [m['request_id'] for m, _ in reviews]
-               and len(ids) == len(set(ids))
-               and all(m['step_ref'] == 'direct-listing.content.main-image-review:' + m['request_id']
-                       and _saved_current_session_result(r) for m, r in reviews))
+        _check(_matches_review_delivery(request, members)
+               and all(_saved_current_session_result(row) for m, row in members
+                       if m['kind'] == 'text' and m['request_id'] in request['review_request_ids']))
     else:
         _check(not request.get('skip_reason') and request.get('review_request_ids') is None
                and bool(request['originals']))
@@ -403,11 +425,12 @@ def release_work_material(service, identity, *, product_ref, expected_version, f
                             item['b64_json'] = copies[member['request_id'], index]
                         item.pop('revised_prompt', None)
                 store.write_receipt(db, member['kind'], member['owner'], member['request_id'], row)
-            # Proof consumers must remain healthy after removing redundant text.
-            _closure_without_inputs(service, db, live, eligible)
             retired = {name: [kind, live['owner'], rid] for name, (kind, rid, _, _) in eligible.items()}
             live['material_released'] = True
             live['work_delivery'] = {'request': request, 'retired_inputs': retired, 'pending': files}
+            # Recheck the exact post-delivery state before committing anything.
+            # A failed check still rolls back every redaction and keeps the inputs.
+            _closure_without_inputs(service, db, live, eligible)
             store.set_runtime(db, live['key'], live)
             # Keep the exclusive file lock through the receipt commit.
             db.commit()
