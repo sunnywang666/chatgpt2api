@@ -149,7 +149,8 @@ def text_body(store, db, owner: str, root_id: str, root_hash: str,
     parent = store.runtime(db, root.get("_product_work_key", ""))
     parent_state_allowed = bool(isinstance(parent, dict) and (
         parent.get("state") == "active" and admission_control(parent).get("state") == "active"
-        if require_active else parent.get("state") in {"active", "closing", "closed"}))
+        if require_active else parent.get("state") in {"active", "closing", "closed"}
+        or saved_successor and parent.get("state") == parent.get("outcome") == "completed"))
     if (root.get("request_id") != root_id or root.get("_source") != "internal:listing"
             or root.get("_route", "chat") != "chat" or root.get("_operation", "text") != "text"
             or root.get("_forward_protocol") or root.get("_public_session_ref")
@@ -641,7 +642,8 @@ def validate_image_receipt(store, db, owner: str, receipt: dict, now: float) -> 
 
 
 def confirmed_chain_resolution(store, db, parent: dict, members: list, now: float,
-                               *, allow_bounded_exhausted: bool = False) -> tuple[set[str], bool]:
+                               *, allow_bounded_exhausted: bool = False,
+                               retired_text_inputs: dict | None = None) -> tuple[set[str], bool]:
     """Waive proven empty predecessors of a saved or exhausted bounded chain.
 
     ProductWork keeps every request as an archive member.  The predecessor's
@@ -665,8 +667,10 @@ def confirmed_chain_resolution(store, db, parent: dict, members: list, now: floa
         kind, owner = final_member.get("kind"), final_member.get("owner")
         if kind not in {"text", "image"} or owner != parent.get("owner"):
             continue
+        retired_text = (kind == "text" and retired_text_inputs is not None and "content" not in final
+                        and final.get("_upstream_terminal") is not False)
         final_saved = (final.get("status") == "succeeded" and final.get("upstream_outcome") == "completed"
-                       and isinstance(final.get("content"), str) and bool(final["content"].strip())
+                       and (retired_text or isinstance(final.get("content"), str) and bool(final["content"].strip()))
                        if kind == "text" else final.get("status") == "success"
                        and final.get("upstream_outcome") == "generated"
                        and bool(final.get("data"))
@@ -727,8 +731,20 @@ def confirmed_chain_resolution(store, db, parent: dict, members: list, now: floa
                 valid = False
                 break
             try:
-                body = store.load_input(child["_input_ref"])
-                if kind == "text":
+                if not retired_text:
+                    body = store.load_input(child["_input_ref"])
+                if retired_text:
+                    # Only the completed product's existing delivery record may
+                    # replace the files checked before their atomic retirement.
+                    child_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
+                                            (owner, child_id)).fetchone()[0]
+                    valid = (retired_text_inputs.get(preceding["_input_ref"]) == ["text", owner, preceding_id]
+                             and retired_text_inputs.get(child["_input_ref"]) == ["text", owner, child_id]
+                             and child.get("_supersedes_input_hash") == preceding_hash
+                             and saved_text_terminal_kind(preceding, now, saved_successor=True) is not None
+                             and TextTaskService._supersede_order_link(preceding, child)
+                             and store.text_successors(db, owner, preceding_id).fetchmany(2) == [(child_id,)])
+                elif kind == "text":
                     expected = text_body(store, db, owner, root_id, root_hash, ordinal, now,
                         max_extra_requests=max_count, require_active=False, saved_successor=final_saved)
                     child_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
