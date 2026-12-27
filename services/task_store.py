@@ -6,7 +6,6 @@ This module does not select accounts, execute work, or retry upstream requests.
 """
 from __future__ import annotations
 
-import base64
 from contextlib import contextmanager
 import fcntl
 import io
@@ -23,6 +22,8 @@ from time import monotonic as handoff_time
 import uuid
 import weakref
 import zlib
+
+from services.receipt_inputs import pack_input as _pack, unpack_input as _unpack
 
 
 def _task_caller():
@@ -715,32 +716,6 @@ class RecoveryControlConflict(Exception):
     def __init__(self, control):
         super().__init__("Recovery control changed; no update was applied")
         self.control = control
-
-
-def _pack(value):
-    if isinstance(value, (bytes, bytearray)):
-        return ["bytes", base64.b64encode(value).decode("ascii")]
-    if isinstance(value, dict):
-        return ["dict", [[key, _pack(item)] for key, item in value.items()]]
-    if isinstance(value, (tuple, list)):
-        return ["tuple" if isinstance(value, tuple) else "list", [_pack(item) for item in value]]
-    if value is None or type(value) in (bool, int, float, str):
-        return ["scalar", value]
-    raise ValueError("unsupported durable input type")
-
-
-def _unpack(value):
-    tag, data = value
-    if tag == "bytes":
-        return base64.b64decode(data, validate=True)
-    if tag == "dict":
-        return {key: _unpack(item) for key, item in data}
-    if tag in {"tuple", "list"}:
-        items = [_unpack(item) for item in data]
-        return tuple(items) if tag == "tuple" else items
-    if tag == "scalar" and (data is None or type(data) in (bool, int, float, str)):
-        return data
-    raise ValueError("invalid durable input")
 
 
 # Same upper bound as the listing upload, including every occurrence of

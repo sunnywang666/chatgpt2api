@@ -28,6 +28,7 @@ from services.product_work import (
     _key, _saved_current_image_result, _saved_current_session_result,
     admission_control, locking_product_conversations, normalize_product_work,
 )
+from services.receipt_inputs import listing_request_digest as _digest
 from services.work_lifecycle import WorkLifecycleError
 
 _SOURCE = "internal:listing"
@@ -46,19 +47,6 @@ def _require(condition, code="LISTING_PROGRAM_CONFLICT"):
 
 def _id(value):
     return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value)
-
-
-def _digest(obj):
-    if isinstance(obj, dict) and "media" in obj:
-        # Preserve the existing canonical JSON, without holding the entire
-        # image set a second time as a Unicode string and as UTF-8 bytes.
-        digest = hashlib.sha256()
-        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
-        for part in encoder.iterencode(obj):
-            digest.update(part.encode())
-        return digest.hexdigest()
-    data = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
-    return hashlib.sha256(data.encode()).hexdigest()
 
 
 def _now():

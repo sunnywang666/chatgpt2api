@@ -5,11 +5,51 @@ not initialize account storage, boot a task queue or load upstream clients.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
 import re
 from typing import Any
+
+
+def pack_input(value):
+    if isinstance(value, (bytes, bytearray)):
+        return ["bytes", base64.b64encode(value).decode("ascii")]
+    if isinstance(value, dict):
+        return ["dict", [[key, pack_input(item)] for key, item in value.items()]]
+    if isinstance(value, (tuple, list)):
+        return ["tuple" if isinstance(value, tuple) else "list", [pack_input(item) for item in value]]
+    if value is None or type(value) in (bool, int, float, str):
+        return ["scalar", value]
+    raise ValueError("unsupported durable input type")
+
+
+def unpack_input(value):
+    tag, data = value
+    if tag == "bytes":
+        return base64.b64decode(data, validate=True)
+    if tag == "dict":
+        return {key: unpack_input(item) for key, item in data}
+    if tag in {"tuple", "list"}:
+        items = [unpack_input(item) for item in data]
+        return tuple(items) if tag == "tuple" else items
+    if tag == "scalar" and (data is None or type(data) in (bool, int, float, str)):
+        return data
+    raise ValueError("invalid durable input")
+
+
+def listing_request_digest(obj):
+    if isinstance(obj, dict) and "media" in obj:
+        # Preserve the existing canonical JSON, without holding the entire
+        # image set a second time as a Unicode string and as UTF-8 bytes.
+        digest = hashlib.sha256()
+        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
+        for part in encoder.iterencode(obj):
+            digest.update(part.encode())
+        return digest.hexdigest()
+    data = json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(data.encode()).hexdigest()
 
 
 def text_request_hash(body: dict) -> str:
@@ -204,8 +244,7 @@ def _listing_check(condition):
 def listing_pictures(body, kind, digest):
     """Only inline images in an immutable original can supply another turn."""
     if kind == "plan":
-        from services.listing_program import _digest
-        _listing_check(body.get("program_id") and _digest(body) == digest)
+        _listing_check(body.get("program_id") and listing_request_digest(body) == digest)
         ref = body["product_ref"]
         pictures = [item["data"] for item in body["media"]]
     else:
@@ -229,7 +268,6 @@ def listing_image_urls(body):
 
 def restore_listing_step(record, read_original, unpack, limit, *, verified_plan=None):
     """Resolve references only at image positions. Never fetch or resubmit a request."""
-    import base64
 
     try:
         _listing_check(isinstance(record, list) and len(record) == 6)
@@ -275,9 +313,7 @@ def restore_listing_step(record, read_original, unpack, limit, *, verified_plan=
 
 def pack_answered_pictures(original, source, body, kind, request_hash):
     """Keep every nonmatching image and all prompt/identity fields verbatim."""
-    import base64
     from copy import deepcopy
-    from services.task_store import _pack
 
     _, pictures = listing_pictures(original, source[0], source[2])
     indexes = {}
@@ -303,4 +339,4 @@ def pack_answered_pictures(original, source, body, kind, request_hash):
         raise ValueError("unsupported listing input")
     if not matches:
         return None
-    return ["listing_step", [*source, kind, request_hash, _pack(compact)]]
+    return ["listing_step", [*source, kind, request_hash, pack_input(compact)]]
