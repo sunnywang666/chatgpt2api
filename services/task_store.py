@@ -1865,12 +1865,27 @@ class TaskStore:
         return self._projected_receipts(db, where, ())
 
     @staticmethod
-    def text_successor_links(db):
+    def text_successor_links(db, *, keys=None):
         # Same owner/parent predicates as the single-chain proof, including
         # terminal, wrong-conversation and fallback children. One row matching
         # both sides of the OR still counts only once.
         links = {}
         parent, fallback = _SUCCESSOR_PARENT, _SUCCESSOR_FALLBACK
+        if keys is not None:
+            keys = {(owner, rid) for owner, rid in keys if isinstance(owner, str) and isinstance(rid, str)}
+            if not keys:
+                return links
+            # Each exact original uses the existing partial index. Do not load
+            # successors for unrelated products or filter any child's status.
+            values = (json.dumps(sorted(keys)),)
+            for field, index in ((parent, "requests_successor_parent"),
+                                 (fallback, "requests_successor_fallback")):
+                sql = (f"SELECT json_extract(k.value,'$[0]'),json_extract(k.value,'$[1]'),r.id "
+                       f"FROM json_each(?) AS k CROSS JOIN requests AS r INDEXED BY {index} "
+                       f"WHERE r.owner=json_extract(k.value,'$[0]') AND {field}=json_extract(k.value,'$[1]')")
+                for owner, source, rid in db.execute(sql, values):
+                    links.setdefault((owner, source), set()).add(rid)
+            return links
         for owner, rid, primary, alternate in db.execute(
                 f"SELECT owner,id,{parent},{fallback} FROM requests INDEXED BY requests_claim_receipt_projection "
                 f"WHERE {parent} IS NOT NULL OR {fallback} IS NOT NULL"):

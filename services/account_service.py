@@ -97,7 +97,8 @@ class AccountService:
         from services.quota_wait import only_depleted_limits
         with maintenance_entry(self._lock):
             return [token for token in tokens if (row := self._accounts.get(token)) and not (
-                self._quota_watch_held(self._stable_account_identity(row)) and only_depleted_limits(row))]
+                self._quota_watch_held(self._stable_account_identity(row))
+                and only_depleted_limits(row, allow_read_failure=True))]
 
     def admission_transaction(self):
         return self._lock

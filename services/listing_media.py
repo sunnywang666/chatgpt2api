@@ -14,7 +14,7 @@ import stat
 import uuid
 
 from services import listing_program as program
-from services.product_work import _CANCELLED_UNSENT_STEP
+from services.product_work import _CANCELLED_UNSENT_STEP, product_lifecycle
 from services.text_account_handoff import FIELD, QUEUED_MODE, order_link
 from services.receipt_inputs import (_listing_check as check, _request_hash, listing_image_urls,
                                     pack_answered_pictures, restore_listing_step, text_request_hash)
@@ -278,14 +278,14 @@ def _resolved_input(store, db, kind, owner, rid):
 
 def _completed_inputs(store, db, owner, key, version, *, delivered=False):
     parent = store.runtime(db, key)
+    lifecycle = product_lifecycle(parent) if parent else None
     if (not parent or parent.get("source") != program._SOURCE or parent.get("owner") != owner
             or parent.get("key") != key or parent.get("version", 1) != version
             or parent.get("state") != "completed" or parent.get("outcome") != "completed"
-            or parent.get("results_saved") is not True or parent.get("cleanup_pending") is not False
-            or parent.get("slot_held") is not False
+            or not lifecycle["answers_saved"] or not lifecycle["conversation_closed"]
             or parent.get("_listing_series") or parent.get("material_released") or not parent.get("members")):
         return None
-    control = program.admission_control(parent)
+    control = lifecycle["admission_control"]
     if control["state"] != "active" or control["slot_held"]:
         return None
     ref = parent["product_ref"]

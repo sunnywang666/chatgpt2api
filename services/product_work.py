@@ -420,6 +420,26 @@ def admission_slot_held(parent):
     return admission_control(parent)["slot_held"]
 
 
+def product_lifecycle(parent):
+    """Read the four existing lifecycle facts without conflating their meaning.
+
+    A saved result is not proof that Workbench has complete sale material.
+    The admission marker is the execution slot; ``slot_held`` is the separate
+    conversation-ownership marker.  Actual archive and delivery evidence is
+    still checked by the callers before any external or destructive action.
+    """
+    control = admission_control(parent)
+    return {
+        "answers_saved": parent.get("results_saved") is True,
+        "execution_slot_held": control["slot_held"],
+        "admission_control": control,
+        "conversation_closed": (parent.get("state") in ("completed", "failed", "cancelled")
+                                and parent.get("slot_held") is False
+                                and parent.get("cleanup_pending") is False),
+        "material_released": parent.get("material_released") is True,
+    }
+
+
 def _live_product_claim(receipt, now):
     """Keep executing or reserved work until the original lease has demonstrably ended."""
     until = receipt.get("_claim_until")
@@ -3225,7 +3245,11 @@ def compact_capacity_evidence(store, db, product_keys):
     # Include every member's conversation, even an image tail on another
     # account. A filtered send snapshot cannot prove absence of conflicts.
     conflicts = store.conversation_receipts(db, (r for _, members in products for _, r in members))
-    links = store.text_successor_links(db)
+    sources = {(parent["owner"], value) for parent, members in products
+               for member, row in members if member.get("kind") == "text"
+               for value in (row.get("request_id"), row.get("_supersedes_request_id"))
+               if isinstance(value, str)}
+    links = store.text_successor_links(db, keys=sources)
     return {parent["key"]: _CompactProduct(parent, members, links, conflicts)
             for parent, members in products}
 
@@ -3648,7 +3672,9 @@ def _no_final_successor_chain(store, db, parent, receipt, members, now, *, pendi
         return None
     # Include conflicting children and descendants even after they reach a
     # terminal state. Non-admission callers always read the current transaction.
-    links = capacity_proof.links if capacity_proof is not None else store.text_successor_links(db)
+    links = (capacity_proof.links if capacity_proof is not None else
+             store.text_successor_links(db, keys={(parent["owner"], original_id),
+                                                  (parent["owner"], successor_id)}))
     if (links.get((parent["owner"], original_id)) != {successor_id}
             or advanced_by_own_successor and links.get((parent["owner"], successor_id))):
         return None
@@ -4365,7 +4391,7 @@ class ProductWorkService:
 
     def _projection(self, db, parent):
         members = self._members(db, parent, saved_turns="read")
-        control = admission_control(parent)
+        control = product_lifecycle(parent)["admission_control"]
         # GET remains read-only, but must not report a completed pause lease as
         # live.  The next admission transaction persists this same transition.
         if (control["state"] == "pausing"

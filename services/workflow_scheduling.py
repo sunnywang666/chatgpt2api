@@ -62,9 +62,48 @@ def prepare_receipt(receipt, scheduling, source):
         receipt['_scheduling'] = normalize_scheduling(scheduling)
 
 
-def state_snapshot(store, db):
-    works = store.dashboard_runtime(db, "work:%")
-    clocks = store.dashboard_runtime(db, "workflow_send:%")
+def state_snapshot(store, db, receipts=None):
+    if receipts is None:
+        # Management views still need the whole lifecycle inventory.
+        return (store.dashboard_runtime(db, "work:%"),
+                store.dashboard_runtime(db, "workflow_send:%"))
+    rows = [receipt for _, _, _, receipt in receipts]
+    # A completion child may depend on its original's work. Preserve the
+    # complete view until that exact original has been resolved by planning.
+    if any(row.get('_completion_of') for row in rows):
+        works = store.dashboard_runtime(db, "work:%")
+    else:
+        raw_keys = [row.get('_work_key') for row in rows if row.get('_work_key')]
+        if any(not isinstance(key, str) for key in raw_keys):
+            works = store.dashboard_runtime(db, "work:%")
+        else:
+            works = {}
+            keys = sorted(set(raw_keys))
+            for offset in range(0, len(keys), 500):
+                works.update(store.dashboard_runtime(db, "work:%", keys=keys[offset:offset + 500]))
+            # A shared workflow limit also counts sibling works not represented
+            # by this queue. Fall back to the full view only for that case.
+            for row in rows:
+                key = row.get('_work_key')
+                work = works.get(key) if isinstance(key, str) else None
+                scheduling = row.get('_scheduling') or {}
+                if work and not isinstance(work, dict):
+                    works = store.dashboard_runtime(db, "work:%")
+                    break
+                if not work or not isinstance(scheduling, dict):
+                    continue
+                workflow = scheduling.get('workflow_id') or work.get('workflow_id')
+                concurrency = scheduling.get('workflow_concurrency') or work.get('workflow_concurrency')
+                if workflow and concurrency and not work.get('slot_held'):
+                    works = store.dashboard_runtime(db, "work:%")
+                    break
+    clock_keys = {'workflow_send:' + group(row) for row in rows
+                  if isinstance(row.get('_scheduling'), dict)
+                  and row['_scheduling'].get('min_send_interval_seconds')}
+    clocks = {}
+    keys = sorted(clock_keys)
+    for offset in range(0, len(keys), 500):
+        clocks.update(store.dashboard_runtime(db, "workflow_send:%", keys=keys[offset:offset + 500]))
     return works, clocks
 
 

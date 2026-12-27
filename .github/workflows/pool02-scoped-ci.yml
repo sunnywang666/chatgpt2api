@@ -47,6 +47,10 @@ on:
       - api/owned_accounts.py
       - api/support.py
       - api/system.py
+      - services/backup_service.py
+      - test/conftest.py
+      - test/test_req794_*.py
+      - test/test_task_backup.py
       - services/account_state_lock.py
       - services/text_eligibility_watch.py
       - test/test_account_maintenance.py
@@ -253,6 +257,16 @@ jobs:
             test/test_listing_program.py \
             test/test_listing_input_retirement.py \
             test/test_listing_delivery.py \
+            test/test_task_backup.py \
+            test/test_req794_backup_stream.py \
+            test/test_req794_held_scope.py \
+            test/test_req794_lifecycle_facts.py \
+            test/test_req794_material_backup.py \
+            test/test_req794_program_quota_round.py \
+            test/test_req794_program_sources.py \
+            test/test_req794_quota_round.py \
+            test/test_req794_work_delivery.py \
+            test/test_req794_workflow_scope.py \
             test/test_listing_program_adoption.py \
             test/test_ci_fallback_workflow.py &
           admission_pid=$!

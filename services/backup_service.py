@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import io
@@ -7,14 +8,16 @@ import json
 import os
 import random
 import subprocess
+import shutil
+import tempfile
 import tarfile
 import threading
 from datetime import UTC, datetime
-from contextlib import nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from curl_cffi import requests
+from curl_cffi import CurlOpt, requests
 
 from services.config import BASE_DIR, CONFIG_FILE, DATA_DIR, config, load_backup_state, save_backup_state
 from services.image_storage_service import IMAGE_INDEX_FILE
@@ -76,6 +79,21 @@ def _openssl_encrypt(data: bytes, passphrase: str) -> bytes:
     return result.stdout
 
 
+
+def _openssl_encrypt_file(source, destination, passphrase: str) -> None:
+    env = dict(os.environ)
+    env["CHATGPT2API_BACKUP_PASSPHRASE"] = passphrase
+    try:
+        subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt", "-md", "sha256",
+                        "-pass", "env:CHATGPT2API_BACKUP_PASSPHRASE"],
+                       stdin=source, stdout=destination, stderr=subprocess.PIPE, check=True, env=env)
+    except FileNotFoundError as exc:
+        raise BackupError("当前环境缺少 openssl，无法执行加密备份") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise BackupError(f"加密备份失败：{detail or 'openssl 执行失败'}") from exc
+    destination.flush()
+
 def _openssl_decrypt(data: bytes, passphrase: str) -> bytes:
     env = dict(os.environ)
     env["CHATGPT2API_BACKUP_PASSPHRASE"] = passphrase
@@ -106,6 +124,21 @@ def _openssl_decrypt(data: bytes, passphrase: str) -> bytes:
     return result.stdout
 
 
+
+def _openssl_decrypt_file(source, destination, passphrase: str) -> None:
+    env = dict(os.environ)
+    env["CHATGPT2API_BACKUP_PASSPHRASE"] = passphrase
+    try:
+        subprocess.run(["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-md", "sha256",
+                        "-pass", "env:CHATGPT2API_BACKUP_PASSPHRASE"],
+                       stdin=source, stdout=destination, stderr=subprocess.PIPE, check=True, env=env)
+    except FileNotFoundError as exc:
+        raise BackupError("当前环境缺少 openssl，无法解密备份内容") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise BackupError(f"解密备份失败：{detail or 'openssl 执行失败'}") from exc
+    destination.flush()
+
 def _guess_content_type(name: str) -> str:
     if name.endswith(".json"):
         return "application/json"
@@ -132,6 +165,27 @@ def _count_items(value: object) -> int:
 
 class BackupError(RuntimeError):
     pass
+
+
+@contextmanager
+def _snapshot_file(directory):
+    """Open a private SQLite target and unlink it before writing any data on POSIX."""
+    with tempfile.NamedTemporaryFile(prefix=".backup-snapshot-", dir=directory, delete=False) as handle:
+        try:
+            yield handle
+        finally:
+            try:
+                if os.path.samestat(os.fstat(handle.fileno()), os.stat(handle.name, follow_symlinks=False)):
+                    os.unlink(handle.name)
+            except FileNotFoundError:
+                pass
+
+
+def _unlink_snapshot(handle):
+    if not os.path.samestat(os.fstat(handle.fileno()), os.stat(handle.name, follow_symlinks=False)):
+        raise BackupError("备份快照路径已变化")
+    os.unlink(handle.name)
+    handle.seek(0)
 
 
 class CloudflareR2Client:
@@ -168,12 +222,13 @@ class CloudflareR2Client:
         query: dict[str, str] | None = None,
         body: bytes = b"",
         extra_headers: dict[str, str] | None = None,
+        payload_digest: str | None = None,
     ) -> tuple[str, dict[str, str]]:
         now = _utc_now()
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
         encoded_query = urlencode(sorted((query or {}).items()))
-        payload_hash = _sha256_hex(body)
+        payload_hash = payload_digest if payload_digest is not None else _sha256_hex(body)
         host = f"{self.account_id}.r2.cloudflarestorage.com"
         headers = {
             "host": host,
@@ -225,6 +280,7 @@ class CloudflareR2Client:
         body: bytes = b"",
         extra_headers: dict[str, str] | None = None,
         timeout: float = 60.0,
+        stream: bool = False,
     ):
         object_path = f"/{self.bucket}"
         if key:
@@ -233,7 +289,8 @@ class CloudflareR2Client:
         url = f"{self.endpoint}{object_path}"
         if encoded_query:
             url += f"?{encoded_query}"
-        response = self.session.request(method.upper(), url, headers=headers, data=body, timeout=timeout)
+        options = {"stream": True} if stream else {}
+        response = self.session.request(method.upper(), url, headers=headers, data=body, timeout=timeout, **options)
         return response
 
     def test_connection(self) -> dict[str, object]:
@@ -253,6 +310,53 @@ class CloudflareR2Client:
             raise BackupError(f"上传备份失败：HTTP {response.status_code}")
         return {"key": key, "etag": str(response.headers.get("etag") or "").strip('"')}
 
+    def upload_file(self, key: str, payload, *, content_type: str, metadata: dict[str, str] | None = None) -> dict[str, object]:
+        """Sign the exact file bytes, then let curl stream the same descriptor."""
+        start = payload.tell()
+        digest = hashlib.sha256()
+        while block := payload.read(1024 * 1024):
+            digest.update(block)
+        payload.seek(start)
+        extra = {"content-type": content_type}
+        if metadata:
+            extra.update({f"x-amz-meta-{name}": str(value) for name, value in metadata.items()})
+        path = f"/{self.bucket}/{quote(key.lstrip('/'), safe='/')}"
+        _, headers = self._aws_v4_headers("PUT", path, extra_headers=extra, payload_digest=digest.hexdigest())
+        payload.seek(0, os.SEEK_END)
+        size = payload.tell() - start
+        payload.seek(start)
+        # curl_cffi 0.15 (the locked version) has no Session.content stream.
+        # Its existing libcurl read callback sends a bounded file descriptor.
+        remaining, read_errors = [size], []
+        def read_chunk(limit):
+            if limit <= 0 or remaining[0] == 0:
+                return b""
+            try:
+                block = payload.read(min(limit, remaining[0]))
+                if not block:
+                    raise OSError("backup stream ended before its signed length")
+                remaining[0] -= len(block)
+                return block
+            except Exception as exc:
+                read_errors.append(exc)
+                return 0x10000000  # CURL_READFUNC_ABORT
+        options = {CurlOpt.UPLOAD: 1, CurlOpt.READFUNCTION: read_chunk,
+                   CurlOpt.INFILESIZE_LARGE: size}
+        try:
+            with requests.Session(impersonate="chrome", verify=True, curl_options=options) as upload:
+                response = upload.request("PUT", self.endpoint + path, headers=headers,
+                                          allow_redirects=False, timeout=60.0)
+        except Exception as exc:
+            if read_errors:
+                raise BackupError("读取备份上传流失败") from read_errors[0]
+            raise
+        if read_errors or remaining[0]:
+            raise BackupError("读取备份上传流失败") from (read_errors[0] if read_errors else None)
+        # A signed PUT cannot safely replay a non-rewindable callback on a redirect.
+        if response.status_code >= 300:
+            raise BackupError(f"上传备份失败：HTTP {response.status_code}")
+        return {"key": key, "etag": str(response.headers.get("etag") or "").strip('"')}
+
     def delete_object(self, key: str) -> None:
         response = self._request("DELETE", key, timeout=30.0)
         if response.status_code >= 400 and response.status_code != 404:
@@ -263,6 +367,18 @@ class CloudflareR2Client:
         if response.status_code >= 400:
             raise BackupError(f"读取备份失败：HTTP {response.status_code}")
         return bytes(response.content or b"")
+
+    def download_file(self, key: str, destination) -> None:
+        response = self._request("GET", key, timeout=60.0, stream=True)
+        try:
+            if response.status_code >= 400:
+                raise BackupError(f"读取备份失败：HTTP {response.status_code}")
+            for chunk in response.iter_content():
+                if chunk:
+                    destination.write(chunk)
+            destination.flush()
+        finally:
+            response.close()
 
     def list_objects(self) -> list[dict[str, object]]:
         items: list[dict[str, object]] = []
@@ -451,16 +567,58 @@ class BackupService:
             "size": len(payload),
         }
 
-    def get_backup_detail(self, key: str) -> dict[str, object]:
+    def download_backup_file(self, key: str, *, for_detail: bool = False) -> dict[str, object]:
+        """Preserve the download format while keeping payload bytes off heap."""
         candidate = _clean(key)
         if not candidate:
             raise BackupError("备份对象 key 不能为空")
         client = CloudflareR2Client(config.get_backup_settings())
+        payload = None
         try:
-            payload = client.download_bytes(candidate)
+            payload = tempfile.TemporaryFile()
+            client.download_file(candidate, payload)
+            payload.seek(0)
+            name = candidate.rsplit("/", 1)[-1] or "backup.bin"
+            if candidate.endswith(".enc"):
+                passphrase = _clean(config.get_backup_settings().get("passphrase"))
+                if not passphrase:
+                    message = ("当前未配置加密口令，无法查看已加密备份" if for_detail
+                               else "当前未配置加密口令，无法下载并解密已加密备份")
+                    raise BackupError(message)
+                decrypted = tempfile.TemporaryFile()
+                try:
+                    _openssl_decrypt_file(payload, decrypted, passphrase)
+                    decrypted.seek(0)
+                except BaseException:
+                    decrypted.close()
+                    raise
+                payload.close()
+                payload = decrypted
+                if name.endswith(".enc"):
+                    name = name[:-4] or "backup.tar.gz"
+            return {"key": candidate, "name": name, "content_type": _guess_content_type(name),
+                    "payload": payload, "size": os.fstat(payload.fileno()).st_size}
+        except BaseException:
+            if payload is not None:
+                payload.close()
+            raise
         finally:
-            client.close()
-        detail = self._decode_backup_payload(candidate, payload)
+            try:
+                client.close()
+            except BaseException:
+                if payload is not None:
+                    payload.close()
+                raise
+
+    def get_backup_detail(self, key: str) -> dict[str, object]:
+        candidate = _clean(key)
+        if not candidate:
+            raise BackupError("备份对象 key 不能为空")
+        item = self.download_backup_file(candidate, for_detail=True)
+        try:
+            detail = self._decode_archive_stream(item["payload"])
+        finally:
+            item["payload"].close()
         detail["key"] = candidate
         detail["name"] = candidate.rsplit("/", 1)[-1]
         detail["encrypted"] = candidate.endswith(".enc")
@@ -505,34 +663,29 @@ class BackupService:
     def _run_backup_once(self, *, trigger: str) -> dict[str, object]:
         settings = config.get_backup_settings()
         client = CloudflareR2Client(settings)
-        client.validate()
-        payload_raw = self._build_backup_archive(settings, trigger=trigger)
         encrypted = bool(settings.get("encrypt"))
-        if encrypted:
-            passphrase = _clean(settings.get("passphrase"))
-            if not passphrase:
-                raise BackupError("已启用备份加密，但未设置加密口令")
-            payload = _openssl_encrypt(payload_raw, passphrase)
-            suffix = ".tar.gz.enc"
-        else:
-            payload = payload_raw
-            suffix = ".tar.gz"
-        timestamp = _utc_now().strftime("%Y%m%dT%H%M%SZ")
-        random_tag = f"{random.randint(0, 0xFFFF):04x}"
-        object_key = f"{client.prefix.rstrip('/')}/backup-{timestamp}-{random_tag}{suffix}"
-        metadata = {
-            "created-at": _iso_now(),
-            "encrypted": "true" if encrypted else "false",
-            "trigger": trigger,
-        }
         try:
-            result = client.upload_bytes(object_key, payload, content_type="application/octet-stream", metadata=metadata)
-            self._apply_rotation(client, int(settings.get("rotation_keep") or 0))
-            return {
-                "key": result["key"],
-                "size": len(payload),
-                "encrypted": encrypted,
-            }
+            client.validate()
+            with tempfile.TemporaryFile() as archive, tempfile.TemporaryFile() as encrypted_file:
+                self._write_backup_archive(settings, archive, trigger=trigger)
+                archive.seek(0)
+                if encrypted:
+                    passphrase = _clean(settings.get("passphrase"))
+                    if not passphrase:
+                        raise BackupError("已启用备份加密，但未设置加密口令")
+                    _openssl_encrypt_file(archive, encrypted_file, passphrase)
+                    encrypted_file.seek(0)
+                    payload, suffix = encrypted_file, ".tar.gz.enc"
+                else:
+                    payload, suffix = archive, ".tar.gz"
+                size = os.fstat(payload.fileno()).st_size
+                timestamp = _utc_now().strftime("%Y%m%dT%H%M%SZ")
+                random_tag = f"{random.randint(0, 0xFFFF):04x}"
+                object_key = f"{client.prefix.rstrip('/')}/backup-{timestamp}-{random_tag}{suffix}"
+                metadata = {"created-at": _iso_now(), "encrypted": "true" if encrypted else "false", "trigger": trigger}
+                result = client.upload_file(object_key, payload, content_type="application/octet-stream", metadata=metadata)
+                self._apply_rotation(client, int(settings.get("rotation_keep") or 0))
+                return {"key": result["key"], "size": size, "encrypted": encrypted}
         finally:
             client.close()
 
@@ -557,19 +710,22 @@ class BackupService:
                 client.delete_object(key)
 
     def _decode_archive_detail(self, payload: bytes) -> dict[str, object]:
+        return self._decode_archive_stream(io.BytesIO(payload))
+
+    def _decode_archive_stream(self, payload) -> dict[str, object]:
         files: list[dict[str, object]] = []
         snapshots: list[dict[str, object]] = []
         metadata: dict[str, object] = {}
         try:
-            with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+            with tarfile.open(fileobj=payload, mode="r:gz") as archive:
                 members = [member for member in archive.getmembers() if member.isfile()]
                 for member in members:
                     extracted = archive.extractfile(member)
                     if extracted is None:
                         continue
-                    raw = extracted.read()
                     name = member.name
                     if name == "backup-metadata.json":
+                        raw = extracted.read()
                         try:
                             parsed = json.loads(raw.decode("utf-8"))
                             if isinstance(parsed, dict):
@@ -578,6 +734,7 @@ class BackupService:
                             metadata = {}
                         continue
                     if name.startswith("snapshots/") and name.endswith(".json"):
+                        raw = extracted.read()
                         count = 0
                         try:
                             parsed_snapshot = json.loads(raw.decode("utf-8"))
@@ -589,12 +746,17 @@ class BackupService:
                             "count": count,
                         })
                         continue
+                    digest = hashlib.sha256()
+                    size = 0
+                    while block := extracted.read(1024 * 1024):
+                        digest.update(block)
+                        size += len(block)
                     files.append({
                         "name": name,
                         "exists": True,
                         "content_type": _guess_content_type(name),
-                        "size": len(raw),
-                        "sha256": _sha256_hex(raw),
+                        "size": size,
+                        "sha256": digest.hexdigest(),
                     })
         except tarfile.TarError as exc:
             raise BackupError("解析备份压缩包失败，备份可能已损坏") from exc
@@ -610,6 +772,13 @@ class BackupService:
         }
 
     def _build_backup_archive(self, settings: dict[str, object], *, trigger: str) -> bytes:
+        # Retain the existing bytes-returning internal interface for callers.
+        with tempfile.TemporaryFile() as output:
+            self._write_backup_archive(settings, output, trigger=trigger)
+            output.seek(0)
+            return output.read()
+
+    def _write_backup_archive(self, settings: dict[str, object], output, *, trigger: str) -> None:
         include = settings.get("include") if isinstance(settings.get("include"), dict) else {}
         metadata = {
             "version": 2,
@@ -618,8 +787,10 @@ class BackupService:
             "app_version": config.app_version,
             "storage_backend": config.get_storage_backend().get_backend_info(),
         }
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        # Stage an uncompressed private archive so retirement is blocked only
+        # while its snapshot and inputs are copied, not during compression.
+        buffer = tempfile.TemporaryFile()
+        with buffer, tarfile.open(fileobj=buffer, mode="w") as archive:
             self._add_bytes_to_archive(archive, "backup-metadata.json", _json_bytes(metadata))
             if include.get("config"):
                 self._add_file_to_archive(archive, CONFIG_FILE, "config.json")
@@ -642,15 +813,26 @@ class BackupService:
                     # Hold the existing shared directory lock while taking the
                     # receipt snapshot and its files; retirement takes the exclusive lock.
                     files = store.input_directory() if store.input_dir.exists() else nullcontext()
-                    with files, sqlite3.connect(f"file:{path}?mode=ro", uri=True) as source, sqlite3.connect(":memory:") as copy:
+                    with _snapshot_file(path.parent) as snapshot, \
+                            files, closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as source, \
+                            closing(sqlite3.connect(snapshot.name)) as copy:
+                        # This is a disposable private destination. It has
+                        # no readers until backup succeeds, so it needs no
+                        # rollback journal. Unlink before copying: even a
+                        # process kill cannot leave a named snapshot behind.
+                        mode = copy.execute("PRAGMA journal_mode=OFF").fetchone()
+                        if not mode or str(mode[0]).lower() != "off":
+                            raise BackupError("当前 SQLite 无法建立匿名备份快照")
+                        _unlink_snapshot(snapshot)
                         source.backup(copy)
-                        self._add_bytes_to_archive(archive, "data/text_tasks.sqlite3", copy.serialize(), mode=0o600)
+                        snapshot.seek(0)
+                        self._add_stream_to_archive(archive, "data/text_tasks.sqlite3", snapshot, mode=0o600)
                         included = set()
 
                         def add_file(name, stream):
                             if name not in included:
-                                self._add_bytes_to_archive(archive, "data/" + store.input_dir.name + "/" + name,
-                                                           stream.read(), mode=0o600)
+                                self._add_stream_to_archive(archive, "data/" + store.input_dir.name + "/" + name,
+                                                            stream, mode=0o600)
                                 included.add(name)
 
                         retired = {}
@@ -718,21 +900,21 @@ class BackupService:
                             if isinstance(pending, dict) and pending.get("output_ref"):
                                 name = pending["output_ref"]
                                 with store.output_file(name) as handle:
-                                    payload = handle.read()
-                                self._add_bytes_to_archive(archive, "data/" + store.input_dir.name + "/" + name, payload, mode=0o600)
+                                    self._add_stream_to_archive(archive, "data/" + store.input_dir.name + "/" + name,
+                                                                handle, mode=0o600)
                             name = receipt.get("_wire_output")
                             if name:
                                 with store.output_file(name) as handle:
-                                    payload = handle.read(receipt.get("_wire_size", 0))
-                                self._add_bytes_to_archive(archive, "data/" + store.input_dir.name + "/" + name, payload, mode=0o600)
+                                    self._add_stream_to_archive(archive, "data/" + store.input_dir.name + "/" + name,
+                                                                handle, mode=0o600, limit=receipt.get("_wire_size", 0))
                             # Completed legacy image slots are immutable private
                             # outputs too; losing them would lose restart input.
                             for slot in (receipt.get("_image_slots") or {}).values():
                                 name = slot.get("output_ref")
                                 if name:
                                     with store.output_file(name) as handle:
-                                        payload = handle.read()
-                                    self._add_bytes_to_archive(archive, "data/" + store.input_dir.name + "/" + name, payload, mode=0o600)
+                                        self._add_stream_to_archive(archive, "data/" + store.input_dir.name + "/" + name,
+                                                                    handle, mode=0o600)
                 self._add_file_to_archive(archive, IMAGE_INDEX_FILE, "data/image_index.json")
             if include.get("accounts_snapshot"):
                 self._add_bytes_to_archive(
@@ -749,7 +931,21 @@ class BackupService:
             if include.get("images"):
                 self._add_file_to_archive(archive, TAGS_FILE, "data/image_tags.json")
                 self._add_directory_to_archive(archive, config.images_dir, "data/images")
-        return buffer.getvalue()
+            archive.close()
+            buffer.seek(0)
+            with gzip.GzipFile(fileobj=output, mode="wb") as compressed:
+                shutil.copyfileobj(buffer, compressed, length=1024 * 1024)
+
+    def _add_stream_to_archive(self, archive, name, stream, *, mode=0o644, limit=None):
+        info = tarfile.TarInfo(name=name)
+        info.mode = mode
+        info.size = os.fstat(stream.fileno()).st_size - stream.tell()
+        if limit is not None:
+            # read(n) returned the whole file when n was negative.
+            if limit >= 0:
+                info.size = min(info.size, limit)
+        info.mtime = int(_utc_now().timestamp())
+        archive.addfile(info, stream)
 
     def _add_bytes_to_archive(self, archive: tarfile.TarFile, name: str, payload: bytes, *, mode: int = 0o644) -> None:
         info = tarfile.TarInfo(name=name)

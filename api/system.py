@@ -6,6 +6,7 @@ from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, ConfigDict
 
 from api.support import read_account_view, require_admin, require_identity, resolve_image_base_url
@@ -239,7 +240,7 @@ def create_router(app_version: str) -> APIRouter:
     async def download_backup_endpoint(key: str = "", authorization: str | None = Header(default=None)):
         require_admin(authorization)
         try:
-            item = await run_in_threadpool(backup_service.download_backup, key)
+            item = await run_in_threadpool(backup_service.download_backup_file, key)
         except BackupError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
         filename = str(item.get("name") or "backup.bin")
@@ -248,10 +249,18 @@ def create_router(app_version: str) -> APIRouter:
             "Content-Disposition": f"attachment; filename*=UTF-8''{quoted}",
             "Content-Length": str(int(item.get("size") or 0)),
         }
-        return Response(
-            content=bytes(item.get("payload") or b""),
+        payload = item["payload"]
+        def chunks():
+            try:
+                while chunk := payload.read(1024 * 1024):
+                    yield chunk
+            finally:
+                payload.close()
+        return StreamingResponse(
+            chunks(),
             media_type=str(item.get("content_type") or "application/octet-stream"),
             headers=headers,
+            background=BackgroundTask(payload.close),
         )
 
 

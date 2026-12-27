@@ -3,7 +3,7 @@ import os
 import secrets
 
 from services import listing_media as media, listing_program as program
-from services.product_work import confirmed_product_archives
+from services.product_work import confirmed_product_archives, product_lifecycle
 from services.work_lifecycle import WorkLifecycleError
 
 
@@ -177,13 +177,14 @@ def _matches_review_delivery(request, members):
 
 def retired_review_delivery(parent, members):
     """Only a committed (or atomically committing) skip can outlive its reply bodies."""
+    lifecycle = product_lifecycle(parent)
     delivery = parent.get('work_delivery')
     request = delivery.get('request') if isinstance(delivery, dict) else None
-    return (isinstance(request, dict) and parent.get('material_released') is True
+    return (isinstance(request, dict) and lifecycle['material_released']
             and parent.get('state') == parent.get('outcome') == 'failed'
             and parent.get('source') == 'internal:listing' and not parent.get('_listing_program')
-            and not parent.get('_listing_series') and parent.get('results_saved') is True
-            and parent.get('slot_held') is False and parent.get('cleanup_pending') is False
+            and not parent.get('_listing_series') and lifecycle['answers_saved']
+            and lifecycle['conversation_closed']
             and request.get('product_ref') == parent['product_ref']
             and request.get('fairness') == parent['fairness']
             and type(request.get('expected_version')) is int
@@ -192,19 +193,19 @@ def retired_review_delivery(parent, members):
 
 
 def _bound_work(service, db, identity, request):
-    from services.product_work import (_claims, admission_control, _saved_current_session_result,
+    from services.product_work import (_claims, _saved_current_session_result,
                                        confirmed_product_archives)
     _check(identity.get('_trusted_source') == 'internal:listing')
     parent = service._load(db, identity, request['product_ref'])
+    lifecycle = product_lifecycle(parent)
     _check(parent.get('version', 1) == request['expected_version']
            and parent.get('fairness') == request['fairness']
            and parent.get('source') == 'internal:listing'
            and not parent.get('_listing_program') and not parent.get('_listing_series')
            and parent.get('state') == parent.get('outcome') == (
                'completed' if request['state'] == 'completed' else 'failed')
-           and parent.get('results_saved') is True and parent.get('slot_held') is False
-           and parent.get('cleanup_pending') is False and parent.get('members'))
-    control = admission_control(parent)
+           and lifecycle['answers_saved'] and lifecycle['conversation_closed'] and parent.get('members'))
+    control = lifecycle['admission_control']
     _check(control['state'] == 'active' and not control['slot_held']
            and ('admission_control' not in parent or parent['admission_control'] == control))
     prior = parent.get('work_delivery')
@@ -417,14 +418,21 @@ def release_work_material(service, identity, *, product_ref, expected_version, f
             current_inputs, current_files = _work_inputs(store, db, live, current, locked_folder=locked_folder)
             _check(current_inputs == eligible and current_files == files)
             for member, row in current:
+                changed = False
                 if member['kind'] == 'text' and row.get('status') == 'succeeded':
-                    row.pop('content', None)
+                    if 'content' in row:
+                        row.pop('content')
+                        changed = True
                 elif member['kind'] == 'image':
                     for index, item in enumerate(row.get('data') or []):
                         if (member['request_id'], index) in copies:
                             item['b64_json'] = copies[member['request_id'], index]
-                        item.pop('revised_prompt', None)
-                store.write_receipt(db, member['kind'], member['owner'], member['request_id'], row)
+                            changed = True
+                        missing = object()
+                        if item.pop('revised_prompt', missing) is not missing:
+                            changed = True
+                if changed:
+                    store.write_receipt(db, member['kind'], member['owner'], member['request_id'], row)
             retired = {name: [kind, live['owner'], rid] for name, (kind, rid, _, _) in eligible.items()}
             live['material_released'] = True
             live['work_delivery'] = {'request': request, 'retired_inputs': retired, 'pending': files}

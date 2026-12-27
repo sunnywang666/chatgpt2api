@@ -1028,7 +1028,7 @@ def queued_handoff_context(store, db, owner, old, parent, child_id=None, *, depa
     envelope = store.load_input(state["input"])
     _require(_digest(envelope) == state["digest"] and envelope.get("program_id") == state["id"]
              and envelope.get("product_ref") == state["ref"])
-    sources = _sources(envelope["media"])
+    sources = _sources(envelope["media"], lazy=True)
     # Every shared answer can refer to this same large plan. Reuse just this
     # invocation's authenticated image order. Each step retains its own hash.
     verified_plan = (state["input"], state["digest"], envelope["product_ref"],
@@ -1244,16 +1244,22 @@ def _picture(raw):
     return split[1], data
 
 
-def _sources(media):
+def _sources(media, *, lazy=False):
     _require(type(media) is list and media)
     lookup = {}
     for image in media:
         _require(type(image) is dict and set(image) == {"sourceImageRef", "url", "sha256", "data"})
         key = (image["sourceImageRef"], image["url"])
         _require(all(isinstance(v, str) and v.strip() for v in key) and key not in lookup)
-        mime, data = _picture(image["data"])
-        _require(_hash(data) == image["sha256"], "LISTING_INPUT_IMAGE_MISMATCH")
-        lookup[key] = (image["sha256"], mime, data)
+        if lazy:
+            # The entire frozen envelope was validated on creation and its
+            # digest is checked on every continuation. Decode only pictures
+            # actually referenced by a step, then recheck that picture.
+            lookup[key] = (image["sha256"], None, image["data"])
+        else:
+            mime, data = _picture(image["data"])
+            _require(_hash(data) == image["sha256"], "LISTING_INPUT_IMAGE_MISMATCH")
+            lookup[key] = (image["sha256"], mime, data)
     return lookup
 
 
@@ -1578,6 +1584,10 @@ def _attachments(step, sources):
         _require(key in sources, "LISTING_ORIGINAL_IMAGE_MISSING")
         digest, mime, data = sources[key]
         _require(ref.get("sha256") == digest, "LISTING_ORIGINAL_IMAGE_CHANGED")
+        if mime is None:
+            mime, data = _picture(data)
+            _require(_hash(data) == digest, "LISTING_INPUT_IMAGE_MISMATCH")
+            sources[key] = (digest, mime, data)
         media.append((key[0], mime, data))
     return media
 
@@ -1778,7 +1788,7 @@ def advance_one(text, images, key, rules):
         adopted = envelope["input"].get("procurement", {}).get("preparedContent", {}).get("steps")
         if not adopted or adopted[-1].get("stage") != "gallery":
             return False
-    sources = _sources(envelope["media"])
+    sources = _sources(envelope["media"], lazy=True)
     receipts = _history(store, key, state, rows, sources, rules)
     now = _now()
     body = _evidence(store, state, envelope, receipts, now)
@@ -1991,10 +2001,11 @@ def waiting_text_keys(store):
             (len(_PROGRAM) + 1, *_LENGTH_ACCOUNT_FAILURES, _FULL_CHAT, listing_screen.MESSAGE_TOO_LONG))]
 
 
-def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
+def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now, *, groups_out=None,
+                            prior_rounds=None, waits=None):
     """Include other explicitly depleted accounts in this program's metadata sweep."""
     from services.owned_accounts import _parse_observed_at
-    from services.quota_wait import RECHECK_SECONDS, _zero
+    from services.quota_wait import RECHECK_SECONDS, _zero, previous_round_index, round_unknown
     from services.task_store import _send_hold_eligible
     eligible = set()
     for kind, owner, rid, receipt in receipts:
@@ -2017,13 +2028,20 @@ def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
         if not valid:
             continue
         eligible.add((kind, owner, rid))
+    if not eligible:
+        return
     accounts = {row.get("provider_account_identity"): row for row in rows}
+    prior_index = previous_round_index(prior_rounds)
+    previous = {group: set(members) for group, members in prior_index.items()}
     for request in snapshot.requests:
         if ((request.ref.kind, request.ref.owner, request.ref.request_id) not in eligible
                 or request.route != "chat" or request.operation != "text" or not request.bound_account
                 or request.ready_at is None or request.ready_at > now or not request.payload_saved
                 or not request.send_count_valid or any(n.resource.startswith("product_admission_paused:") for n in request.needs)):
             continue
+        cohort, complete, unknown = {}, True, False
+        group = (request.model, request.operation, request.bound_account)
+        pool_group = (request.model, request.operation, "\0program-pool")
         for offer in snapshot.offers:
             if (offer.route, offer.model, offer.operation) != ("chat", request.model, "text"):
                 continue
@@ -2034,10 +2052,50 @@ def additional_quota_checks(store, db, snapshot, rows, receipts, checks, now):
             if row.get("status") == "限流":
                 blocked.discard("account_disabled")
             stamp = _parse_observed_at(row.get("capacity_observed_at"))
-            if blocked or offer.enabled or not _zero(row, request.model) or stamp is None or stamp.timestamp() > now:
+            failed_retry = (bool(row.get("capacity_read_failed_at"))
+                            and offer.account in (previous.get(group, set()) | previous.get(pool_group, set()))
+                            and _zero(row, request.model, allow_read_failure=True))
+            if blocked:
+                if blocked & {"catalog_unavailable", "identity_not_unique"}:
+                    complete = False
                 continue
+            if (offer.enabled or (not _zero(row, request.model) and not failed_retry)
+                    or stamp is None or stamp.timestamp() > now):
+                complete = False
+                continue
+            unknown = (unknown or failed_retry or round_unknown(prior_rounds, group, offer.account, row, index=prior_index)
+                       or round_unknown(prior_rounds, pool_group, offer.account, row, index=prior_index))
             due = stamp.timestamp() + RECHECK_SECONDS
+            cohort[offer.account] = due
             checks[offer.account] = min(checks.get(offer.account, due), due)
+        if groups_out is not None and complete and cohort and request.bound_account in cohort:
+            # All of these peers were verified by the existing program sweep.
+            # Other programs with a different original binding share this
+            # exact model and eligible account pool; strict non-program bound
+            # work keeps its own group and is never granted a different turn.
+            old = groups_out.get(group)
+            entry = groups_out.setdefault(pool_group, {"deadlines": {}, "refs": [], "handled": []})
+            entry["deadlines"].update(cohort)
+            if request.ref not in entry.setdefault("handled", []):
+                entry["handled"].append(request.ref)
+            if old is not None:
+                moved = [ref for ref in old["refs"] if (ref.kind, ref.owner, ref.request_id) in eligible]
+                old["refs"] = [ref for ref in old["refs"] if ref not in moved]
+                moved_handled = [ref for ref in old.get("handled", [])
+                                 if (ref.kind, ref.owner, ref.request_id) in eligible]
+                old["handled"] = [ref for ref in old.get("handled", []) if ref not in moved_handled]
+                entry["handled"].extend(ref for ref in moved_handled if ref not in entry["handled"])
+                entry["refs"].extend(ref for ref in moved if ref not in entry["refs"])
+                other = any(r.route == "chat" and (r.model, r.operation, r.bound_account) == group
+                            and (r.ref.kind, r.ref.owner, r.ref.request_id) not in eligible
+                            for r in snapshot.requests)
+                if not other:
+                    groups_out.pop(group, None)
+            if unknown:
+                if waits is not None:
+                    for ref in entry["refs"]:
+                        waits.pop(ref, None)
+                entry["refs"] = []
 
 
 def _rejected_screen(text, key, state, old):
