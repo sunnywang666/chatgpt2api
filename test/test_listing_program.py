@@ -5184,7 +5184,30 @@ def test_only_one_missing_judgment_is_sent_after_restart_even_if_answer_still_in
         lambda *_: {"state":"next", "step":{"stage":"diagnose", "stepId":"source-facts:clarify", "images":[]}})
 
 
-@pytest.mark.parametrize("prior", ["paused", "timeout", "busy"])
+def _local_rule_reply(monkeypatch, prefix, length):
+    import socket
+
+    client, peer = socket.socketpair()
+    with client, peer, monkeypatch.context() as patch:
+        patch.setattr(program._PrivateRulesConnection, "connect", lambda conn: setattr(conn, "sock", client))
+        peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                     + str(length).encode() + b"\r\n\r\n" + prefix)
+        peer.shutdown(socket.SHUT_WR)
+        return program.local_rules("next", {})
+
+
+def test_complete_invalid_and_oversized_rules_are_not_connection_retries(monkeypatch):
+    import json
+
+    with pytest.raises(json.JSONDecodeError):
+        _local_rule_reply(monkeypatch, b"{", 1)
+    with pytest.raises(WorkLifecycleError) as error:
+        _local_rule_reply(monkeypatch, b"{}", program._MAX_REPLY + 1)
+    assert error.value.code == "LISTING_CALCULATOR_REPLY_INVALID"
+    assert _local_rule_reply(monkeypatch, b"{}", 2) == {}
+
+
+@pytest.mark.parametrize("prior", ["paused", "timeout", "busy", "headers", "partial", "short_json"])
 def test_original_question_survives_pause_or_transient_rule_read_without_resending(runtime, monkeypatch, prior):
     import threading
     import time
@@ -5210,6 +5233,9 @@ def test_original_question_survives_pause_or_transient_rule_read_without_resendi
         if len(observed) == 1 and prior != "paused":
             if prior == "busy":
                 raise program.sqlite3.OperationalError("database is locked")
+            if prior != "timeout":
+                prefix = {"headers": b"", "partial": b'{"state":', "short_json": b"{}"}[prior]
+                return _local_rule_reply(monkeypatch, prefix, 40)
             raise TimeoutError()
         return _ask_missing_evidence(action, body)
 

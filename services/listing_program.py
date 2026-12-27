@@ -2820,7 +2820,11 @@ def local_rules(action, payload):
         response = connection.getresponse()
         _require(response.status == 200 and response.getheader("Content-Type") == "application/json",
                  "LISTING_CALCULATOR_UNAVAILABLE")
-        data = response.read(_MAX_REPLY + 1)
+        # A sized read can silently return a prefix on EOF. For a bounded
+        # Content-Length, let http.client raise IncompleteRead so the existing
+        # probe retries this local calculation with the same saved replies.
+        _require(response.length is None or response.length <= _MAX_REPLY, "LISTING_CALCULATOR_REPLY_INVALID")
+        data = response.read() if response.length is not None else response.read(_MAX_REPLY + 1)
         _require(len(data) <= _MAX_REPLY and data, "LISTING_CALCULATOR_REPLY_INVALID")
         decoded = json.loads(data)
         _require(type(decoded) is dict)
