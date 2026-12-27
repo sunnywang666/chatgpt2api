@@ -2954,7 +2954,7 @@ def image_follows_saved_empty_retry(store, db, owner, image, original, now):
             return False
         if chain:
             previous = chain[-1][1]
-            if (not saved_text_terminal_kind(previous, now)
+            if (not saved_text_terminal_kind(previous, now, saved_successor=row.get("status") == "succeeded")
                     or not TextTaskService._strict_successor_sequence(previous, row)
                     or not isinstance(row.get("_confirmed_terminal_successor"), dict)
                     or row.get("_supersedes_input_hash") != row["_confirmed_terminal_successor"].get("previous_input_hash")
@@ -4737,6 +4737,17 @@ class ProductWorkService:
               adopted_recognition_rejections=None, failed_review_resume=None, failed_copy_result=None):
         return self._close(identity, product_ref, results_saved, outcome, expected_version,
                            adopted_recognition_rejections, failed_review_resume, failed_copy_result)
+
+    def deliver(self, identity, **request):
+        from services.listing_delivery import release_work_material
+        try:
+            return release_work_material(self, identity, **request)
+        except WorkLifecycleError:
+            raise
+        except BlockingIOError:
+            raise WorkLifecycleError("LISTING_DELIVERY_BUSY", 503) from None
+        except (OSError, ValueError, KeyError, TypeError):
+            raise WorkLifecycleError("LISTING_DELIVERY_INPUT_REQUIRED") from None
 
     def _close(self, identity, product_ref, results_saved=True, outcome="completed", expected_version=None,
                adopted_recognition_rejections=None, failed_review_resume=None, failed_copy_result=None,

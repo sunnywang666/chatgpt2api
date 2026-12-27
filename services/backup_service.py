@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 import threading
 from datetime import UTC, datetime
+from contextlib import nullcontext
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
@@ -638,7 +639,10 @@ class BackupService:
                 path = DATA_DIR / "text_tasks.sqlite3"
                 if path.exists():
                     store = TaskStore(path)
-                    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as source, sqlite3.connect(":memory:") as copy:
+                    # Hold the existing shared directory lock while taking the
+                    # receipt snapshot and its files; retirement takes the exclusive lock.
+                    files = store.input_directory() if store.input_dir.exists() else nullcontext()
+                    with files, sqlite3.connect(f"file:{path}?mode=ro", uri=True) as source, sqlite3.connect(":memory:") as copy:
                         source.backup(copy)
                         self._add_bytes_to_archive(archive, "data/text_tasks.sqlite3", copy.serialize(), mode=0o600)
                         included = set()
@@ -649,23 +653,73 @@ class BackupService:
                                                            stream.read(), mode=0o600)
                                 included.add(name)
 
-                        def add_input(name):
-                            if name and name not in included:
+                        retired = {}
+
+                        def add_input(name, owner=None, key=None, *, plan=False, identity=None, dependency=None):
+                            if not name or name in included:
+                                return
+                            try:
                                 store.load_input(name, snapshot=add_file)
+                            except FileNotFoundError:
+                                # A missing dependency of a compact input is never
+                                # excused merely because the outer file was retired.
+                                if os.path.lexists(store.input_dir / name) or not owner or not key:
+                                    raise
+                                from services.listing_media import backup_retired_files
+                                if (owner, key) not in retired:
+                                    retired[owner, key] = backup_retired_files(store, copy, owner, key)
+                                allowed = retired[owner, key][1 if plan else 0]
+                                if dependency is not None:
+                                    from services.product_work import _claims
+                                    parent = store.runtime(copy, key) or {}
+                                    members = parent.get('members') or []
+                                    member = any((m.get('kind'), m.get('owner'), m.get('request_id')) == identity
+                                                 for m in members if isinstance(m, dict))
+                                    if (not member or dependency.get('status') not in
+                                            ('succeeded', 'success', 'failed', 'error', 'cancelled')
+                                            or dependency.get('upstream_outcome') == 'unknown'
+                                            or dependency.get('upstream_unfinished') is not False
+                                            or _claims(dependency) or parent.get('state') not in ('completed', 'failed')
+                                            or parent.get('state') == 'failed' and not parent.get('material_released')
+                                            or isinstance(dependency.get('_completion'), dict)
+                                            and dependency['_completion'].get('state') not in ('completed', 'result_ready')):
+                                        raise
+                                if (name not in allowed or
+                                        (not plan and dependency is None and allowed[name] != identity)):
+                                    raise
 
                         # The plan can exist before its first request. The
                         # other artifacts belong to the same SQLite snapshot.
-                        for raw, in copy.execute("SELECT value FROM task_runtime WHERE name GLOB 'listing_program:*'"):
+                        for name, raw in copy.execute("SELECT name,value FROM task_runtime WHERE name GLOB 'listing_program:*'"):
                             plan = json.loads(raw)
+                            owner, key = plan.get("owner"), name[len("listing_program:"):]
                             for field in ("input", "market", "output"):
-                                add_input(plan.get(field))
-                            add_input(plan.get("previous_procurement", {}).get("output"))
-                            add_input(plan.get("previous_content", {}).get("output"))
+                                add_input(plan.get(field), owner, key, plan=True)
+                            add_input(plan.get("previous_procurement", {}).get("output"), owner, key, plan=True)
+                            add_input(plan.get("previous_clarification", {}).get("output"), owner, key, plan=True)
+                            add_input(plan.get("previous_content", {}).get("output"), owner, key, plan=True)
                             for turn in plan.get("turns", []):
-                                add_input(turn.get("descriptor"))
-                                add_input(turn.get("rendered"))
-                        for _, _, _, receipt in store.receipts(copy):
-                            add_input(receipt.get("_input_ref"))
+                                add_input(turn.get("descriptor"), owner, key, plan=True)
+                                add_input(turn.get("rendered"), owner, key, plan=True)
+                        for raw, in copy.execute("SELECT value FROM task_runtime WHERE name GLOB 'original_procurement:*'"):
+                            permit = json.loads(raw)
+                            if permit.get('state') == 'reviewed':
+                                # ``input`` is a request signature, not a file.
+                                add_input(permit.get('anchor_input'))
+                        for kind, owner, rid, receipt in store.receipts(copy):
+                            add_input(receipt.get("_input_ref"), owner, receipt.get("_product_work_key"),
+                                      identity=(kind, owner, rid))
+                            for field in ('_completion', '_retired_image_reservation'):
+                                nested = receipt.get(field)
+                                if isinstance(nested, dict) and nested.get('prepared_input'):
+                                    add_input(nested['prepared_input'], owner, receipt.get('_product_work_key'),
+                                              identity=(kind, owner, rid), dependency=receipt)
+                            pending = receipt.get("_pending_image_output")
+                            if isinstance(pending, dict) and pending.get("output_ref"):
+                                name = pending["output_ref"]
+                                with store.output_file(name) as handle:
+                                    payload = handle.read()
+                                self._add_bytes_to_archive(archive, "data/" + store.input_dir.name + "/" + name, payload, mode=0o600)
                             name = receipt.get("_wire_output")
                             if name:
                                 with store.output_file(name) as handle:

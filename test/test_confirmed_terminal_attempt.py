@@ -2244,3 +2244,97 @@ def test_image_guard_rechecks_empty_reply_chain_at_send(listing, monkeypatch, tm
         claim.before_send_with_marker()
     with store.connect() as db:
         assert store.read_receipt(db, "image", "admin", "next-image")["_submission_started"] is False
+
+
+def _failed_read_after_terminal(root):
+    end = root["_turn_end_evidence"]
+    root.update(recovery_reason=None, recovery_error_code="RECOVERY_READ_FAILED",
+                recovery_phase="conversation_detail", recovery_requires_new_conversation=False,
+                upstream_outcome="unknown", upstream_unfinished=False,
+                _empty_reply_evidence={**end, "observed_at": end["observed_at"] + 0.00004,
+                                       "retry_parent_message_id": "retry-parent"})
+
+
+def test_saved_empty_after_read_failure_claims_original_image_once(listing, monkeypatch, tmp_path):
+    from services import product_work
+    from services.request_context import AdmissionLost
+
+    text, _, clock, _ = listing
+    blocked, child = _image_after_empty_reply(listing, monkeypatch, tmp_path)
+    with monkeypatch.context() as prior:
+        prior.setattr(product_work, "image_follows_saved_empty_retry", lambda *args: False)
+        with pytest.raises(AdmissionLost, match="conversation is occupied"):
+            blocked.before_send_with_marker()
+    with text.store.transaction() as db:
+        root = text.store.read_receipt(db, "text", "admin", "original")
+        _failed_read_after_terminal(root)
+        text.store.write_receipt(db, "text", "admin", "original", root)
+        before = text.store.read_receipt(db, "text", "admin", child)
+        assert before["status"] == "succeeded"
+    clock.now += 2
+    claim = text.admission.claim_next()
+    assert claim and claim.request_id == "next-image"
+    claim.before_send_with_marker()
+    with text.store.connect() as db:
+        assert text.store.read_receipt(db, "text", "admin", child) == before
+        assert text.store.read_receipt(db, "text", "admin", "original") == root
+        image = text.store.read_receipt(db, "image", "admin", "next-image")
+        assert sum(t["stage"] == "send_call_started" for t in image["_execution_timeline"]) == 1
+    with pytest.raises(AdmissionLost):
+        claim.before_send_with_marker()
+
+
+@pytest.mark.parametrize("change", [
+    "source", "work", "public", "other_error", "read_phase", "nonempty", "reason", "changed_chat",
+    "empty_absent", "empty_other", "end_other", "bad_request", "future", "paused", "unfinished",
+    "new_chat", "live_reader", "live_send", "nontext", "expired_parent", "old_output",
+])
+def test_saved_empty_after_read_failure_requires_both_exact_proofs(change):
+    root = dict(receipt(), _source="internal:listing", _product_work_key="key",
+                _product_work={"product_ref": "product", "step_ref": "review"})
+    _failed_read_after_terminal(root)
+    assert not saved_text_terminal_kind(root, 101)
+    assert saved_text_terminal_kind(root, 101, saved_successor=True) == "terminal_empty"
+    if change == "source":
+        root["_source"] = "other"
+    elif change == "work":
+        root.pop("_product_work_key")
+    elif change == "public":
+        root["_public_session_ref"] = "other"
+    elif change == "other_error":
+        root["recovery_error_code"] = "RECOVERY_INVALID_RESULT"
+    elif change == "read_phase":
+        root["recovery_phase"] = "submission"
+    elif change == "nonempty":
+        root["content"] = "saved"
+    elif change == "reason":
+        root["recovery_reason"] = "REQUEST_RESULT_NOT_FOUND"
+    elif change == "changed_chat":
+        root["_empty_reply_evidence"]["conversation_id"] = "other"
+    elif change == "empty_absent":
+        root.pop("_empty_reply_evidence")
+    elif change == "empty_other":
+        root["_empty_reply_evidence"]["final_message_id"] = "other"
+    elif change == "end_other":
+        root["_turn_end_evidence"]["final_message_id"] = "other"
+    elif change == "bad_request":
+        root["_empty_reply_evidence"]["request_message_id"] = "other"
+    elif change == "future":
+        root["_empty_reply_evidence"]["observed_at"] = 103
+    elif change == "paused":
+        root["_recovery_paused"] = True
+    elif change == "unfinished":
+        root["upstream_unfinished"] = True
+    elif change == "new_chat":
+        root["recovery_requires_new_conversation"] = True
+    elif change == "live_reader":
+        root["recovery_claim_id"] = "reader"
+    elif change == "live_send":
+        root["_turn_reserved"] = True
+    elif change == "nontext":
+        root["result"] = {"type": "non_text"}
+    elif change == "expired_parent":
+        root["_empty_reply_evidence"]["retry_parent_message_id"] = "request"
+    elif change == "old_output":
+        root["upstream_outcome"] = "completed"
+    assert not saved_text_terminal_kind(root, 101, saved_successor=True)

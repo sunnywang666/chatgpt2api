@@ -784,3 +784,28 @@ def test_other_account_states_are_not_misclassified_as_expired_authorization(run
     service.update("text", {"id": "one"}, row["request_id"], "completed", True)
     assert service.process_one()
     assert calls == [("one", row["request_id"], True)]
+
+
+def test_idle_archive_claim_checks_pending_rows_without_visiting_finished_work(runtime, monkeypatch):
+    service, store, clock, calls, _, add = runtime
+    first = add("A-1")
+    service.update("text", {"id": "one"}, "A-1", "completed", True)
+    with store.transaction() as db:
+        row = store.runtime(db, first["_work_key"])
+        row["archive"]["next_at"] = clock[0] + 60
+        store.set_runtime(db, row["key"], row)
+        db.executemany("INSERT INTO task_runtime VALUES(?,?)",
+                       ((f"work:old{i}", '{"archive":{"status":"confirmed"}}') for i in range(3000)))
+
+    ticks, connect = [], store._connect
+    def measured(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_progress_handler(lambda: ticks.append(1), 100)
+        return db
+    monkeypatch.setattr(store, "_connect", measured)
+    assert not service.process_one()
+    assert len(ticks) < 20
+    assert calls == []
+    clock[0] += 60
+    assert service.process_one()
+    assert len(calls) == 1

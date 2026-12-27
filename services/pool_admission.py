@@ -489,7 +489,9 @@ def _image_follows_completed_text(store, db, owner, image, original, now):
     """Allow this image to use its completed replacement's exact final cursor."""
     from services.text_task_service import TextTaskService as Text
 
-    if original.get("recovery_reason") == "REQUEST_RESULT_TERMINAL_EMPTY":
+    from services.confirmed_terminal_attempt import saved_text_terminal_kind
+    if (original.get("recovery_reason") == "REQUEST_RESULT_TERMINAL_EMPTY"
+            or saved_text_terminal_kind(original, now, saved_successor=True)):
         return product_work.image_follows_saved_empty_retry(store, db, owner, image, original, now)
     product = image.get("_product_work_key")
     ended = original.get("_result_wait_ended_at")

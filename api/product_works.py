@@ -185,6 +185,17 @@ class CloseProductWork(BaseModel):
         return value
 
 
+class DeliveredProductWork(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    product_ref: str = Field(min_length=1, max_length=200)
+    expected_version: int = Field(ge=1)
+    fairness: ProductFairnessInput
+    state: Literal["completed", "skipped"]
+    originals: list[str] = Field(max_length=100)
+    skip_reason: Literal["DIRECT_LISTING_MAIN_IMAGE_REVIEW_REPAIR_EXHAUSTED"] | None = None
+    review_request_ids: list[str] | None = Field(default=None, max_length=100)
+
+
 class ResumeProductWork(BaseModel):
     model_config = ConfigDict(extra="forbid")
     product_ref: str = Field(strict=True, min_length=1, max_length=200)
@@ -559,6 +570,11 @@ def create_router():
                             adopted_recognition_rejections=(
                                 [item.model_dump() for item in body.adopted_recognition_rejections]
                                 if body.adopted_recognition_rejections is not None else None))
+
+    @router.post("/api/product-works/delivered")
+    async def delivered(body: DeliveredProductWork, request: Request, response: Response,
+                        authorization: str | None = Header(default=None)):
+        return await invoke(request, authorization, response, "deliver", **body.model_dump())
 
     @router.post("/api/product-works/cancel-step")
     async def cancel_step(body: CancelUnsentTextStep, request: Request, response: Response,
