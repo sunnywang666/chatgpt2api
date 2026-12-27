@@ -4293,9 +4293,13 @@ class ProductWorkService:
             waived.update(_failed_reconciled_no_final_waivers(
                 self.store, db, parent, members, float(self.clock())))
         from services.confirmed_terminal_attempt import confirmed_chain_resolution, late_original_waivers
+        retired_inputs = None
+        if outcome == "completed" and parent.get("material_released") is True:
+            from services.listing_delivery import retired_text_inputs
+            retired_inputs = retired_text_inputs(parent)
         confirmed_waived, confirmed_exhausted = confirmed_chain_resolution(
             self.store, db, parent, members, float(self.clock()),
-            allow_bounded_exhausted=outcome == "failed")
+            allow_bounded_exhausted=outcome == "failed", retired_text_inputs=retired_inputs)
         waived.update(confirmed_waived)
         waived.update(late_original_waivers(self.store, db, parent, members, float(self.clock()))[0])
         if parent.get("_listing_program"):

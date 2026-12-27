@@ -175,21 +175,36 @@ def _matches_review_delivery(request, members):
             and all(m['step_ref'] == prefix + m['request_id'] for m in reviews))
 
 
-def retired_review_delivery(parent, members):
-    """Only a committed (or atomically committing) skip can outlive its reply bodies."""
+def _retired_work_delivery(parent):
+    """Only a committed (or atomically committing) delivery can outlive its inputs."""
     lifecycle = product_lifecycle(parent)
     delivery = parent.get('work_delivery')
     request = delivery.get('request') if isinstance(delivery, dict) else None
-    return (isinstance(request, dict) and lifecycle['material_released']
-            and parent.get('state') == parent.get('outcome') == 'failed'
+    if (isinstance(request, dict) and lifecycle['material_released']
             and parent.get('source') == 'internal:listing' and not parent.get('_listing_program')
             and not parent.get('_listing_series') and lifecycle['answers_saved']
             and lifecycle['conversation_closed']
             and request.get('product_ref') == parent['product_ref']
             and request.get('fairness') == parent['fairness']
             and type(request.get('expected_version')) is int
-            and request['expected_version'] == parent.get('version', 1)
-            and _matches_review_delivery(request, members))
+            and request['expected_version'] == parent.get('version', 1)):
+        return delivery
+    return None
+
+
+def retired_review_delivery(parent, members):
+    delivery = _retired_work_delivery(parent)
+    return bool(delivery and parent.get('state') == parent.get('outcome') == 'failed'
+                and _matches_review_delivery(delivery['request'], members))
+
+
+def retired_text_inputs(parent):
+    delivery = _retired_work_delivery(parent)
+    if (delivery and parent.get('state') == parent.get('outcome') == 'completed'
+            and delivery['request'].get('state') == 'completed' and delivery['request'].get('originals')
+            and isinstance(delivery.get('retired_inputs'), dict)):
+        return delivery['retired_inputs']
+    return None
 
 
 def _bound_work(service, db, identity, request):
@@ -214,13 +229,27 @@ def _bound_work(service, db, identity, request):
         return parent, None
     _check(not parent.get('material_released'))
     members = service._members(db, parent)
-    _check(all(not _claims(row) and row.get('status') in ('succeeded', 'success', 'failed', 'error', 'cancelled')
-               and row.get('upstream_outcome') != 'unknown'
-               # A fully saved text reply may omit this optional flag. Only
-               # the same session's actual result can establish completion.
-               and (row.get('upstream_unfinished') is False
-                    or member['kind'] == 'text' and 'upstream_unfinished' not in row
-                    and _saved_current_session_result(row))
+    confirmed = set()
+    if request['state'] == 'completed' and any(m['kind'] == 'text' and r.get('status') == 'unknown'
+                                               for m, r in members):
+        from services.confirmed_terminal_attempt import confirmed_chain_resolution
+        confirmed, exhausted = confirmed_chain_resolution(service.store, db, parent, members, float(service.clock()))
+        _check(not exhausted)
+
+    def finished(member, row):
+        if (member['kind'] == 'text' and member['request_id'] in confirmed
+                and row.get('status') == row.get('upstream_outcome') == 'unknown'):
+            from services.confirmed_terminal_attempt import saved_text_terminal_kind
+            return saved_text_terminal_kind(row, float(service.clock()), saved_successor=True) is not None
+        # A fully saved text reply may omit this optional flag. Only the
+        # same session's actual result can establish completion.
+        return (not _claims(row) and row.get('status') in ('succeeded', 'success', 'failed', 'error', 'cancelled')
+                and row.get('upstream_outcome') != 'unknown'
+                and (row.get('upstream_unfinished') is False
+                     or member['kind'] == 'text' and 'upstream_unfinished' not in row
+                     and _saved_current_session_result(row)))
+
+    _check(all(finished(member, row)
                and not any(row.get(k) for k in ('_recovery_paused', '_recovery_suppressed', '_send_hold',
                                                 '_pending_image_output', '_pending_image_result_ids'))
                and (not row.get('_completion') or isinstance(row['_completion'], dict)

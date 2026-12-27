@@ -531,3 +531,130 @@ def test_retirement_and_admission_do_not_revisit_completed_history(runtime):
         assert after == before
         # Allow different SQLite versions and plan setup, but no per-row walk.
         assert full_cost <= empty_cost + 10, (empty_cost, full_cost)
+
+
+def confirmed_text_delivery(runtime):
+    from services.confirmed_terminal_attempt import FIELD, text_body
+    from services.receipt_inputs import text_request_hash
+    from test.test_confirmed_terminal_attempt import receipt
+
+    service, lifecycle, store, now, _, _, add = runtime
+    add('image', kind='image', step='direct-listing.content.image:image',
+        upstream_unfinished=False, _executing=False, _turn_reserved=False,
+        upstream_outcome='generated', binding_status='bound', result_file_ids=['file'],
+        data=[{'b64_json':base64.b64encode(b'original-main').decode()}])
+    terminal = receipt()
+    terminal.pop('conversation_id')
+    add('original', step='copy', conversation='conversation', **terminal,
+        provider_account_identity='account', client_conversation_id='session', model='fixture-text',
+        _claim_id='ended-claim', _claim_until=99.0)
+    key = _key('internal:listing', 'owner', 'P')
+    with store.transaction() as db:
+        parent = store.runtime(db, key)
+        parent['fairness'] = FAIR
+        store.set_runtime(db, key, parent)
+        for member in parent['members']:
+            row = store.read_receipt(db, member['kind'], 'owner', member['request_id'])
+            row['_product_work']['fairness'] = FAIR
+            if member['kind'] == 'image':
+                attach_input(store, db, member, row)
+                continue
+            body = dict(client_request_id='original', client_conversation_id='session',
+                        conversation_id='conversation', provider_account_identity='account',
+                        provider_binding_id='binding', model='fixture-text', parent_message_id='prior',
+                        messages=[{'role':'user','content':'frozen'}], product_work=row['_product_work'])
+            digest = text_request_hash(body)
+            db.execute("UPDATE requests SET request_hash=? WHERE owner='owner' AND id='original'", (digest,))
+            row['_input_ref'] = store.save_input(body)
+            store.write_receipt(db, 'text', 'owner', 'original', row)
+        successor = text_body(store, db, 'owner', 'original', digest, 1, now[0], max_extra_requests=2)
+    rid = successor['client_request_id']
+    from services.product_work import ensure_product_work, record_slot
+    import json
+    with store.transaction() as db:
+        child = dict(request_id=rid, owner_id='owner', status='succeeded', upstream_outcome='completed',
+                     _source='internal:listing', _sequence=2, _input_ref=store.save_input(successor),
+                     _submission_started=True, _upstream_terminal=True, upstream_unfinished=False,
+                     _executing=False, _turn_reserved=False, _supersedes_request_id='original',
+                     _supersedes_input_hash=digest, _submission_parent_message_id=successor['parent_message_id'],
+                     provider_account_identity='account', provider_binding_id='binding',
+                     client_conversation_id='session', conversation_id='conversation', model='fixture-text',
+                     parent_message_id='answer', content='saved answer', **{FIELD: successor[FIELD]})
+        ensure_product_work(store, db, 'text', 'owner', rid, child, successor['product_work'],
+                            source='internal:listing')
+        db.execute('INSERT INTO requests VALUES(?,?,?,?)',
+                   ('owner', rid, text_request_hash(successor), json.dumps(child)))
+        record_slot(store, db, child)
+    service.close(IDENTITY, 'P', outcome='completed')
+    for _ in range(10):
+        if not lifecycle.process_one():
+            break
+    assert service.get(IDENTITY, 'P')['state'] == 'completed'
+    req = dict(product_ref='P', expected_version=1, fairness=FAIR, state='completed', originals=[SHA])
+    return service, store, key, req, rid
+
+
+def test_confirmed_text_delivery_retires_only_after_proven_saved_successor(runtime):
+    service, store, key, req, rid = confirmed_text_delivery(runtime)
+    with store.connect() as db:
+        old = store.read_receipt(db, 'text', 'owner', 'original')
+    assert service.deliver(IDENTITY, **req)['released']
+    assert service.deliver(IDENTITY, **req)['released']
+    with store.connect() as db:
+        parent = store.runtime(db, key)
+        assert store.read_receipt(db, 'text', 'owner', 'original') == old
+        assert 'content' not in store.read_receipt(db, 'text', 'owner', rid)
+        assert store.read_receipt(db, 'image', 'owner', 'image')['data'][0]['b64_json']
+        assert not service._reasons(db, parent, service._members(db, parent), 'completed')
+        assert 'pending' not in parent['work_delivery']
+        assert len(parent['work_delivery']['retired_inputs']) == 3
+        for name in parent['work_delivery']['retired_inputs']:
+            assert not (store.input_dir / name).exists()
+
+
+@pytest.mark.parametrize('target,change', [
+    ('original', {'_executing':True}),
+    ('original', {'_turn_reserved':True}),
+    ('original', {'_claim_until':2000.0}),
+    ('original', {'_turn_end_evidence':None}),
+    ('original', {'upstream_unfinished':True}),
+    ('original', {'_recovery_claim_id':'other'}),
+    ('child', {'content':' '}),
+    ('child', {'_confirmed_terminal_successor':{}}),
+    ('child', {'_supersedes_input_hash':'different'}),
+    ('child', {'provider_account_identity':'different'}),
+    ('child', {'_submission_parent_message_id':'different'}),
+])
+def test_confirmed_text_delivery_rejects_unproved_or_live_turns(runtime, target, change):
+    service, store, key, req, rid = confirmed_text_delivery(runtime)
+    with store.transaction() as db:
+        request_id = rid if target == 'child' else 'original'
+        row = store.read_receipt(db, 'text', 'owner', request_id)
+        row.update(change)
+        store.write_receipt(db, 'text', 'owner', request_id, row)
+        before = service._members(db, store.runtime(db, key))
+    with pytest.raises(WorkLifecycleError):
+        service.deliver(IDENTITY, **req)
+    with store.connect() as db:
+        parent = store.runtime(db, key)
+        assert not parent.get('material_released') and 'work_delivery' not in parent
+        assert service._members(db, parent) == before
+        assert all((store.input_dir / row['_input_ref']).is_file() for _, row in before)
+
+
+def test_confirmed_text_delivery_never_authorizes_another_turn_or_different_inputs(runtime):
+    from services.confirmed_terminal_attempt import text_body
+    from services.conversation_binding_service import ConversationBindingError
+    service, store, key, req, rid = confirmed_text_delivery(runtime)
+    with store.connect() as db:
+        digest = db.execute("SELECT request_hash FROM requests WHERE owner='owner' AND id='original'").fetchone()[0]
+        with pytest.raises(ConversationBindingError):
+            text_body(store, db, 'owner', 'original', digest, 1, 1000, max_extra_requests=2)
+    assert service.deliver(IDENTITY, **req)['released']
+    with store.connect() as db:
+        parent = store.runtime(db, key)
+        members = service._members(db, parent)
+        assert not service._reasons(db, parent, members, 'completed')
+        name = store.read_receipt(db, 'text', 'owner', rid)['_input_ref']
+        parent['work_delivery']['retired_inputs'][name][-1] = 'unrelated'
+        assert 'PRODUCT_WORK_TURN_UNFINISHED' in service._reasons(db, parent, members, 'completed')
