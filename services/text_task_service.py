@@ -5586,7 +5586,9 @@ class TextTaskService:
         if successor.get("_confirmed_terminal_successor") is not None:
             from services.confirmed_terminal_attempt import FIELD, saved_text_terminal_kind
             marker = successor[FIELD]
-            proof = saved_text_terminal_kind(previous or {}, time.time())
+            proof = saved_text_terminal_kind(previous or {}, time.time(), saved_successor=(
+                successor.get("status") == "succeeded" and successor.get("upstream_outcome") == "completed"
+                and successor.get("_submission_started") is True and successor.get("upstream_unfinished") is False))
             evidence = (previous or {}).get("_turn_end_evidence") or {}
             return bool(isinstance(marker, dict) and proof
                 and marker.get("previous_request_id") == previous.get("request_id")

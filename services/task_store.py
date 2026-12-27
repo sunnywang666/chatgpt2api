@@ -484,6 +484,20 @@ _CLAIM_METADATA = "CAST(json_remove(receipt,'$.content','$.data') AS TEXT)"
 # TEXT cast: a numeric lookalike must never match a real conversation ID.
 _CLAIM_STATUS = "CASE WHEN 1 THEN json_extract(receipt,'$.status') END"
 _CONVERSATION = "CASE WHEN 1 THEN json_extract(receipt,'$.conversation_id') END"
+# Reverse references must include every owner, status, and legacy spelling.
+# Keep predicates shared between the row-authorization check and its indexes.
+_WORK_INPUTS = {
+    'input': "json_extract(receipt,'$._input_ref')",
+    '_completion': "json_extract(receipt,'$._completion.prepared_input')",
+    '_retired_image_reservation': "json_extract(receipt,'$._retired_image_reservation.prepared_input')",
+}
+_OPEN_PRODUCT = ("name GLOB 'product_work:*' AND (json_extract(value,'$.state') IS NOT 'completed' "
+                 "OR json_extract(value,'$.slot_held') IS 1 OR json_extract(value,'$.admission_control.slot_held') IS 1 "
+                 "OR json_extract(value,'$.admission_control.state')='pausing')")
+# Match the old SQLite LIKE prefix including legacy mixed-case row names.
+_PENDING_ARCHIVE = ("lower(substr(name,1,5))='work:' AND "
+                    "json_extract(value,'$.archive.status') IN ('pending','unknown','running')")
+_REVIEWED_TICKET = "name GLOB 'original_procurement:*' AND json_extract(value,'$.state')='reviewed'"
 _SUCCESSOR_PARENT = "CASE WHEN 1 THEN json_extract(receipt,'$._supersedes_request_id') END"
 _SUCCESSOR_FALLBACK = "CASE WHEN 1 THEN json_extract(receipt,'$._codex_fallback_of') END"
 _PENDING_COMPLETION = ("CASE WHEN json_type(receipt,'$._completion')='object' AND "
@@ -518,6 +532,27 @@ _RECOVERY_TEXT = ("CASE WHEN json_extract(receipt,'$.status')='succeeded' AND "
                   "json_type(receipt,'$._terminal_empty_correction_of') IS NULL AND "
                   "json_type(receipt,'$._supersedes_request_id') IS NULL AND "
                   "json_type(receipt,'$._codex_fallback_of') IS NULL THEN 0 ELSE 1 END")
+# Derive only immutable, single-row facts at receipt write time. Live parents,
+# queued predecessors, owner scope and cross-session checks remain in the
+# planner's transaction. SQLite maintains this projection for raw writers too.
+_ADMISSION_COMMON = (
+    f"{_UNFINISHED}=1 OR {_PENDING_COMPLETION}=1 OR {_TURN_EVIDENCE}=1 OR {_CAPACITY_TRANSFER}=1 "
+    "OR json_extract(receipt,'$.upstream_outcome')='unknown' "
+    "OR json_type(receipt,'$._scheduling')='object' "
+    "OR json_type(receipt,'$._turn_reserved') NOT IN ('false','null') "
+    "OR json_type(receipt,'$._executing') NOT IN ('false','null') "
+    "OR json_type(receipt,'$._work_key')='text' "
+    "OR json_extract(receipt,'$.recovery_claim_id') IS NOT NULL "
+    "OR json_extract(receipt,'$._recovery_claim_id') IS NOT NULL "
+    "OR (json_extract(receipt,'$._claim_id') IS NOT NULL AND ("
+    "json_type(receipt,'$._executing') IS NOT 'false' OR json_type(receipt,'$._turn_reserved') IS NOT 'false'))")
+_ADMISSION_TEXT = (f"CASE WHEN {_RECOVERY_TEXT}=1 OR {_ADMISSION_COMMON} "
+                   "OR json_type(receipt,'$.continue_before_queued_image_id')='text' "
+                   "OR json_type(receipt,'$._gallery_recognition') IS NOT NULL THEN 1 ELSE 0 END")
+_ADMISSION_IMAGE = (f"CASE WHEN {_CLAIM_STATUS} IS NOT 'success' OR {_ADMISSION_COMMON} "
+                    "OR json_type(receipt,'$._image_thread')='object' "
+                    "OR json_type(receipt,'$._completion')='object' THEN 1 ELSE 0 END")
+_PRODUCT_KEY = "CASE WHEN 1 THEN json_extract(receipt,'$._product_work_key') END"
 _CONTENT_TYPE = "json_type(receipt,'$.content')"
 _DATA_TYPE = "json_type(receipt,'$.data')"
 
@@ -1031,6 +1066,23 @@ class TaskStore:
                             f"ON {table}(json_extract(receipt,'$.conversation_id')) "
                             "WHERE json_type(receipt,'$._product_work_key') IS NOT NULL "
                             "AND json_type(receipt,'$._product_work_key') != 'null'")
+                    # Successors are addressed by (owner, parent), not by
+                    # status. Keep ordinary receipts out of these two indexes.
+                    for suffix, field in (("parent", _SUCCESSOR_PARENT), ("fallback", _SUCCESSOR_FALLBACK)):
+                        db.execute(f"CREATE INDEX IF NOT EXISTS requests_successor_{suffix} "
+                                   f"ON requests(owner,{field},id) WHERE {field} IS NOT NULL")
+                    # Keep completed work out of the claim path. The input check
+                    # runs again inside the writer to catch new, concurrent references.
+                    db.execute(f"CREATE INDEX IF NOT EXISTS task_runtime_pending_archive "
+                               f"ON task_runtime(name) WHERE {_PENDING_ARCHIVE}")
+                    db.execute(f"CREATE INDEX IF NOT EXISTS task_runtime_open_product "
+                               f"ON task_runtime(name) WHERE {_OPEN_PRODUCT}")
+                    db.execute(f"CREATE INDEX IF NOT EXISTS task_runtime_reviewed_anchor "
+                               f"ON task_runtime(json_extract(value,'$.anchor_input')) WHERE {_REVIEWED_TICKET}")
+                    for table in ("requests", "image_requests"):
+                        for field, expr in _WORK_INPUTS.items():
+                            db.execute(f"CREATE INDEX IF NOT EXISTS {table}_by_{field.lstrip('_')} "
+                                       f"ON {table}({expr}) WHERE {expr} IS NOT NULL")
                     # An all-receipt covering expression index stores the
                     # scheduling projection of every canonical receipt.  Raw
                     # SQL writers stay lossless: SQLite updates this index as
@@ -1042,7 +1094,8 @@ class TaskStore:
                                   _CAPACITY_TRANSFER, _CONVERSATION]
                         if table == "requests":
                             fields.extend((_TURN_CORRECTION, _SUCCESSOR_PARENT, _SUCCESSOR_FALLBACK, _RECOVERY_TEXT))
-                        fields.extend((_TURN_EVIDENCE, _CONTENT_TYPE, _DATA_TYPE, _CLAIM_METADATA))
+                        admission = _ADMISSION_TEXT if table == "requests" else _ADMISSION_IMAGE
+                        fields.extend((_TURN_EVIDENCE, admission, _PRODUCT_KEY, _CONTENT_TYPE, _DATA_TYPE, _CLAIM_METADATA))
                         definition = f"CREATE INDEX {index} ON {table}({','.join(fields)})"
                         existing = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (index,)).fetchone()
                         if existing is not None and existing[0] != definition:
@@ -1564,21 +1617,19 @@ class TaskStore:
 
     @staticmethod
     def text_successors(db, owner, original_id, *, include_fallback=False, with_receipts=False, exclude_id=None):
-        # Match against the existing expression index, including finished
-        # children. Only read the stored bodies of the matching children.
-        match = f"{_SUCCESSOR_PARENT}=?"
-        args = [owner, original_id]
-        if include_fallback:
-            match = f"({match} OR {_SUCCESSOR_FALLBACK}=?)"
-            args.append(original_id)
-        if exclude_id is not None:
-            match += " AND id<>?"
-            args.append(exclude_id)
-        source = f"FROM requests INDEXED BY requests_claim_receipt_projection WHERE owner=? AND {match}"
-        if with_receipts:
-            return db.execute(f"SELECT id,request_hash,receipt FROM requests WHERE rowid IN (SELECT rowid {source})",
-                              args)
-        return db.execute(f"SELECT id {source}", args)
+        # SQLite may choose the owner prefix of the primary key for an OR.
+        # Give both lookups a point seek and deduplicate a child with both pointers.
+        fields = (_SUCCESSOR_PARENT, _SUCCESSOR_FALLBACK) if include_fallback else (_SUCCESSOR_PARENT,)
+        args, lookups = [], []
+        for field in fields:
+            lookup = f"SELECT rowid FROM requests WHERE owner=? AND {field}=?"
+            args.extend((owner, original_id))
+            if exclude_id is not None:
+                lookup += " AND id<>?"
+                args.append(exclude_id)
+            lookups.append(lookup)
+        names = "id,request_hash,receipt" if with_receipts else "id"
+        return db.execute(f"SELECT {names} FROM requests WHERE rowid IN ({' UNION '.join(lookups)})", args)
 
     @staticmethod
     def queued_image_continuations(db, owner, image_id):
@@ -1633,10 +1684,7 @@ class TaskStore:
         """Retain controls and every open parent, even with no runnable member."""
         # A formerly completed parent can still own a place or have a pending
         # pause. Neither condition can be inferred from the queue alone.
-        sql = ("SELECT rowid,name,value FROM task_runtime WHERE name GLOB 'product_work:*' "
-               "AND (json_extract(value,'$.state') IS NOT 'completed' "
-               "OR json_extract(value,'$.slot_held') IS 1 OR json_extract(value,'$.admission_control.slot_held') IS 1 "
-               "OR json_extract(value,'$.admission_control.state')='pausing')")
+        sql = f"SELECT rowid,name,value FROM task_runtime WHERE {_OPEN_PRODUCT}"
         return {key: json.loads(value) for _, key, value in
                 cls._dashboard_rows(db, sql, (), "rid,name,value")}
 
@@ -1652,17 +1700,6 @@ class TaskStore:
         meta = _CLAIM_METADATA
         # These expressions already have covering indexes. Do not read the
         # original input or image to test a status, parent or handoff.
-        common = (f"{_UNFINISHED}=1 OR {_PENDING_COMPLETION}=1 OR {_TURN_EVIDENCE}=1 "
-                  f"OR {_CAPACITY_TRANSFER}=1 OR json_extract({meta},'$.upstream_outcome')='unknown' "
-                  f"OR json_type({meta},'$._scheduling')='object' "
-                  f"OR json_type({meta},'$._turn_reserved') NOT IN ('false','null') "
-                  f"OR json_type({meta},'$._executing') NOT IN ('false','null') "
-                  f"OR json_type({meta},'$._work_key')='text' "
-                  f"OR json_extract({meta},'$.recovery_claim_id') IS NOT NULL "
-                  f"OR json_extract({meta},'$._recovery_claim_id') IS NOT NULL "
-                  f"OR (json_extract({meta},'$._claim_id') IS NOT NULL AND ("
-                  f"json_type({meta},'$._executing') IS NOT 'false' OR "
-                  f"json_type({meta},'$._turn_reserved') IS NOT 'false')) ")
         # A verified unsent preparation may be reassigned only if no other
         # work, including another owner's saved answer, uses its client session.
         # Keep *all* siblings when a turn can run, be recovered, hand off
@@ -1687,23 +1724,20 @@ class TaskStore:
                        f"INDEXED BY {table}_claim_receipt_projection WHERE {_CLAIM_STATUS} IN ({states}) LIMIT -1) "
                        f"SELECT json_group_array(json_extract(info,'$._product_work_key')) FROM scope {check}")
                 parents.update(key for key in json.loads(db.execute(sql).fetchone()[0]) if isinstance(key, str))
-        for field, selected in (("_product_work_key", parents), ("client_conversation_id", sessions)):
+        common = ""
+        for field, selected in ((_PRODUCT_KEY, parents), (f"json_extract({meta},'$.client_conversation_id')", sessions)):
             if selected:
-                common += f"OR json_extract({meta},'$.{field}') IN (SELECT value FROM json_each(?)) "
+                common += f"OR {field} IN (SELECT value FROM json_each(?)) "
                 values.append(json.dumps(list(selected)))
         # Original public and completion references are exact owner/id pairs.
         # Include predecessors even when they finished after the discovery read.
-        text = (f" WHERE {_RECOVERY_TEXT}=1 OR {common}"
-                f"OR json_type({meta},'$.continue_before_queued_image_id')='text' "
-                f"OR json_type({meta},'$._gallery_recognition') IS NOT NULL "
+        text = (f" WHERE {_ADMISSION_TEXT}=1 {common}"
                 f"OR (owner,id) IN (SELECT owner,{_SUCCESSOR_PARENT} FROM requests "
-                f"INDEXED BY requests_claim_receipt_projection WHERE {_SUCCESSOR_PARENT} IS NOT NULL) ")
+                f"INDEXED BY requests_successor_parent WHERE {_SUCCESSOR_PARENT} IS NOT NULL) ")
         for field in ("_previous_request_id", "_completion_of"):
             text += (f"OR (owner,id) IN (SELECT owner,json_extract({meta},'$.{field}') FROM requests "
                      f"INDEXED BY requests_claim_receipt_projection WHERE {_CLAIM_STATUS}='queued') ")
-        image = (f" WHERE {_CLAIM_STATUS} IS NOT 'success' OR {common}"
-                 f"OR json_type({meta},'$._image_thread')='object' "
-                 f"OR json_type({meta},'$._completion')='object' ")
+        image = f" WHERE {_ADMISSION_IMAGE}=1 {common}"
         for field in ("_completion_of", "_image_thread.previous_task_id", "_image_thread.edit_source_task_id"):
             image += (f"OR task_key IN (SELECT json_extract({meta},'$.owner_id')||':'||"
                       f"json_extract({meta},'$.{field}') FROM image_requests "
@@ -1718,7 +1752,7 @@ class TaskStore:
         Never infer a missing hash from a receipt.
         """
         where = (f" WHERE {_RECOVERY_TEXT}=1 OR (owner,id) IN "
-                 f"(SELECT owner,{_SUCCESSOR_PARENT} FROM requests INDEXED BY requests_claim_receipt_projection "
+                 f"(SELECT owner,{_SUCCESSOR_PARENT} FROM requests INDEXED BY requests_successor_parent "
                  f"WHERE {_SUCCESSOR_PARENT} IS NOT NULL)")
         rows = self._projected_receipts(db, where, (), text_only=True, dashboard=True)
         parents = {(owner, parent) for _, owner, _, row in rows
@@ -1831,12 +1865,27 @@ class TaskStore:
         return self._projected_receipts(db, where, ())
 
     @staticmethod
-    def text_successor_links(db):
+    def text_successor_links(db, *, keys=None):
         # Same owner/parent predicates as the single-chain proof, including
         # terminal, wrong-conversation and fallback children. One row matching
         # both sides of the OR still counts only once.
         links = {}
         parent, fallback = _SUCCESSOR_PARENT, _SUCCESSOR_FALLBACK
+        if keys is not None:
+            keys = {(owner, rid) for owner, rid in keys if isinstance(owner, str) and isinstance(rid, str)}
+            if not keys:
+                return links
+            # Each exact original uses the existing partial index. Do not load
+            # successors for unrelated products or filter any child's status.
+            values = (json.dumps(sorted(keys)),)
+            for field, index in ((parent, "requests_successor_parent"),
+                                 (fallback, "requests_successor_fallback")):
+                sql = (f"SELECT json_extract(k.value,'$[0]'),json_extract(k.value,'$[1]'),r.id "
+                       f"FROM json_each(?) AS k CROSS JOIN requests AS r INDEXED BY {index} "
+                       f"WHERE r.owner=json_extract(k.value,'$[0]') AND {field}=json_extract(k.value,'$[1]')")
+                for owner, source, rid in db.execute(sql, values):
+                    links.setdefault((owner, source), set()).add(rid)
+            return links
         for owner, rid, primary, alternate in db.execute(
                 f"SELECT owner,id,{parent},{fallback} FROM requests INDEXED BY requests_claim_receipt_projection "
                 f"WHERE {parent} IS NOT NULL OR {fallback} IS NOT NULL"):

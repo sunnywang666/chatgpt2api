@@ -575,11 +575,18 @@ def test_trusted_registration_and_pure_get_keep_original_identity(h, monkeypatch
         assert db.execute("SELECT count(*) FROM requests").fetchone()[0] == 1
 
 
-def test_short_watch_wakes_do_not_repeat_legacy_all_account_refresh(monkeypatch):
+def test_short_watch_wakes_do_not_repeat_legacy_all_account_refresh(monkeypatch, tmp_path):
     from services.text_task_service import text_task_service
     calls = []
-    monkeypatch.setattr(support.account_service, "list_limited_tokens", lambda: [])
-    monkeypatch.setattr(support.account_service, "list_normal_tokens", lambda: ["one"])
+    # Supply real local candidates so test order cannot decide whether
+    # admission has already bound a watcher to the process-wide service.
+    accounts = AccountService(JSONStorageBackend(tmp_path / "accounts.json"))
+    accounts.add_accounts(["one", "depleted"])
+    accounts.update_account("depleted", {"limits_progress": [{"feature_name": "image_gen", "remaining": 0}]}, quiet=True)
+    accounts.bind_capacity_watcher(lambda: None, lambda _identity: True)
+    monkeypatch.setattr(support, "account_service", accounts)
+    monkeypatch.setattr(accounts, "list_limited_tokens", lambda: ["depleted"])
+    monkeypatch.setattr(accounts, "list_normal_tokens", lambda: ["one"])
     monkeypatch.setattr(support.account_service, "list_expiring_access_tokens", lambda: [])
     monkeypatch.setattr(support.account_service, "list_refresh_token_keepalive_tokens", lambda: [])
     refreshed = Event()
@@ -605,5 +612,5 @@ def test_short_watch_wakes_do_not_repeat_legacy_all_account_refresh(monkeypatch)
     worker = support.start_limited_account_watcher(ThreeTicks())
     worker.join(timeout=3)
     assert not worker.is_alive()
-    assert calls.count(("one",)) == 1
+    assert [call for call in calls if isinstance(call, tuple)] == [("one",)]
     assert calls.count("watch") == 3

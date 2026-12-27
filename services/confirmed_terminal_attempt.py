@@ -64,7 +64,7 @@ def _listing_end_flag(receipt: dict) -> bool:
                     "client_conversation_id", "provider_binding_id", "provider_account_identity")))
 
 
-def saved_text_terminal_kind(receipt: dict, now: float) -> str | None:
+def saved_text_terminal_kind(receipt: dict, now: float, *, saved_successor: bool = False) -> str | None:
     """Positive exact-turn terminal without usable text; never infer from age."""
     if (not isinstance(receipt, dict) or not _no_live_owner(receipt, now)
             or receipt.get("_route", "chat") != "chat"
@@ -90,6 +90,23 @@ def saved_text_terminal_kind(receipt: dict, now: float) -> str | None:
     if (receipt.get("status") == "unknown"
             and receipt.get("recovery_reason") == "REQUEST_RESULT_TERMINAL_EMPTY"):
         return "terminal_empty"
+    # A later unsuccessful conversation read records its own diagnostics and
+    # can clear recovery_reason. Only an already saved successor may use the
+    # two original per-message proofs. This cannot authorize a new retry.
+    if (not saved_successor or receipt.get("status") != "unknown"
+            or receipt.get("_source") != "internal:listing" or receipt.get("_public_session_ref")
+            or not receipt.get("_product_work_key") or not isinstance(receipt.get("_product_work"), dict)
+            or receipt.get("error_code") != "CONVERSATION_OUTCOME_UNKNOWN"
+            or receipt.get("upstream_outcome") != "unknown" or receipt.get("upstream_unfinished") is not False
+            or receipt.get("recovery_reason") is not None or receipt.get("recovery_requires_new_conversation") is not False
+            or receipt.get("recovery_phase") != "conversation_detail"
+            or receipt.get("recovery_error_code") != "RECOVERY_READ_FAILED"):
+        return None
+    from services.receipt_inputs import safe_empty_reply_evidence
+    empty = safe_empty_reply_evidence(receipt.get("_empty_reply_evidence"), receipt)
+    if (empty and empty["observed_at"] <= now
+            and empty["final_message_id"] == evidence["final_message_id"]):
+        return "terminal_empty"
     return None
 
 
@@ -110,7 +127,8 @@ def _saved_late_original(kind: str, receipt: dict, now: float) -> bool:
 
 def text_body(store, db, owner: str, root_id: str, root_hash: str,
               ordinal: int, now: float, *, max_extra_requests: int,
-              require_active: bool = True, allow_late_root_success: bool = False) -> dict:
+              require_active: bool = True, allow_late_root_success: bool = False,
+              saved_successor: bool = False) -> dict:
     """Rebuild the same frozen listing input under the current parent turn."""
     from services.conversation_binding_service import ConversationBindingError
     from services.product_work import admission_control
@@ -137,7 +155,7 @@ def text_body(store, db, owner: str, root_id: str, root_hash: str,
             or root.get("_forward_protocol") or root.get("_public_session_ref")
             or root.get("_completion") or root.get("_completion_of")
             or root.get("_supersedes_request_id")
-            or not (saved_text_terminal_kind(root, now) or allow_late_root_success
+            or not (saved_text_terminal_kind(root, now, saved_successor=saved_successor) or allow_late_root_success
                     and _saved_late_original("text", root, now))
             or not isinstance(product, dict) or not isinstance(parent, dict)
             or parent.get("owner") != owner or parent.get("source") != root["_source"]
@@ -198,7 +216,7 @@ def text_body(store, db, owner: str, root_id: str, root_hash: str,
                 or child.get("_source") != root["_source"]):
             reject()
         preceding, preceding_id, preceding_hash = child, child_id, row[0]
-    if (not (saved_text_terminal_kind(preceding, now) or allow_late_root_success
+    if (not (saved_text_terminal_kind(preceding, now, saved_successor=saved_successor) or allow_late_root_success
              and preceding_id == root_id and _saved_late_original("text", root, now))
             or any(not preceding.get(key) or preceding.get(key) != root.get(key)
                    for key in ("provider_binding_id", "provider_account_identity",
@@ -712,7 +730,7 @@ def confirmed_chain_resolution(store, db, parent: dict, members: list, now: floa
                 body = store.load_input(child["_input_ref"])
                 if kind == "text":
                     expected = text_body(store, db, owner, root_id, root_hash, ordinal, now,
-                        max_extra_requests=max_count, require_active=False)
+                        max_extra_requests=max_count, require_active=False, saved_successor=final_saved)
                     child_hash = db.execute("SELECT request_hash FROM requests WHERE owner=? AND id=?",
                         (owner, child_id)).fetchone()[0]
                     valid = (body == expected

@@ -2022,6 +2022,30 @@ class AdmissionTests(unittest.TestCase):
         self.assertTrue(self.read("text", "happy", "ready-to-send")["_submission_started"])
         self.assertEqual(self.read("image", "other-owner", "unrelated-active-image"), other)
 
+    def test_successor_seek_ignores_unrelated_archived_history_and_excludes_the_current_step(self):
+        with self.store.transaction() as db:
+            db.executemany("INSERT INTO requests VALUES(?,?,?,?)", (
+                ("our", "old-" + str(i), "h", json.dumps({"status": "succeeded",
+                 "_supersedes_request_id": "parent-" + str(i)})) for i in range(4096)))
+            for rid, owner, data in (("primary", "our", {"_supersedes_request_id": "root"}),
+                                     ("child", "our", {"_codex_fallback_of": "root"}),
+                                     ("both", "our", {"_supersedes_request_id": "root", "_codex_fallback_of": "root"}),
+                                     ("foreign", "other", {"_supersedes_request_id": "root"})):
+                db.execute("INSERT INTO requests VALUES(?,?,?,?)", (owner, rid, "hash-" + rid, json.dumps(data)))
+            statements = []
+            db.set_trace_callback(statements.append)
+            try:
+                rows = self.store.text_successors(db, "our", "root", include_fallback=True, exclude_id="primary")
+                self.assertCountEqual(list(rows), [("child",), ("both",)])
+                self.assertFalse(list(self.store.text_successors(db, "our", "missing")))
+            finally:
+                db.set_trace_callback(None)
+            steps = [row[3] for sql in statements for row in db.execute("EXPLAIN QUERY PLAN " + sql)]
+            for suffix in ("parent", "fallback"):
+                self.assertTrue(any("SEARCH" in op and "requests_successor_" + suffix in op
+                                    and "<expr>=?" in op for op in steps), steps)
+            self.assertFalse(any("SCAN requests" in op for op in steps), steps)
+
     def test_continuation_lookups_only_open_the_matching_full_receipts(self):
         with self.store.transaction() as db:
             for owner, rid, fields in (
@@ -3716,6 +3740,34 @@ class AdmissionTests(unittest.TestCase):
             self.assertEqual({rid for _, _, rid, _ in scoped} - ids,
                              {"other-session", "resume"} | {f"done-0-{t}" for t in range(10)})
             self.assertEqual(self.store.read_receipt(db, "text", "prior", "done-0-1")["content"], "retained")
+
+    def test_admission_projection_rechecks_raw_receipt_changes_and_live_parents(self):
+        # A plain SQL writer may add or clear a hold without changing status.
+        # Static evidence follows that write. Parent membership is resolved
+        # afresh, even if the receipt itself was not touched.
+        with self.store.transaction() as db:
+            for kind, rid in (("text", "t"), ("image", "i")):
+                row = {"owner_id": "other", "id": rid, "request_id": rid,
+                       "status": "succeeded" if kind == "text" else "success",
+                       "_product_work_key": "product_work:x", "_claim_id": "ended",
+                       "_executing": False, "_turn_reserved": False}
+                if kind == "text":
+                    db.execute("INSERT INTO requests VALUES(?,?,?,?)", ("other", rid, "hash", json.dumps(row)))
+                else:
+                    db.execute("INSERT INTO image_requests VALUES(?,?)", ("other:" + rid, json.dumps(row)))
+
+            def selected(parents=None):
+                return [rid for _, _, rid, _ in self.store.admission_receipts(db, parents or {})]
+
+            self.assertEqual(selected(), [])
+            self.assertEqual(selected({"product_work:x": {"state": "open"}}), ["t", "i"])
+            self.assertEqual(selected(), [])
+            for table in ("requests", "image_requests"):
+                db.execute(f"UPDATE {table} SET receipt=json_set(receipt,'$._executing',json('true'))")
+            self.assertEqual(selected(), ["t", "i"])
+            for table in ("requests", "image_requests"):
+                db.execute(f"UPDATE {table} SET receipt=json_set(receipt,'$._executing',json('false'))")
+            self.assertEqual(selected(), [])
 
     def test_admission_reads_live_siblings_original_cursors_and_uncertain_turns_from_indexes(self):
         with self.store.transaction() as db:

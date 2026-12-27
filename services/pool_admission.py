@@ -489,7 +489,9 @@ def _image_follows_completed_text(store, db, owner, image, original, now):
     """Allow this image to use its completed replacement's exact final cursor."""
     from services.text_task_service import TextTaskService as Text
 
-    if original.get("recovery_reason") == "REQUEST_RESULT_TERMINAL_EMPTY":
+    from services.confirmed_terminal_attempt import saved_text_terminal_kind
+    if (original.get("recovery_reason") == "REQUEST_RESULT_TERMINAL_EMPTY"
+            or saved_text_terminal_kind(original, now, saved_successor=True)):
         return product_work.image_follows_saved_empty_retry(store, db, owner, image, original, now)
     product = image.get("_product_work_key")
     ended = original.get("_result_wait_ended_at")
@@ -1663,6 +1665,7 @@ class PoolAdmission:
         # the current-vs-history priority again.
         self._recovery_fifo_scan = threading.local()
         self._event = threading.Event()
+        self._idle_empty = False  # advisory only; SQLite still owns every claim
         self._capacity_condition = threading.Condition()
         self._capacity_generation = 0
         self._stop = threading.Event()
@@ -1757,9 +1760,31 @@ class PoolAdmission:
         return not any(worker.is_alive() for worker in workers)
 
     def _loop(self):
+        # One read-only observer sees commits made by all SQLite connections.
+        # PRAGMA data_version does not hold an open read transaction.
+        try:
+            with self.store.connect() as observer:
+                self._loop_observing(observer)
+        except (sqlite3.Error, OSError) as exc:
+            if self._stop.is_set():
+                return
+            logger.warning({"event": "task_admission_unavailable", "layer": "provider",
+                            "phase": "idle_observer", **sqlite_diagnostics(exc)})
+            # A failed observer never suppresses planning. Retain the bounded
+            # poll until restart rather than depending on an invalid hint.
+            self._loop_observing(None)
+
+    def _loop_observing(self, observer):
         restore = None if getattr(self, "listing_text", None) is not None else deque()
+        idle_version, idle_until = None, 0.0
+        notified = True
         while not self._stop.is_set():
             self._event.clear()
+            version = observer.execute("PRAGMA data_version").fetchone()[0] if observer else None
+            if (observer and self._idle_empty and restore is not None and not restore and not notified
+                    and version == idle_version and time.monotonic() < idle_until):
+                notified = self._event.wait(5.0)
+                continue
             try:
                 self._start_image_capability_refresh()
                 # Model catalog discovery for queued first sends is bounded,
@@ -1803,9 +1828,18 @@ class PoolAdmission:
                 from utils.log import logger
                 logger.warning({"event": "task_admission_unavailable", "layer": "provider", "phase": "claim",
                                 **sqlite_diagnostics(exc)})
-            # Account/config changes in another worker are seen without a
-            # client retry. Timed waits never occupy execution workers.
-            self._event.wait(1.0)
+            # Record the version only if no commit raced with the full plan.
+            # A changed database is rechecked within five seconds even if its
+            # process could not deliver a local notification. The longer
+            # fallback also protects against an observer or notification loss.
+            after = observer.execute("PRAGMA data_version").fetchone()[0] if observer else None
+            if observer and self._idle_empty and after == version:
+                idle_version, idle_until = after, time.monotonic() + 30.0
+            else:
+                idle_version = None
+            # Active waits keep their original one-second cadence.
+            delay = 5.0 if self._idle_empty and not restore else 1.0
+            notified = self._event.wait(delay)
 
     def _launch_claims(self, claims):
         """After commit, hand off every lease or return its unsent original."""
@@ -4125,11 +4159,14 @@ class PoolAdmission:
         # Paused/completed/restoring work must not keep probing an account just
         # because its original receipt still says queued. Legacy rows without
         # a work projection retain their existing allocation behavior.
-        works, _ = workflow_scheduling.state_snapshot(self.store, db)
         # The claim projection's leading status expression avoids decoding
         # completed bodies. Read only the parents of those same rows here.
         # The writer later rebuilds the full snapshot for actual allocation.
         rows = list(self.store.claim_receipts(db, statuses=statuses, dashboard=True))
+        work_keys = sorted({key for _, _, _, r in rows if isinstance(key := r.get("_work_key"), str)})
+        works = {}
+        for offset in range(0, len(work_keys), 500):
+            works.update(self.store.dashboard_runtime(db, "work:%", keys=work_keys[offset:offset + 500]))
         keys = {r.get("_product_work_key") for _, _, _, r in rows}
         parents = product_work.state_snapshot(self.store, db, keys=keys)
         for item in rows:
@@ -4233,10 +4270,32 @@ class PoolAdmission:
                     and capacity["remaining"] is not None and capacity["remaining"] > 0
                     and account.get("status") not in {"异常", "限流"}):
                 continue
+            claimed_round = None
+            if due is not None:
+                from services.quota_wait import claim_round
+                claimed_round = claim_round(self.store, account.get("provider_account_identity"), now)
+                if not claimed_round:
+                    continue
             try:
                 refresh(self.accounts.pool_account_ref(account))
             except Exception:
                 pass  # A metadata failure keeps the same queue/identity intact.
+            else:
+                if claimed_round:
+                    from services.quota_wait import record_round_observation
+                    try:
+                        current = self._read_account_authority()
+                    except AccountAuthorityBusy:
+                        current = []
+                    matches = [row for row in current if row.get("provider_account_identity")
+                               == account.get("provider_account_identity")]
+                    if len(matches) == 1:
+                        from services.owned_accounts import _parse_observed_at
+                        before = _parse_observed_at(account.get("capacity_observed_at"))
+                        after = _parse_observed_at(matches[0].get("capacity_observed_at"))
+                        if after is not None and (before is None or after > before):
+                            record_round_observation(self.store, account["provider_account_identity"],
+                                                     claimed_round, matches[0], float(self.clock()))
             probes += 1
             self._image_probe_index = (start + offset + 1) % max(1, len(rows))
             if probes >= 3:
@@ -4404,7 +4463,12 @@ class PoolAdmission:
         with self._settings_guard(), ExitStack() as guard, self.store.transaction(writer_role="plan") as db:
             if self._stop.is_set():
                 return (), ()
-            continuing = {ref: turn[0] for ref, turn in self._held_conversations(db, only_keys).items()
+            # The earlier read already chose these product keys. Recheck
+            # their complete live identity under the writer without loading
+            # unrelated fairness history a second time. New turns are handled
+            # by the normal next discovery.
+            observed_keys = {turn[1] for turn in pending.values()}
+            continuing = {ref: turn[0] for ref, turn in self._held_conversations(db, observed_keys).items()
                           if pending.get(ref) == turn}
             if not continuing:
                 return (), ()
@@ -4424,7 +4488,7 @@ class PoolAdmission:
             settings = self._settings()
             now = float(self.clock())
             snapshot = self._snapshot(rows, receipts, settings, types, now, cursor,
-                                      workflow_scheduling.state_snapshot(self.store, db), parents,
+                                      workflow_scheduling.state_snapshot(self.store, db, receipts), parents,
                                       db=db, continuing=continuing)
             selection = choose_next(snapshot, now, continuing=continuing)
             if not selection.dispatch or self._stop.is_set():
@@ -4484,6 +4548,7 @@ class PoolAdmission:
                     self._held_wakes = None
 
     def _claim_next(self, limit):
+        self._idle_empty = False
         held, _ = self._claim_held_batch(limit=limit)
         if held:
             return held
@@ -4500,12 +4565,13 @@ class PoolAdmission:
         models, preparations = set(), []
         observed = float(self.clock())
         with self.store.connect() as db:
-            for kind, owner, rid, r in self._metadata_receipts(db, ("queued", "running", "not_started")):
-                if (kind == "text" and unfinished(kind, r) and not unknown_text_result(r)
-                        and r.get("_route", "chat") == "chat"):
-                    models.add(str(r.get("model") or "auto"))
-                    if refused_before_send(owner, rid, r, observed):
-                        preparations.append((owner, rid, r))
+            metadata = list(self._metadata_receipts(db, ("queued", "running", "not_started")))
+        for kind, owner, rid, r in metadata:
+            if (kind == "text" and unfinished(kind, r) and not unknown_text_result(r)
+                    and r.get("_route", "chat") == "chat"):
+                models.add(str(r.get("model") or "auto"))
+                if refused_before_send(owner, rid, r, observed):
+                    preparations.append((owner, rid, r))
         proofs, self._preparation_probe_index = inspect_preparations(
             self.store, preparations, self._preparation_probe_index)
         types = {}
@@ -4515,10 +4581,12 @@ class PoolAdmission:
             except Exception:
                 types[model] = None
         if self.codex is not None:
-            with self.store.connect() as db:
-                native_queued = [(owner, r) for _, owner, _, r in self._metadata_receipts(db, ("queued",))
-                                 if r.get("status") == "queued" and r.get("_route") == "codex"]
-                native_models = {r.get("model") for _, r in native_queued}
+            # A single discovery snapshot serves both Chat and Codex. A new
+            # row arriving afterward remains in the authoritative claim scan
+            # and is considered by the next ordinary wake if it needs a probe.
+            native_queued = [(owner, r) for _, owner, _, r in metadata
+                             if r.get("status") == "queued" and r.get("_route") == "codex"]
+            native_models = {r.get("model") for _, r in native_queued}
             # Reuse the existing bounded metadata refresh, outside the claim
             # transaction. This never sends a model request.
             if native_models and float(self.clock()) >= self._next_codex_probe:
@@ -4617,7 +4685,7 @@ class PoolAdmission:
             if self.codex is not None:
                 self._reconcile_queued_codex_bindings(planning_rows, planning_receipts)
             settings = self._settings()
-            workflow_state = workflow_scheduling.state_snapshot(self.store, db)
+            workflow_state = workflow_scheduling.state_snapshot(self.store, db, planning_receipts)
             provisional = provisional_allocations(
                 db, receipts, product_state, planning_rows, now, account_clock_key, proofs)
             if provisional:
@@ -4632,10 +4700,17 @@ class PoolAdmission:
                                       self.store.runtime(db, "fairness", {}), workflow_state, product_state, db=db,
                                       inspected_series=inspected_series, partial_history=True)
             selection = choose_next(snapshot, now)
-            from services.quota_wait import depleted_checks
-            quota_checks, quota_waits, quota_exclusive = depleted_checks(snapshot, planning_rows, now)
+            from services.quota_wait import depleted_checks, schedule_rounds, round_exclusive
+            quota_groups = {}
+            prior_quota_rounds = self.store.runtime(db, "quota_recheck_rounds", {})
+            quota_checks, quota_waits, quota_exclusive = depleted_checks(
+                snapshot, planning_rows, now, groups_out=quota_groups, prior_rounds=prior_quota_rounds)
             from services.listing_program import additional_quota_checks
-            additional_quota_checks(self.store, db, snapshot, planning_rows, planning_receipts, quota_checks, now)
+            additional_quota_checks(self.store, db, snapshot, planning_rows, planning_receipts, quota_checks, now,
+                                    groups_out=quota_groups, prior_rounds=prior_quota_rounds, waits=quota_waits)
+            quota_checks, quota_waits = schedule_rounds(
+                self.store, db, quota_groups, quota_checks, quota_waits, now)
+            quota_exclusive = round_exclusive(snapshot, quota_groups)
             product_work.release_quota_waits(self.store, db, product_state, receipts, quota_waits, now=now)
             waiting_active_work_counts = workflow_scheduling.active_work_counts(planning_receipts)
             # Use the original rows from this writer, not the planner's provisional
@@ -4711,6 +4786,14 @@ class PoolAdmission:
             claims, observation = self._reserve_ready(
                 db, snapshot, selection, now, limit, settings, final_rows, receipts, product_state,
                 provisional=provisional, bounded_original_saved=bounded_original_saved)
+            # Only saved text history is inert in _recover_claims. Keep every
+            # uncertain, image, pending, timed or open-product state on the
+            # regular path; no scheduling decision is cached.
+            idle_empty = (not claims and not product_state and not inspected_series
+                and not quota_checks and not selection.dispatch and not selection.deferred
+                and all(kind == "text" and row.get("status") == "succeeded"
+                        for kind, _, _, row in receipts))
+        self._idle_empty = idle_empty
         if self.listing_executor is not None:
             self._prefetch_observation = (time.monotonic(), *observation)
         return claims

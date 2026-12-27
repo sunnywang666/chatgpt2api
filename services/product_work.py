@@ -420,6 +420,26 @@ def admission_slot_held(parent):
     return admission_control(parent)["slot_held"]
 
 
+def product_lifecycle(parent):
+    """Read the four existing lifecycle facts without conflating their meaning.
+
+    A saved result is not proof that Workbench has complete sale material.
+    The admission marker is the execution slot; ``slot_held`` is the separate
+    conversation-ownership marker.  Actual archive and delivery evidence is
+    still checked by the callers before any external or destructive action.
+    """
+    control = admission_control(parent)
+    return {
+        "answers_saved": parent.get("results_saved") is True,
+        "execution_slot_held": control["slot_held"],
+        "admission_control": control,
+        "conversation_closed": (parent.get("state") in ("completed", "failed", "cancelled")
+                                and parent.get("slot_held") is False
+                                and parent.get("cleanup_pending") is False),
+        "material_released": parent.get("material_released") is True,
+    }
+
+
 def _live_product_claim(receipt, now):
     """Keep executing or reserved work until the original lease has demonstrably ended."""
     until = receipt.get("_claim_until")
@@ -1569,14 +1589,22 @@ def _unsent(receipt):
             and not _claims(receipt))
 
 
-def _saved_current_session_result(receipt):
+def _completed_session_turn(receipt):
     return bool(receipt and receipt.get("status") == "succeeded"
         and receipt.get("upstream_outcome") == "completed"
         and receipt.get("_upstream_terminal") is not False
         and not receipt.get("upstream_unfinished")
         and receipt.get("_submission_started") is True
-        and isinstance(receipt.get("content"), str) and receipt["content"].strip()
         and not _claims(receipt))
+
+
+def _saved_current_session_result(receipt):
+    return bool(_completed_session_turn(receipt)
+                and isinstance(receipt.get("content"), str) and receipt["content"].strip())
+
+
+def _retired_session_result(receipt):
+    return _completed_session_turn(receipt) and "content" not in receipt
 
 
 def _saved_current_image_result(receipt):
@@ -2954,7 +2982,7 @@ def image_follows_saved_empty_retry(store, db, owner, image, original, now):
             return False
         if chain:
             previous = chain[-1][1]
-            if (not saved_text_terminal_kind(previous, now)
+            if (not saved_text_terminal_kind(previous, now, saved_successor=row.get("status") == "succeeded")
                     or not TextTaskService._strict_successor_sequence(previous, row)
                     or not isinstance(row.get("_confirmed_terminal_successor"), dict)
                     or row.get("_supersedes_input_hash") != row["_confirmed_terminal_successor"].get("previous_input_hash")
@@ -3217,7 +3245,11 @@ def compact_capacity_evidence(store, db, product_keys):
     # Include every member's conversation, even an image tail on another
     # account. A filtered send snapshot cannot prove absence of conflicts.
     conflicts = store.conversation_receipts(db, (r for _, members in products for _, r in members))
-    links = store.text_successor_links(db)
+    sources = {(parent["owner"], value) for parent, members in products
+               for member, row in members if member.get("kind") == "text"
+               for value in (row.get("request_id"), row.get("_supersedes_request_id"))
+               if isinstance(value, str)}
+    links = store.text_successor_links(db, keys=sources)
     return {parent["key"]: _CompactProduct(parent, members, links, conflicts)
             for parent, members in products}
 
@@ -3640,7 +3672,9 @@ def _no_final_successor_chain(store, db, parent, receipt, members, now, *, pendi
         return None
     # Include conflicting children and descendants even after they reach a
     # terminal state. Non-admission callers always read the current transaction.
-    links = capacity_proof.links if capacity_proof is not None else store.text_successor_links(db)
+    links = (capacity_proof.links if capacity_proof is not None else
+             store.text_successor_links(db, keys={(parent["owner"], original_id),
+                                                  (parent["owner"], successor_id)}))
     if (links.get((parent["owner"], original_id)) != {successor_id}
             or advanced_by_own_successor and links.get((parent["owner"], successor_id))):
         return None
@@ -4334,8 +4368,13 @@ class ProductWorkService:
                 reasons.add("PRODUCT_WORK_TURN_UNFINISHED")
         # A trusted listing caller may save a business review rejection after
         # every Provider result was saved; the business skip is its own outcome.
-        business_failed_after_success = bool(members) and all(
-            _saved_current_session_result(receipt) if member["kind"] == "text" else
+        text_result = _saved_current_session_result
+        if outcome == "failed" and parent.get("material_released") is True:
+            from services.listing_delivery import retired_review_delivery
+            if retired_review_delivery(parent, members):
+                text_result = _retired_session_result
+        business_failed_after_success = outcome == "failed" and bool(members) and all(
+            text_result(receipt) if member["kind"] == "text" else
             _saved_current_image_result(receipt) if member["kind"] == "image" else False
             for member, receipt in members)
         if (outcome == "failed" and not confirmed_exhausted and not failed_handoff
@@ -4352,7 +4391,7 @@ class ProductWorkService:
 
     def _projection(self, db, parent):
         members = self._members(db, parent, saved_turns="read")
-        control = admission_control(parent)
+        control = product_lifecycle(parent)["admission_control"]
         # GET remains read-only, but must not report a completed pause lease as
         # live.  The next admission transaction persists this same transition.
         if (control["state"] == "pausing"
@@ -4737,6 +4776,17 @@ class ProductWorkService:
               adopted_recognition_rejections=None, failed_review_resume=None, failed_copy_result=None):
         return self._close(identity, product_ref, results_saved, outcome, expected_version,
                            adopted_recognition_rejections, failed_review_resume, failed_copy_result)
+
+    def deliver(self, identity, **request):
+        from services.listing_delivery import release_work_material
+        try:
+            return release_work_material(self, identity, **request)
+        except WorkLifecycleError:
+            raise
+        except BlockingIOError:
+            raise WorkLifecycleError("LISTING_DELIVERY_BUSY", 503) from None
+        except (OSError, ValueError, KeyError, TypeError):
+            raise WorkLifecycleError("LISTING_DELIVERY_INPUT_REQUIRED") from None
 
     def _close(self, identity, product_ref, results_saved=True, outcome="completed", expected_version=None,
                adopted_recognition_rejections=None, failed_review_resume=None, failed_copy_result=None,

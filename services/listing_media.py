@@ -14,7 +14,7 @@ import stat
 import uuid
 
 from services import listing_program as program
-from services.product_work import _CANCELLED_UNSENT_STEP
+from services.product_work import _CANCELLED_UNSENT_STEP, product_lifecycle
 from services.text_account_handoff import FIELD, QUEUED_MODE, order_link
 from services.receipt_inputs import (_listing_check as check, _request_hash, listing_image_urls,
                                     pack_answered_pictures, restore_listing_step, text_request_hash)
@@ -278,14 +278,14 @@ def _resolved_input(store, db, kind, owner, rid):
 
 def _completed_inputs(store, db, owner, key, version, *, delivered=False):
     parent = store.runtime(db, key)
+    lifecycle = product_lifecycle(parent) if parent else None
     if (not parent or parent.get("source") != program._SOURCE or parent.get("owner") != owner
             or parent.get("key") != key or parent.get("version", 1) != version
             or parent.get("state") != "completed" or parent.get("outcome") != "completed"
-            or parent.get("results_saved") is not True or parent.get("cleanup_pending") is not False
-            or parent.get("slot_held") is not False
+            or not lifecycle["answers_saved"] or not lifecycle["conversation_closed"]
             or parent.get("_listing_series") or parent.get("material_released") or not parent.get("members")):
         return None
-    control = program.admission_control(parent)
+    control = lifecycle["admission_control"]
     if control["state"] != "active" or control["slot_held"]:
         return None
     ref = parent["product_ref"]
@@ -330,6 +330,77 @@ def _completed_inputs(store, db, owner, key, version, *, delivered=False):
                  or any(t.get(field) in inputs for t in plan["turns"] for field in ("descriptor", "rendered"))):
         return None
     return inputs
+
+
+def backup_retired_files(store, db, owner, key):
+    """Identify only files the existing product lifecycle can retire.
+
+    Use the same saved-result proof as the file worker, or the already
+    committed delivery authority. Never infer delivery from a closed product.
+    Returned names are scoped to this product, not a global missing-file waiver.
+    """
+    parent = store.runtime(db, key)
+    if not parent or parent.get("owner") != owner or parent.get("key") != key:
+        return {}, set()
+    version = parent.get("version", 1)
+    inputs = _completed_inputs(store, db, owner, key, version)
+    if inputs:
+        return {name: (kind, owner, rid) for name, (kind, rid, _, _) in inputs.items()}, set()
+    work_delivery = parent.get('work_delivery')
+    if parent.get('material_released') is True and isinstance(work_delivery, dict):
+        request = work_delivery.get('request') or {}
+        retired = work_delivery.get('retired_inputs')
+        members = parent.get('members') or []
+        if (request.get('product_ref') != parent.get('product_ref')
+                or request.get('fairness') != parent.get('fairness')
+                or request.get('expected_version') != version or not isinstance(retired, dict)
+                or parent.get('source') != program._SOURCE or parent.get('_listing_program')):
+            raise ValueError('invalid delivered work')
+        result = {}
+        for name, identity in retired.items():
+            if (not isinstance(identity, list) or len(identity) != 3 or identity[1] != owner
+                    or not any((m.get('kind'), m.get('owner'), m.get('request_id')) == tuple(identity)
+                               for m in members)):
+                raise ValueError('invalid retired work input')
+            row = store.read_receipt(db, *identity)
+            if not row or row.get('_product_work_key') != key or row.get('_input_ref') != name:
+                raise ValueError('retired work input changed')
+            result[name] = tuple(identity)
+        return result, set()
+    plan = store.runtime(db, program._PROGRAM + key)
+    if not isinstance(plan, dict) or not isinstance(plan.get("delivered"), dict):
+        return {}, set()
+    delivered = plan["delivered"]
+    originals = delivered.get("originals")
+    if not isinstance(originals, dict):
+        return {}, set()
+    from services.listing_delivery import _bound
+    request = dict(program_id=plan.get("id"), fairness=plan.get("fairness"),
+                   origin=plan.get("origin"), activation_id=plan.get("token"),
+                   state=plan.get("status"), version=version, originals=list(originals.values()))
+    # This is the same authorization and complete-product check used when the
+    # delivery was saved, including the committed release and exact members.
+    _bound(store, db, owner, plan.get("ref"), request)
+    names = {plan["input"], plan["output"]}
+    if plan.get("market"):
+        names.add(plan["market"])
+    for turn in plan["turns"]:
+        names.add(turn["descriptor"])
+        if turn["kind"] == "image":
+            names.add(turn["rendered"])
+    input_names = {}
+    for member in parent["members"]:
+        kind, rid = member["kind"], member["request_id"]
+        if member["owner"] != owner or kind not in ("text", "image"):
+            raise ValueError("invalid delivered product member")
+        row = store.read_receipt(db, kind, owner, rid)
+        if (not row or row.get("_product_work_key") != key or row.get("_source") != program._SOURCE
+                or row.get("_listing_program") != plan["id"] or not row.get("_input_ref")):
+            raise ValueError("invalid delivered product receipt")
+        if row["_input_ref"] in input_names:
+            raise ValueError("duplicate delivered input")
+        input_names[row["_input_ref"]] = kind, owner, rid
+    return input_names, names
 
 
 def _retire_completed(store, db, folder, owner, key, version):

@@ -6,7 +6,7 @@ It never generates, owns credentials, or replaces an original receipt.
 from __future__ import annotations
 
 from services.request_context import ARCHIVE_OPERATION_BUDGET_SECONDS, operation_budget
-from services.task_store import scheduling_time
+from services.task_store import _PENDING_ARCHIVE, scheduling_time
 
 import hashlib
 import json
@@ -425,9 +425,11 @@ class WorkLifecycleService:
             with self.store.transaction() as db:
                 work = None
                 reservations = {}
+                sql = f"SELECT value FROM task_runtime WHERE {_PENDING_ARCHIVE}"
+                if target_key is not None:
+                    sql += " AND name=?"
                 candidates = [json.loads(raw) for (raw,) in db.execute(
-                    "SELECT value FROM task_runtime WHERE name LIKE 'work:%' "
-                    "AND json_extract(value,'$.archive.status') IN ('pending','unknown','running')")]
+                    sql, (target_key,) if target_key is not None else ())]
                 scheduled = [(times, w) for w in candidates if (times := _archive_schedule(w)) is not None]
                 scheduled.sort(key=lambda pair: (pair[0][0], pair[1]["key"]))
                 for (_, due), candidate in scheduled:
